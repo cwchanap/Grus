@@ -21,7 +21,8 @@ func _ready() -> void:
 	restart()
 	set_process(is_visible_in_tree())
 
-## Starts a fresh push in; -1 drifts left, 1 drifts right.
+## Starts a fresh push in; -1 drifts left, 1 drifts right, and 0 holds still
+## at `zoom_from` (for art that moves on its own, such as a video clip).
 func restart(pan_sign := -1.0) -> void:
 	_seconds = 0.0
 	_pan_sign = pan_sign
@@ -37,7 +38,7 @@ func _process(delta: float) -> void:
 
 func _apply() -> void:
 	var view := get_parent_area_size()
-	var push := 0.5 - 0.5 * cos(PI * _seconds / period_seconds)
+	var push := 0.0 if _pan_sign == 0.0 else 0.5 - 0.5 * cos(PI * _seconds / period_seconds)
 	if size != view:
 		size = view
 	pivot_offset = view * 0.5
