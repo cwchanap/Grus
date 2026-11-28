@@ -2100,15 +2100,15 @@ func _assert_cross_team_unit_cover(main: Node, camera: Camera3D, viewport_size: 
 
 ## HPA-1208 story intro through real input on the Start screen. A smoke scene
 ## instances main.tscn under its own root, so the first-launch auto-play must
-## not fire here; STORY opens it. Click and Space walk all five panels (art and
-## caption from the intro's own table, the last hint saying "begin"), and the
-## last click, Esc and SKIP each land back on Start. While it is open no key or
-## click reaches the HUD or the world: Tab does not open the Underground
+## not fire here; STORY opens it. Click and Space walk all five panels (clip or
+## art and caption from the intro's own table, the last hint saying "begin"),
+## and the last click, Esc and SKIP each land back on Start. While it is open no
+## key or click reaches the HUD or the world: Tab does not open the Underground
 ## drawer, Esc does not leave Start and the selection is untouched. The winter
 ## wind loop starts under the intro and stops again on Start. Each panel plays
-## its own voice line, and the voice falls silent on Start. STORY takes no
-## keyboard focus, so Space on Start afterwards does not replay the intro. The
-## panel art and the Start key art both drift, under the shared weather.
+## its own voice line, and the voice and clips fall silent on Start. STORY takes
+## no keyboard focus, so Space on Start afterwards does not replay the intro.
+## The Start key art drifts under the shared weather.
 func _assert_story_intro() -> bool:
 	var main := get_node("Main")
 	var intro := get_node_or_null("Main/HUD/StoryIntro") as StoryIntro
@@ -2172,10 +2172,19 @@ func _assert_story_intro() -> bool:
 				"intro panel %d did not play its voice line" % (index + 1)):
 			return false
 		var art := intro.shown_art()
-		if caption.text != str(panel["caption"]) or art.texture == null \
-				or art.texture.resource_path != str(panel["art"]):
-			_fail("intro panel %d shows the wrong caption or art: %s / %s" % [
-				index + 1, caption.text, art.texture.resource_path if art.texture != null else "none"])
+		var video := intro.shown_video()
+		var shows := ""
+		if panel.has("video"):
+			# A clip panel shows its playing video's frames on the art layer.
+			if video.is_playing() and art.texture == video.get_video_texture() \
+					and video.stream != null:
+				shows = video.stream.resource_path
+		elif not video.is_playing() and art.texture != null:
+			shows = art.texture.resource_path
+		if caption.text != str(panel["caption"]) \
+				or shows != str(panel.get("video", panel.get("art", ""))):
+			_fail("intro panel %d shows the wrong caption, video or art: %s / %s" % [
+				index + 1, caption.text, shows])
 			return false
 		var last := index == StoryIntro.PANELS.size() - 1
 		if hint.get_parsed_text().contains("begin") != last:
@@ -2194,8 +2203,10 @@ func _assert_story_intro() -> bool:
 			or not start_button.is_visible_in_tree():
 		_fail("the last intro click did not land on Start")
 		return false
-	if wind.playing or intro.voice().playing:
-		_fail("the winter wind or the intro voice kept playing on Start after the intro")
+	var videos := intro.find_children("Video", "VideoStreamPlayer", true, false)
+	if wind.playing or intro.voice().playing or videos.size() != 2 \
+			or videos.any(func(v): return (v as VideoStreamPlayer).is_playing()):
+		_fail("the wind, the voice or an intro video kept playing on Start after the intro")
 		return false
 	SmokeHelpers.push_mouse_click(get_tree(), story_rect.get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
