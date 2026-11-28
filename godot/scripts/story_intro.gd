@@ -1,6 +1,7 @@
 extends Control
 
-## HPA-1208 story intro: five painted panels over the Start screen. Presentation
+## HPA-1208 story intro: five panels over the Start screen, four video clips
+## and one painted still. Presentation
 ## only: it reads no snapshot and issues no command, so the sim stays frozen in
 ## Start underneath. The controller decides when it plays (first launch, or
 ## STORY on Start) and owns the wind loop; this node owns the slideshow, its
@@ -14,29 +15,31 @@ extends Control
 signal closed
 
 const SEEN_FLAG_PATH := "user://intro_seen"
-## Art and voice paths, not preloads: the 1920x1080 panels and the voice lines
-## load only while the intro plays. Panel 4 reuses the Start key art. Each
-## panel holds long enough for its Japanese voice line (captions stay English
-## until the game is localised); the last panel waits for the player.
+## Video, art and voice paths, not preloads: they load only while the intro
+## plays. Panels 1-4 are 9-second video clips (generated from the painted
+## panels and the Start key art); panel 5 is a painted still. Each panel holds
+## long enough for its Japanese voice line (captions stay English until the
+## game is localised); the last panel waits for the player.
 const PANELS := [
-	{"art": "res://assets/ui/frostline/intro/panel_1.png",
+	{"video": "res://assets/ui/frostline/intro/video/panel_1.ogv",
 		"voice": "res://assets/audio/voice/intro_ja/line_1.ogg", "seconds": 7.0,
 		"caption": "The sky went grey, and the winter never ended."},
-	{"art": "res://assets/ui/frostline/intro/panel_2.png",
+	{"video": "res://assets/ui/frostline/intro/video/panel_2.ogv",
 		"voice": "res://assets/audio/voice/intro_ja/line_2.ogg", "seconds": 6.0,
 		"caption": "Then they came down with the snow."},
-	{"art": "res://assets/ui/frostline/intro/panel_3.png",
+	{"video": "res://assets/ui/frostline/intro/video/panel_3.ogv",
 		"voice": "res://assets/audio/voice/intro_ja/line_3.ogg", "seconds": 7.5,
 		"caption": "One by one, the cities went silent."},
-	{"art": "res://assets/ui/frostline/screens/start_key_art.png",
+	{"video": "res://assets/ui/frostline/intro/video/panel_4.ogv",
 		"voice": "res://assets/audio/voice/intro_ja/line_4.ogg", "seconds": 6.5,
 		"caption": "Grus is the last city still burning."},
 	{"art": "res://assets/ui/frostline/intro/panel_5.png",
 		"voice": "res://assets/audio/voice/intro_ja/line_5.ogg", "seconds": INF,
 		"caption": "Its Research Center is building the one weapon that can end them. Hold the walls. Keep the fires lit. Buy it time."},
 ]
-## Each panel's art drifts on its own (backdrop_drift.gd) and crossfades over
-## the one before it; the first fades in from black. Its voice line starts once
+## Each panel crossfades over the one before it; the first fades in from black.
+## A still drifts in a slow zoom and pan (backdrop_drift.gd); a clip holds
+## still, since it has its own camera move. Its voice line starts once
 ## the crossfade is half done, and stops when the panel moves on.
 const CROSSFADE_SECONDS := 1.0
 const CAPTION_FADE_SECONDS := 1.2
@@ -45,8 +48,9 @@ const CYAN := Color(0.22, 0.83, 0.9)
 const DOT_INK := Color(0.78, 0.88, 0.94)
 
 @onready var _art_clip: Control = $ArtClip
-## Two drifting art layers that take turns: the next panel fades in on top
-## while the previous one keeps drifting underneath.
+## Two art layers that take turns: the next panel fades in on top while the
+## previous one keeps moving underneath. Each layer has a hidden video player
+## whose frames it shows on a video panel.
 @onready var _arts: Array[TextureRect] = [$ArtClip/ArtA, $ArtClip/ArtB]
 @onready var _caption: Label = $Caption
 @onready var _dots: Control = $Dots
@@ -85,6 +89,9 @@ func close() -> void:
 	_index = -1
 	for art in _arts:
 		art.texture = null
+		var video := art.get_node("Video") as VideoStreamPlayer
+		video.stop()
+		video.stream = null
 	_voice.stop()
 	_voice.stream = null
 	closed.emit()
@@ -103,6 +110,10 @@ func panel_index() -> int:
 func shown_art() -> TextureRect:
 	return _arts[maxi(_index, 0) % 2]
 
+## The video player of the shown panel's art layer.
+func shown_video() -> VideoStreamPlayer:
+	return shown_art().get_node("Video") as VideoStreamPlayer
+
 ## The voice-line player: it holds the shown panel's line.
 func voice() -> AudioStreamPlayer:
 	return _voice
@@ -112,9 +123,18 @@ func _show_panel(index: int) -> void:
 	_panel_seconds = 0.0
 	var panel: Dictionary = PANELS[index]
 	var art := shown_art()
-	art.texture = load(str(panel["art"])) as Texture2D
-	# Alternate the drift so consecutive panels do not slide the same way.
-	art.restart(-1.0 if index % 2 == 0 else 1.0)
+	var video := shown_video()
+	if panel.has("video"):
+		video.stream = load(str(panel["video"])) as VideoStream
+		video.play()
+		art.texture = video.get_video_texture()
+		art.restart(0.0)
+	else:
+		video.stop()
+		video.stream = null
+		art.texture = load(str(panel["art"])) as Texture2D
+		# Alternate the drift so consecutive panels do not slide the same way.
+		art.restart(-1.0 if index % 2 == 0 else 1.0)
 	_art_clip.move_child(art, -1)
 	_voice.stop()
 	_voice.stream = load(str(panel["voice"])) as AudioStream

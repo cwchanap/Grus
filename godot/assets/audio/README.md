@@ -50,3 +50,6 @@ ffmpeg -i INPUT.mp3 -af volume=GAINdB -ac 2 -c:a vorbis -strict experimental -q:
 
 The same distribution caveat applies: check ElevenLabs' terms before the
 voice files ship in a public build or repository.
+
+The intro's video clips (panels 1 to 4) are in
+`godot/assets/ui/frostline/intro/video/`; their notes are in the README there.

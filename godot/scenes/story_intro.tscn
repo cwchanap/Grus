@@ -105,12 +105,22 @@ expand_mode = 1
 stretch_mode = 6
 script = ExtResource("3_drift")
 
+[node name="Video" type="VideoStreamPlayer" parent="ArtClip/ArtA"]
+visible = false
+layout_mode = 0
+mouse_filter = 2
+
 [node name="ArtB" type="TextureRect" parent="ArtClip"]
 layout_mode = 0
 mouse_filter = 2
 expand_mode = 1
 stretch_mode = 6
 script = ExtResource("3_drift")
+
+[node name="Video" type="VideoStreamPlayer" parent="ArtClip/ArtB"]
+visible = false
+layout_mode = 0
+mouse_filter = 2
 
 [node name="Weather" parent="." instance=ExtResource("4_weather")]
 layout_mode = 1
