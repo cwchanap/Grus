@@ -22,5 +22,27 @@ ffmpeg -i INPUT.mp4 -t 9 -an -c:v libtheora -q:v 6 OUTPUT.ogv
 ```
 
 Quality 6 looked the same as the source in a close crop at about two thirds
-the size of quality 7. Usage rights for publishing Flow output have not been
-checked.
+the size of quality 7.
+
+## Usage terms (checked 2026-11-28)
+
+Google's Flow help says commercial use of Flow output is governed by the
+Google Terms of Service, and Google won't claim ownership of content you
+generate. Since 22 May 2024 those Terms cover generated content directly; the
+older Generative AI Additional Terms no longer apply to most users. The
+conditions found:
+
+- Don't use the output to train machine learning models.
+- Don't present it as made only by a human in order to deceive (Generative AI
+  Prohibited Use Policy). This README and the evidence doc say the clips are
+  AI-generated.
+- The clips carry Google's invisible SynthID watermark; leave it alone. None
+  of the four has a visible "Veo" mark.
+- Purely AI-generated video may not be copyrightable, so others may be able to
+  reuse these clips.
+
+Not confirmed: some community answers call Flow a Labs "preview" product for
+non-commercial use. No official page found says that, but the Labs terms
+could not be opened from the cloud session that did this check (Google's sites
+are not on its network allowlist). Read the current Flow and Labs terms once
+before a paid release.

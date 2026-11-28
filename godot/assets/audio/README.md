@@ -19,10 +19,10 @@ ffmpeg -i INPUT.mp3 -c:a vorbis -strict experimental -q:a 4 OUTPUT.ogg
 ```
 
 The wind was generated with loop enabled; its seam and the in-game mix still
-require listening. Do not publish individual files until the public repository
-distribution question is resolved: ElevenLabs' [Sound Effects terms](https://elevenlabs.io/creative-terms)
-restrict making outputs available as isolated audio files. Account-plan rights,
-any attribution requirements, and written permission have not been confirmed.
+require listening. ElevenLabs' [Sound Effects terms](https://elevenlabs.io/creative-terms)
+restrict making outputs available as isolated audio files; the owner confirmed
+on 2026-11-28 that their ElevenLabs rights cover shipping these files in the
+game and the repository.
 
 # HPA-1208 intro voice-over
 
@@ -48,8 +48,8 @@ channels:
 ffmpeg -i INPUT.mp3 -af volume=GAINdB -ac 2 -c:a vorbis -strict experimental -q:a 4 OUTPUT.ogg
 ```
 
-The same distribution caveat applies: check ElevenLabs' terms before the
-voice files ship in a public build or repository.
+The owner confirmed on 2026-11-28 that their ElevenLabs rights cover shipping
+these lines in the game.
 
 The intro's video clips (panels 1 to 4) are in
 `godot/assets/ui/frostline/intro/video/`; their notes are in the README there.
