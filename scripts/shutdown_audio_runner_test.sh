@@ -107,7 +107,8 @@ if run_stub 1 leak; then fail "a leak diagnostic was accepted"; fi
 grep -q "Leaked instance:" "$work/last.out" || fail "the leak detail was not printed"
 
 # (d) Actual Godot shutdown regressions, when the engine is available: the
-# focused default journey plus the stale-cache and Start/Paused close modes.
+# focused default journey plus the stale-cache, Start/Paused and close-during-intro
+# modes.
 if [ -n "$real_godot" ]; then
     if ! GODOT_BIN="$real_godot" GRUS_RUNS=1 \
             GRUS_SHUTDOWN_SCENE=res://scenes/shutdown_quit_test.tscn \
@@ -116,7 +117,7 @@ if [ -n "$real_godot" ]; then
         fail "the real focused-Godot shutdown regression failed"
         cat "$work/real-runner.out" >&2
     fi
-    for mode in stale_start stale_resume close_start close_paused; do
+    for mode in stale_start stale_resume close_start close_paused close_intro; do
         mode_log="$work/mode-$mode.log"
         if ! "$real_godot" --headless --path "$repo_root/godot" \
                 res://scenes/shutdown_quit_test.tscn --verbose -- "$mode" >"$mode_log" 2>&1; then
