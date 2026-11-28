@@ -2186,6 +2186,14 @@ func _assert_story_intro() -> bool:
 			_fail("intro panel %d shows the wrong caption, video or art: %s / %s" % [
 				index + 1, caption.text, shows])
 			return false
+		if index > 0:
+			# Moving on mid-crossfade must keep the layer being faded over
+			# opaque, or the dark backdrop flashes through.
+			var outgoing := intro.get_node("ArtClip").get_child(0) as TextureRect
+			if outgoing == art or not is_equal_approx(outgoing.modulate.a, 1.0):
+				_fail("intro panel %d advanced over a see-through layer: alpha %.2f" % [
+					index + 1, outgoing.modulate.a])
+				return false
 		var last := index == StoryIntro.PANELS.size() - 1
 		if hint.get_parsed_text().contains("begin") != last:
 			_fail("intro panel %d hint is wrong: %s" % [index + 1, hint.get_parsed_text()])
@@ -2452,12 +2460,18 @@ func _run() -> void:
 	# The Start key art drifts (zoomed past the screen so no edge shows) under
 	# visible snow and fog.
 	var start_weather := get_node_or_null("Main/HUD/SessionBackdrop/StartWeather") as Control
-	var drift_from := start_art.scale.x
-	await get_tree().create_timer(0.5, true, false, true).timeout
-	if start_art.scale.x < 1.0 or is_equal_approx(start_art.scale.x, drift_from) \
+	# Sample across a second, not two endpoints: the drift reverses direction
+	# every 20 s, and two samples straddling the turn can read the same scale.
+	var drift_min := start_art.scale.x
+	var drift_max := drift_min
+	for _sample in 10:
+		await get_tree().create_timer(0.1, true, false, true).timeout
+		drift_min = minf(drift_min, start_art.scale.x)
+		drift_max = maxf(drift_max, start_art.scale.x)
+	if drift_min < 1.0 or is_equal_approx(drift_min, drift_max) \
 			or start_weather == null or not start_weather.is_visible_in_tree():
-		_fail("Start key art is not drifting under the weather: scale %.4f -> %.4f" % [
-			drift_from, start_art.scale.x])
+		_fail("Start key art is not drifting under the weather: scale %.4f .. %.4f" % [
+			drift_min, drift_max])
 		return
 	# The mockup Start lockup is emblem-and-wordmark led: both must be larger
 	# than the former 96 px emblem / 60 px title while staying on screen.
