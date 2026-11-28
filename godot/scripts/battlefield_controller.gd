@@ -1141,6 +1141,8 @@ func _on_story_pressed() -> void:
 	_play_intro()
 
 func _play_intro() -> void:
+	if _shutting_down:
+		return
 	_intro.play()
 	_fx.set_wind_phase(_wind_phase())
 
@@ -1169,8 +1171,8 @@ func _on_restart_pressed() -> void:
 func _on_quit_pressed() -> void:
 	request_quit()
 
-## The single quit path (OS window close and the Result button): stop the
-## ambience/cues and give the audio mixer a bounded best-effort window before
+## The single quit path (OS window close and the Result button): close the
+## story intro, stop the ambience/cues and give the audio mixer a bounded best-effort window before
 ## the engine tears down (see CombatFx.stop_and_drain). A Playing match is
 ## frozen through the existing Rust pause seam so the final frames cannot
 ## mutate the authoritative session; engine and audio processing keep running.
@@ -1181,6 +1183,11 @@ func request_quit() -> void:
 	var tree := get_tree()
 	if tree == null:
 		return
+	# The intro's voice and clip players are not CombatFx cues, so the drain
+	# below does not stop them: close the intro first and synchronously, which
+	# also ends its processing, so no pending voice line can start mid-drain.
+	if is_instance_valid(_intro):
+		_intro.close()
 	# Unconditional: Rust leaves Start/Paused/Result and a session-free
 	# benchmark unchanged, and this also covers a Start/Resume whose phase the
 	# frame cache has not seen yet.

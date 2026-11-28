@@ -94,6 +94,7 @@ func close() -> void:
 		video.stream = null
 	_voice.stop()
 	_voice.stream = null
+	_voice_due = false
 	closed.emit()
 
 func advance() -> void:
