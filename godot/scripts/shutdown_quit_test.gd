@@ -12,10 +12,12 @@ extends Node
 ##   stale_resume  Resume then close in the same frame (stale phase cache)
 ##   close_start   close before Start
 ##   close_paused  close while Paused
+##   close_intro   close while the story intro plays its voice and clip
 
 const MARKER := "GRUS_SHUTDOWN_QUIT_OK"
 const MAIN := "Main"
 const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
+const StoryIntro := preload("res://scripts/story_intro.gd")
 
 var _main: Node3D
 var _fx: Node3D
@@ -148,8 +150,43 @@ func _assert_drain_branches() -> void:
 	_note(not late, "drain reported success on an iteration that ran past its deadline")
 	_note(late_ms >= 10, "late-deadline drain returned before its deadline: %d ms" % late_ms)
 
+## HPA-1208: the intro's voice and clip players are outside the CombatFx
+## drain, so the close handler must stop them itself, before the drain starts.
+## Everything is asserted synchronously after the real close notification: no
+## frame may run between the close and the checks.
+func _close_during_intro() -> void:
+	var intro := _main.get_node("HUD/StoryIntro") as StoryIntro
+	_note(_phase() == "Start", "close_intro: fixture is not in Start")
+	_button("HUD/SessionPanel/StoryButton").pressed.emit()
+	_note(intro.visible and intro.panel_index() == 0, "close_intro: STORY did not open the intro")
+	var voice := intro.voice()
+	var video := intro.shown_video()
+	var playing := func() -> bool: return voice.playing and video.is_playing()
+	if not _note(await _wait_until(playing),
+			"close_intro: the intro never played its voice line and clip"):
+		_report("close_intro")
+		return
+	_main.notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+	_note(bool(_main.get("_shutting_down")), "close_intro: close did not enter pending shutdown")
+	_note(not intro.visible, "close_intro: the intro is still visible after close")
+	_note(not intro.is_processing(), "close_intro: the intro is still processing after close")
+	_note(not voice.playing and voice.stream == null,
+		"close_intro: the voice line is still loaded or playing after close")
+	for layer in intro.get_node("ArtClip").get_children():
+		var clip := layer.get_node("Video") as VideoStreamPlayer
+		_note(not clip.is_playing() and clip.stream == null,
+			"close_intro: a clip player is still loaded or playing after close")
+	# No new intro playback while quitting, from either entry point.
+	_button("HUD/SessionPanel/StoryButton").pressed.emit()
+	_main.call("_play_intro")
+	_note(not intro.visible and not voice.playing,
+		"close_intro: the intro reopened during pending shutdown")
+	_report("close_intro")
+
 func _run_mode(mode: String) -> void:
 	match mode:
+		"close_intro":
+			await _close_during_intro()
 		"close_start":
 			_note(_phase() == "Start", "close_start: fixture is not in Start")
 			_close_and_check(mode, "Start")

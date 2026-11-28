@@ -10,6 +10,9 @@ const CUE_THROTTLE_MS := 150
 const DRAIN_TARGET_FRAMES := 1024
 const DRAIN_MIN_CALLBACKS := 2
 const DRAIN_TIMEOUT_MS := 500
+## Headless Dummy audio: its mixer thread has no observable clock, so after a
+## stop it just gets a real-time pause to reclaim the playbacks.
+const DUMMY_SETTLE_SECONDS := 0.1
 const CUES := {
 	"generic_blip": {"volume_db": -14.0, "max_polyphony": 1},
 	"gun_turret_fire": {"stream": preload("res://assets/audio/combat/gun_turret_fire.ogg"), "volume_db": -12.0, "max_polyphony": 2},
@@ -204,14 +207,20 @@ func stop_and_drain(clock: Callable = Callable(), timeout_ms := DRAIN_TIMEOUT_MS
 			any_playing = true
 		player.stop()
 	# Dummy/headless drivers have no mixer thread resetting get_time_since_last_mix(),
-	# and an untouched audio setup has no stopped playback to reclaim. Injected-clock
-	# tests bypass this shortcut so all drain branches remain testable.
+	# so they get a short fixed pause instead (a single frame can end before the
+	# Dummy mixer thread reclaims the stopped playbacks, which then show up as
+	# leaks at exit); an untouched audio setup has no stopped playback to
+	# reclaim. Injected-clock tests bypass this shortcut so all drain branches
+	# remain testable.
 	if not clock.is_valid() and (AudioServer.get_driver_name() == "Dummy" \
 			or (not any_playing and not _has_played_audio)):
+		var settle := any_playing or _has_played_audio
 		_has_played_audio = false
 		var tree := get_tree()
 		if tree != null:
 			await tree.process_frame
+			if settle:
+				await tree.create_timer(DUMMY_SETTLE_SECONDS, true, false, true).timeout
 		return true
 	var read_clock: Callable = clock if clock.is_valid() else AudioServer.get_time_since_last_mix
 	var rate := mix_rate if mix_rate > 0.0 else float(AudioServer.get_mix_rate())
