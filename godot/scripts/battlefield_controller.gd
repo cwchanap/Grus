@@ -1126,10 +1126,10 @@ func _on_start_pressed() -> void:
 
 ## The intro plays by itself once, on the first launch of the real game.
 ## Smoke and benchmark scenes instance main.tscn under their own root and the
-## BEVY_E2E boot path stays deterministic, so neither ever sees it. STORY on
-## Start replays it at any time.
+## BEVY_E2E boot path stays deterministic (any value of the variable counts),
+## so neither ever sees it. STORY on Start replays it at any time.
 func _play_intro_on_first_launch() -> void:
-	if get_tree().current_scene != self or OS.get_environment("BEVY_E2E") == "1" \
+	if get_tree().current_scene != self or OS.has_environment("BEVY_E2E") \
 			or _intro.seen():
 		return
 	_intro.mark_seen()

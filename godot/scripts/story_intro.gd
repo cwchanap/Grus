@@ -123,6 +123,11 @@ func _show_panel(index: int) -> void:
 	_panel_seconds = 0.0
 	var panel: Dictionary = PANELS[index]
 	var art := shown_art()
+	# Moving on in the middle of a crossfade leaves the outgoing layer partly
+	# faded, and the layer reused below is about to go transparent: finish the
+	# outgoing layer first, so the dark backdrop never shows through.
+	if index > 0:
+		_arts[(index + 1) % 2].modulate.a = 1.0
 	var video := shown_video()
 	if panel.has("video"):
 		video.stream = load(str(panel["video"])) as VideoStream
