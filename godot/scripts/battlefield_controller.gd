@@ -752,7 +752,7 @@ func _issue_context_command(screen_position: Vector2) -> void:
 		return
 	if resumable != null:
 		var resumable_id := int(resumable.get_meta("building_id", -1))
-		if GrusBridge.resume_construction(workers[0], resumable_id):
+		if GrusBridge.resume_construction(PackedInt32Array(workers), resumable_id):
 			command_status.text = "Construction resume queued"
 		else:
 			command_status.text = "Construction resume rejected"

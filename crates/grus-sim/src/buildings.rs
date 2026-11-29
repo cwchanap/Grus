@@ -651,54 +651,63 @@ fn auto_staff_candidates(world: &World, issuer: TeamId, footprint: Footprint) ->
         .collect()
 }
 
-/// Applies an accepted `ResumeConstruction` on an incomplete owned building:
-/// validates first, then appends the builder to the site's current assigned
-/// workers (never evicting one) when capacity and a free reachable slot allow.
-/// Accumulated progress and every rejected worker's task are untouched.
+/// Applies an accepted `ResumeConstruction` on an incomplete owned building to
+/// the whole issuer batch. The target is validated once; every worker is then
+/// validated independently and reported per unit. Candidates are sorted and
+/// deduplicated, and an already-assigned worker is an accepted no-op. Any
+/// other worker transfers only after capacity, a free approach slot and a
+/// route validate, so an accepted batch never evicts a current builder.
+/// Accumulated progress, every rejected worker's task/order/reservation/Carry
+/// and the site's builder set are untouched by a rejection.
 pub(crate) fn apply_resume_construction(
     world: &mut World,
     map: &GridMap,
     issuer: TeamId,
-    builder: UnitId,
+    mut workers: Vec<UnitId>,
     building: BuildingId,
 ) -> CommandResult {
     let mut result = CommandResult::default();
-    let (builder_entity, _) = match validate_resume(world, issuer, builder, building) {
-        Ok(entities) => entities,
-        Err(reason) => {
-            result.reject = Some(reason);
-            return result;
-        }
-    };
-    // A worker already assigned to this site is an accepted no-op: appending
-    // must neither duplicate it nor move its slot.
-    if matches!(
-        world.get::<WorkerTask>(builder_entity),
-        Some(
-            WorkerTask::ToConstruction { building: assigned, .. }
-                | WorkerTask::Constructing { building: assigned, .. }
-        ) if *assigned == building
-    ) {
+    if let Err(reason) = validate_resume_target(world, issuer, building) {
+        result.reject = Some(reason);
         return result;
     }
+    workers.sort_unstable();
+    workers.dedup();
 
-    let resume = resume_source(world, builder_entity);
-    // Seed every issuer-visible claim, including this candidate's own: the
-    // shared assignment helper releases the candidate's current cell and old
-    // goal exactly once, so a reference held by another worker's goal at the
-    // same cell keeps it reserved.
+    // One fog-aware reservation map and one transient census for the whole
+    // batch: each accepted transfer updates both before the next candidate.
     let mut used = seed_assignment_reservations(world, map, issuer, &[]);
     let mut census = BuilderCensus::new(world);
-    if let Err(reason) = assign_builder(
-        world,
-        map,
-        builder_entity,
-        building,
-        resume,
-        &mut used,
-        &mut census,
-    ) {
-        result.reject = Some(reason);
+    for id in workers {
+        let entity = match owned_unit_entity(world, id, issuer) {
+            Ok(entity) => entity,
+            Err(reason) => {
+                result.rejected_units.push((id, reason));
+                continue;
+            }
+        };
+        if !world
+            .get::<Unit>(entity)
+            .is_some_and(|unit| unit.kind == UnitKind::Worker)
+        {
+            result.rejected_units.push((id, RejectReason::NotWorker));
+            continue;
+        }
+        if matches!(
+            world.get::<WorkerTask>(entity),
+            Some(
+                WorkerTask::ToConstruction { building: assigned, .. }
+                    | WorkerTask::Constructing { building: assigned, .. }
+            ) if *assigned == building
+        ) {
+            result.accepted_units.push(id);
+            continue;
+        }
+        let resume = resume_source(world, entity);
+        match assign_builder(world, map, entity, building, resume, &mut used, &mut census) {
+            Ok(()) => result.accepted_units.push(id),
+            Err(reason) => result.rejected_units.push((id, reason)),
+        }
     }
     result
 }
@@ -755,21 +764,13 @@ pub(crate) fn commandable_completed_building(
     Ok(building_entity)
 }
 
-/// Resume validation: owned worker → building exists → owned → incomplete.
-fn validate_resume(
+/// Resume target validation: building exists → visible/owned → incomplete.
+/// The target is validated once per command; workers are validated after.
+fn validate_resume_target(
     world: &World,
     issuer: TeamId,
-    builder: UnitId,
     building: BuildingId,
-) -> Result<(Entity, Entity), RejectReason> {
-    let entity = owned_unit_entity(world, builder, issuer)?;
-    if !world
-        .get::<Unit>(entity)
-        .is_some_and(|unit| unit.kind == UnitKind::Worker)
-    {
-        return Err(RejectReason::NotWorker);
-    }
-
+) -> Result<Entity, RejectReason> {
     let building_entity = commandable_building_entity(world, issuer, building)?;
     let state = world
         .get::<Building>(building_entity)
@@ -780,7 +781,7 @@ fn validate_resume(
     if state.construction.complete {
         return Err(RejectReason::Locked);
     }
-    Ok((entity, building_entity))
+    Ok(building_entity)
 }
 
 /// Pushes every unit standing inside `footprint` onto the nearest open cell

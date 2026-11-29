@@ -43,7 +43,7 @@ pub enum PlayerCommand {
     },
     ResumeConstruction {
         issuer: TeamId,
-        builder: UnitId,
+        workers: Vec<UnitId>,
         building: BuildingId,
     },
     Gather {
@@ -221,9 +221,9 @@ pub fn apply_player_command(
         } => apply_place_building(world, map, issuer, kind, anchor),
         PlayerCommand::ResumeConstruction {
             issuer,
-            builder,
+            workers,
             building,
-        } => apply_resume_construction(world, map, issuer, builder, building),
+        } => apply_resume_construction(world, map, issuer, workers, building),
         PlayerCommand::Gather {
             issuer,
             workers,

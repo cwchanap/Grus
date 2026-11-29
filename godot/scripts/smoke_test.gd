@@ -171,6 +171,20 @@ func _accepted_since(revision: int) -> bool:
 	return int(GrusBridge.command_feedback_revision()) > revision \
 		and str(GrusBridge.command_feedback()).begins_with("Command accepted")
 
+## The sim's per-unit count from one command feedback string: the accepted
+## total, the all-unreachable summary, or the mixed summary's per-kind sum.
+## Used to prove a batch command carried every selected unit, regardless of
+## whether each one was accepted, a no-op or rejected.
+func _reported_unit_count(text: String) -> int:
+	if text.begins_with("Command accepted for ") or text.begins_with("Destination unreachable for "):
+		return text.get_slice(" ", 3).to_int()
+	if text.begins_with("Command: "):
+		var total := 0
+		for part in text.trim_prefix("Command: ").split(", "):
+			total += part.get_slice(" ", 0).to_int()
+		return total
+	return 0
+
 ## The view transform can lag a marching unit by several ticks under slow
 ## windowed rendering, so click-picking a mover is frame-rate sensitive;
 ## wait for the sim task to settle instead. A mover keeps WorkerTask::Idle,
@@ -5400,9 +5414,43 @@ func _run() -> void:
 		resume_bunkhouse = view
 		resume_bunkhouse_id = id
 	if roof_bunkhouse == null and resume_bunkhouse != null:
-		if not GrusBridge.resume_construction(1, resume_bunkhouse_id):
-			_fail("resume_construction for the roof-pick Bunkhouse was not queued")
+		# Batch resume through the real controller path: select two live
+		# workers in the sim, recenter/click the incomplete Bunkhouse, and
+		# prove both ids rode the one command — the sim's verdict counts the
+		# units whether they are accepted, no-ops, or per-unit rejects.
+		var live_workers: Array[int] = []
+		for node in get_tree().get_nodes_in_group("unit_views"):
+			var view := node as Node3D
+			var id := int(view.get_meta("unit_id", -1)) if view != null else -1
+			if id > 0 and int(view.get_meta("team_id", -1)) == 1 \
+					and str(view.get_meta("unit_kind", "")) == "Worker":
+				live_workers.append(id)
+		live_workers.sort()
+		if live_workers.size() < 2:
+			_fail("batch resume needs two live Worker views, found %s" % str(live_workers))
 			return
+		var crew: Array[int] = [live_workers[0], live_workers[1]]
+		SmokeHelpers.push_mouse_click(get_tree(),
+			_minimap_click_point(minimap, Vector2(resume_bunkhouse.global_position.x, resume_bunkhouse.global_position.z)),
+			MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		main.selected_building_id = -1
+		main.selected_ids = crew.duplicate()
+		main.call("_apply_selection")
+		await get_tree().process_frame
+		if (main.selected_ids as Array) != crew:
+			_fail("batch resume staging did not select both workers: %s" % str(main.selected_ids))
+			return
+		var resume_revision := int(GrusBridge.command_feedback_revision())
+		_mouse_click(camera.unproject_position(resume_bunkhouse.global_position), MOUSE_BUTTON_RIGHT)
+		if not await _wait_until(func(): return int(GrusBridge.command_feedback_revision()) > resume_revision,
+				10.0, "multi-worker right-click resume produced no sim verdict"):
+			return
+		if _reported_unit_count(str(GrusBridge.command_feedback())) != crew.size():
+			_fail("multi-worker right-click resume did not report both workers: %s" % GrusBridge.command_feedback())
+			return
+		print("SMOKE_BATCH_RESUME workers=%s feedback=%s" % [str(crew), GrusBridge.command_feedback()])
 		if not GrusBridge.set_sim_speed(20.0):
 			_fail("could not accelerate the Bunkhouse completion for the roof pick")
 			return
