@@ -3127,15 +3127,17 @@ fn foreign_construction_tasks_consume_neither_progress_nor_capacity() {
     ));
 }
 
-/// Review round 1, finding 4: when a new footprint covers several en-route
-/// construction goals, each worker is reassigned its own reachable perimeter
-/// slot instead of the generic rewrite collapsing both onto one cell.
+/// Review round 2, finding 4: a retargeted construction worker must be
+/// reassigned against the committed map. With only one post-claim approach
+/// cell left, exactly one builder keeps a walkable slot/goal with a route
+/// clear of the new footprint; the other falls back to Idle.
 #[test]
-fn retargeted_construction_goals_never_share_one_slot() {
+fn retargeted_construction_goals_use_the_committed_map() {
     let (mut world, mut map, _) = setup_build_test();
     let enemy_anchor = GridPos::new(22, 20);
     let enemy_footprint = Footprint::new(enemy_anchor, 2, 2);
     let free = GridPos::new(21, 19);
+    let new_footprint = Footprint::new(GridPos::new(20, 20), 2, 2);
     let site = world
         .spawn((
             Building {
@@ -3156,7 +3158,6 @@ fn retargeted_construction_goals_never_share_one_slot() {
     // Only (21,19) survives outside the future Team-1 footprint; the two
     // builders' current goals (21,20)/(21,21) sit under it but stay walkable
     // until the claim, as placement validation requires.
-    let new_footprint = Footprint::new(GridPos::new(20, 20), 2, 2);
     for cell in enemy_footprint
         .cells()
         .into_iter()
@@ -3205,7 +3206,9 @@ fn retargeted_construction_goals_never_share_one_slot() {
     );
     assert_eq!(result.reject, None, "placement rejected: {result:?}");
 
-    let mut assigned: Vec<(UnitId, GridPos)> = world
+    // The committed map blocks the old goals, so the lower UnitId takes the
+    // only reachable approach cell and the other worker falls back.
+    let assigned: Vec<(UnitId, GridPos)> = world
         .resource::<UnitIndex>()
         .iter()
         .filter_map(|(id, entity)| match world.get::<WorkerTask>(*entity) {
@@ -3217,19 +3220,49 @@ fn retargeted_construction_goals_never_share_one_slot() {
             _ => None,
         })
         .collect();
-    assigned.sort_by_key(|(id, _)| *id);
     assert_eq!(
-        assigned.len(),
-        2,
-        "both en-route builders keep a site assignment: {assigned:?}"
+        assigned,
+        vec![(UnitId(50), free)],
+        "exactly one committed-map slot is assignable"
     );
-    assert_ne!(
-        assigned[0].1, assigned[1].1,
-        "retargeted builders must never share one slot: {assigned:?}"
+    assert!(
+        map.is_walkable(free),
+        "the assigned slot is walkable after the claim"
     );
-    for (_, slot) in &assigned {
-        assert!(enemy_footprint.is_immediately_adjacent(*slot));
+    let winner = world
+        .resource::<UnitIndex>()
+        .entity(UnitId(50))
+        .expect("winner indexed");
+    let WorkerTask::ToConstruction { slot, .. } = world.get::<WorkerTask>(winner).unwrap() else {
+        panic!("winner must stay tasked to the site");
+    };
+    let order = world
+        .get::<MoveOrder>(winner)
+        .expect("winner gets a fresh route");
+    assert_eq!(order.goal, *slot, "route goal and task slot must agree");
+    assert!(map.is_walkable(order.goal));
+    for point in &order.waypoints {
+        let cell = map.world_to_cell(*point);
+        assert!(
+            map.is_walkable(cell),
+            "route waypoint {cell:?} must be walkable on the committed map"
+        );
+        assert!(
+            !new_footprint.cells().contains(&cell),
+            "route waypoint {cell:?} must not cross the new footprint"
+        );
     }
+
+    let loser = world
+        .resource::<UnitIndex>()
+        .entity(UnitId(51))
+        .expect("loser indexed");
+    assert_eq!(
+        world.get::<WorkerTask>(loser),
+        Some(&WorkerTask::Idle),
+        "a worker with no valid post-claim slot falls back to Idle"
+    );
+    assert!(world.get::<MoveOrder>(loser).is_none());
 }
 
 #[test]

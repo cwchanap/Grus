@@ -581,9 +581,11 @@ pub(crate) fn apply_place_building(
     // block; otherwise it would be entombed on an unwalkable start cell that
     // `find_path` can never route from. A hidden move goal inside the
     // footprint is likewise retargeted to open ground so the preserved
-    // order can never strand on blocked cells.
-    displace_footprint_occupants(world, map, plan.footprint);
-    retarget_footprint_goals(world, map, plan.footprint);
+    // order can never strand on blocked cells. Construction legs are only
+    // cleared here; they are reassigned after the claim so their slots and
+    // routes see the committed footprint instead of walking into it.
+    let mut construction_legs = displace_footprint_occupants(world, map, plan.footprint);
+    construction_legs.extend(retarget_footprint_goals(world, map, plan.footprint));
 
     claim_footprint_cells(map, kind, plan.footprint);
     // Sites use full owning-building health from placement; construction
@@ -622,6 +624,11 @@ pub(crate) fn apply_place_building(
             last_failed_replan: None,
         });
     }
+
+    // Only now, with the footprint blocked and the placement builder's route
+    // reserving its validated slot, choose fresh slots/routes for the
+    // construction legs the placement invalidated.
+    reassign_construction_legs(world, map, construction_legs);
 
     result
 }
@@ -795,11 +802,14 @@ fn reachable_builder_slot(
 /// Pushes every unit standing inside `footprint` onto the nearest open cell
 /// outside it. Runs just before the footprint blocks: validation only rejects
 /// occupancy the issuer can see, so a hidden enemy unit can be inside an
-/// accepted footprint, and leaving it there would entomb it. A displaced
-/// construction worker has its task cleared and is reassigned to a fresh
-/// adjacent slot once every body has moved, so nobody keeps building from
-/// afar.
-fn displace_footprint_occupants(world: &mut World, map: &GridMap, footprint: Footprint) {
+/// accepted footprint, and leaving it there would entomb it. Displaced
+/// construction workers have their legs cleared and returned; the caller
+/// reassigns them only after the claim, against the committed map.
+fn displace_footprint_occupants(
+    world: &mut World,
+    map: &GridMap,
+    footprint: Footprint,
+) -> Vec<(Entity, TeamId, BuildingId, Option<ResourceId>)> {
     let footprint_cells: HashSet<GridPos> = footprint.cells().into_iter().collect();
     let entities: Vec<Entity> = world
         .get_resource::<UnitIndex>()
@@ -841,26 +851,7 @@ fn displace_footprint_occupants(world: &mut World, map: &GridMap, footprint: Foo
             displaced.push((entity, team, building, resume));
         }
     }
-
-    if displaced.is_empty() {
-        return;
-    }
-    // Reassign against the post-displacement map and reservations, once for
-    // the batch: the first accepted worker's slot reserves for the rest.
-    let mut census = BuilderCensus::new(world);
-    let mut used_by_team: HashMap<TeamId, HashMap<GridPos, usize>> = HashMap::new();
-    for (entity, team, building, resume) in displaced {
-        let used = used_by_team
-            .entry(team)
-            .or_insert_with(|| seed_assignment_reservations(world, map, team, &[]));
-        // `assign_builder` re-validates ownership and incompleteness before
-        // choosing a slot, so a destroyed/completed/foreign site falls back
-        // to the release path.
-        if assign_builder(world, map, entity, building, resume, used, &mut census).is_ok() {
-            continue;
-        }
-        release_builder(world, map, entity, resume, used, &mut census);
-    }
+    displaced
 }
 
 /// Retargets every `MoveOrder` whose goal lies inside `footprint` to open
@@ -871,16 +862,20 @@ fn displace_footprint_occupants(world: &mut World, map: &GridMap, footprint: Foo
 /// against the stored slot, and a slot inside the blocked footprint can
 /// never match again. The next map revision replans the route to the new
 /// goal.
-fn retarget_footprint_goals(world: &mut World, map: &GridMap, footprint: Footprint) {
+///
+/// Construction legs are never rewritten here: their slots and routes depend
+/// on the post-claim map, so they are cleared and returned for the caller's
+/// `reassign_construction_legs` after the footprint is committed.
+fn retarget_footprint_goals(
+    world: &mut World,
+    map: &GridMap,
+    footprint: Footprint,
+) -> Vec<(Entity, TeamId, BuildingId, Option<ResourceId>)> {
     let footprint_cells: HashSet<GridPos> = footprint.cells().into_iter().collect();
     let entities: Vec<Entity> = world
         .get_resource::<UnitIndex>()
         .map(|index| index.iter().map(|(_, entity)| *entity).collect())
         .unwrap_or_default();
-    // Construction legs are reassigned as a batch after this loop, never by
-    // the generic first-open-cell rewrite: two en-route builders would
-    // collapse onto the same slot, and the generic fallback can land off the
-    // site's perimeter where arrival would still count.
     let mut construction: Vec<(Entity, TeamId, BuildingId, Option<ResourceId>)> = Vec::new();
     for entity in entities {
         let Some(order) = world.get::<MoveOrder>(entity) else {
@@ -957,15 +952,25 @@ fn retarget_footprint_goals(world: &mut World, map: &GridMap, footprint: Footpri
         }
     }
 
-    if construction.is_empty() {
+    construction
+}
+
+/// Reassigns cleared construction legs against `map`'s committed state: one
+/// fog-aware reservation map per team, stable `UnitId` order, and the release
+/// fallback for a worker left without a valid slot. Must run after any
+/// footprint claim so slots and routes never cross or end on the new cells.
+fn reassign_construction_legs(
+    world: &mut World,
+    map: &GridMap,
+    mut legs: Vec<(Entity, TeamId, BuildingId, Option<ResourceId>)>,
+) {
+    if legs.is_empty() {
         return;
     }
-    // Reassign against one reservations map per team, exactly like the
-    // displacement batch: an accepted slot reserves for the next worker, and
-    // a worker with no valid slot falls back to another site or its source.
+    legs.sort_by_key(|(entity, _, _, _)| world.get::<Unit>(*entity).map(|unit| unit.id));
     let mut census = BuilderCensus::new(world);
     let mut used_by_team: HashMap<TeamId, HashMap<GridPos, usize>> = HashMap::new();
-    for (entity, team, building, resume) in construction {
+    for (entity, team, building, resume) in legs {
         let used = used_by_team
             .entry(team)
             .or_insert_with(|| seed_assignment_reservations(world, map, team, &[]));
