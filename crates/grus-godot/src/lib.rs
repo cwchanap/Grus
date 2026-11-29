@@ -2275,9 +2275,21 @@ fn format_command_result(result: &CommandResult) -> String {
     }
 
     // Per-unit rejects outside the three counted kinds (e.g. Crowded,
-    // NotWorker) still name the first uncounted typed code instead of
-    // collapsing into a zero-count summary.
-    let uncounted = result.rejected_units.len() - unreachable - not_owned - unknown;
+    // NotWorker) name each distinct typed code with its own count instead of
+    // attributing the whole remainder to the first one.
+    let mut uncounted: Vec<(RejectReason, usize)> = Vec::new();
+    for (_, reason) in &result.rejected_units {
+        if matches!(
+            reason,
+            RejectReason::Unreachable | RejectReason::NotOwned | RejectReason::UnknownUnit
+        ) {
+            continue;
+        }
+        match uncounted.iter_mut().find(|(seen, _)| seen == reason) {
+            Some((_, count)) => *count += 1,
+            None => uncounted.push((*reason, 1)),
+        }
+    }
     let mut text = format!(
         "Command: {} accepted, {} unreachable, {} not owned, {} missing",
         result.accepted_units.len(),
@@ -2285,13 +2297,8 @@ fn format_command_result(result: &CommandResult) -> String {
         not_owned,
         unknown
     );
-    if let Some((_, reason)) = result.rejected_units.iter().find(|(_, reason)| {
-        !matches!(
-            reason,
-            RejectReason::Unreachable | RejectReason::NotOwned | RejectReason::UnknownUnit
-        )
-    }) {
-        text += &format!(", {uncounted} rejected ({reason:?})");
+    for (reason, count) in uncounted {
+        text += &format!(", {count} rejected ({reason:?})");
     }
     text
 }
@@ -3192,6 +3199,109 @@ mod tests {
             }),
             "Command: 0 accepted, 0 unreachable, 0 not owned, 0 missing, 2 rejected (Crowded)"
         );
+        // Distinct uncounted codes each keep their own count and label — the
+        // first reason never absorbs the others.
+        assert_eq!(
+            format_command_result(&CommandResult {
+                accepted_units: vec![UnitId(3)],
+                rejected_units: vec![
+                    (UnitId(1), RejectReason::NotWorker),
+                    (UnitId(2), RejectReason::Crowded),
+                ],
+                ..CommandResult::default()
+            }),
+            "Command: 1 accepted, 0 unreachable, 0 not owned, 0 missing, 1 rejected (NotWorker), 1 rejected (Crowded)"
+        );
+    }
+
+    /// A batch resume with a Guard and a Worker against a full site must name
+    /// both distinct rejection reasons and keep the first sorted per-unit
+    /// reject as `last_reject_code` — never attribute the whole remainder to
+    /// one reason.
+    #[test]
+    fn batch_resume_feedback_names_each_reject_reason_and_keeps_first_code() {
+        let mut world = World::new();
+        setup_fixture(&mut world);
+        start_match(&mut world);
+        world.insert_resource(PendingCommands::default());
+        world.insert_resource(PlacementCommandResults::default());
+        world.insert_resource(CommandFeedback::default());
+
+        // A full, incomplete friendly site: the census counts live tasks, so
+        // the fixture's four workers are assigned to a synthetic site.
+        let site = world
+            .spawn((
+                Building {
+                    id: BuildingId(99),
+                    team: TeamId(1),
+                    kind: BuildingKind::Wall,
+                    construction: ConstructionState {
+                        progress_seconds: 0.0,
+                        complete: false,
+                    },
+                },
+                Footprint::new(GridPos::new(40, 40), 1, 1),
+            ))
+            .id();
+        world
+            .resource_mut::<BuildingIndex>()
+            .insert(BuildingId(99), site);
+        let builders: Vec<Entity> = world
+            .resource::<UnitIndex>()
+            .iter()
+            .map(|(_, entity)| *entity)
+            .collect();
+        for entity in builders {
+            world.entity_mut(entity).insert(WorkerTask::ToConstruction {
+                building: BuildingId(99),
+                slot: GridPos::new(39, 40),
+                resume: None,
+            });
+        }
+        spawn_unit(
+            &mut world,
+            UnitId(5),
+            TeamId(1),
+            Vec2::new(58.5, 45.5),
+            UnitKind::Guard,
+            unit_spec(UnitKind::Guard).speed,
+        );
+        let worker = spawn_unit(
+            &mut world,
+            UnitId(6),
+            TeamId(1),
+            Vec2::new(59.5, 45.5),
+            UnitKind::Worker,
+            unit_spec(UnitKind::Worker).speed,
+        );
+        world
+            .entity_mut(worker)
+            .insert((Carry::Empty, WorkerTask::Idle));
+
+        world
+            .resource_mut::<PendingCommands>()
+            .0
+            .push(PendingCommand {
+                command: PlayerCommand::ResumeConstruction {
+                    issuer: TeamId(1),
+                    workers: vec![UnitId(5), UnitId(6)],
+                    building: BuildingId(99),
+                },
+                placement_request_id: None,
+            });
+        apply_pending_commands(&mut world);
+
+        let feedback = world.resource::<CommandFeedback>();
+        assert_eq!(
+            feedback.text,
+            "Command: 0 accepted, 0 unreachable, 0 not owned, 0 missing, 1 rejected (NotWorker), 1 rejected (Crowded)"
+        );
+        assert_eq!(
+            feedback.last_reject_code,
+            Some(RejectReason::NotWorker),
+            "last_reject_code is the first sorted per-unit rejection"
+        );
+        assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
     }
 
     #[test]
