@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use bevy::math::Vec2;
 use bevy::prelude::{Component, Entity, Resource, World};
 
 use crate::catalog::{BuildingKind, MAX_BUILDERS_PER_SITE, UnitKind, building_spec};
@@ -15,8 +14,9 @@ use crate::commands::{
     reserve_slot,
 };
 use crate::economy::{
-    Dropoff, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity, pick_reachable_slot,
-    resume_source, return_worker_to_source, seed_assignment_reservations, try_spend,
+    Dropoff, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity, is_idle_worker,
+    pick_reachable_slot, resume_source, return_worker_to_source, seed_assignment_reservations,
+    try_spend,
 };
 use crate::ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};
 use crate::map::{Footprint, GridMap, GridPos};
@@ -291,51 +291,37 @@ fn understaffed_sites(world: &World, worker: Entity, census: &BuilderCensus) -> 
     sites.into_iter().map(|(_, id)| id).collect()
 }
 
-/// Everything an accepted placement needs to apply: the builder entity, the
-/// authored footprint, and the immediate-perimeter slot plus route the builder
-/// was assigned.
-pub struct PlacementPlan {
-    pub builder: Entity,
-    pub footprint: Footprint,
-    pub slot: GridPos,
-    pub route: Vec<Vec2>,
-}
-
-/// Authoritative placement validation. Checks, in order: owned worker →
-/// kind unlocked/buildable → footprint in bounds → every footprint cell
-/// explored → footprint cells walkable and free of any unit's current cell
-/// or claimed `MoveOrder` goal the issuer can see, with fully hidden
-/// enemy *buildings* treated as free ground → affordability → reachable
-/// reserved immediate-perimeter builder slot, evaluated on the
-/// post-placement map (footprint cells already blocked). The explored check
-/// runs before the occupancy scan, and the scan itself only counts
-/// occupancy the issuer can observe — hidden enemy units, their move
-/// goals, and hidden enemy building footprints never produce `Occupied`,
-/// so the preview cannot map them. Terrain, resources and own buildings
-/// stay honest regardless of vision: static or own-map state, and those
-/// cells can never accept a building anyway. A hidden unit standing inside
-/// an accepted footprint is displaced at apply time; a hidden enemy
-/// building overlaps nothing because the apply path re-checks real
-/// occupancy. Mutates nothing; apply the returned plan only after every
-/// check passes.
+/// Authoritative placement validation. Checks, in order: kind
+/// unlocked/buildable → footprint in bounds → every footprint cell explored →
+/// footprint cells walkable and free of any unit's current cell or claimed
+/// `MoveOrder` goal the issuer can see, with fully hidden enemy *buildings*
+/// treated as free ground → affordability → at least one potential
+/// immediate-perimeter approach cell. The explored check runs before the
+/// occupancy scan, and the scan itself only counts occupancy the issuer can
+/// observe — hidden enemy units, their move goals, and hidden enemy building
+/// footprints never produce `Occupied`, so the preview cannot map them.
+/// Terrain, resources and own buildings stay honest regardless of vision:
+/// static or own-map state, and those cells can never accept a building
+/// anyway. A hidden unit standing inside an accepted footprint is displaced
+/// at apply time; a hidden enemy building overlaps nothing because the apply
+/// path re-checks real occupancy. Mutates nothing; apply the returned
+/// footprint only after every check passes.
+///
+/// Placement is worker-independent: no owner is chosen or routed here, so a
+/// disconnected or fully reserved perimeter still passes. The final floor is
+/// only a no-refund safeguard against a footprint no approach cell could
+/// ever serve: at least one immediate-perimeter cell must be in bounds and
+/// either known walkable or hidden behind an unobserved enemy building
+/// (treated as potential so the preview never maps it). No map clone, no A*,
+/// and no connectivity test.
 pub fn validate_placement(
     world: &World,
     map: &GridMap,
     issuer: TeamId,
-    builder: UnitId,
     kind: BuildingKind,
     anchor: GridPos,
-) -> Result<PlacementPlan, RejectReason> {
-    // 1. owned worker.
-    let entity = owned_unit_entity(world, builder, issuer)?;
-    if !world
-        .get::<Unit>(entity)
-        .is_some_and(|unit| unit.kind == UnitKind::Worker)
-    {
-        return Err(RejectReason::NotWorker);
-    }
-
-    // 2. kind buildable. Research Centers are seeded, never placed. Kinds
+) -> Result<Footprint, RejectReason> {
+    // 1. kind buildable. Research Centers are seeded, never placed. Kinds
     // the catalogue marks `team1_only` reject a foreign issuer — the flag
     // is authored per-kind so a new tower can never be placeable by Team 2
     // while the Team-1-only combat pass would leave it unfireable.
@@ -353,12 +339,12 @@ pub fn validate_placement(
 
     let footprint = Footprint::new(anchor, spec.width, spec.height);
 
-    // 3. footprint in bounds.
+    // 2. footprint in bounds.
     if !footprint.cells().iter().all(|cell| map.in_bounds(*cell)) {
         return Err(RejectReason::OutOfBounds);
     }
 
-    // 4. every footprint cell explored — immediately after bounds and before
+    // 3. every footprint cell explored — immediately after bounds and before
     // the all-unit occupancy set below, so an `Occupied` reject can never
     // leak a hidden enemy unit, building, or claimed move goal.
     if !footprint
@@ -369,7 +355,7 @@ pub fn validate_placement(
         return Err(RejectReason::Unexplored);
     }
 
-    // 5. footprint cells walkable and free of any observable unit's current
+    // 4. footprint cells walkable and free of any observable unit's current
     // cell or reserved MoveOrder goal: placement would block the cells and
     // permanently entomb a unit standing inside the footprint (find_path
     // needs a walkable start), or strand a unit whose goal lies inside on a
@@ -380,8 +366,8 @@ pub fn validate_placement(
     // for the owner: a MoveOrder is private intent no foreign team can
     // observe, so an enemy goal never reserves — not even on currently
     // visible ground, where admitting it would map the unseen unit's
-    // destination. Own units are always observable to their issuer. The
-    // builder's own goal is exempt because acceptance cancels that order.
+    // destination. Own units are always observable to their issuer, and
+    // every own goal reserves — there is no prechosen exempt worker.
     let mut unit_cells: HashSet<GridPos> = HashSet::new();
     if let Some(index) = world.get_resource::<UnitIndex>() {
         for (_, unit_entity) in index.iter() {
@@ -392,8 +378,7 @@ pub fn validate_placement(
                     unit_cells.insert(cell);
                 }
             }
-            if *unit_entity != entity
-                && let Some(order) = world.get::<MoveOrder>(*unit_entity)
+            if let Some(order) = world.get::<MoveOrder>(*unit_entity)
                 && move_goal_counts_as_occupancy(issuer, unit_team)
             {
                 unit_cells.insert(order.goal);
@@ -433,7 +418,7 @@ pub fn validate_placement(
         return Err(RejectReason::Occupied);
     }
 
-    // 6. affordable — the immutable all-four-field check; the preview
+    // 5. affordable — the immutable all-four-field check; the preview
     // never spends.
     let affordable = world
         .get_resource::<TeamEconomy>()
@@ -443,34 +428,19 @@ pub fn validate_placement(
         return Err(RejectReason::InsufficientResources);
     }
 
-    // 7. reachable immediate-perimeter builder slot, checked against the
-    // post-placement map: acceptance blocks the footprint, so a route that
-    // only exists through those cells would charge for a site the builder
-    // then cannot reach — the first movement replan fails and it idles.
-    let mut occupied_map = map.clone();
-    for cell in footprint.cells() {
-        if kind == BuildingKind::Gate {
-            // Ignore hidden occupancy only within this proposed footprint;
-            // other blockers must still constrain the builder's route.
-            if hidden_enemy_cells.contains(&cell) {
-                occupied_map.set_blocked(cell, false);
-            }
-            occupied_map.set_gate(cell);
-        } else {
-            occupied_map.set_blocked(cell, true);
-        }
+    // 6. at least one potential immediate-perimeter approach cell. Only
+    // static knowledge decides this floor — never a worker, a unit's
+    // temporary claim or route connectivity. A hidden enemy building's
+    // perimeter cells stay potential so the preview cannot map it, and a
+    // hidden blocker never invalidates an otherwise usable site: the
+    // automatic staffing step can wait for a later opening.
+    if !footprint.perimeter_cells().iter().any(|cell| {
+        map.in_bounds(*cell) && (map.is_walkable(*cell) || hidden_enemy_cells.contains(cell))
+    }) {
+        return Err(RejectReason::Unreachable);
     }
-    // One shared fog-aware batch per issuer; the builder's own cell and goal
-    // are released because acceptance replaces them.
-    let used = seed_assignment_reservations(world, &occupied_map, issuer, &[entity]);
-    let (slot, route) =
-        reachable_builder_slot(world, &occupied_map, issuer, entity, footprint, &used)?;
-    Ok(PlacementPlan {
-        builder: entity,
-        footprint,
-        slot,
-        route,
-    })
+
+    Ok(footprint)
 }
 
 /// Claims a footprint's cells on the map: Gate cells become the
@@ -521,21 +491,21 @@ fn spawn_building(
 }
 
 /// Applies an accepted `PlaceBuilding`: validates first, re-checks real
-/// occupancy, then spends the cost atomically — all before cancelling the
-/// builder's old activity — and finally allocates the `BuildingId`, claims
-/// the footprint, spawns `Building + Footprint`, and routes the builder to
-/// its stored approach slot.
+/// occupancy, then spends the cost atomically — all before any map, task or
+/// entity change — and finally allocates the `BuildingId`, displaces hidden
+/// occupants and retargets stranded goals, claims the footprint, spawns the
+/// incomplete site at zero progress and staffs it automatically against the
+/// committed map.
 pub(crate) fn apply_place_building(
     world: &mut World,
     map: &mut GridMap,
     issuer: TeamId,
-    builder: UnitId,
     kind: BuildingKind,
     anchor: GridPos,
 ) -> CommandResult {
     let mut result = CommandResult::default();
-    let plan = match validate_placement(world, map, issuer, builder, kind, anchor) {
-        Ok(plan) => plan,
+    let footprint = match validate_placement(world, map, issuer, kind, anchor) {
+        Ok(footprint) => footprint,
         Err(reason) => {
             result.reject = Some(reason);
             return result;
@@ -548,31 +518,20 @@ pub(crate) fn apply_place_building(
     // rejects instead. A one-shot command rejection is the accepted
     // shared-map channel — unlike the mouse-motion preview, an actual
     // command never maps hidden state on its own.
-    if plan
-        .footprint
-        .cells()
-        .iter()
-        .any(|cell| !map.is_walkable(*cell))
-    {
+    if footprint.cells().iter().any(|cell| !map.is_walkable(*cell)) {
         result.reject = Some(RejectReason::Occupied);
         return result;
     }
 
     // Spend before any side effect: a failed `try_spend` here (validation
     // passed but the stockpile moved between preview and apply, or a caller
-    // drove apply on a changed world) must leave the builder's task, the
-    // map, and every currency field untouched.
+    // drove apply on a changed world) must leave the map, every task and
+    // every currency field untouched.
     let spec = building_spec(kind);
     if !try_spend(world, issuer, spec.cost) {
         result.reject = Some(RejectReason::InsufficientResources);
         return result;
     }
-
-    // Capture the gathering source the builder should return to before the
-    // accepted placement cancels its old task; the new site appends this
-    // builder rather than evicting anyone.
-    let resume = resume_source(world, plan.builder);
-    cancel_unit_activity(world, plan.builder);
 
     let id = world.resource_mut::<IdAllocator>().allocate_building();
 
@@ -584,10 +543,10 @@ pub(crate) fn apply_place_building(
     // order can never strand on blocked cells. Construction legs are only
     // cleared here; they are reassigned after the claim so their slots and
     // routes see the committed footprint instead of walking into it.
-    let mut construction_legs = displace_footprint_occupants(world, map, plan.footprint);
-    construction_legs.extend(retarget_footprint_goals(world, map, plan.footprint));
+    let mut construction_legs = displace_footprint_occupants(world, map, footprint);
+    construction_legs.extend(retarget_footprint_goals(world, map, footprint));
 
-    claim_footprint_cells(map, kind, plan.footprint);
+    claim_footprint_cells(map, kind, footprint);
     // Sites use full owning-building health from placement; construction
     // progress does not scale it.
     spawn_building(
@@ -595,42 +554,101 @@ pub(crate) fn apply_place_building(
         id,
         issuer,
         kind,
-        plan.footprint,
+        footprint,
         ConstructionState {
             progress_seconds: 0.0,
             complete: false,
         },
     );
 
-    // Install the slot and route validation already proved reachable instead
-    // of searching again: the apply step displaces hidden occupants and
-    // claims the footprint, so a second search could fail after the charge
-    // and drop the worker's old job. This is the single-worker placement
-    // contract until automatic staffing lands, and `resume` records the
-    // gathering job the worker can return to.
-    world
-        .entity_mut(plan.builder)
-        .insert(WorkerTask::ToConstruction {
-            building: id,
-            slot: plan.slot,
-            resume,
-        });
-    if !plan.route.is_empty() {
-        world.entity_mut(plan.builder).insert(MoveOrder {
-            waypoints: plan.route,
-            next: 0,
-            goal: plan.slot,
-            map_revision: map.revision(),
-            last_failed_replan: None,
-        });
-    }
-
-    // Only now, with the footprint blocked and the placement builder's route
-    // reserving its validated slot, choose fresh slots/routes for the
-    // construction legs the placement invalidated.
+    // Only now, with the footprint blocked, choose fresh slots/routes for
+    // the construction legs the placement invalidated, then staff the new
+    // site from the remaining eligible workers on the same committed map.
     reassign_construction_legs(world, map, construction_legs);
+    staff_new_site(world, map, issuer, id, footprint);
 
     result
+}
+
+/// Staffs a freshly placed site automatically. Candidates are the owner's
+/// workers in rank order: `Idle` with no active move or combat order first,
+/// then gatherers (`ToSource`/`Gathering`/`ToDropoff`); each group is ordered
+/// by squared distance to the footprint and stable `UnitId`. Only a fully
+/// validated assignment touches a candidate, unreachable candidates are
+/// skipped and running out of candidates is a legal understaffed site.
+fn staff_new_site(
+    world: &mut World,
+    map: &GridMap,
+    issuer: TeamId,
+    site: BuildingId,
+    footprint: Footprint,
+) {
+    let candidates = auto_staff_candidates(world, issuer, footprint);
+    if candidates.is_empty() {
+        return;
+    }
+    let mut used = seed_assignment_reservations(world, map, issuer, &[]);
+    let mut census = BuilderCensus::new(world);
+    for entity in candidates {
+        if !census.has_room(issuer, site) {
+            break;
+        }
+        let resume = resume_source(world, entity);
+        let _ = assign_builder(world, map, entity, site, resume, &mut used, &mut census);
+    }
+}
+
+/// The automatic-staffing candidate order, excluding every worker already
+/// building, carrying an explicit order, or of another team/kind. Returned
+/// as entities; the caller assigns them one by one.
+fn auto_staff_candidates(world: &World, issuer: TeamId, footprint: Footprint) -> Vec<Entity> {
+    let Some(index) = world.get_resource::<UnitIndex>() else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(u8, f32, UnitId, Entity)> = Vec::new();
+    for (_, entity) in index.iter() {
+        let Some(unit) = world.get::<Unit>(*entity) else {
+            continue;
+        };
+        if unit.team != issuer || unit.kind != UnitKind::Worker {
+            continue;
+        }
+        let group = match world.get::<WorkerTask>(*entity) {
+            Some(WorkerTask::Idle) => {
+                // `is_idle_worker` is the one idle predicate (Worker + Idle +
+                // no `MoveOrder`); an explicit combat order also excludes.
+                if !is_idle_worker(world, *entity) || world.get::<CombatOrder>(*entity).is_some() {
+                    continue;
+                }
+                0
+            }
+            Some(
+                WorkerTask::ToSource { .. }
+                | WorkerTask::Gathering { .. }
+                | WorkerTask::ToDropoff { .. },
+            ) => 1,
+            _ => continue,
+        };
+        let Some(position) = world.get::<SimPosition>(*entity) else {
+            continue;
+        };
+        let distance = footprint
+            .closest_point(position.current)
+            .distance_squared(position.current);
+        candidates.push((group, distance, unit.id, *entity));
+    }
+    candidates.sort_by(
+        |(group_a, distance_a, id_a, _), (group_b, distance_b, id_b, _)| {
+            group_a
+                .cmp(group_b)
+                .then_with(|| distance_a.total_cmp(distance_b))
+                .then_with(|| id_a.cmp(id_b))
+        },
+    );
+    candidates
+        .into_iter()
+        .map(|(_, _, _, entity)| entity)
+        .collect()
 }
 
 /// Applies an accepted `ResumeConstruction` on an incomplete owned building:
@@ -763,40 +781,6 @@ fn validate_resume(
         return Err(RejectReason::Locked);
     }
     Ok((entity, building_entity))
-}
-
-/// Picks the builder's approach slot: the first reachable walkable cell on the
-/// footprint's immediate perimeter that no live unit the issuer can observe
-/// stands on or moves to — a hidden unit never reserves a slot, matching the
-/// occupancy rule above (and the collision resolves through ordinary
-/// separation on arrival). `used` is the caller's shared batch reservation map
-/// with the builder's own cell and old goal already excluded. Read-only;
-/// returns the slot and its route waypoints.
-fn reachable_builder_slot(
-    world: &World,
-    map: &GridMap,
-    issuer: TeamId,
-    builder: Entity,
-    footprint: Footprint,
-    used: &HashMap<GridPos, usize>,
-) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
-    let position = world
-        .get::<SimPosition>(builder)
-        .ok_or(RejectReason::UnknownUnit)?;
-    let start = map.world_to_cell(position.current);
-
-    let keys: HashSet<GridPos> = used.keys().copied().collect();
-    for slot in approach_slots(map, footprint, &keys, footprint.perimeter_cells().len()) {
-        if let Some(path) = map.find_path(issuer, start, slot) {
-            let route = path
-                .into_iter()
-                .skip(1)
-                .map(|cell| map.cell_center(cell))
-                .collect();
-            return Ok((slot, route));
-        }
-    }
-    Err(RejectReason::Unreachable)
 }
 
 /// Pushes every unit standing inside `footprint` onto the nearest open cell

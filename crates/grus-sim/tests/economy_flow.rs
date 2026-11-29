@@ -95,7 +95,6 @@ fn workers_gather_deposit_and_deplete_through_public_apis() {
         &mut map,
         PlayerCommand::PlaceBuilding {
             issuer: TEAM,
-            builder: UnitId(2),
             kind: BuildingKind::Depot,
             anchor: GridPos::new(salvage_cell.x - 2, salvage_cell.y + 2),
         },

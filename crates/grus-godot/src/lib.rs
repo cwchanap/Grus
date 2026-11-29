@@ -231,8 +231,8 @@ impl GrusBridgeNode {
     }
 
     #[func]
-    fn place_building(&self, builder_id: i32, kind: GString, anchor_x: i32, anchor_y: i32) -> bool {
-        queue_place_building(builder_id, &kind, anchor_x, anchor_y, None)
+    fn place_building(&self, kind: GString, anchor_x: i32, anchor_y: i32) -> bool {
+        queue_place_building(&kind, anchor_x, anchor_y, None)
     }
 
     /// Queue a building placement and retain its authoritative result until
@@ -242,14 +242,12 @@ impl GrusBridgeNode {
     #[func]
     fn place_building_request(
         &self,
-        builder_id: i32,
         kind: GString,
         anchor_x: i32,
         anchor_y: i32,
         request_id: i64,
     ) -> bool {
-        request_id > 0
-            && queue_place_building(builder_id, &kind, anchor_x, anchor_y, Some(request_id))
+        request_id > 0 && queue_place_building(&kind, anchor_x, anchor_y, Some(request_id))
     }
 
     /// Placement request tickets handed to GDScript callers. The counter
@@ -968,13 +966,7 @@ impl GrusBridgeNode {
     /// `validate_placement`; mutates nothing. Reports the spec footprint plus
     /// validity and reject code (-1 = valid).
     #[func]
-    fn placement_preview(
-        &self,
-        builder_id: i32,
-        kind: GString,
-        anchor_x: i32,
-        anchor_y: i32,
-    ) -> VarDictionary {
+    fn placement_preview(&self, kind: GString, anchor_x: i32, anchor_y: i32) -> VarDictionary {
         with_app(|app| {
             let mut dict = VarDictionary::new();
             let Some(kind) = parse_building_kind(&kind) else {
@@ -987,25 +979,20 @@ impl GrusBridgeNode {
             dict.set("width", i64::from(spec.width));
             dict.set("height", i64::from(spec.height));
 
-            let outcome = u32::try_from(builder_id)
-                .map(UnitId)
-                .map_err(|_| RejectReason::UnknownUnit)
-                .and_then(|builder| {
-                    let map = world
-                        .get_resource::<GridMap>()
-                        .ok_or(RejectReason::UnknownUnit)?;
+            let outcome = world
+                .get_resource::<GridMap>()
+                .ok_or(RejectReason::UnknownUnit)
+                .and_then(|map| {
                     validate_placement(
                         world,
                         map,
                         TeamId(1),
-                        builder,
                         kind,
                         GridPos::new(anchor_x, anchor_y),
                     )
-                    .map(|_| ())
                 });
             match outcome {
-                Ok(()) => {
+                Ok(_) => {
                     dict.set("valid", true);
                     dict.set("reject_code", -1_i32);
                 }
@@ -1540,10 +1527,9 @@ fn bevy_app_singleton() -> Option<Gd<BevyApp>> {
 }
 
 /// Shared placement queueing for `place_building`/`place_building_request`:
-/// parses the kind and builder once and pushes the pending command, with
-/// the result ticket attached only for the request-scoped variant.
+/// parses the kind once and pushes the pending command, with the result
+/// ticket attached only for the request-scoped variant.
 fn queue_place_building(
-    builder_id: i32,
     kind: &GString,
     anchor_x: i32,
     anchor_y: i32,
@@ -1552,13 +1538,9 @@ fn queue_place_building(
     let Some(kind) = parse_building_kind(kind) else {
         return false;
     };
-    let Ok(builder) = u32::try_from(builder_id) else {
-        return false;
-    };
     queue_command(
         PlayerCommand::PlaceBuilding {
             issuer: TeamId(1),
-            builder: UnitId(builder),
             kind,
             anchor: GridPos::new(anchor_x, anchor_y),
         },
@@ -3223,7 +3205,6 @@ mod tests {
             PendingCommand {
                 command: PlayerCommand::PlaceBuilding {
                     issuer: TeamId(1),
-                    builder: UnitId(1),
                     kind: BuildingKind::Wall,
                     anchor: GridPos::new(-1, -1),
                 },

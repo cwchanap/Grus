@@ -567,7 +567,6 @@ pub(crate) fn assert_result_freezes_and_locks(
             "place",
             PlayerCommand::PlaceBuilding {
                 issuer,
-                builder: worker,
                 kind: BuildingKind::Barracks,
                 anchor: MapFixture::barracks_anchor(issuer),
             },

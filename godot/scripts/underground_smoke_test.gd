@@ -1030,7 +1030,7 @@ func _run() -> void:
 	for index in 2:
 		var worker: Node3D = workers[index]
 		var id := int(worker.get_meta("unit_id"))
-		var anchor := SmokeHelpers.ring_anchor(id, "Barracks", rc)
+		var anchor := SmokeHelpers.ring_anchor("Barracks", rc)
 		if not _check(anchor.x >= 0, "no live placement candidate for cold proof"):
 			return
 		await _click_view(worker, MOUSE_BUTTON_LEFT)

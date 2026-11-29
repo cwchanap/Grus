@@ -23,11 +23,11 @@ use grus_sim::{
     RESEARCH_BASE_PER_SECOND, RESEARCH_TARGET_POINTS, RESEARCH_WAVE_BOOST_DENOMINATOR,
     RESEARCH_WAVE_BOOST_NUMERATOR, RESEARCH_WAVE_BOOST_PERCENT, ResearchState, ResourceId,
     ResourceKind, Room, RoomKind, SIM_STEP_SECONDS, SimPosition, TeamEconomy, TeamId, Underground,
-    UndergroundLevel, UnitId, UnitIndex, UnitKind, VisibilityMap, WaveState, WorkerTask,
-    apply_player_command, explored_by, live_alien_ids, plan_roster, population_used,
-    refresh_visibility, research_rate, room_spec, seed_skirmish, spawn_unit, step_combat,
-    step_construction, step_production, step_tick, step_waves, unlock_points, visible_to,
-    wave_budget,
+    UndergroundLevel, UnitCommand, UnitCommandKind, UnitId, UnitIndex, UnitKind, VisibilityMap,
+    WaveState, WorkerTask, apply_player_command, explored_by, live_alien_ids, plan_roster,
+    population_used, refresh_visibility, research_rate, room_spec, seed_skirmish, spawn_unit,
+    step_combat, step_construction, step_production, step_tick, step_waves, unlock_points,
+    visible_to, wave_budget,
 };
 
 const TEAM: TeamId = TeamId(1);
@@ -98,7 +98,6 @@ fn production_completion_spawns_after_movement_so_the_rallied_unit_marches_next_
     //   ticks (297..=300) and arrives at tick 300.
     let place_barracks = PlayerCommand::PlaceBuilding {
         issuer: TEAM,
-        builder: UnitId(2),
         kind: BuildingKind::Barracks,
         anchor: MapFixture::barracks_anchor(TEAM),
     };
@@ -110,7 +109,18 @@ fn production_completion_spawns_after_movement_so_the_rallied_unit_marches_next_
 
     for tick in 1..=300 {
         match tick {
-            270 => queue.borrow_mut().push(place_barracks.clone()),
+            270 => {
+                queue.borrow_mut().push(place_barracks.clone());
+                // Automatic staffing recruits every idle worker; the tick-order
+                // arithmetic below is staged for worker 2 alone, so the others
+                // are stopped before the first tick (no re-staffing happens
+                // without another placement).
+                queue.borrow_mut().push(PlayerCommand::Units(UnitCommand {
+                    issuer: TEAM,
+                    units: vec![UnitId(1), UnitId(3), UnitId(4)],
+                    kind: UnitCommandKind::Stop,
+                }));
+            }
             296 => queue.borrow_mut().push(gather_rations.clone()),
             _ => {}
         }
@@ -195,7 +205,6 @@ fn combat_destroys_the_dropoff_before_economy_deposits_at_it() {
         &mut map,
         PlayerCommand::PlaceBuilding {
             issuer: TEAM,
-            builder: UnitId(2),
             kind: BuildingKind::Depot,
             anchor: MapFixture::depot_anchor(TEAM),
         },
@@ -391,7 +400,6 @@ fn incomplete_site_grants_no_vision_and_completion_grants_it() {
         &mut map,
         PlayerCommand::PlaceBuilding {
             issuer: TEAM,
-            builder: UnitId(2),
             kind: BuildingKind::Depot,
             anchor: GridPos::new(30, 46),
         },
@@ -792,7 +800,6 @@ fn movement_arrival_is_visible_to_construction_and_economy_in_the_same_tick() {
         &mut map,
         PlayerCommand::PlaceBuilding {
             issuer: TEAM,
-            builder: UnitId(2),
             kind: BuildingKind::Barracks,
             anchor: MapFixture::barracks_anchor(TEAM),
         },
@@ -935,7 +942,6 @@ fn construction_completion_feeds_production_in_the_same_tick() {
         &mut map,
         PlayerCommand::PlaceBuilding {
             issuer: TEAM,
-            builder: UnitId(2),
             kind: BuildingKind::Bunkhouse,
             anchor: MapFixture::depot_anchor(TEAM),
         },
