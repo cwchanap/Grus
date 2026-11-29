@@ -962,6 +962,29 @@ func _staging_arrival_details(unit_id: int, start: Vector3) -> String:
 	var moved := -1.0 if live == null else start.distance_to(live.global_position)
 	return "from=%s moved=%.2f; %s" % [start, moved, _staging_details(unit_id)]
 
+## Clears selection through a real left click on the first open ground cell
+## that holds no unit or building view and no HUD overlay, then proves the
+## selection is empty — the one worker-independent placement prerequisite.
+func _clear_selection_for_placement() -> bool:
+	var main := get_node("Main")
+	var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+	for cell in [
+		Vector2i(40, 6), Vector2i(6, 6), Vector2i(40, 47),
+		Vector2i(5, 47), Vector2i(30, 58),
+	]:
+		var screen := _camera.unproject_position(Vector3(cell.x + 0.5, 0.0, cell.y + 0.5))
+		if (main.call("_nearest_view", "unit_views", screen, 0) as Node3D) != null \
+				or (main.call("_building_at", screen, 0) as Node3D) != null \
+				or hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(screen)):
+			continue
+		_mouse_click(screen, MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if _selected_ids().is_empty():
+			return true
+	_fail("could not clear selection through a real click before placing")
+	return false
+
 ## Full UI placement: select builder, press the build button, sweep the
 ## placement preview over the anchor, assert it rendered, then place.
 ## The authoritative placement can reject Unreachable when the marching
@@ -978,10 +1001,16 @@ func _staging_arrival_details(unit_id: int, start: Vector3) -> String:
 ## still carrying its scout order) is not re-clicked: a buffered
 ## projection click on a 20x marcher lands where the synced view was, not
 ## where the worker is.
-func _place_building(builder: Node3D, button: Button, anchor: Vector2i) -> void:
+func _place_building(builder: Node3D, button: Button, anchor: Vector2i, select_builder := true) -> void:
 	var kind := str(button.get_meta("kind", ""))
 	var builder_id := int(builder.get_meta("unit_id", -1))
 	var stay_armed := kind == "Wall" or kind == "Gate"
+	if not select_builder:
+		# Placement is worker-independent: clear every selection through a
+		# real click on open staging ground and prove the armed click still
+		# places without one.
+		if not await _clear_selection_for_placement():
+			return
 	# Identity baseline BEFORE the first armed click, retained across every
 	# retry: _click_world's settle frames already let an accepted view sync,
 	# so a baseline sampled after the click would file the new building
@@ -992,7 +1021,7 @@ func _place_building(builder: Node3D, button: Button, anchor: Vector2i) -> void:
 	var baseline := _placement_view_ids(kind)
 	for attempt in 4:
 		var selected := _selected_ids()
-		if selected.size() != 1 or int(selected[0]) != builder_id:
+		if select_builder and (selected.size() != 1 or int(selected[0]) != builder_id):
 			await _click_view(builder, MOUSE_BUTTON_LEFT)
 		await _click_button(button)
 		var screen_point := _camera.unproject_position(Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25))
@@ -1050,7 +1079,7 @@ func _place_building(builder: Node3D, button: Button, anchor: Vector2i) -> void:
 		# loudly here instead of ever re-arming onto the anchor.
 		_fail("%s placement at %s unresolved on attempt %d: watch=%s status=%s preview=%s ids=%s" % [
 			kind, anchor, attempt + 1, last_watch, _controller_status_text(),
-			GrusBridge.placement_preview(builder_id, kind, anchor.x, anchor.y),
+			GrusBridge.placement_preview(kind, anchor.x, anchor.y),
 			_placement_view_ids(kind)])
 		return
 	_fail("placement at %s never produced a %s view" % [anchor, kind])
@@ -1754,8 +1783,10 @@ func _run() -> void:
 		return
 
 	# Step 4: Bunkhouse raises the population cap 10 -> 20; its construction
-	# progress ramps through snapshots (Step 10 evidence).
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button, BUNKHOUSE_ANCHOR)
+	# progress ramps through snapshots (Step 10 evidence). Placed with no
+	# selection at all to prove worker-independent placement through the real
+	# armed-click/request path.
+	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button, BUNKHOUSE_ANCHOR, false)
 	var bunkhouse := await _wait_building("Bunkhouse", 20.0)
 	if bunkhouse == null:
 		return
@@ -1887,7 +1918,7 @@ func _run() -> void:
 	# RejectReason discriminant the bridge emits on real rejects. The probe
 	# cell is the live view's center, inside its footprint.
 	var occupied_cell := SmokeHelpers.cell_of(research_center)
-	var occupied_preview: Dictionary = GrusBridge.placement_preview(4, "Bunkhouse", occupied_cell.x, occupied_cell.y)
+	var occupied_preview: Dictionary = GrusBridge.placement_preview("Bunkhouse", occupied_cell.x, occupied_cell.y)
 	if int(occupied_preview.get("reject_code", -1)) != REJECT_OCCUPIED:
 		_fail("placement preview inside the Research Center did not report Occupied (%d): %s" % [REJECT_OCCUPIED, occupied_preview])
 		return
@@ -2108,7 +2139,7 @@ func _run() -> void:
 			return
 		await _click_view(gatherer, MOUSE_BUTTON_LEFT)
 		await _click_view(salvage, MOUSE_BUTTON_RIGHT)
-	var barracks_anchor := SmokeHelpers.barracks_anchor(4, research_center)
+	var barracks_anchor := SmokeHelpers.barracks_anchor(research_center)
 	if barracks_anchor.x < 0:
 		_fail("no valid Barracks anchor in the Research Center's west ring")
 		return
@@ -2126,7 +2157,7 @@ func _run() -> void:
 	# neither view ever takes the cold overlay. Each site completes before
 	# the builder is reassigned, and Wall/Gate tool arming is cleared with
 	# Esc so subsequent clicks target views cleanly.
-	var wall_anchor := SmokeHelpers.ring_anchor(4, "Wall", research_center)
+	var wall_anchor := SmokeHelpers.ring_anchor("Wall", research_center)
 	if wall_anchor.x < 0:
 		_fail("no valid heat-leg Wall anchor near the Research Center")
 		return
@@ -2142,7 +2173,7 @@ func _run() -> void:
 	if not await _wait_until(_building_complete_at.bind(heat_wall_id), 15.0, "heat-leg Wall never completed"):
 		return
 
-	var gate_anchor := SmokeHelpers.ring_anchor(4, "Gate", research_center)
+	var gate_anchor := SmokeHelpers.ring_anchor("Gate", research_center)
 	if gate_anchor.x < 0:
 		_fail("no valid heat-leg Gate anchor near the Research Center")
 		return
@@ -2194,7 +2225,7 @@ func _run() -> void:
 	# 15/16 ≈ 93.75%, reported as 94% (a deficit never rounds up to 100%) —
 	# and every completed demand-bearing friendly view must carry the icy
 	# overlay on its active model while it stands.
-	var depot_anchor := SmokeHelpers.ring_anchor(4, "Depot", research_center)
+	var depot_anchor := SmokeHelpers.ring_anchor("Depot", research_center)
 	if depot_anchor.x < 0:
 		_fail("no valid heat-leg Depot anchor near the Research Center")
 		return
@@ -2206,7 +2237,7 @@ func _run() -> void:
 	if not await _wait_until(_building_complete_at.bind(heat_depot_id), 30.0, "heat-leg Depot never completed"):
 		return
 
-	var turret_anchor := SmokeHelpers.ring_anchor(4, "GunTurret", research_center)
+	var turret_anchor := SmokeHelpers.ring_anchor("GunTurret", research_center)
 	if turret_anchor.x < 0:
 		_fail("no valid heat-leg Gun Turret anchor near the Research Center")
 		return
@@ -2230,7 +2261,7 @@ func _run() -> void:
 	if not cold_capture.is_empty():
 		_fail(cold_capture)
 		return
-	var heat_bunkhouse_anchor := SmokeHelpers.ring_anchor(4, "Bunkhouse", research_center)
+	var heat_bunkhouse_anchor := SmokeHelpers.ring_anchor("Bunkhouse", research_center)
 	if heat_bunkhouse_anchor.x < 0:
 		_fail("no valid heat-leg Bunkhouse anchor near the Research Center")
 		return
@@ -2264,7 +2295,7 @@ func _run() -> void:
 	# The Furnace itself demands no heat, so it never overlays. Then the burn: the
 	# completed Furnace drains whole Coal from the Team-1 stockpile while
 	# Playing, so the stockpile must visibly decrease.
-	var furnace_anchor := SmokeHelpers.ring_anchor(4, "CoalFurnace", research_center)
+	var furnace_anchor := SmokeHelpers.ring_anchor("CoalFurnace", research_center)
 	if furnace_anchor.x < 0:
 		_fail("no valid heat-leg Coal Furnace anchor near the Research Center")
 		return

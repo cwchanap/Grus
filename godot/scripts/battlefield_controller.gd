@@ -1264,10 +1264,6 @@ func _selected_worker_ids() -> Array[int]:
 	workers.sort()
 	return workers
 
-func _lowest_selected_worker_id() -> int:
-	var workers := _selected_worker_ids()
-	return workers[0] if not workers.is_empty() else 0
-
 func _gatherable_resource_id(screen_position: Vector2) -> int:
 	# Only standalone finite sources are gatherable; buildings never carry
 	# resource metadata.
@@ -1437,7 +1433,7 @@ func _update_placement_preview(screen_position: Vector2) -> void:
 		_preview_box.visible = false
 		return
 	var preview: Dictionary = GrusBridge.placement_preview(
-		_lowest_selected_worker_id(), _placement_kind, floori(target.x), floori(target.y))
+		_placement_kind, floori(target.x), floori(target.y))
 	if preview.is_empty():
 		_preview_box.visible = false
 		return
@@ -1461,17 +1457,13 @@ func _try_placement(screen_position: Vector2) -> void:
 	var target = _ground_target(screen_position)
 	if target == null:
 		return
-	var builder := _lowest_selected_worker_id()
-	if builder <= 0:
-		command_status.text = "Select a worker to build"
-		return
 	for request in _pending_placement_requests:
 		if int(request.get("generation", -1)) == _placement_generation:
 			command_status.text = "Previous placement still resolving"
 			return
 	var anchor_x := floori(target.x)
 	var anchor_y := floori(target.y)
-	var preview: Dictionary = GrusBridge.placement_preview(builder, _placement_kind, anchor_x, anchor_y)
+	var preview: Dictionary = GrusBridge.placement_preview(_placement_kind, anchor_x, anchor_y)
 	if not bool(preview.get("valid", false)):
 		var refusal := "Placement blocked (code %d)" % int(preview.get("reject_code", -1))
 		_last_placement_refusal = {"generation": _placement_generation, "text": refusal}
@@ -1479,7 +1471,7 @@ func _try_placement(screen_position: Vector2) -> void:
 		return
 	var request_id := int(GrusBridge.next_placement_request_id())
 	var kind := _placement_kind
-	if GrusBridge.place_building_request(builder, kind, anchor_x, anchor_y, request_id):
+	if GrusBridge.place_building_request(kind, anchor_x, anchor_y, request_id):
 		_last_placement_refusal = {}
 		_last_placement_verdict = {}
 		_pending_placement_requests.append({

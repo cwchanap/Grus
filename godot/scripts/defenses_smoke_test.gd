@@ -219,13 +219,24 @@ func _run() -> void:
 				defense_kind, id, defense_art_error])
 			return
 
+	# Automatic staffing pulls gatherers into the ring build, and a builder
+	# cut off by a later ring cell can idle with a partial load. Now that the
+	# ring is complete, retask every worker to the scrap source through the
+	# real bridge command so the turret funding leg has actual gatherers.
+	if not GrusBridge.gather(PackedInt32Array([1, 2, 3, 4]), scrap_source_id):
+		_fail("could not retask the completed ring's workers to gather for the turret")
+		return
+
 	# This ground goal is outside the one-cell Gate. With the ring closed, a
 	# successful route proves humans traverse the Gate while it is complete.
+	# Automatic staffing can leave the last builder on an outer approach
+	# cell, so any friendly Worker still inside the ring serves the proof.
 	var outside_gate := Vector2i(_gate_cell.x - 2, _gate_cell.y - 1)
-	if not await _select_worker(builder):
+	var traverser := _worker_inside_ring()
+	if traverser == null:
+		_fail("no friendly Worker inside the closed ring for the Gate traversal proof")
 		return
-	if not _inside_ring(builder.global_position):
-		_fail("construction Worker was outside the closed ring before the Gate traversal proof")
+	if not await _select_worker(traverser):
 		return
 	var move_revision := int(GrusBridge.command_feedback_revision())
 	SmokeHelpers.push_mouse_click(get_tree(), _cell_screen(outside_gate), MOUSE_BUTTON_RIGHT)
@@ -238,7 +249,7 @@ func _run() -> void:
 			8.0, "the Gate traversal move was rejected"):
 		return
 	if not await _wait_until(func():
-			return builder.global_position.distance_to(_cell_world(outside_gate)) < 0.8,
+			return traverser.global_position.distance_to(_cell_world(outside_gate)) < 0.8,
 			8.0, "the Worker did not cross the completed Gate"):
 		return
 	if not await _wait_until(func(): return int(GrusBridge.economy_snapshot().get("scrap", 0)) >= turret_scrap,
@@ -246,7 +257,7 @@ func _run() -> void:
 		return
 	var turret_anchor := Vector2i(rc_anchor.x - 1, _ring_max.y + 3)
 	var turret_preview: Dictionary = GrusBridge.placement_preview(
-		int(builder.get_meta("unit_id", -1)), "GunTurret", turret_anchor.x, turret_anchor.y)
+		"GunTurret", turret_anchor.x, turret_anchor.y)
 	if not bool(turret_preview.get("valid", false)):
 		_fail("derived southern turret site is not reachable: %s" % [turret_preview])
 		return
@@ -434,6 +445,19 @@ func _other_friendly_worker(excluding_id: int) -> Node3D:
 			candidate = node as Node3D
 	return candidate
 
+## Any live friendly Worker standing inside the closed ring — the traversal
+## proof needs a human inside, and automatic staffing can leave the last
+## builder on an outer approach cell.
+func _worker_inside_ring() -> Node3D:
+	for node in get_tree().get_nodes_in_group("unit_views"):
+		var view := node as Node3D
+		if view == null or str(view.get_meta("unit_kind", "")) != "Worker" \
+				or int(view.get_meta("team_id", -1)) != 1:
+			continue
+		if view.is_visible_in_tree() and _inside_ring(view.global_position):
+			return view
+	return null
+
 func _scrap_source_view(worker: Node3D) -> Node3D:
 	var source: Node3D = null
 	var nearest_distance := INF
@@ -469,14 +493,13 @@ func _place_armed_defense(kind: String, cell: Vector2i, expected_count: int, tim
 	# 1x; every buffered click inside already rides 1x on its own. The _fail
 	# paths quit the process, so only the success paths restore the march.
 	var march := _slow_for_input()
-	var builder_id := int(_main.call("_lowest_selected_worker_id"))
 	var deadline_msec := Time.get_ticks_msec() + int(timeout_s * 1000.0)
 	var last_preview: Dictionary = {}
 	while Time.get_ticks_msec() < deadline_msec:
 		if _building_ids_of_kind(kind).size() >= expected_count:
 			_restore_march(march)
 			return true
-		last_preview = GrusBridge.placement_preview(builder_id, kind, cell.x, cell.y)
+		last_preview = GrusBridge.placement_preview(kind, cell.x, cell.y)
 		if not bool(last_preview.get("valid", false)):
 			var reject_code := int(last_preview.get("reject_code", -1))
 			if reject_code != REJECT_OCCUPIED:
@@ -504,7 +527,7 @@ func _place_armed_defense(kind: String, cell: Vector2i, expected_count: int, tim
 				if _building_ids_of_kind(kind).size() >= expected_count:
 					_restore_march(march)
 					return true
-				var orphan_preview: Dictionary = GrusBridge.placement_preview(builder_id, kind, cell.x, cell.y)
+				var orphan_preview: Dictionary = GrusBridge.placement_preview(kind, cell.x, cell.y)
 				_fail("simulation accepted %s placement at %s but its view never appeared (views=%s preview_now=%s feedback=%s)" % [
 					kind, cell, _building_ids_of_kind(kind), orphan_preview,
 					GrusBridge.command_feedback()])
@@ -514,7 +537,7 @@ func _place_armed_defense(kind: String, cell: Vector2i, expected_count: int, tim
 				return false
 		else:
 			var status := str(_main.command_status.text)
-			last_preview = GrusBridge.placement_preview(builder_id, kind, cell.x, cell.y)
+			last_preview = GrusBridge.placement_preview(kind, cell.x, cell.y)
 			if status == ("Placement blocked (code %d)" % REJECT_OCCUPIED):
 				await get_tree().physics_frame
 				continue
@@ -580,19 +603,23 @@ func _select_worker(worker: Node3D) -> bool:
 	# HPA-697 depth-scoped picking: an overlapping completed wall can own the
 	# worker's own projection, so click the nearest eligible pixel inside the
 	# 20px radius with no opaque building hit in front of the body reference
-	# — the exact projection whenever it is unobstructed.
-	var click_point := _worker_pick_point(worker)
-	if click_point == Vector2.INF:
-		_fail("no unobstructed pixel exists inside Worker %d's pick radius" % int(worker.get_meta("unit_id", -1)))
-		return false
-	var march := _slow_for_input()
-	await _mouse_click(click_point, MOUSE_BUTTON_LEFT)
-	_restore_march(march)
+	# — the exact projection whenever it is unobstructed. Auto-recruited
+	# workers keep moving between the pick scan and the click, so each attempt
+	# re-projects the live view (no stale coordinate is retried).
 	var worker_id := int(worker.get_meta("unit_id", -1))
-	if _main.selected_ids.size() != 1 or not _main.selected_ids.has(worker_id):
-		_fail("real controller input did not select only Worker %d: %s" % [worker_id, _main.selected_ids])
-		return false
-	return true
+	for _attempt in 3:
+		var click_point := _worker_pick_point(worker)
+		if click_point == Vector2.INF:
+			_fail("no unobstructed pixel exists inside Worker %d's pick radius" % worker_id)
+			return false
+		var march := _slow_for_input()
+		await _mouse_click(click_point, MOUSE_BUTTON_LEFT)
+		_restore_march(march)
+		if _main.selected_ids.size() == 1 and _main.selected_ids.has(worker_id):
+			return true
+		await get_tree().process_frame
+	_fail("real controller input did not select only Worker %d: %s" % [worker_id, _main.selected_ids])
+	return false
 
 func _worker_pick_point(worker: Node3D) -> Vector2:
 	var center: Vector2 = _main.camera.unproject_position(worker.global_position)

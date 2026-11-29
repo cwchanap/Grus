@@ -68,12 +68,12 @@ static func research_label_eta_seconds(text: String) -> int:
 ## Center, probed through the read-only placement preview starting from the
 ## live view's footprint — never a copied fixture coordinate. Returns
 ## (-1,-1) when no candidate validates so the caller can fail loudly.
-static func barracks_anchor(builder_id: int, research_center: Node3D) -> Vector2i:
+static func barracks_anchor(research_center: Node3D) -> Vector2i:
 	var rc_anchor := footprint_anchor(research_center)
 	for offset in range(4, 12):
 		var candidate := Vector2i(rc_anchor.x - offset, rc_anchor.y)
 		var preview: Dictionary = GrusBridge.placement_preview(
-			builder_id, "Barracks", candidate.x, candidate.y)
+			"Barracks", candidate.x, candidate.y)
 		if bool(preview.get("valid", false)):
 			return candidate
 	return Vector2i(-1, -1)
@@ -502,13 +502,13 @@ static func view_art_error(view: Node3D) -> String:
 ## building kind and all four directions. Placements already on the ground
 ## invalidate their own cells, so successive probes never collide. Returns
 ## (-1,-1) when no candidate validates so the caller can fail loudly.
-static func ring_anchor(builder_id: int, kind: String, research_center: Node3D) -> Vector2i:
+static func ring_anchor(kind: String, research_center: Node3D) -> Vector2i:
 	var rc_anchor := footprint_anchor(research_center)
 	for offset in range(3, 14):
 		for direction in [Vector2i.RIGHT, Vector2i.LEFT, Vector2i.DOWN, Vector2i.UP]:
 			var candidate: Vector2i = rc_anchor + (direction as Vector2i) * offset
 			var preview: Dictionary = GrusBridge.placement_preview(
-				builder_id, kind, candidate.x, candidate.y)
+				kind, candidate.x, candidate.y)
 			if bool(preview.get("valid", false)):
 				return candidate
 	return Vector2i(-1, -1)

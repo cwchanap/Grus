@@ -812,11 +812,11 @@ func _run() -> void:
 	# within the 300-second preparation period. The three Guards have enough
 	# combined counter damage to kill a Swarmer and prove Crystal credit.
 	var research_center := _building_view(1)
-	var barracks_anchor := SmokeHelpers.barracks_anchor(4, research_center)
+	var barracks_anchor := SmokeHelpers.barracks_anchor(research_center)
 	if barracks_anchor.x < 0:
 		_fail("no valid Barracks anchor in the human Research Center ring")
 		return
-	if not GrusBridge.place_building(4, "Barracks", barracks_anchor.x, barracks_anchor.y):
+	if not GrusBridge.place_building("Barracks", barracks_anchor.x, barracks_anchor.y):
 		_fail("Barracks placement command was rejected")
 		return
 	var barracks_box := {"view": null}
@@ -828,6 +828,12 @@ func _run() -> void:
 	var barracks_id := int(barracks.get_meta("building_id", -1))
 	if not await _wait_until(_building_complete.bind(barracks_id), 20.0,
 			"Barracks never completed during preparation"):
+		return
+	# Automatic staffing leaves the Barracks builders on its perimeter, where
+	# the Guards' drag rectangle around the new producer would capture them.
+	# Park them on open ground first so the drag selects exactly the Guards.
+	if not GrusBridge.move_units(PackedInt32Array([1, 2, 3]), Vector2(30, 44)):
+		_fail("Barracks builders could not be parked clear of the defender drag box")
 		return
 	for _guard in 3:
 		if not GrusBridge.enqueue_unit(barracks_id, "Guard"):
