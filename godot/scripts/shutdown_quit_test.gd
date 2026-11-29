@@ -12,7 +12,7 @@ extends Node
 ##   stale_resume  Resume then close in the same frame (stale phase cache)
 ##   close_start   close before Start
 ##   close_paused  close while Paused
-##   close_intro   close while the story intro plays its voice and clip
+##   close_intro   close while the story intro (opened by START) plays its voice and clip
 
 const MARKER := "GRUS_SHUTDOWN_QUIT_OK"
 const MAIN := "Main"
@@ -152,13 +152,17 @@ func _assert_drain_branches() -> void:
 
 ## HPA-1208: the intro's voice and clip players are outside the CombatFx
 ## drain, so the close handler must stop them itself, before the drain starts.
+## The intro is opened through START, as in the launched game, where it hands
+## over to the match when it closes: a quit must close it without that handover.
 ## Everything is asserted synchronously after the real close notification: no
 ## frame may run between the close and the checks.
 func _close_during_intro() -> void:
 	var intro := _main.get_node("HUD/StoryIntro") as StoryIntro
 	_note(_phase() == "Start", "close_intro: fixture is not in Start")
-	_button("HUD/SessionPanel/StoryButton").pressed.emit()
-	_note(intro.visible and intro.panel_index() == 0, "close_intro: STORY did not open the intro")
+	_main.set("intro_on_start", true)
+	_button("HUD/SessionPanel/StartButton").pressed.emit()
+	_note(intro.visible and intro.panel_index() == 0, "close_intro: START did not open the intro")
+	_note(_phase() == "Start", "close_intro: START began the match under the intro")
 	var voice := intro.voice()
 	var video := intro.shown_video()
 	var playing := func() -> bool: return voice.playing and video.is_playing()
@@ -176,11 +180,13 @@ func _close_during_intro() -> void:
 		var clip := layer.get_node("Video") as VideoStreamPlayer
 		_note(not clip.is_playing() and clip.stream == null,
 			"close_intro: a clip player is still loaded or playing after close")
-	# No new intro playback while quitting, from either entry point.
+	_note(_phase() == "Start", "close_intro: quitting during the intro began the match")
+	# No new intro playback while quitting, from any entry point.
 	_button("HUD/SessionPanel/StoryButton").pressed.emit()
+	_button("HUD/SessionPanel/StartButton").pressed.emit()
 	_main.call("_play_intro")
-	_note(not intro.visible and not voice.playing,
-		"close_intro: the intro reopened during pending shutdown")
+	_note(not intro.visible and not voice.playing and _phase() == "Start",
+		"close_intro: the intro reopened or the match began during pending shutdown")
 	_report("close_intro")
 
 func _run_mode(mode: String) -> void:

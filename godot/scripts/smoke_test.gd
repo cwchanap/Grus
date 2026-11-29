@@ -2099,8 +2099,9 @@ func _assert_cross_team_unit_cover(main: Node, camera: Camera3D, viewport_size: 
 	return ok
 
 ## HPA-1208 story intro through real input on the Start screen. A smoke scene
-## instances main.tscn under its own root, so the first-launch auto-play must
-## not fire here; STORY opens it. Click and Space walk all five panels (clip or
+## instances main.tscn under its own root, so START's intro handover is off
+## here (see _assert_start_plays_intro); STORY opens the intro, and every way of
+## closing it lands back on Start. Click and Space walk all five panels (clip or
 ## art and caption from the intro's own table, the last hint saying "begin"),
 ## and the last click, Esc and SKIP each land back on Start. While it is open no
 ## key or click reaches the HUD or the world: Tab does not open the Underground
@@ -2255,6 +2256,62 @@ func _assert_story_intro() -> bool:
 	if not story_capture.is_empty():
 		_fail(story_capture)
 		return false
+	return true
+
+## HPA-1208: START plays the story intro and the match begins when it closes.
+## A smoke scene bypasses this by default (`intro_on_start` is off, so every
+## other smoke's START goes straight to Playing); this leg turns it on and
+## presses START through real input. The intro opens on its first panel while
+## the session stays in Start and the sim stays frozen underneath, with the
+## winter wind loop under it. SKIP then lands in Playing: the Start overlay is
+## gone, the wind runs on instead of restarting, and the voice and clips fall
+## silent.
+func _assert_start_plays_intro() -> bool:
+	var main := get_node("Main")
+	var intro := get_node("Main/HUD/StoryIntro") as StoryIntro
+	var start_button := get_node("Main/HUD/SessionPanel/StartButton") as Button
+	var backdrop := get_node("Main/HUD/SessionBackdrop") as Control
+	var fx := get_node("Main/CombatFx")
+	var wind := (fx.get("_players") as Dictionary).get("winter_wind") as AudioStreamPlayer
+	if bool(main.get("intro_on_start")):
+		_fail("a smoke scene plays the intro on START by default")
+		return false
+	main.set("intro_on_start", true)
+	var timer_before := float(GrusBridge.wave_snapshot().get("seconds_remaining", -1.0))
+	var winds_before := int((fx.get("cue_counts") as Dictionary).get("winter_wind", 0))
+	SmokeHelpers.push_mouse_click(get_tree(), start_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	if not intro.is_visible_in_tree() or intro.panel_index() != 0 \
+			or str(GrusBridge.session_snapshot().get("phase", "")) != "Start":
+		_fail("START did not open the intro on its first panel with the session still in Start")
+		return false
+	if int((fx.get("cue_counts") as Dictionary).get("winter_wind", 0)) != winds_before + 1 \
+			or wind.stream_paused:
+		_fail("the winter wind loop did not start under the intro after START")
+		return false
+	# Real time, not frames: the first wave countdown would have moved by now
+	# if the match had started under the intro.
+	await get_tree().create_timer(0.4, true, false, true).timeout
+	var timer_after := float(GrusBridge.wave_snapshot().get("seconds_remaining", -2.0))
+	if not is_equal_approx(timer_after, timer_before) \
+			or str(GrusBridge.session_snapshot().get("phase", "")) != "Start":
+		_fail("the match ran under the intro: wave timer %.2f -> %.2f" % [timer_before, timer_after])
+		return false
+	var skip := intro.get_node("SkipButton") as Button
+	SmokeHelpers.push_mouse_click(get_tree(), skip.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	if intro.visible or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
+		_fail("SKIP after START did not begin the match")
+		return false
+	if backdrop.visible or not wind.playing or wind.stream_paused \
+			or int((fx.get("cue_counts") as Dictionary).get("winter_wind", 0)) != winds_before + 1:
+		_fail("the Start overlay stayed up or the wind loop restarted when the intro handed over to the match")
+		return false
+	var videos := intro.find_children("Video", "VideoStreamPlayer", true, false)
+	if intro.voice().playing or videos.any(func(v): return (v as VideoStreamPlayer).is_playing()):
+		_fail("the intro voice or a clip kept playing after SKIP began the match")
+		return false
+	main.set("intro_on_start", false)
 	return true
 
 func _run() -> void:
@@ -2601,12 +2658,12 @@ func _run() -> void:
 	if not await _assert_story_intro():
 		return
 	# The Start overlay keeps the first wave timer frozen until the player
-	# starts the one-base survival match.
-	if not GrusBridge.start_match():
-		_fail("start_match rejected the Start -> Playing transition")
+	# starts the one-base survival match: START plays the intro, and closing it
+	# begins the match.
+	if not await _assert_start_plays_intro():
 		return
 	if str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("start_match did not reach Playing")
+		_fail("START and the intro did not reach Playing")
 		return
 	if not await _wait_until(func(): return not session_backdrop.visible and vignette.visible,
 			5.0, "Playing did not hide the Start backdrop or lost the always-on vignette"):
