@@ -16,6 +16,7 @@ const REJECT_SESSION_LOCKED := 17
 const ALIEN_KINDS := ["Swarmer", "Spitter", "Brute", "Behemoth"]
 const HudHelpers := preload("res://scripts/hud_helpers.gd")
 const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
+const StoryIntro := preload("res://scripts/story_intro.gd")
 const UnitView := preload("res://scripts/unit_view.gd")
 
 var _main: Node3D
@@ -641,6 +642,40 @@ func _cue_telemetry_leg() -> bool:
 		_fail("blip cue did not count again after the 150 ms throttle expired: %s" % [_fx.get("cue_counts")])
 		return false
 	_fx.call("clear_all")
+	return true
+
+## HPA-1208: the intro plays on every new game, so START on the fresh Start
+## screen after a Result -> Restart opens it again. A smoke scene bypasses the
+## intro by default (the main smoke covers the first START), so this turns the
+## handover on, presses START through real input, and checks the intro opens on
+## its first panel with the session still in Start and the reseeded first-wave
+## countdown untouched, then that SKIP begins the match.
+func _assert_start_after_restart_plays_intro() -> bool:
+	var intro := _main.get_node("HUD/StoryIntro") as StoryIntro
+	var start_button := _button("HUD/SessionPanel/StartButton")
+	_main.set("intro_on_start", true)
+	var timer_before := float(GrusBridge.wave_snapshot().get("seconds_remaining", -1.0))
+	SmokeHelpers.push_mouse_click(get_tree(), start_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	if not intro.is_visible_in_tree() or intro.panel_index() != 0 \
+			or str(GrusBridge.session_snapshot().get("phase", "")) != "Start":
+		_fail("START after Restart did not open the intro on its first panel with the session in Start")
+		return false
+	# Real time: the sim runs at 20x here, so a started match would have moved
+	# the countdown within this window.
+	await get_tree().create_timer(0.4, true, false, true).timeout
+	var timer_after := float(GrusBridge.wave_snapshot().get("seconds_remaining", -2.0))
+	if not is_equal_approx(timer_after, timer_before) \
+			or str(GrusBridge.session_snapshot().get("phase", "")) != "Start":
+		_fail("the restarted match ran under the intro: wave timer %.2f -> %.2f" % [timer_before, timer_after])
+		return false
+	var skip := intro.get_node("SkipButton") as Button
+	SmokeHelpers.push_mouse_click(get_tree(), skip.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	if intro.visible or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
+		_fail("SKIP after the restarted START did not begin the match")
+		return false
+	_main.set("intro_on_start", false)
 	return true
 
 func _restart_settled() -> bool:
@@ -1548,6 +1583,9 @@ func _run() -> void:
 	if not await _wait_until(func():
 			return reset_bar.value == 0.0 and reset_analyze.disabled,
 			5.0, "restart left stale research HUD progress or an enabled Analyze"):
+		return
+
+	if not await _assert_start_after_restart_plays_intro():
 		return
 
 	var marker := _success_marker()
