@@ -250,7 +250,18 @@ pub fn wave_deadline(wave: u64) -> f64 {
 
 /// Advances the pure-simulation wave clock, launches each newly due wave,
 /// and retries stranded aliens at most once per elapsed simulation second.
+/// The whole-second crossing is discarded; the canonical `step_tick` uses
+/// `step_waves_tick` to forward the same crossing to the construction sweep.
 pub fn step_waves(world: &mut World, map: &mut GridMap, seconds: f32) {
+    step_waves_tick(world, map, seconds);
+}
+
+/// `step_waves` plus the exact whole-second crossing it already computes:
+/// `true` when this advance crossed into a new elapsed second (the bounded
+/// per-second retry cadence). The canonical tick forwards this same fact to
+/// construction's idle sweep, so there is no second clock and no approximate
+/// subtraction.
+pub(crate) fn step_waves_tick(world: &mut World, map: &mut GridMap, seconds: f32) -> bool {
     let previous = world
         .get_resource::<WaveState>()
         .copied()
@@ -266,6 +277,7 @@ pub fn step_waves(world: &mut World, map: &mut GridMap, seconds: f32) {
     for wave in due_waves {
         launch_wave(world, map, wave);
     }
+    retry_due
 }
 
 /// The budget one launch spends: `wave_budget(wave)`, or floor(base × 3 / 2)

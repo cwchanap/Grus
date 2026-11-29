@@ -2,19 +2,23 @@ use std::num::NonZeroU32;
 
 use super::*;
 use crate::catalog::{MAX_BUILDERS_PER_SITE, ResourceKind, unit_spec};
-use crate::combat::{CombatEvents, CombatTarget, destroy_building, step_combat};
+use crate::combat::{CombatEvents, CombatTarget, destroy_building, destroy_unit, step_combat};
 use crate::commands::{
     PlayerCommand, UnitCommand, UnitCommandKind, apply_player_command, spawn_unit,
 };
 use crate::economy::{
-    Carry, GatherProgress, ResourceIndex, ResourceSource, ResourceStockpile, TeamEconomy,
+    Carry, GatherProgress, LastRouteReject, ResourceIndex, ResourceSource, ResourceStockpile,
+    TeamEconomy,
 };
+use crate::fixture::clear_match_world;
 use crate::heat::HeatState;
 use crate::ids::IdAllocator;
 use crate::movement::{SIM_STEP_SECONDS, step_movement};
 use crate::research::{ResearchState, unlock_points};
 use crate::session::{MatchPhase, MatchSession};
+use crate::tick::step_tick;
 use crate::visibility::{VisibilityMap, explored_by, refresh_visibility, visible_to};
+use crate::waves::WaveState;
 use bevy::math::Vec2;
 
 fn setup_build_test() -> (World, GridMap, Entity) {
@@ -4901,5 +4905,817 @@ fn authored_building_panics_on_an_out_of_bounds_cell() {
         TeamId(1),
         BuildingKind::Bunkhouse,
         GridPos::new(63, 63),
+    );
+}
+
+// ---- Task 4: lifecycle release and the idle sweep ----------------------
+
+/// Spawns an incomplete site directly and claims its footprint on the map.
+/// Direct seeding keeps release/sweep tests free of placement staffing.
+fn spawn_incomplete_site(
+    world: &mut World,
+    map: &mut GridMap,
+    id: BuildingId,
+    kind: BuildingKind,
+    anchor: GridPos,
+) -> Entity {
+    let spec = building_spec(kind);
+    let footprint = Footprint::new(anchor, spec.width, spec.height);
+    for cell in footprint.cells() {
+        map.set_blocked(cell, true);
+    }
+    let entity = world
+        .spawn((
+            Building {
+                id,
+                team: TeamId(1),
+                kind,
+                construction: ConstructionState {
+                    progress_seconds: 0.0,
+                    complete: false,
+                },
+            },
+            footprint,
+            Health {
+                current: spec.max_health,
+                max: spec.max_health,
+            },
+        ))
+        .id();
+    world
+        .get_resource_or_insert_with(BuildingIndex::default)
+        .insert(id, entity);
+    entity
+}
+
+/// Spawns a live gatherable source and blocks its 1×1 cell, like placement.
+fn spawn_test_source(
+    world: &mut World,
+    map: &mut GridMap,
+    id: ResourceId,
+    kind: ResourceKind,
+    cell: GridPos,
+    amount: u32,
+) -> Entity {
+    map.set_blocked(cell, true);
+    let entity = world
+        .spawn((
+            ResourceSource {
+                id,
+                kind,
+                remaining: amount,
+            },
+            Footprint::new(cell, 1, 1),
+        ))
+        .id();
+    world
+        .get_resource_or_insert_with(ResourceIndex::default)
+        .insert(id, entity);
+    entity
+}
+
+/// Leaves exactly one walkable approach cell on a 1×1 footprint — the
+/// single-slot target shared releases and the sweep race for.
+fn leave_one_approach_cell(map: &mut GridMap, anchor: GridPos) -> GridPos {
+    let perimeter = Footprint::new(anchor, 1, 1).perimeter_cells();
+    let only = perimeter[0];
+    for cell in perimeter {
+        if cell != only {
+            map.set_blocked(cell, true);
+        }
+    }
+    only
+}
+
+/// Walls the worker into its current cell. Returns the sealed ring so a test
+/// can open the map again on a later tick.
+fn seal_worker_in(world: &World, map: &mut GridMap, worker: Entity) -> Vec<GridPos> {
+    let cell = map.world_to_cell(world.get::<SimPosition>(worker).unwrap().current);
+    let mut sealed = Vec::new();
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let ring_cell = GridPos::new(cell.x + dx, cell.y + dy);
+            map.set_blocked(ring_cell, true);
+            sealed.push(ring_cell);
+        }
+    }
+    sealed
+}
+
+/// A destroyed site is gone from the index and its cells walkable before any
+/// release; the affected builders — captured regardless of ECS insertion
+/// order — are released in stable `UnitId` order: the lowest id takes the one
+/// alternate slot, the next returns to its remembered source, and the rest
+/// idle. No completion effect is granted because the site never completed.
+#[test]
+fn destruction_releases_builders_to_site_source_and_idle_in_unit_id_order() {
+    let (mut world, mut map, _idle) = setup_build_test();
+    let destroyed = spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        GridPos::new(30, 30),
+    );
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(51),
+        BuildingKind::Wall,
+        GridPos::new(40, 30),
+    );
+    let only_slot = leave_one_approach_cell(&mut map, GridPos::new(40, 30));
+    spawn_test_source(
+        &mut world,
+        &mut map,
+        ResourceId(1),
+        ResourceKind::Food,
+        GridPos::new(50, 50),
+        40,
+    );
+    let source_slot = leave_one_approach_cell(&mut map, GridPos::new(50, 50));
+
+    // ECS insertion order deliberately differs from UnitId order.
+    for (id, resume) in [
+        (9u32, None),
+        (5, Some(ResourceId(1))),
+        (7, None),
+        (3, Some(ResourceId(1))),
+        (2, None),
+    ] {
+        spawn_test_worker(
+            &mut world,
+            id,
+            Vec2::new(10.5 + id as f32, 20.5),
+            WorkerTask::ToConstruction {
+                building: BuildingId(50),
+                slot: GridPos::new(30, 29),
+                resume,
+            },
+        );
+    }
+
+    destroy_building(&mut world, &mut map, destroyed);
+
+    assert!(
+        world
+            .resource::<BuildingIndex>()
+            .entity(BuildingId(50))
+            .is_none(),
+        "a destroyed site leaves the stable index before any release"
+    );
+    assert!(
+        map.is_walkable(GridPos::new(30, 30)),
+        "the destroyed footprint is free ground before any release"
+    );
+
+    let task = |id: u32| {
+        world
+            .resource::<UnitIndex>()
+            .entity(UnitId(id))
+            .and_then(|entity| world.get::<WorkerTask>(entity).cloned())
+    };
+    assert!(
+        matches!(
+            task(2),
+            Some(WorkerTask::ToConstruction { building, slot, .. })
+                if building == BuildingId(51) && slot == only_slot
+        ),
+        "the lowest UnitId takes the one alternate slot: {:?}",
+        task(2)
+    );
+    assert!(
+        matches!(
+            task(3),
+            Some(WorkerTask::ToSource { source, slot })
+                if source == ResourceId(1) && slot == source_slot
+        ),
+        "the next builder returns to its remembered source: {:?}",
+        task(3)
+    );
+    for id in [5, 7, 9] {
+        assert_eq!(
+            task(id),
+            Some(WorkerTask::Idle),
+            "a worker with no free slot or source idles: {id}"
+        );
+        let entity = world.resource::<UnitIndex>().entity(UnitId(id)).unwrap();
+        assert!(world.get::<MoveOrder>(entity).is_none());
+    }
+    assert_eq!(assigned_builders(&world, BuildingId(51)), vec![UnitId(2)]);
+    // The destroyed site's progress and identity never grant completion.
+    assert_eq!(
+        assigned_builders(&world, BuildingId(50)),
+        Vec::<UnitId>::new()
+    );
+}
+
+/// A route failure detected inside movement is released only after the
+/// movement snapshot writebacks: releasing inside the loop would let this
+/// worker's own writeback remove the replacement `MoveOrder`. The just-failed
+/// site is skipped, so an equally reachable alternate site wins even though
+/// the failed site is nearer.
+#[test]
+fn failed_construction_route_releases_after_writeback_to_the_next_site() {
+    let (mut world, mut map, builder) = setup_build_test();
+    let active = place_test_wall(&mut world, &mut map, GridPos::new(12, 10));
+    let next = place_test_wall(&mut world, &mut map, GridPos::new(24, 10));
+    let slot = match world.get::<WorkerTask>(builder) {
+        Some(WorkerTask::ToConstruction { building, slot, .. }) if *building == active => *slot,
+        other => panic!("placement must task the builder, got {other:?}"),
+    };
+    map.set_blocked(slot, true);
+
+    step_movement(&mut world, &map, SIM_STEP_SECONDS);
+
+    let WorkerTask::ToConstruction {
+        building,
+        slot: new_slot,
+        resume,
+    } = world.get::<WorkerTask>(builder).unwrap().clone()
+    else {
+        panic!(
+            "a failed construction route must be released, not idled: {:?}",
+            world.get::<WorkerTask>(builder)
+        );
+    };
+    assert_eq!(
+        building, next,
+        "the just-failed site is skipped on its own release"
+    );
+    assert_eq!(resume, None);
+    let order = world
+        .get::<MoveOrder>(builder)
+        .expect("the replacement route must survive this worker's snapshot writeback");
+    assert_eq!(order.goal, new_slot);
+    assert_eq!(
+        world.resource::<LastRouteReject>().0.get(&TeamId(1)),
+        Some(&RejectReason::Unreachable),
+        "a real issued route keeps its typed reject"
+    );
+}
+
+/// Multiple construction routes may fail in one movement tick. Captured after
+/// every writeback, they release in stable `UnitId` order across ECS insertion
+/// order: the lower id takes the one alternate slot, the next returns to its
+/// source, the last idles.
+#[test]
+fn failed_construction_routes_release_in_unit_id_order() {
+    let (mut world, mut map, _idle) = setup_build_test();
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        GridPos::new(20, 20),
+    );
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(52),
+        BuildingKind::Wall,
+        GridPos::new(40, 20),
+    );
+    let only_slot = leave_one_approach_cell(&mut map, GridPos::new(40, 20));
+    spawn_test_source(
+        &mut world,
+        &mut map,
+        ResourceId(1),
+        ResourceKind::Food,
+        GridPos::new(50, 40),
+        40,
+    );
+    let source_slot = leave_one_approach_cell(&mut map, GridPos::new(50, 40));
+    let blocked_goals = [
+        GridPos::new(19, 20),
+        GridPos::new(21, 20),
+        GridPos::new(20, 21),
+    ];
+
+    // Worker 9 is inserted first but must lose to the lower ids; all three
+    // are walking to blocked goals of the same site.
+    for (index, (id, resume)) in [(9u32, Some(ResourceId(1))), (2, None), (3, None)]
+        .into_iter()
+        .enumerate()
+    {
+        let goal = blocked_goals[index];
+        let worker = spawn_test_worker(
+            &mut world,
+            id,
+            Vec2::new(18.5 + index as f32, 24.5),
+            WorkerTask::ToConstruction {
+                building: BuildingId(50),
+                slot: goal,
+                resume,
+            },
+        );
+        world.entity_mut(worker).insert(MoveOrder {
+            waypoints: vec![map.cell_center(goal)],
+            next: 0,
+            goal,
+            map_revision: map.revision(),
+            last_failed_replan: None,
+        });
+    }
+    for goal in blocked_goals {
+        map.set_blocked(goal, true);
+    }
+
+    step_movement(&mut world, &map, SIM_STEP_SECONDS);
+
+    let task = |id: u32| {
+        world
+            .resource::<UnitIndex>()
+            .entity(UnitId(id))
+            .and_then(|entity| world.get::<WorkerTask>(entity).cloned())
+    };
+    assert!(
+        matches!(
+            task(2),
+            Some(WorkerTask::ToConstruction { building, slot, .. })
+                if building == BuildingId(52) && slot == only_slot
+        ),
+        "the lowest released id takes the alternate slot: {:?}",
+        task(2)
+    );
+    assert!(
+        matches!(
+            task(9),
+            Some(WorkerTask::ToSource { source, slot })
+                if source == ResourceId(1) && slot == source_slot
+        ),
+        "a released id with a remembered source returns to it: {:?}",
+        task(9)
+    );
+    assert_eq!(
+        task(3),
+        Some(WorkerTask::Idle),
+        "the remaining released id idles"
+    );
+    assert!(
+        world
+            .get::<MoveOrder>(world.resource::<UnitIndex>().entity(UnitId(2)).unwrap())
+            .is_some(),
+        "the replacement route survives the failing worker's writeback"
+    );
+}
+
+/// The canonical tick forwards the wave clock's exact whole-second crossing to
+/// construction: one attempt at the boundary, none in between, no repeated
+/// per-tick retries.
+#[test]
+fn idle_sweep_retries_only_on_the_canonical_whole_second_crossing() {
+    let (mut world, mut map, worker) = setup_build_test();
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        GridPos::new(40, 40),
+    );
+    seal_worker_in(&world, &mut map, worker);
+
+    let base = map.path_call_count();
+    for _ in 0..19 {
+        step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+    }
+    assert_eq!(
+        map.path_call_count(),
+        base,
+        "no sweep attempt between whole-second boundaries"
+    );
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+
+    step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+    let after_first = map.path_call_count();
+    assert!(
+        after_first > base,
+        "the first whole-second boundary attempts the unreachable site"
+    );
+    assert_eq!(
+        world.get::<WorkerTask>(worker),
+        Some(&WorkerTask::Idle),
+        "an unreachable site keeps waiting"
+    );
+
+    for _ in 0..19 {
+        step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+    }
+    assert_eq!(
+        map.path_call_count(),
+        after_first,
+        "no repeated attempt inside the next second"
+    );
+    step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert!(
+        map.path_call_count() > after_first,
+        "the next boundary retries exactly once"
+    );
+}
+
+/// A site sealed from an idle worker is staffed on the first whole-second
+/// boundary after the path opens — less than one simulated second later, never
+/// inside the gap.
+#[test]
+fn idle_sweep_assigns_within_one_simulated_second_of_a_path_opening() {
+    let (mut world, mut map, worker) = setup_build_test();
+    let site = spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        GridPos::new(40, 40),
+    );
+    let sealed = seal_worker_in(&world, &mut map, worker);
+    for _ in 0..20 {
+        step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+    }
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+
+    for _ in 0..5 {
+        step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+    }
+    for cell in sealed {
+        map.set_blocked(cell, false);
+    }
+    for _ in 0..14 {
+        step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+    }
+    assert_eq!(
+        world.get::<WorkerTask>(worker),
+        Some(&WorkerTask::Idle),
+        "opening a path must not assign between whole-second boundaries"
+    );
+
+    step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert!(
+        matches!(
+            world.get::<WorkerTask>(worker),
+            Some(WorkerTask::ToConstruction { building, .. }) if *building == BuildingId(50)
+        ),
+        "the next boundary assigns the newly reachable site within one simulated second"
+    );
+    assert!(!world.get::<Building>(site).unwrap().construction.complete);
+}
+
+/// Full sites and sites with no free approach cell cost no A* search, and a
+/// world with no understaffed site or no eligible idle worker never searches
+/// at all.
+#[test]
+fn idle_sweep_makes_no_path_searches_for_full_or_unavailable_work() {
+    let (mut world, mut map, worker) = setup_build_test();
+    let full = spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        GridPos::new(40, 40),
+    );
+    let full_slots = Footprint::new(GridPos::new(40, 40), 1, 1).perimeter_cells();
+    for (index, id) in [2u32, 3, 4, 5].into_iter().enumerate() {
+        spawn_test_worker(
+            &mut world,
+            id,
+            Vec2::new(10.5 + index as f32, 12.5),
+            WorkerTask::ToConstruction {
+                building: BuildingId(50),
+                slot: full_slots[index],
+                resume: None,
+            },
+        );
+    }
+    let idle = spawn_test_worker(&mut world, 6, Vec2::new(20.5, 20.5), WorkerTask::Idle);
+    let base = map.path_call_count();
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(
+        map.path_call_count(),
+        base,
+        "a full site must not trigger a path search"
+    );
+    assert_eq!(world.get::<WorkerTask>(idle), Some(&WorkerTask::Idle));
+
+    // Understaffed but every approach cell is blocked.
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(51),
+        BuildingKind::Wall,
+        GridPos::new(30, 30),
+    );
+    for cell in Footprint::new(GridPos::new(30, 30), 1, 1).perimeter_cells() {
+        map.set_blocked(cell, true);
+    }
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(
+        map.path_call_count(),
+        base,
+        "an approach-slot test must run before A*"
+    );
+    assert_eq!(world.get::<WorkerTask>(idle), Some(&WorkerTask::Idle));
+
+    // No understaffed site at all.
+    world
+        .get_mut::<Building>(full)
+        .unwrap()
+        .construction
+        .complete = true;
+    let blocked_site = world
+        .resource::<BuildingIndex>()
+        .entity(BuildingId(51))
+        .unwrap();
+    world
+        .get_mut::<Building>(blocked_site)
+        .unwrap()
+        .construction
+        .complete = true;
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(map.path_call_count(), base);
+
+    // No eligible idle worker.
+    let unavailable = spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(52),
+        BuildingKind::Wall,
+        GridPos::new(24, 40),
+    );
+    world.entity_mut(worker).insert(WorkerTask::Gathering {
+        source: ResourceId(9),
+    });
+    // The idle worker 6 is still eligible, so park it on a non-idle task too.
+    world.entity_mut(idle).insert(WorkerTask::Gathering {
+        source: ResourceId(9),
+    });
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(
+        map.path_call_count(),
+        base,
+        "no idle worker means no path search"
+    );
+    assert!(
+        !world
+            .get::<Building>(unavailable)
+            .unwrap()
+            .construction
+            .complete
+    );
+    assert_eq!(
+        assigned_builders(&world, BuildingId(52)),
+        Vec::<UnitId>::new()
+    );
+}
+
+/// The isolated public step never sweeps; the internal tick honours its
+/// explicit `sweep_due` flag.
+#[test]
+fn isolated_step_construction_never_sweeps_and_the_tick_honours_sweep_due() {
+    let (mut world, mut map, worker) = setup_build_test();
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        GridPos::new(40, 40),
+    );
+    let base = map.path_call_count();
+    for _ in 0..40 {
+        step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    }
+    assert_eq!(
+        world.get::<WorkerTask>(worker),
+        Some(&WorkerTask::Idle),
+        "the isolated public step is progression only"
+    );
+    assert_eq!(map.path_call_count(), base);
+
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, false);
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert!(
+        matches!(
+            world.get::<WorkerTask>(worker),
+            Some(WorkerTask::ToConstruction { building, .. }) if *building == BuildingId(50)
+        ),
+        "an explicit sweep_due assigns the idle worker"
+    );
+}
+
+/// Paused and settled Result freeze the sweep; reset despawns the site and
+/// workers, drops the wave clock and leaves nothing to sweep.
+#[test]
+fn idle_sweep_is_frozen_outside_playing_and_after_reset() {
+    let (mut world, mut map, worker) = setup_build_test();
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        GridPos::new(40, 40),
+    );
+    for phase in [
+        MatchPhase::Paused,
+        MatchPhase::Result(crate::session::MatchResult(TeamId(2))),
+    ] {
+        world.insert_resource(MatchSession { phase });
+        let base = map.path_call_count();
+        step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+        assert_eq!(
+            map.path_call_count(),
+            base,
+            "{phase:?} must freeze the sweep"
+        );
+        assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    }
+
+    world.insert_resource(MatchSession {
+        phase: MatchPhase::Playing,
+    });
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert!(
+        matches!(
+            world.get::<WorkerTask>(worker),
+            Some(WorkerTask::ToConstruction { .. })
+        ),
+        "Playing releases the freeze"
+    );
+
+    step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert!(world.get_resource::<WaveState>().is_some());
+    clear_match_world(&mut world);
+    assert!(world.get_resource::<UnitIndex>().is_none());
+    assert!(world.get_resource::<BuildingIndex>().is_none());
+    assert!(
+        world.get_resource::<WaveState>().is_none(),
+        "reset drops the wave clock that owns the sweep cadence"
+    );
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+}
+
+/// A site's freed slot is backfilled by another idle worker: after a builder
+/// is killed, and after another is explicitly transferred away.
+#[test]
+fn idle_sweep_backfills_a_slot_freed_by_a_dead_or_transferred_builder() {
+    let (mut world, mut map, builder) = setup_build_test();
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        GridPos::new(40, 40),
+    );
+    let slots = Footprint::new(GridPos::new(40, 40), 1, 1).perimeter_cells();
+    world
+        .entity_mut(builder)
+        .insert(WorkerTask::ToConstruction {
+            building: BuildingId(50),
+            slot: slots[0],
+            resume: None,
+        });
+    for (index, id) in [2u32, 3, 4].into_iter().enumerate() {
+        spawn_test_worker(
+            &mut world,
+            id,
+            Vec2::new(10.5 + index as f32, 12.5),
+            WorkerTask::ToConstruction {
+                building: BuildingId(50),
+                slot: slots[index + 1],
+                resume: None,
+            },
+        );
+    }
+    spawn_test_worker(&mut world, 5, Vec2::new(20.5, 20.5), WorkerTask::Idle);
+    assert_eq!(assigned_builders(&world, BuildingId(50)).len(), 4);
+
+    destroy_unit(&mut world, builder);
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(
+        assigned_builders(&world, BuildingId(50)),
+        vec![UnitId(2), UnitId(3), UnitId(4), UnitId(5)],
+        "the killed builder's slot is backfilled at the next sweep"
+    );
+
+    // An explicit transfer leaves another slot open even before the mover
+    // arrives anywhere.
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(51),
+        BuildingKind::Wall,
+        GridPos::new(50, 30),
+    );
+    let transfer = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::ResumeConstruction {
+            issuer: TeamId(1),
+            workers: vec![UnitId(2)],
+            building: BuildingId(51),
+        },
+    );
+    assert_eq!(transfer.reject, None, "transfer rejected: {transfer:?}");
+    assert_eq!(
+        world.get::<WorkerTask>(world.resource::<UnitIndex>().entity(UnitId(2)).unwrap()),
+        Some(&WorkerTask::ToConstruction {
+            building: BuildingId(51),
+            slot: Footprint::new(GridPos::new(50, 30), 1, 1).perimeter_cells()[0],
+            resume: None,
+        })
+    );
+    spawn_test_worker(&mut world, 6, Vec2::new(22.5, 22.5), WorkerTask::Idle);
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(
+        assigned_builders(&world, BuildingId(50)),
+        vec![UnitId(3), UnitId(4), UnitId(5), UnitId(6)],
+        "a transferred builder's old slot is backfilled at the next sweep"
+    );
+}
+
+/// Sites are visited in stable `BuildingId` order — the nearest site does not
+/// jump the queue — and the nearest eligible idle worker wins.
+#[test]
+fn idle_sweep_orders_sites_by_id_and_workers_by_distance() {
+    // Site order: the worker stands nearest the higher-id site, but the lower
+    // id is visited first.
+    let (mut world, mut map, _worker) = setup_build_test();
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        GridPos::new(30, 10),
+    );
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(51),
+        BuildingKind::Wall,
+        GridPos::new(14, 10),
+    );
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(assigned_builders(&world, BuildingId(50)), vec![UnitId(1)]);
+    assert!(assigned_builders(&world, BuildingId(51)).is_empty());
+
+    // Distance order on a fresh world: the farther lower-id worker loses to
+    // the nearer higher-id worker for the site's single free slot.
+    let (mut world, mut map, _far) = setup_build_test();
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        GridPos::new(40, 40),
+    );
+    leave_one_approach_cell(&mut map, GridPos::new(40, 40));
+    let near = spawn_test_worker(&mut world, 2, Vec2::new(38.5, 40.5), WorkerTask::Idle);
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(
+        assigned_builders(&world, BuildingId(50)),
+        vec![UnitId(2)],
+        "the nearest idle worker is assigned"
+    );
+    assert!(world.get::<MoveOrder>(near).is_some());
+}
+
+/// The sweep never steals a gatherer or a worker under an explicit move order
+/// and performs no path search when no eligible worker exists.
+#[test]
+fn idle_sweep_never_steals_gatherers_or_explicit_moves() {
+    let (mut world, mut map, worker) = setup_build_test();
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        GridPos::new(40, 40),
+    );
+    world.entity_mut(worker).insert(WorkerTask::Gathering {
+        source: ResourceId(7),
+    });
+    let mover = spawn_test_worker(&mut world, 2, Vec2::new(20.5, 20.5), WorkerTask::Idle);
+    let goal = GridPos::new(24, 20);
+    world.entity_mut(mover).insert(MoveOrder {
+        waypoints: vec![map.cell_center(goal)],
+        next: 0,
+        goal,
+        map_revision: map.revision(),
+        last_failed_replan: None,
+    });
+
+    let base = map.path_call_count();
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(map.path_call_count(), base);
+    assert_eq!(
+        world.get::<WorkerTask>(worker),
+        Some(&WorkerTask::Gathering {
+            source: ResourceId(7)
+        })
+    );
+    assert_eq!(world.get::<WorkerTask>(mover), Some(&WorkerTask::Idle));
+    assert_eq!(
+        assigned_builders(&world, BuildingId(50)),
+        Vec::<UnitId>::new()
     );
 }
