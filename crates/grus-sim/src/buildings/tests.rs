@@ -1,5 +1,7 @@
+use std::num::NonZeroU32;
+
 use super::*;
-use crate::catalog::{MAX_BUILDERS_PER_SITE, unit_spec};
+use crate::catalog::{MAX_BUILDERS_PER_SITE, ResourceKind, unit_spec};
 use crate::combat::{CombatEvents, CombatTarget, destroy_building, step_combat};
 use crate::commands::{
     PlayerCommand, UnitCommand, UnitCommandKind, apply_player_command, spawn_unit,
@@ -427,7 +429,7 @@ fn completed_wall_resumes_the_nearest_reachable_old_site_after_a_freeze() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(1),
+            workers: vec![UnitId(1)],
             building: active,
         },
     );
@@ -495,7 +497,7 @@ fn completed_wall_skips_full_and_unreachable_sites_during_handoff() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(1),
+            workers: vec![UnitId(1)],
             building: active,
         },
     );
@@ -523,7 +525,7 @@ fn completed_wall_skips_full_and_unreachable_sites_during_handoff() {
             &mut map,
             PlayerCommand::ResumeConstruction {
                 issuer: TeamId(1),
-                builder: UnitId(id),
+                workers: vec![UnitId(id)],
                 building: full,
             },
         );
@@ -1109,7 +1111,7 @@ fn resume_appends_a_second_builder_without_evicting_the_first() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(2),
+            workers: vec![UnitId(2)],
             building: building_id,
         },
     );
@@ -1208,13 +1210,18 @@ fn resume_rejects_a_full_site_without_evicting_the_builder() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(2),
+            workers: vec![UnitId(2)],
             building: building_id,
         },
     );
 
     let before = world.get::<WorkerTask>(worker).unwrap().clone();
-    assert_eq!(result.reject, Some(RejectReason::Crowded));
+    assert_eq!(
+        result.rejected_units,
+        vec![(UnitId(2), RejectReason::Crowded)],
+        "a full site rejects the candidate per unit"
+    );
+    assert_eq!(result.reject, None, "the target itself was valid");
     assert_eq!(
         world.get::<WorkerTask>(worker),
         Some(&before),
@@ -1272,7 +1279,7 @@ fn resume_keeps_accumulated_progress() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(1),
+            workers: vec![UnitId(1)],
             building: building_id,
         },
     );
@@ -1419,7 +1426,7 @@ fn construction_capacity_counts_en_route_workers_and_uses_distinct_slots() {
             &mut map,
             PlayerCommand::ResumeConstruction {
                 issuer: TeamId(1),
-                builder: UnitId(id),
+                workers: vec![UnitId(id)],
                 building: building_id,
             },
         );
@@ -1447,11 +1454,16 @@ fn construction_capacity_counts_en_route_workers_and_uses_distinct_slots() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(5),
+            workers: vec![UnitId(5)],
             building: building_id,
         },
     );
-    assert_eq!(overflow.reject, Some(RejectReason::Crowded));
+    assert_eq!(
+        overflow.rejected_units,
+        vec![(UnitId(5), RejectReason::Crowded)],
+        "a full site rejects the overflow candidate per unit"
+    );
+    assert_eq!(overflow.reject, None);
     assert_eq!(world.get::<WorkerTask>(fifth), Some(&WorkerTask::Idle));
 
     let mut slots: Vec<GridPos> = world
@@ -1473,6 +1485,364 @@ fn construction_capacity_counts_en_route_workers_and_uses_distinct_slots() {
         assigned,
         "every builder claims a distinct slot"
     );
+}
+
+/// One batch command reports every candidate independently: duplicates
+/// collapse, the result is sorted by `UnitId`, already-assigned workers are
+/// accepted no-ops, and foreign/non-worker/unknown ids keep their existing
+/// codes without aborting the valid candidates.
+#[test]
+fn resume_batch_deduplicates_sorts_and_reports_each_worker() {
+    let (mut world, mut map, worker, building) = setup_active_builder();
+    let building_id = world.get::<Building>(building).unwrap().id;
+    spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(1),
+        Vec2::new(8.5, 8.5),
+        UnitKind::Guard,
+        6.0,
+    );
+    spawn_unit(
+        &mut world,
+        UnitId(3),
+        TeamId(2),
+        Vec2::new(8.5, 9.5),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    let idle = spawn_test_worker(&mut world, 4, Vec2::new(11.5, 8.5), WorkerTask::Idle);
+    let active_before = world.get::<WorkerTask>(worker).unwrap().clone();
+
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::ResumeConstruction {
+            issuer: TeamId(1),
+            workers: vec![
+                UnitId(3),
+                UnitId(4),
+                UnitId(4),
+                UnitId(2),
+                UnitId(1),
+                UnitId(999),
+            ],
+            building: building_id,
+        },
+    );
+
+    assert_eq!(result.reject, None, "the target itself is valid");
+    assert_eq!(
+        result.accepted_units,
+        vec![UnitId(1), UnitId(4)],
+        "accepted units are deduplicated and sorted"
+    );
+    assert_eq!(
+        result.rejected_units,
+        vec![
+            (UnitId(2), RejectReason::NotWorker),
+            (UnitId(3), RejectReason::NotOwned),
+            (UnitId(999), RejectReason::UnknownUnit),
+        ],
+        "per-unit rejects keep Gather's batch codes in sorted order"
+    );
+    assert_eq!(
+        world.get::<WorkerTask>(worker),
+        Some(&active_before),
+        "the already-assigned worker is a no-op, never re-routed"
+    );
+    assert_eq!(
+        assigned_builders(&world, building_id),
+        vec![UnitId(1), UnitId(4)]
+    );
+    assert!(
+        matches!(
+            world.get::<WorkerTask>(idle),
+            Some(WorkerTask::ToConstruction {
+                building,
+                ..
+            }) if *building == building_id
+        ),
+        "the idle candidate transfers to the target"
+    );
+}
+
+/// A batch stops assigning at the four-builder cap: the lowest ids transfer
+/// first, the next candidate is `Crowded` and keeps its old site, and the
+/// worker already on the target stays an accepted no-op with its exact task
+/// and slot. No current builder is evicted.
+#[test]
+fn resume_batch_partially_fills_capacity_without_evicting() {
+    let (mut world, mut map, _) = setup_build_test();
+    for (id, x, y) in [(2, 11.5, 9.5), (3, 12.5, 10.5), (4, 12.5, 9.5)] {
+        spawn_test_worker(&mut world, id, Vec2::new(x, y), WorkerTask::Idle);
+    }
+    let far = spawn_test_worker(&mut world, 5, Vec2::new(32.5, 30.5), WorkerTask::Idle);
+    let occupied = place_test_wall(&mut world, &mut map, GridPos::new(13, 10));
+    let target = place_test_wall(&mut world, &mut map, GridPos::new(30, 30));
+    assert_eq!(
+        assigned_builders(&world, occupied),
+        vec![UnitId(1), UnitId(2), UnitId(3), UnitId(4)]
+    );
+    assert_eq!(
+        assigned_builders(&world, target),
+        vec![UnitId(5)],
+        "only the idle worker staffs the second site"
+    );
+    let noop_task = world.get::<WorkerTask>(far).unwrap().clone();
+    let crowded = world.resource::<UnitIndex>().entity(UnitId(4)).unwrap();
+    let crowded_task = world.get::<WorkerTask>(crowded).unwrap().clone();
+    let crowded_order = world.get::<MoveOrder>(crowded).cloned();
+
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::ResumeConstruction {
+            issuer: TeamId(1),
+            workers: vec![
+                UnitId(4),
+                UnitId(3),
+                UnitId(2),
+                UnitId(1),
+                UnitId(5),
+                UnitId(1),
+            ],
+            building: target,
+        },
+    );
+
+    assert_eq!(result.reject, None);
+    assert_eq!(
+        result.accepted_units,
+        vec![UnitId(1), UnitId(2), UnitId(3), UnitId(5)],
+        "the batch fills the free slots in UnitId order"
+    );
+    assert_eq!(
+        result.rejected_units,
+        vec![(UnitId(4), RejectReason::Crowded)],
+        "the next candidate is rejected once the site is full"
+    );
+    assert_eq!(
+        assigned_builders(&world, target),
+        vec![UnitId(1), UnitId(2), UnitId(3), UnitId(5)]
+    );
+    assert_eq!(
+        world.get::<WorkerTask>(crowded),
+        Some(&crowded_task),
+        "the crowded candidate keeps its old site's task"
+    );
+    let crowded_order_after = world.get::<MoveOrder>(crowded);
+    match (crowded_order.as_ref(), crowded_order_after) {
+        (None, None) => {}
+        (Some(before), Some(after)) => {
+            assert_eq!(after.goal, before.goal);
+            assert_eq!(after.next, before.next);
+            assert_eq!(after.waypoints, before.waypoints);
+            assert_eq!(after.map_revision, before.map_revision);
+        }
+        _ => panic!("the crowded candidate's route changed on rejection"),
+    }
+    assert_eq!(
+        world.get::<WorkerTask>(far),
+        Some(&noop_task),
+        "the same-site worker is an accepted no-op"
+    );
+    assert_eq!(assigned_builders(&world, occupied), vec![UnitId(4)]);
+
+    let mut slots: Vec<GridPos> = world
+        .resource::<UnitIndex>()
+        .iter()
+        .filter_map(|(_, entity)| match world.get::<WorkerTask>(*entity) {
+            Some(WorkerTask::ToConstruction { building, slot, .. }) if *building == target => {
+                Some(*slot)
+            }
+            _ => None,
+        })
+        .collect();
+    let assigned = slots.len();
+    slots.sort_by_key(|cell| (cell.y, cell.x));
+    slots.dedup();
+    assert_eq!(assigned, 4);
+    assert_eq!(slots.len(), assigned, "batch builders claim distinct slots");
+}
+
+/// An explicit construction-to-construction transfer keeps the remembered
+/// gathering source and `Carry`; an unreachable candidate is rejected with
+/// `Unreachable` and keeps its task, carry and empty order untouched.
+#[test]
+fn resume_batch_keeps_gathering_intent_and_carry_and_rejects_unreachable() {
+    let (mut world, mut map, worker) = setup_build_test();
+    world.entity_mut(worker).insert((
+        WorkerTask::Gathering {
+            source: ResourceId(7),
+        },
+        Carry::Holding {
+            kind: ResourceKind::Scrap,
+            amount: NonZeroU32::new(3).unwrap(),
+        },
+    ));
+    let occupied = place_test_wall(&mut world, &mut map, GridPos::new(20, 10));
+    assert!(
+        matches!(
+            world.get::<WorkerTask>(worker),
+            Some(WorkerTask::ToConstruction {
+                building,
+                resume: Some(ResourceId(7)),
+                ..
+            }) if *building == occupied
+        ),
+        "automatic staffing remembers the gathering source: {:?}",
+        world.get::<WorkerTask>(worker)
+    );
+
+    let pocket_cell = GridPos::new(27, 27);
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            if dx != 0 || dy != 0 {
+                map.set_blocked(GridPos::new(pocket_cell.x + dx, pocket_cell.y + dy), true);
+            }
+        }
+    }
+    let sealed = spawn_test_worker(
+        &mut world,
+        2,
+        map.cell_center(pocket_cell),
+        WorkerTask::Gathering {
+            source: ResourceId(9),
+        },
+    );
+    world.entity_mut(sealed).insert(Carry::Holding {
+        kind: ResourceKind::Food,
+        amount: NonZeroU32::new(5).unwrap(),
+    });
+    let sealed_task = world.get::<WorkerTask>(sealed).unwrap().clone();
+    let sealed_carry = world.get::<Carry>(sealed).unwrap().clone();
+    let target = place_test_wall(&mut world, &mut map, GridPos::new(30, 10));
+    assert!(
+        assigned_builders(&world, target).is_empty(),
+        "the sealed gatherer is never staffed onto the target"
+    );
+
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::ResumeConstruction {
+            issuer: TeamId(1),
+            workers: vec![UnitId(2), UnitId(1)],
+            building: target,
+        },
+    );
+
+    assert_eq!(result.reject, None);
+    assert_eq!(result.accepted_units, vec![UnitId(1)]);
+    assert_eq!(
+        result.rejected_units,
+        vec![(UnitId(2), RejectReason::Unreachable)]
+    );
+    assert!(
+        matches!(
+            world.get::<WorkerTask>(worker),
+            Some(WorkerTask::ToConstruction {
+                building,
+                resume: Some(ResourceId(7)),
+                ..
+            }) if *building == target
+        ),
+        "the transfer keeps the remembered gathering source: {:?}",
+        world.get::<WorkerTask>(worker)
+    );
+    assert_eq!(
+        world.get::<Carry>(worker),
+        Some(&Carry::Holding {
+            kind: ResourceKind::Scrap,
+            amount: NonZeroU32::new(3).unwrap(),
+        }),
+        "the transfer never touches Carry"
+    );
+    assert!(assigned_builders(&world, occupied).is_empty());
+    assert_eq!(world.get::<WorkerTask>(sealed), Some(&sealed_task));
+    assert_eq!(world.get::<Carry>(sealed), Some(&sealed_carry));
+    assert!(world.get::<MoveOrder>(sealed).is_none());
+}
+
+/// A failed candidate's own claim is restored before the next candidate is
+/// considered: its goal was the target's only free approach cell, so the
+/// following worker must see it reserved and reject `Crowded` instead of
+/// double-booking the slot the batch never actually freed.
+#[test]
+fn resume_batch_restores_a_rejected_candidates_claim_before_the_next() {
+    let (mut world, mut map, worker) = setup_build_test();
+    let seal = |map: &mut GridMap, cell: GridPos| {
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if dx != 0 || dy != 0 {
+                    map.set_blocked(GridPos::new(cell.x + dx, cell.y + dy), true);
+                }
+            }
+        }
+    };
+    let worker_pocket = GridPos::new(5, 5);
+    seal(&mut map, worker_pocket);
+    world
+        .entity_mut(worker)
+        .insert(SimPosition::new(map.cell_center(worker_pocket)));
+
+    let anchor = GridPos::new(30, 30);
+    let only_slot = GridPos::new(29, 30);
+    for cell in Footprint::new(anchor, 1, 1).perimeter_cells() {
+        if cell != only_slot {
+            map.set_blocked(cell, true);
+        }
+    }
+    let target = place_test_wall(&mut world, &mut map, anchor);
+    assert!(
+        assigned_builders(&world, target).is_empty(),
+        "the sealed worker never staffs the target"
+    );
+
+    let claimant_pocket = GridPos::new(10, 20);
+    seal(&mut map, claimant_pocket);
+    let claimant = spawn_test_worker(
+        &mut world,
+        2,
+        map.cell_center(claimant_pocket),
+        WorkerTask::Idle,
+    );
+    world.entity_mut(claimant).insert(MoveOrder {
+        waypoints: Vec::new(),
+        next: 0,
+        goal: only_slot,
+        map_revision: map.revision(),
+        last_failed_replan: None,
+    });
+    let next = spawn_test_worker(&mut world, 3, Vec2::new(35.5, 35.5), WorkerTask::Idle);
+
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::ResumeConstruction {
+            issuer: TeamId(1),
+            workers: vec![UnitId(2), UnitId(3)],
+            building: target,
+        },
+    );
+
+    assert_eq!(result.reject, None);
+    assert_eq!(
+        result.rejected_units,
+        vec![
+            (UnitId(2), RejectReason::Unreachable),
+            (UnitId(3), RejectReason::Crowded),
+        ],
+        "the failed candidate's restored claim blocks the next candidate"
+    );
+    assert_eq!(
+        world.get::<MoveOrder>(claimant).unwrap().goal,
+        only_slot,
+        "the failed candidate keeps its goal reservation"
+    );
+    assert_eq!(world.get::<WorkerTask>(next), Some(&WorkerTask::Idle));
+    assert!(world.get::<MoveOrder>(next).is_none());
 }
 
 /// Completion releases every worker referencing the site — including one
@@ -1624,7 +1994,7 @@ fn construction_assignment_remembers_and_preserves_the_gathering_source() {
             &mut map,
             PlayerCommand::ResumeConstruction {
                 issuer: TeamId(1),
-                builder: UnitId(1),
+                workers: vec![UnitId(1)],
                 building: wall,
             },
         );
@@ -1658,7 +2028,7 @@ fn construction_assignment_remembers_and_preserves_the_gathering_source() {
             &mut map,
             PlayerCommand::ResumeConstruction {
                 issuer: TeamId(1),
-                builder: UnitId(1),
+                workers: vec![UnitId(1)],
                 building: wall,
             },
         );
@@ -3382,15 +3752,16 @@ fn resume_cannot_double_book_a_slot_another_worker_claims() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(2),
+            workers: vec![UnitId(2)],
             building: BuildingId(10),
         },
     );
     assert_eq!(
-        result.reject,
-        Some(RejectReason::Crowded),
+        result.rejected_units,
+        vec![(UnitId(2), RejectReason::Crowded)],
         "the walker's claimed slot must stay reserved"
     );
+    assert_eq!(result.reject, None);
     assert_eq!(world.get::<WorkerTask>(other), Some(&WorkerTask::Idle));
     assert!(world.get::<MoveOrder>(other).is_none());
     assert!(matches!(
@@ -3497,7 +3868,7 @@ fn foreign_construction_tasks_consume_neither_progress_nor_capacity() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(2),
+            workers: vec![UnitId(2)],
             building: BuildingId(10),
         },
     );
@@ -3669,11 +4040,15 @@ fn resume_construction_reject_codes_are_deterministic() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(2),
+            workers: vec![UnitId(2)],
             building: BuildingId(10),
         },
     );
-    assert_eq!(result.reject, Some(RejectReason::NotWorker));
+    assert_eq!(
+        result.rejected_units,
+        vec![(UnitId(2), RejectReason::NotWorker)]
+    );
+    assert_eq!(result.reject, None);
 
     // A building owned by another team cannot be resumed.
     let enemy_site = world
@@ -3698,11 +4073,15 @@ fn resume_construction_reject_codes_are_deterministic() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(1),
+            workers: vec![UnitId(1), UnitId(2)],
             building: BuildingId(11),
         },
     );
     assert_eq!(result.reject, Some(RejectReason::NotOwned));
+    assert!(
+        result.accepted_units.is_empty() && result.rejected_units.is_empty(),
+        "an invalid target is one command-level reject, never per-unit: {result:?}"
+    );
 
     // An unknown building id rejects without touching the builder.
     let result = apply_player_command(
@@ -3710,7 +4089,7 @@ fn resume_construction_reject_codes_are_deterministic() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(1),
+            workers: vec![UnitId(1)],
             building: BuildingId(999),
         },
     );
@@ -3740,7 +4119,7 @@ fn resume_construction_reject_codes_are_deterministic() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(1),
+            workers: vec![UnitId(1)],
             building: BuildingId(10),
         },
     );
@@ -4046,7 +4425,7 @@ fn resume_on_a_hidden_enemy_building_answers_building_missing() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(1),
+            workers: vec![UnitId(1)],
             building: BuildingId(60),
         },
     );
@@ -4067,7 +4446,7 @@ fn resume_on_a_hidden_enemy_building_answers_building_missing() {
         &mut map,
         PlayerCommand::ResumeConstruction {
             issuer: TeamId(1),
-            builder: UnitId(1),
+            workers: vec![UnitId(1)],
             building: BuildingId(60),
         },
     );

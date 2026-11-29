@@ -289,17 +289,18 @@ impl GrusBridgeNode {
     }
 
     #[func]
-    fn resume_construction(&self, builder_id: i32, building_id: i32) -> bool {
-        let Ok(builder) = u32::try_from(builder_id) else {
-            return false;
-        };
+    fn resume_construction(&self, packed_ids: PackedInt32Array, building_id: i32) -> bool {
+        let workers = decode_unit_ids(&packed_ids);
         let Ok(building) = u32::try_from(building_id) else {
             return false;
         };
+        if workers.is_empty() {
+            return false;
+        }
         queue_command(
             PlayerCommand::ResumeConstruction {
                 issuer: TeamId(1),
-                builder: UnitId(builder),
+                workers,
                 building: BuildingId(building),
             },
             None,
@@ -2256,8 +2257,8 @@ fn format_command_result(result: &CommandResult) -> String {
         .count();
 
     if result.rejected_units.is_empty() {
-        // Single-object commands (PlaceBuilding, ResumeConstruction, enqueue,
-        // rally) accept nothing per-unit; a bare "accepted" must not read as
+        // Single-object commands (PlaceBuilding, enqueue, rally) accept
+        // nothing per-unit; a bare "accepted" must not read as
         // "0 unit(s)" and clobber the controller's optimistic status.
         return if result.accepted_units.is_empty() {
             "Command accepted".to_string()
