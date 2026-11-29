@@ -1,5 +1,7 @@
 # HPA-1208 — story intro before Start: capture evidence
 
+> **Superseded 2026-11-29:** the intro now plays after START on every new game instead of once before the Start screen, and the `intro_seen` flag is gone. The frames below still show the intro itself; the launch notes about the first launch and `intro_seen` describe the earlier behaviour.
+
 **Date:** 2026-11-27; background motion, the Japanese voice-over and the video clips on panels 1 to 4 added 2026-11-28 · **Renderer:** pinned Godot 4.7.1, `--rendering-method gl_compatibility` under Xvfb (software GL), real game scene with the full HUD, 1280×720.
 
 Every image is a real frame of the launched game. Since the intro and Start now move, the frames come from Godot Movie Maker recordings (`--write-movie`, `--fixed-fps 30`, 1280×720) of `main.tscn` against a fresh Godot user data folder: the first launch plays the intro by itself (43 s recorded, with the voice-over), and a second launch against the same folder goes straight to Start (13 s recorded). Panel frames are taken 2 s into the panel, once the crossfade and caption have finished. Images are JPEG copies of the PNG frames.

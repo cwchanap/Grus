@@ -116,6 +116,14 @@ var _ug_last_phase := ""
 var _shutting_down := false
 var _quit_finished := false
 var _previous_auto_accept_quit := true
+## HPA-1208: START plays the story intro first, and the match begins when it
+## closes. On only in the launched game: smoke and benchmark scenes instance
+## main.tscn under their own root and the BEVY_E2E boot path stays
+## deterministic (any value of the variable counts), so START begins the match
+## at once there. A smoke that tests the intro turns it on itself.
+var intro_on_start := false
+## START was pressed and the intro is playing; the match begins when it closes.
+var _start_after_intro := false
 
 func _ready() -> void:
 	# Quit must go through request_quit so the audio drain runs; the OS close
@@ -152,7 +160,7 @@ func _ready() -> void:
 	quit_button.pressed.connect(_on_quit_pressed)
 	story_button.pressed.connect(_on_story_pressed)
 	_intro.closed.connect(_on_intro_closed)
-	_play_intro_on_first_launch()
+	intro_on_start = tree.current_scene == self and not OS.has_environment("BEVY_E2E")
 
 func _exit_tree() -> void:
 	var tree := get_tree()
@@ -1119,22 +1127,20 @@ func _building_view(building_id: int) -> Node3D:
 			return node as Node3D
 	return null
 
+## START plays the story intro on every new game (the first START of a launch
+## and every START after a restart), then begins the match once the intro
+## closes, whether it ran to the end, SKIP or Esc cut it short. The sim stays
+## frozen in Start underneath, so the intro costs no preparation time.
 func _on_start_pressed() -> void:
-	if _shutting_down:
+	if _shutting_down or _intro.visible:
 		return
-	GrusBridge.start_match()
+	if intro_on_start:
+		_start_after_intro = true
+		_play_intro()
+	else:
+		GrusBridge.start_match()
 
-## The intro plays by itself once, on the first launch of the real game.
-## Smoke and benchmark scenes instance main.tscn under their own root and the
-## BEVY_E2E boot path stays deterministic (any value of the variable counts),
-## so neither ever sees it. STORY on Start replays it at any time.
-func _play_intro_on_first_launch() -> void:
-	if get_tree().current_scene != self or OS.has_environment("BEVY_E2E") \
-			or _intro.seen():
-		return
-	_intro.mark_seen()
-	_play_intro()
-
+## STORY on Start replays the intro and lands back on Start.
 func _on_story_pressed() -> void:
 	if _shutting_down:
 		return
@@ -1147,6 +1153,14 @@ func _play_intro() -> void:
 	_fx.set_wind_phase(_wind_phase())
 
 func _on_intro_closed() -> void:
+	if _start_after_intro:
+		_start_after_intro = false
+		# A quit closes the intro too (request_quit); it must not start a match.
+		if not _shutting_down:
+			GrusBridge.start_match()
+			# Read the new phase now, so the wind loop runs on from the intro
+			# into the match instead of stopping for a frame on a stale Start.
+			_refresh_session()
 	_fx.set_wind_phase(_wind_phase())
 
 ## The winter wind loop plays under the intro as it does in a match.
