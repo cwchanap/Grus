@@ -231,21 +231,20 @@ func _run() -> void:
 	if not await _select_worker(traverser):
 		return
 	# The measured move must start strictly inside: cancel any leftover
-	# completion-handoff order and require a settled interior position before
-	# taking the dispatch baseline.
+	# completion-handoff order and require a settled, order-free authoritative
+	# sim position inside the ring before taking the dispatch baseline. The
+	# rendered view can still hold the previous physics tick's position, so
+	# both checks read `unit_task_snapshot` (pos_x/pos_y = SimPosition.current,
+	# move_goal = -1 when no MoveOrder) instead of the interpolated transform.
 	var traverser_id := int(traverser.get_meta("unit_id", -1))
 	if not GrusBridge.stop_units(PackedInt32Array([traverser_id])):
 		_fail("could not stop the traversal Worker before the measured move")
 		return
-	if not await _wait_until(func():
-			var view := _find_view("unit_views", "unit_id", traverser_id)
-			return view != null \
-				and str(GrusBridge.unit_task_snapshot(traverser_id).get("task", "")) == "Idle" \
-				and _inside_ring(view.global_position),
-			5.0, "the traversal Worker did not settle inside the ring before the measured move"):
+	if not await _wait_until(_traversal_settled_inside.bind(traverser_id), 5.0,
+			"the traversal Worker did not settle inside the ring before the measured move"):
 		return
-	if not _inside_ring(traverser.global_position):
-		_fail("the traversal Worker left the ring before the measured move")
+	if not _traversal_settled_inside(traverser_id):
+		_fail("the traversal Worker left the ring or kept an order before the measured move")
 		return
 	var move_revision := int(GrusBridge.command_feedback_revision())
 	SmokeHelpers.push_mouse_click(get_tree(), _cell_screen(outside_gate), MOUSE_BUTTON_RIGHT)
@@ -475,6 +474,26 @@ func _worker_inside_ring() -> Node3D:
 		if view.is_visible_in_tree() and _inside_ring(view.global_position):
 			return view
 	return null
+
+## The authoritative snapshot says the unit is settled for the measured move:
+## `Idle`, no `MoveOrder` (`move_goal_x`/`move_goal_y` are -1), and its sim
+## position (`pos_x`/`pos_y`; sim y is the ring's grid y) is inside the ring.
+## The rendered view lags the sim by up to one physics tick, so a settled
+## check must not read the interpolated transform.
+func _traversal_settled_inside(unit_id: int) -> bool:
+	var snapshot: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
+	return str(snapshot.get("task", "")) == "Idle" \
+		and int(snapshot.get("move_goal_x", 0)) == -1 \
+		and int(snapshot.get("move_goal_y", 0)) == -1 \
+		and _snapshot_inside_ring(snapshot)
+
+func _snapshot_inside_ring(snapshot: Dictionary) -> bool:
+	if not snapshot.has("pos_x") or not snapshot.has("pos_y"):
+		return false
+	var x := float(snapshot.get("pos_x", 0.0))
+	var y := float(snapshot.get("pos_y", 0.0))
+	return x >= _ring_min.x + 1 and x < _ring_max.x \
+		and y >= _ring_min.y + 1 and y < _ring_max.y
 
 func _scrap_source_view(worker: Node3D) -> Node3D:
 	var source: Node3D = null
