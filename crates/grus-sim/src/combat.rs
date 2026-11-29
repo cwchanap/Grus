@@ -14,7 +14,7 @@ use crate::commands::{
 };
 use crate::economy::{TeamEconomy, WorkerTask, cancel_unit_activity, reroute_dropoff_worker};
 use crate::heat::surface_efficiency;
-use crate::ids::{BuildingId, TeamId, UnitId};
+use crate::ids::{BuildingId, ResourceId, TeamId, UnitId};
 use crate::map::{Footprint, GridMap, GridPos};
 use crate::movement::{MoveOrder, SimPosition, Unit};
 use crate::session::{MatchPhase, active_phase, gameplay_active, resolve_result};
@@ -1037,10 +1037,12 @@ pub(crate) fn destroy_unit(world: &mut World, entity: Entity) {
 /// out with the entity, and living units above a reduced cap are never
 /// deleted.
 ///
-/// Worker retasking: `ToConstruction`/`Constructing` cancel to Idle through
-/// the existing cancellation; a destroyed drop-off reroutes carrying
-/// workers immediately through the economy's narrow routing seam, else
-/// idles them preserving Carry.
+/// Worker retasking: `ToConstruction`/`Constructing` are captured, cleared
+/// and released to another site, remembered source or `Idle` only after the
+/// destroyed site is no longer indexed or spawned, in stable `UnitId` order,
+/// and never grant completion effects. A destroyed drop-off reroutes carrying
+/// workers immediately through the economy's narrow routing seam, else idles
+/// them preserving Carry.
 pub(crate) fn destroy_building(world: &mut World, map: &mut GridMap, entity: Entity) {
     let Some(footprint) = world.get::<Footprint>(entity).copied() else {
         return;
@@ -1059,36 +1061,35 @@ pub(crate) fn destroy_building(world: &mut World, map: &mut GridMap, entity: Ent
     // Scan every live WorkerTask referencing the destroyed identity — not
     // just active-builder bookkeeping. Collect first so the retasking
     // mutations never fight the query borrow.
-    let mut affected: Vec<(Entity, WorkerTask)> = Vec::new();
+    let mut construction_workers: Vec<(UnitId, Entity, TeamId, Option<ResourceId>)> = Vec::new();
+    let mut dropoff_workers: Vec<(Entity, ResourceId)> = Vec::new();
     {
-        let mut query = world.query::<(Entity, &WorkerTask)>();
-        for (worker, task) in query.iter(world) {
-            let references_destroyed = match *task {
-                WorkerTask::ToConstruction { building, .. }
-                | WorkerTask::Constructing { building, .. } => Some(building) == building_id,
-                WorkerTask::ToDropoff { dropoff, .. } => Some(dropoff) == building_id,
-                WorkerTask::ToSource { .. } | WorkerTask::Gathering { .. } | WorkerTask::Idle => {
-                    false
+        let mut query = world.query::<(Entity, &WorkerTask, &Unit)>();
+        for (worker, task, unit) in query.iter(world) {
+            match task {
+                WorkerTask::ToConstruction {
+                    building, resume, ..
                 }
-            };
-            if references_destroyed {
-                affected.push((worker, task.clone()));
+                | WorkerTask::Constructing { building, resume }
+                    if Some(*building) == building_id =>
+                {
+                    construction_workers.push((unit.id, worker, unit.team, *resume));
+                }
+                WorkerTask::ToDropoff {
+                    dropoff, source, ..
+                } if Some(*dropoff) == building_id => {
+                    dropoff_workers.push((worker, *source));
+                }
+                _ => {}
             }
         }
     }
-    for (worker, task) in affected {
-        match task {
-            WorkerTask::ToConstruction { .. } | WorkerTask::Constructing { .. } => {
-                cancel_unit_activity(world, worker);
-            }
-            WorkerTask::ToDropoff { source, .. } => {
-                reroute_dropoff_worker(world, map, worker, source);
-            }
-            WorkerTask::ToSource { .. } | WorkerTask::Gathering { .. } | WorkerTask::Idle => {}
-        }
+    for (worker, source) in dropoff_workers {
+        reroute_dropoff_worker(world, map, worker, source);
     }
 
     world.despawn(entity);
+    crate::buildings::release_destroyed_builders(world, map, construction_workers);
 }
 
 #[cfg(test)]
