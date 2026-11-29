@@ -3,18 +3,17 @@ extends Control
 ## HPA-1208 story intro: five panels over the Start screen, four video clips
 ## and one painted still. Presentation
 ## only: it reads no snapshot and issues no command, so the sim stays frozen in
-## Start underneath. The controller decides when it plays (first launch, or
-## STORY on Start) and owns the wind loop; this node owns the slideshow, its
-## voice lines, its input and the seen flag.
+## Start underneath. The controller decides when it plays (after START on every
+## new game, or STORY on Start) and what happens when it closes, and owns the
+## wind loop; this node owns the slideshow, its voice lines and its input.
 ##
 ## Panels 1-4 move on by themselves after their voice line; click or Space moves
-## on sooner and cuts the line. The last panel waits, and its click lands on
-## Start, as do SKIP and Esc. While open the intro swallows every key and click,
+## on sooner and cuts the line. The last panel waits, and its click closes the
+## intro, as do SKIP and Esc. While open the intro swallows every key and click,
 ## so nothing reaches the HUD or the world.
 
 signal closed
 
-const SEEN_FLAG_PATH := "user://intro_seen"
 ## Video, art and voice paths, not preloads: they load only while the intro
 ## plays. Panels 1-4 are 9-second video clips (generated from the painted
 ## panels and the Start key art); panel 5 is a painted still. Each panel holds
@@ -68,13 +67,6 @@ func _ready() -> void:
 	set_process(false)
 	_skip.pressed.connect(close)
 	_dots.draw.connect(_draw_dots)
-
-func seen() -> bool:
-	return FileAccess.file_exists(SEEN_FLAG_PATH)
-
-func mark_seen() -> void:
-	if FileAccess.open(SEEN_FLAG_PATH, FileAccess.WRITE) == null:
-		push_warning("story intro: cannot write %s" % SEEN_FLAG_PATH)
 
 func play() -> void:
 	visible = true
