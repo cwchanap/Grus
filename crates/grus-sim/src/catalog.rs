@@ -199,6 +199,9 @@ pub struct BuildingSpec {
 
 pub const CARRY_LIMIT: u32 = 10;
 pub const BASE_GATHER_RATE: f32 = 2.0;
+/// Most workers that may contribute to one construction site at once; the
+/// site advances at `min(working builders, this)` times real time.
+pub const MAX_BUILDERS_PER_SITE: usize = 4;
 pub const MAX_POPULATION: u32 = 100;
 pub const WAVE_PREPARATION_SECONDS: u32 = 300;
 pub const WAVE_INTERVAL_SECONDS: u32 = 100;

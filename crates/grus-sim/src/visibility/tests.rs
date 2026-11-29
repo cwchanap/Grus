@@ -208,7 +208,6 @@ fn construction_site_reveals_nothing_until_complete() {
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete: false,
-                    active_builder: None,
                 },
             },
             footprint,
@@ -349,7 +348,6 @@ fn a_destroyed_buildings_reveal_drops_on_the_next_refresh() {
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete: true,
-                    active_builder: None,
                 },
             },
             footprint,

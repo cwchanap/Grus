@@ -934,7 +934,7 @@ impl GrusBridgeNode {
                 WorkerTask::ToConstruction { building, .. } => {
                     ("ToConstruction", -1, i64::from(building.0))
                 }
-                WorkerTask::Constructing { building } => {
+                WorkerTask::Constructing { building, .. } => {
                     ("Constructing", -1, i64::from(building.0))
                 }
             };
@@ -2109,7 +2109,7 @@ fn worker_view_state(world: &World, task: &WorkerTask) -> WorkerLastViewState {
         WorkerTask::Gathering { source } => world
             .get_resource::<ResourceIndex>()
             .and_then(|index| index.entity(source)),
-        WorkerTask::Constructing { building } => world
+        WorkerTask::Constructing { building, .. } => world
             .get_resource::<BuildingIndex>()
             .and_then(|index| index.entity(building)),
         _ => None,
@@ -2823,7 +2823,6 @@ mod tests {
                         construction: ConstructionState {
                             progress_seconds: 0.0,
                             complete: true,
-                            active_builder: None,
                         },
                     },
                     footprint,
@@ -3010,6 +3009,7 @@ mod tests {
             &world,
             &WorkerTask::Constructing {
                 building: BuildingId(1),
+                resume: None,
             },
         );
         assert_eq!(building.target_x, Some(site_x));
@@ -3024,6 +3024,7 @@ mod tests {
             },
             WorkerTask::Constructing {
                 building: BuildingId(9_999),
+                resume: None,
             },
         ] {
             assert_eq!(worker_view_state(&world, &task).target_x, None, "{task:?}");
@@ -3072,7 +3073,6 @@ mod tests {
                     construction: ConstructionState {
                         progress_seconds: 0.0,
                         complete: true,
-                        active_builder: None,
                     },
                 },
                 Footprint::new(EntryZone::East.anchor(), spec.width, spec.height),
@@ -3609,7 +3609,6 @@ mod tests {
                             construction: ConstructionState {
                                 progress_seconds: 0.0,
                                 complete,
-                                active_builder: None,
                             },
                         },
                         Footprint::new(GridPos::new(60, 60), spec.width, spec.height),
