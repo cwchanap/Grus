@@ -68,36 +68,38 @@ impl BuildingIndex {
 }
 
 /// Transient per-batch count of construction assignments, derived from live
-/// same-team `WorkerTask`s — a building stores no builder list. `assigned`
-/// includes workers still walking to the site (they reserve capacity);
-/// `working` counts only arrived `Constructing` workers, which are the ones
-/// that advance progress.
+/// workers' tasks — a building stores no builder list. Counts are keyed by
+/// owner team and site, so a stray task on a foreign unit (or a task-only
+/// entity with no `Unit`) can never advance a site or consume its capacity.
+/// `assigned` includes workers still walking to the site (they reserve
+/// capacity); `working` counts only arrived `Constructing` workers, which are
+/// the ones that advance progress.
 #[derive(Debug, Default)]
 pub(crate) struct BuilderCensus {
-    assigned: HashMap<BuildingId, usize>,
-    working: HashMap<BuildingId, usize>,
+    assigned: HashMap<(TeamId, BuildingId), usize>,
+    working: HashMap<(TeamId, BuildingId), usize>,
 }
 
 impl BuilderCensus {
     pub(crate) fn new(world: &mut World) -> Self {
         let mut census = Self::default();
         {
-            let mut query = world.query::<&WorkerTask>();
-            for task in query.iter(world) {
-                census.record(task);
+            let mut query = world.query::<(&WorkerTask, &Unit)>();
+            for (task, unit) in query.iter(world) {
+                census.record(task, unit.team);
             }
         }
         census
     }
 
-    fn record(&mut self, task: &WorkerTask) {
+    fn record(&mut self, task: &WorkerTask, team: TeamId) {
         match task {
             WorkerTask::ToConstruction { building, .. } => {
-                *self.assigned.entry(*building).or_default() += 1;
+                *self.assigned.entry((team, *building)).or_default() += 1;
             }
             WorkerTask::Constructing { building, .. } => {
-                *self.assigned.entry(*building).or_default() += 1;
-                *self.working.entry(*building).or_default() += 1;
+                *self.assigned.entry((team, *building)).or_default() += 1;
+                *self.working.entry((team, *building)).or_default() += 1;
             }
             WorkerTask::Idle
             | WorkerTask::ToSource { .. }
@@ -106,7 +108,7 @@ impl BuilderCensus {
         }
     }
 
-    pub(crate) fn forget(&mut self, task: &WorkerTask) {
+    pub(crate) fn forget(&mut self, task: &WorkerTask, team: TeamId) {
         let (building, working) = match task {
             WorkerTask::ToConstruction { building, .. } => (building, false),
             WorkerTask::Constructing { building, .. } => (building, true),
@@ -115,24 +117,21 @@ impl BuilderCensus {
             | WorkerTask::Gathering { .. }
             | WorkerTask::ToDropoff { .. } => return,
         };
-        if let Some(count) = self.assigned.get_mut(building) {
+        let key = (team, *building);
+        if let Some(count) = self.assigned.get_mut(&key) {
             *count = count.saturating_sub(1);
         }
-        if working && let Some(count) = self.working.get_mut(building) {
+        if working && let Some(count) = self.working.get_mut(&key) {
             *count = count.saturating_sub(1);
         }
     }
 
-    pub(crate) fn assigned(&self, building: BuildingId) -> usize {
-        self.assigned.get(&building).copied().unwrap_or(0)
+    pub(crate) fn working(&self, team: TeamId, building: BuildingId) -> usize {
+        self.working.get(&(team, building)).copied().unwrap_or(0)
     }
 
-    pub(crate) fn working(&self, building: BuildingId) -> usize {
-        self.working.get(&building).copied().unwrap_or(0)
-    }
-
-    pub(crate) fn has_room(&self, building: BuildingId) -> bool {
-        self.assigned(building) < MAX_BUILDERS_PER_SITE
+    pub(crate) fn has_room(&self, team: TeamId, building: BuildingId) -> bool {
+        self.assigned.get(&(team, building)).copied().unwrap_or(0) < MAX_BUILDERS_PER_SITE
     }
 }
 
@@ -141,6 +140,12 @@ impl BuilderCensus {
 /// cancels the old task; a rejection leaves the old task, its reservation, the
 /// site's progress and `Carry` untouched. The worker must not already be
 /// assigned to `site`. `resume` is the gathering source to remember.
+///
+/// `used` must be seeded from every issuer-visible claim **including this
+/// candidate's own** current cell and `MoveOrder` goal; this helper releases
+/// those exactly once, so a second worker's claim on the same cell keeps it
+/// reserved. The site owner is rechecked here so a stale id can never be
+/// staffed across teams.
 pub(crate) fn assign_builder(
     world: &mut World,
     map: &GridMap,
@@ -165,13 +170,24 @@ pub(crate) fn assign_builder(
     }
 
     let assignment = (|| {
-        if !census.has_room(site) {
-            return Err(RejectReason::Crowded);
-        }
-        let footprint = world
+        let site_entity = world
             .get_resource::<BuildingIndex>()
             .and_then(|index| index.entity(site))
-            .and_then(|entity| world.get::<Footprint>(entity).copied())
+            .ok_or(RejectReason::BuildingMissing)?;
+        let building = world
+            .get::<Building>(site_entity)
+            .ok_or(RejectReason::BuildingMissing)?;
+        if building.team != team {
+            return Err(RejectReason::NotOwned);
+        }
+        if building.construction.complete {
+            return Err(RejectReason::Locked);
+        }
+        if !census.has_room(team, site) {
+            return Err(RejectReason::Crowded);
+        }
+        let footprint = *world
+            .get::<Footprint>(site_entity)
             .ok_or(RejectReason::BuildingMissing)?;
         let keys: HashSet<GridPos> = used.keys().copied().collect();
         let candidates = approach_slots(map, footprint, &keys, footprint.perimeter_cells().len());
@@ -201,9 +217,9 @@ pub(crate) fn assign_builder(
                 });
             }
             if let Some(old) = old_task {
-                census.forget(&old);
+                census.forget(&old, team);
             }
-            census.record(&task);
+            census.record(&task, team);
             reserve_slot(used, start);
             if routed {
                 reserve_slot(used, slot);
@@ -260,7 +276,7 @@ fn understaffed_sites(world: &World, worker: Entity, census: &BuilderCensus) -> 
         .filter_map(|(id, entity)| {
             let building = world.get::<Building>(*entity)?;
             let footprint = world.get::<Footprint>(*entity)?;
-            (!building.construction.complete && building.team == team && census.has_room(*id))
+            (!building.construction.complete && building.team == team && census.has_room(team, *id))
                 .then_some((
                     footprint.closest_point(position).distance_squared(position),
                     *id,
@@ -584,13 +600,28 @@ pub(crate) fn apply_place_building(
         },
     );
 
-    // Staff against the actual post-claim map. Validation already proved a
-    // reachable perimeter slot pre-spend; a post-claim failure — only possible
-    // from a racer between validation and apply — leaves a legal paid site
-    // waiting for a worker instead of rejecting after the charge.
-    let mut used = seed_assignment_reservations(world, map, issuer, &[]);
-    let mut census = BuilderCensus::new(world);
-    let _ = assign_builder(world, map, plan.builder, id, resume, &mut used, &mut census);
+    // Install the slot and route validation already proved reachable instead
+    // of searching again: the apply step displaces hidden occupants and
+    // claims the footprint, so a second search could fail after the charge
+    // and drop the worker's old job. This is the single-worker placement
+    // contract until automatic staffing lands, and `resume` records the
+    // gathering job the worker can return to.
+    world
+        .entity_mut(plan.builder)
+        .insert(WorkerTask::ToConstruction {
+            building: id,
+            slot: plan.slot,
+            resume,
+        });
+    if !plan.route.is_empty() {
+        world.entity_mut(plan.builder).insert(MoveOrder {
+            waypoints: plan.route,
+            next: 0,
+            goal: plan.slot,
+            map_revision: map.revision(),
+            last_failed_replan: None,
+        });
+    }
 
     result
 }
@@ -627,7 +658,11 @@ pub(crate) fn apply_resume_construction(
     }
 
     let resume = resume_source(world, builder_entity);
-    let mut used = seed_assignment_reservations(world, map, issuer, &[builder_entity]);
+    // Seed every issuer-visible claim, including this candidate's own: the
+    // shared assignment helper releases the candidate's current cell and old
+    // goal exactly once, so a reference held by another worker's goal at the
+    // same cell keeps it reserved.
+    let mut used = seed_assignment_reservations(world, map, issuer, &[]);
     let mut census = BuilderCensus::new(world);
     if let Err(reason) = assign_builder(
         world,
@@ -818,14 +853,10 @@ fn displace_footprint_occupants(world: &mut World, map: &GridMap, footprint: Foo
         let used = used_by_team
             .entry(team)
             .or_insert_with(|| seed_assignment_reservations(world, map, team, &[]));
-        let site_is_open = world
-            .get_resource::<BuildingIndex>()
-            .and_then(|index| index.entity(building))
-            .and_then(|site| world.get::<Building>(site))
-            .is_some_and(|site| !site.construction.complete);
-        if site_is_open
-            && assign_builder(world, map, entity, building, resume, used, &mut census).is_ok()
-        {
+        // `assign_builder` re-validates ownership and incompleteness before
+        // choosing a slot, so a destroyed/completed/foreign site falls back
+        // to the release path.
+        if assign_builder(world, map, entity, building, resume, used, &mut census).is_ok() {
             continue;
         }
         release_builder(world, map, entity, resume, used, &mut census);
@@ -846,6 +877,11 @@ fn retarget_footprint_goals(world: &mut World, map: &GridMap, footprint: Footpri
         .get_resource::<UnitIndex>()
         .map(|index| index.iter().map(|(_, entity)| *entity).collect())
         .unwrap_or_default();
+    // Construction legs are reassigned as a batch after this loop, never by
+    // the generic first-open-cell rewrite: two en-route builders would
+    // collapse onto the same slot, and the generic fallback can land off the
+    // site's perimeter where arrival would still count.
+    let mut construction: Vec<(Entity, TeamId, BuildingId, Option<ResourceId>)> = Vec::new();
     for entity in entities {
         let Some(order) = world.get::<MoveOrder>(entity) else {
             continue;
@@ -853,12 +889,23 @@ fn retarget_footprint_goals(world: &mut World, map: &GridMap, footprint: Footpri
         if !footprint_cells.contains(&order.goal) {
             continue;
         }
-        // The replacement slot stays on the task target's immediate
-        // perimeter when one is still walkable, so construction and
-        // drop-off remain adjacent; otherwise the nearest open cell (a
-        // plain Move has no task target). A target with no open perimeter
-        // cell at all frees the worker instead of stranding it.
         let task = world.get::<WorkerTask>(entity).cloned();
+        if let Some(WorkerTask::ToConstruction {
+            building, resume, ..
+        }) = &task
+        {
+            let (building, resume) = (*building, *resume);
+            cancel_unit_activity(world, entity);
+            if let Some(team) = world.get::<Unit>(entity).map(|unit| unit.team) {
+                construction.push((entity, team, building, resume));
+            }
+            continue;
+        }
+        // The replacement slot stays on the task target's immediate
+        // perimeter when one is still walkable, so drop-off remains adjacent;
+        // otherwise the nearest open cell (a plain Move has no task target).
+        // A target with no open perimeter cell at all frees the worker
+        // instead of stranding it.
         let new_goal = task
             .as_ref()
             .and_then(|task| task_target_footprint(world, task))
@@ -903,19 +950,27 @@ fn retarget_footprint_goals(world: &mut World, map: &GridMap, footprint: Footpri
                 dropoff,
                 slot: goal,
             }),
-            Some(WorkerTask::ToConstruction {
-                building,
-                slot: old,
-                resume,
-            }) if footprint_cells.contains(&old) => Some(WorkerTask::ToConstruction {
-                building,
-                slot: goal,
-                resume,
-            }),
             _ => None,
         };
         if let Some(task) = retargeted {
             world.entity_mut(entity).insert(task);
+        }
+    }
+
+    if construction.is_empty() {
+        return;
+    }
+    // Reassign against one reservations map per team, exactly like the
+    // displacement batch: an accepted slot reserves for the next worker, and
+    // a worker with no valid slot falls back to another site or its source.
+    let mut census = BuilderCensus::new(world);
+    let mut used_by_team: HashMap<TeamId, HashMap<GridPos, usize>> = HashMap::new();
+    for (entity, team, building, resume) in construction {
+        let used = used_by_team
+            .entry(team)
+            .or_insert_with(|| seed_assignment_reservations(world, map, team, &[]));
+        if assign_builder(world, map, entity, building, resume, used, &mut census).is_err() {
+            release_builder(world, map, entity, resume, used, &mut census);
         }
     }
 }
@@ -1040,7 +1095,7 @@ pub fn step_construction(world: &mut World, map: &GridMap, seconds: f32) {
         if state.complete {
             continue;
         }
-        let working = census.working(id).min(MAX_BUILDERS_PER_SITE);
+        let working = census.working(team, id).min(MAX_BUILDERS_PER_SITE);
         if working == 0 {
             continue;
         }
@@ -1100,9 +1155,9 @@ fn release_completed_sites(
         }
     }
     releases.sort_by_key(|(id, _, _, _)| *id);
-    for (_, entity, _, _) in &releases {
+    for (_, entity, team, _) in &releases {
         if let Some(task) = world.get::<WorkerTask>(*entity).cloned() {
-            census.forget(&task);
+            census.forget(&task, *team);
         }
         cancel_unit_activity(world, *entity);
     }
