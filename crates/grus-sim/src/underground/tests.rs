@@ -462,7 +462,6 @@ fn session_free_worlds_stall_without_a_living_core() {
                     construction: ConstructionState {
                         progress_seconds: 0.0,
                         complete: matches!(core, Core::Complete),
-                        active_builder: None,
                     },
                 })
                 .id();
@@ -972,7 +971,6 @@ fn build_room_needs_a_living_core_and_a_team1_issuer() {
             construction: ConstructionState {
                 progress_seconds: 0.0,
                 complete: false,
-                active_builder: None,
             },
         })
         .id();

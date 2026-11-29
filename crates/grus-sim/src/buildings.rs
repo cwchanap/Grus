@@ -1,19 +1,24 @@
 //! Building entities, authoritative placement validation, and construction
-//! stepping. One assigned builder advances construction; accepted replacement
-//! commands pause or retask it, rejected ones preserve the current work.
+//! stepping. Up to `MAX_BUILDERS_PER_SITE` assigned workers advance a site at
+//! once. Assignments are derived from live worker tasks; a rejected command
+//! preserves the current task and progress.
 
 use std::collections::{HashMap, HashSet};
 
 use bevy::math::Vec2;
 use bevy::prelude::{Component, Entity, Resource, World};
 
-use crate::catalog::{BuildingKind, UnitKind, building_spec};
+use crate::catalog::{BuildingKind, MAX_BUILDERS_PER_SITE, UnitKind, building_spec};
 use crate::combat::{AttackCooldown, CombatOrder, Health, with_destination};
-use crate::commands::{CommandResult, RejectReason, UnitIndex, approach_slots, owned_unit_entity};
-use crate::economy::{
-    Dropoff, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity, try_spend,
+use crate::commands::{
+    CommandResult, RejectReason, UnitIndex, approach_slots, owned_unit_entity, release_slot,
+    reserve_slot,
 };
-use crate::ids::{BuildingId, IdAllocator, TeamId, UnitId};
+use crate::economy::{
+    Dropoff, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity, pick_reachable_slot,
+    resume_source, return_worker_to_source, seed_assignment_reservations, try_spend,
+};
+use crate::ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};
 use crate::map::{Footprint, GridMap, GridPos};
 use crate::movement::{MoveOrder, SimPosition, Unit};
 use crate::production::{ProductionQueue, is_producer};
@@ -35,7 +40,6 @@ pub struct Building {
 pub struct ConstructionState {
     pub progress_seconds: f32,
     pub complete: bool,
-    pub active_builder: Option<UnitId>,
 }
 
 /// Stable lookup from `BuildingId` to its entity, mirroring `UnitIndex`.
@@ -61,6 +65,214 @@ impl BuildingIndex {
     pub(crate) fn remove(&mut self, id: BuildingId) {
         self.0.remove(&id);
     }
+}
+
+/// Transient per-batch count of construction assignments, derived from live
+/// same-team `WorkerTask`s — a building stores no builder list. `assigned`
+/// includes workers still walking to the site (they reserve capacity);
+/// `working` counts only arrived `Constructing` workers, which are the ones
+/// that advance progress.
+#[derive(Debug, Default)]
+pub(crate) struct BuilderCensus {
+    assigned: HashMap<BuildingId, usize>,
+    working: HashMap<BuildingId, usize>,
+}
+
+impl BuilderCensus {
+    pub(crate) fn new(world: &mut World) -> Self {
+        let mut census = Self::default();
+        {
+            let mut query = world.query::<&WorkerTask>();
+            for task in query.iter(world) {
+                census.record(task);
+            }
+        }
+        census
+    }
+
+    fn record(&mut self, task: &WorkerTask) {
+        match task {
+            WorkerTask::ToConstruction { building, .. } => {
+                *self.assigned.entry(*building).or_default() += 1;
+            }
+            WorkerTask::Constructing { building, .. } => {
+                *self.assigned.entry(*building).or_default() += 1;
+                *self.working.entry(*building).or_default() += 1;
+            }
+            WorkerTask::Idle
+            | WorkerTask::ToSource { .. }
+            | WorkerTask::Gathering { .. }
+            | WorkerTask::ToDropoff { .. } => {}
+        }
+    }
+
+    pub(crate) fn forget(&mut self, task: &WorkerTask) {
+        let (building, working) = match task {
+            WorkerTask::ToConstruction { building, .. } => (building, false),
+            WorkerTask::Constructing { building, .. } => (building, true),
+            WorkerTask::Idle
+            | WorkerTask::ToSource { .. }
+            | WorkerTask::Gathering { .. }
+            | WorkerTask::ToDropoff { .. } => return,
+        };
+        if let Some(count) = self.assigned.get_mut(building) {
+            *count = count.saturating_sub(1);
+        }
+        if working && let Some(count) = self.working.get_mut(building) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    pub(crate) fn assigned(&self, building: BuildingId) -> usize {
+        self.assigned.get(&building).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn working(&self, building: BuildingId) -> usize {
+        self.working.get(&building).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn has_room(&self, building: BuildingId) -> bool {
+        self.assigned(building) < MAX_BUILDERS_PER_SITE
+    }
+}
+
+/// Assigns one worker to an incomplete owned site: capacity, a free
+/// immediate-perimeter slot, then a route. Only a fully validated assignment
+/// cancels the old task; a rejection leaves the old task, its reservation, the
+/// site's progress and `Carry` untouched. The worker must not already be
+/// assigned to `site`. `resume` is the gathering source to remember.
+pub(crate) fn assign_builder(
+    world: &mut World,
+    map: &GridMap,
+    worker: Entity,
+    site: BuildingId,
+    resume: Option<ResourceId>,
+    used: &mut HashMap<GridPos, usize>,
+    census: &mut BuilderCensus,
+) -> Result<(), RejectReason> {
+    let Some(position) = world.get::<SimPosition>(worker).copied() else {
+        return Err(RejectReason::UnknownUnit);
+    };
+    let Some(team) = world.get::<Unit>(worker).map(|unit| unit.team) else {
+        return Err(RejectReason::UnknownUnit);
+    };
+    let start = map.world_to_cell(position.current);
+    let old_task = world.get::<WorkerTask>(worker).cloned();
+    let old_goal = world.get::<MoveOrder>(worker).map(|order| order.goal);
+    release_slot(used, start);
+    if let Some(goal) = old_goal {
+        release_slot(used, goal);
+    }
+
+    let assignment = (|| {
+        if !census.has_room(site) {
+            return Err(RejectReason::Crowded);
+        }
+        let footprint = world
+            .get_resource::<BuildingIndex>()
+            .and_then(|index| index.entity(site))
+            .and_then(|entity| world.get::<Footprint>(entity).copied())
+            .ok_or(RejectReason::BuildingMissing)?;
+        let keys: HashSet<GridPos> = used.keys().copied().collect();
+        let candidates = approach_slots(map, footprint, &keys, footprint.perimeter_cells().len());
+        if candidates.is_empty() {
+            return Err(RejectReason::Crowded);
+        }
+        pick_reachable_slot(map, team, start, &candidates)
+    })();
+
+    match assignment {
+        Ok((slot, route)) => {
+            let routed = !route.is_empty();
+            cancel_unit_activity(world, worker);
+            let task = WorkerTask::ToConstruction {
+                building: site,
+                slot,
+                resume,
+            };
+            world.entity_mut(worker).insert(task.clone());
+            if routed {
+                world.entity_mut(worker).insert(MoveOrder {
+                    waypoints: route,
+                    next: 0,
+                    goal: slot,
+                    map_revision: map.revision(),
+                    last_failed_replan: None,
+                });
+            }
+            if let Some(old) = old_task {
+                census.forget(&old);
+            }
+            census.record(&task);
+            reserve_slot(used, start);
+            if routed {
+                reserve_slot(used, slot);
+            }
+            Ok(())
+        }
+        Err(reason) => {
+            reserve_slot(used, start);
+            if let Some(goal) = old_goal {
+                reserve_slot(used, goal);
+            }
+            Err(reason)
+        }
+    }
+}
+
+/// Releases one already-unassigned worker: hand it to the nearest reachable
+/// same-team understaffed site (squared footprint distance, then `BuildingId`),
+/// otherwise return it to its remembered gathering source, otherwise leave it
+/// `Idle`. `Carry` is never touched and failed automatic routing is silent.
+pub(crate) fn release_builder(
+    world: &mut World,
+    map: &GridMap,
+    worker: Entity,
+    resume: Option<ResourceId>,
+    used: &mut HashMap<GridPos, usize>,
+    census: &mut BuilderCensus,
+) {
+    for site in understaffed_sites(world, worker, census) {
+        if assign_builder(world, map, worker, site, resume, used, census).is_ok() {
+            return;
+        }
+    }
+    if let Some(source) = resume {
+        return_worker_to_source(world, map, worker, source, used);
+    }
+}
+
+/// Incomplete same-team sites with spare builder capacity, nearest first by
+/// squared distance from the worker's current position to the footprint, with
+/// `BuildingId` breaking ties.
+fn understaffed_sites(world: &World, worker: Entity, census: &BuilderCensus) -> Vec<BuildingId> {
+    let Some(position) = world.get::<SimPosition>(worker).map(|state| state.current) else {
+        return Vec::new();
+    };
+    let Some(team) = world.get::<Unit>(worker).map(|unit| unit.team) else {
+        return Vec::new();
+    };
+    let Some(index) = world.get_resource::<BuildingIndex>() else {
+        return Vec::new();
+    };
+    let mut sites: Vec<(f32, BuildingId)> = index
+        .iter()
+        .filter_map(|(id, entity)| {
+            let building = world.get::<Building>(*entity)?;
+            let footprint = world.get::<Footprint>(*entity)?;
+            (!building.construction.complete && building.team == team && census.has_room(*id))
+                .then_some((
+                    footprint.closest_point(position).distance_squared(position),
+                    *id,
+                ))
+        })
+        .collect();
+    sites.sort_by(|(distance_a, id_a), (distance_b, id_b)| {
+        distance_a
+            .total_cmp(distance_b)
+            .then_with(|| id_a.cmp(id_b))
+    });
+    sites.into_iter().map(|(_, id)| id).collect()
 }
 
 /// Everything an accepted placement needs to apply: the builder entity, the
@@ -232,8 +444,11 @@ pub fn validate_placement(
             occupied_map.set_blocked(cell, true);
         }
     }
+    // One shared fog-aware batch per issuer; the builder's own cell and goal
+    // are released because acceptance replaces them.
+    let used = seed_assignment_reservations(world, &occupied_map, issuer, &[entity]);
     let (slot, route) =
-        reachable_builder_slot(world, &occupied_map, issuer, entity, footprint, None)?;
+        reachable_builder_slot(world, &occupied_map, issuer, entity, footprint, &used)?;
     Ok(PlacementPlan {
         builder: entity,
         footprint,
@@ -337,6 +552,10 @@ pub(crate) fn apply_place_building(
         return result;
     }
 
+    // Capture the gathering source the builder should return to before the
+    // accepted placement cancels its old task; the new site appends this
+    // builder rather than evicting anyone.
+    let resume = resume_source(world, plan.builder);
     cancel_unit_activity(world, plan.builder);
 
     let id = world.resource_mut::<IdAllocator>().allocate_building();
@@ -362,32 +581,24 @@ pub(crate) fn apply_place_building(
         ConstructionState {
             progress_seconds: 0.0,
             complete: false,
-            active_builder: Some(builder),
         },
     );
 
-    world
-        .entity_mut(plan.builder)
-        .insert(WorkerTask::ToConstruction {
-            building: id,
-            slot: plan.slot,
-        });
-    if !plan.route.is_empty() {
-        world.entity_mut(plan.builder).insert(MoveOrder {
-            waypoints: plan.route,
-            next: 0,
-            goal: plan.slot,
-            map_revision: map.revision(),
-            last_failed_replan: None,
-        });
-    }
+    // Staff against the actual post-claim map. Validation already proved a
+    // reachable perimeter slot pre-spend; a post-claim failure — only possible
+    // from a racer between validation and apply — leaves a legal paid site
+    // waiting for a worker instead of rejecting after the charge.
+    let mut used = seed_assignment_reservations(world, map, issuer, &[]);
+    let mut census = BuilderCensus::new(world);
+    let _ = assign_builder(world, map, plan.builder, id, resume, &mut used, &mut census);
 
     result
 }
 
 /// Applies an accepted `ResumeConstruction` on an incomplete owned building:
-/// validates first, then retasks the builder to an immediate-perimeter slot of
-/// the site. Accumulated progress is untouched.
+/// validates first, then appends the builder to the site's current assigned
+/// workers (never evicting one) when capacity and a free reachable slot allow.
+/// Accumulated progress and every rejected worker's task are untouched.
 pub(crate) fn apply_resume_construction(
     world: &mut World,
     map: &GridMap,
@@ -396,70 +607,39 @@ pub(crate) fn apply_resume_construction(
     building: BuildingId,
 ) -> CommandResult {
     let mut result = CommandResult::default();
-    let (builder_entity, building_entity) = match validate_resume(world, issuer, builder, building)
-    {
+    let (builder_entity, _) = match validate_resume(world, issuer, builder, building) {
         Ok(entities) => entities,
         Err(reason) => {
             result.reject = Some(reason);
             return result;
         }
     };
-    let footprint = world
-        .get::<Footprint>(building_entity)
-        .copied()
-        .expect("building footprint");
-    // Look up the site's current builder before route validation: an accepted
-    // takeover cancels its order below, so its soon-released goal must not
-    // reserve a slot the replacement needs, while its current cell is still
-    // occupied and stays reserved. Validation remains side-effect free — a
-    // rejection here never reached the cancellation.
-    let previous_entity = world
-        .get::<Building>(building_entity)
-        .and_then(|state| state.construction.active_builder)
-        .filter(|previous| *previous != builder)
-        .and_then(|previous| {
-            world
-                .get_resource::<UnitIndex>()
-                .and_then(|index| index.entity(previous))
-        });
-    let (slot, route) = match reachable_builder_slot(
+    // A worker already assigned to this site is an accepted no-op: appending
+    // must neither duplicate it nor move its slot.
+    if matches!(
+        world.get::<WorkerTask>(builder_entity),
+        Some(
+            WorkerTask::ToConstruction { building: assigned, .. }
+                | WorkerTask::Constructing { building: assigned, .. }
+        ) if *assigned == building
+    ) {
+        return result;
+    }
+
+    let resume = resume_source(world, builder_entity);
+    let mut used = seed_assignment_reservations(world, map, issuer, &[builder_entity]);
+    let mut census = BuilderCensus::new(world);
+    if let Err(reason) = assign_builder(
         world,
         map,
-        issuer,
         builder_entity,
-        footprint,
-        previous_entity,
+        building,
+        resume,
+        &mut used,
+        &mut census,
     ) {
-        Ok(slot) => slot,
-        Err(reason) => {
-            result.reject = Some(reason);
-            return result;
-        }
-    };
-
-    // The site's previous builder is paused before the new one takes over:
-    // one active builder per building, never two.
-    if let Some(previous_entity) = previous_entity {
-        cancel_unit_activity(world, previous_entity);
+        result.reject = Some(reason);
     }
-
-    cancel_unit_activity(world, builder_entity);
-    world
-        .entity_mut(builder_entity)
-        .insert(WorkerTask::ToConstruction { building, slot });
-    if !route.is_empty() {
-        world.entity_mut(builder_entity).insert(MoveOrder {
-            waypoints: route,
-            next: 0,
-            goal: slot,
-            map_revision: map.revision(),
-            last_failed_replan: None,
-        });
-    }
-    if let Some(mut state) = world.get_mut::<Building>(building_entity) {
-        state.construction.active_builder = Some(builder);
-    }
-
     result
 }
 
@@ -547,59 +727,24 @@ fn validate_resume(
 /// footprint's immediate perimeter that no live unit the issuer can observe
 /// stands on or moves to — a hidden unit never reserves a slot, matching the
 /// occupancy rule above (and the collision resolves through ordinary
-/// separation on arrival). `goal_released` names a unit whose `MoveOrder` an
-/// accepted command cancels (a construction site's previous builder on
-/// takeover): its goal is not seeded because acceptance frees it, while its
-/// current cell still reserves. Returns the slot and its route waypoints.
+/// separation on arrival). `used` is the caller's shared batch reservation map
+/// with the builder's own cell and old goal already excluded. Read-only;
+/// returns the slot and its route waypoints.
 fn reachable_builder_slot(
     world: &World,
     map: &GridMap,
     issuer: TeamId,
     builder: Entity,
     footprint: Footprint,
-    goal_released: Option<Entity>,
+    used: &HashMap<GridPos, usize>,
 ) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
     let position = world
         .get::<SimPosition>(builder)
         .ok_or(RejectReason::UnknownUnit)?;
     let start = map.world_to_cell(position.current);
 
-    // Same reservation seam as Move: seed every live unit's current cell the
-    // issuer can observe (a hidden enemy never blocks an approach slot
-    // through this command either) and every own unit's existing MoveOrder
-    // goal — a foreign goal is unobservable intent and never reserves —
-    // excluding the builder's own current cell and old goal exactly as Move
-    // releases a commanded unit's reservations before reassignment.
-    // `goal_released` frees one more goal ahead of acceptance:
-    // the order carrying it is cancelled once the command applies, so only
-    // that unit's current cell still reserves. When the new order replaces
-    // the old one, `cancel_unit_activity` drops the old route (releasing
-    // its goal) and the new order claims the slot; on rejection nothing here
-    // mutated.
-    let mut used = HashSet::new();
-    let entities: Vec<Entity> = world
-        .get_resource::<UnitIndex>()
-        .map(|index| index.iter().map(|(_, entity)| *entity).collect())
-        .unwrap_or_default();
-    for entity in entities {
-        if entity == builder {
-            continue;
-        }
-        let unit_team = world.get::<Unit>(entity).map(|unit| unit.team);
-        if let Some(position) = world.get::<SimPosition>(entity) {
-            let cell = map.world_to_cell(position.current);
-            if unit_counts_as_occupancy(world, issuer, unit_team, cell) {
-                used.insert(cell);
-            }
-        }
-        if Some(entity) != goal_released
-            && let Some(order) = world.get::<MoveOrder>(entity)
-            && move_goal_counts_as_occupancy(issuer, unit_team)
-        {
-            used.insert(order.goal);
-        }
-    }
-    for slot in approach_slots(map, footprint, &used, footprint.perimeter_cells().len()) {
+    let keys: HashSet<GridPos> = used.keys().copied().collect();
+    for slot in approach_slots(map, footprint, &keys, footprint.perimeter_cells().len()) {
         if let Some(path) = map.find_path(issuer, start, slot) {
             let route = path
                 .into_iter()
@@ -615,13 +760,17 @@ fn reachable_builder_slot(
 /// Pushes every unit standing inside `footprint` onto the nearest open cell
 /// outside it. Runs just before the footprint blocks: validation only rejects
 /// occupancy the issuer can see, so a hidden enemy unit can be inside an
-/// accepted footprint, and leaving it there would entomb it.
+/// accepted footprint, and leaving it there would entomb it. A displaced
+/// construction worker has its task cleared and is reassigned to a fresh
+/// adjacent slot once every body has moved, so nobody keeps building from
+/// afar.
 fn displace_footprint_occupants(world: &mut World, map: &GridMap, footprint: Footprint) {
     let footprint_cells: HashSet<GridPos> = footprint.cells().into_iter().collect();
     let entities: Vec<Entity> = world
         .get_resource::<UnitIndex>()
         .map(|index| index.iter().map(|(_, entity)| *entity).collect())
         .unwrap_or_default();
+    let mut displaced: Vec<(Entity, TeamId, BuildingId, Option<ResourceId>)> = Vec::new();
     for entity in entities {
         let Some(cell) = world
             .get::<SimPosition>(entity)
@@ -642,20 +791,44 @@ fn displace_footprint_occupants(world: &mut World, map: &GridMap, footprint: Foo
             position.previous = center;
             position.current = center;
         }
-        // A worker caught mid-build is teleported off its site: without a
-        // reroute it keeps hammering from up to seven cells away. Retask
-        // through the real resume path (fresh adjacent slot + route); a
-        // reject (site completed or gone) frees the worker instead.
-        if let Some(WorkerTask::Constructing { building }) =
-            world.get::<WorkerTask>(entity).cloned()
-            && let Some((team, builder)) =
-                world.get::<Unit>(entity).map(|unit| (unit.team, unit.id))
-        {
-            let result = apply_resume_construction(world, map, team, builder, building);
-            if result.reject.is_some() {
-                cancel_unit_activity(world, entity);
+        let task = world.get::<WorkerTask>(entity).cloned();
+        let Some(team) = world.get::<Unit>(entity).map(|unit| unit.team) else {
+            continue;
+        };
+        if let Some(
+            WorkerTask::ToConstruction {
+                building, resume, ..
             }
+            | WorkerTask::Constructing { building, resume },
+        ) = task
+        {
+            cancel_unit_activity(world, entity);
+            displaced.push((entity, team, building, resume));
         }
+    }
+
+    if displaced.is_empty() {
+        return;
+    }
+    // Reassign against the post-displacement map and reservations, once for
+    // the batch: the first accepted worker's slot reserves for the rest.
+    let mut census = BuilderCensus::new(world);
+    let mut used_by_team: HashMap<TeamId, HashMap<GridPos, usize>> = HashMap::new();
+    for (entity, team, building, resume) in displaced {
+        let used = used_by_team
+            .entry(team)
+            .or_insert_with(|| seed_assignment_reservations(world, map, team, &[]));
+        let site_is_open = world
+            .get_resource::<BuildingIndex>()
+            .and_then(|index| index.entity(building))
+            .and_then(|site| world.get::<Building>(site))
+            .is_some_and(|site| !site.construction.complete);
+        if site_is_open
+            && assign_builder(world, map, entity, building, resume, used, &mut census).is_ok()
+        {
+            continue;
+        }
+        release_builder(world, map, entity, resume, used, &mut census);
     }
 }
 
@@ -730,14 +903,15 @@ fn retarget_footprint_goals(world: &mut World, map: &GridMap, footprint: Footpri
                 dropoff,
                 slot: goal,
             }),
-            Some(WorkerTask::ToConstruction { building, slot })
-                if footprint_cells.contains(&slot) =>
-            {
-                Some(WorkerTask::ToConstruction {
-                    building,
-                    slot: goal,
-                })
-            }
+            Some(WorkerTask::ToConstruction {
+                building,
+                slot: old,
+                resume,
+            }) if footprint_cells.contains(&old) => Some(WorkerTask::ToConstruction {
+                building,
+                slot: goal,
+                resume,
+            }),
             _ => None,
         };
         if let Some(task) = retargeted {
@@ -804,12 +978,14 @@ pub(crate) fn nearest_open_cell(
     None
 }
 
-/// Advances construction one fixed tick. A worker transitions
-/// `ToConstruction → Constructing` once its current cell equals the stored
-/// slot; each building then advances only while its single `active_builder` is
-/// the worker in `Constructing` state, so a second builder can never double
-/// the rate. Completion clears the assignment, hands the builder to the
-/// nearest reachable unassigned site, and grants completion-time markers.
+/// Advances construction one fixed tick. Arrivals transition
+/// `ToConstruction → Constructing`, carrying the remembered gathering source.
+/// Each site advances by `seconds × min(working builders, MAX_BUILDERS_PER_SITE)`
+/// and clamps at its catalogue build time; workers still walking contribute
+/// nothing. All completions are marked and granted exactly once before every
+/// worker referencing a completed site — en route or working — is released in
+/// stable `UnitId` order. Newly assigned workers do not advance until a later
+/// tick.
 pub fn step_construction(world: &mut World, map: &GridMap, seconds: f32) {
     if !gameplay_active(world) {
         return;
@@ -820,23 +996,29 @@ pub fn step_construction(world: &mut World, map: &GridMap, seconds: f32) {
     {
         let mut query = world.query::<(Entity, &WorkerTask, &SimPosition)>();
         for (entity, task, position) in query.iter(world) {
-            if let WorkerTask::ToConstruction { building, slot } = task
+            if let WorkerTask::ToConstruction {
+                building,
+                slot,
+                resume,
+            } = task
                 && worker_at_slot(position, *slot)
             {
-                arrivals.push((entity, *building));
+                arrivals.push((entity, *building, *resume));
             }
         }
     }
-    for (entity, building) in arrivals {
+    for (entity, building, resume) in arrivals {
         world
             .entity_mut(entity)
-            .insert(WorkerTask::Constructing { building });
+            .insert(WorkerTask::Constructing { building, resume });
         // Cell-based arrival counts the order as fulfilled even while its
         // final centre waypoint is still pending; drop the finished leg so
         // the builder does not keep walking to the waypoint past its slot.
         world.entity_mut(entity).remove::<MoveOrder>();
     }
 
+    // The census is transient and derives every count from live tasks.
+    let mut census = BuilderCensus::new(world);
     let buildings: Vec<(Entity, BuildingId, BuildingKind, TeamId, ConstructionState)> = {
         let mut query = world.query::<(Entity, &Building)>();
         query
@@ -858,82 +1040,79 @@ pub fn step_construction(world: &mut World, map: &GridMap, seconds: f32) {
         if state.complete {
             continue;
         }
-        let Some(builder) = state.active_builder else {
-            continue;
-        };
-        let Some(builder_entity) = world
-            .get_resource::<UnitIndex>()
-            .and_then(|index| index.entity(builder))
-        else {
-            continue;
-        };
-        let constructing_this = matches!(
-            world.get::<WorkerTask>(builder_entity),
-            Some(WorkerTask::Constructing { building }) if *building == id
-        );
-        if !constructing_this {
+        let working = census.working(id).min(MAX_BUILDERS_PER_SITE);
+        if working == 0 {
             continue;
         }
-
-        let progress = state.progress_seconds + seconds;
-        if progress >= building_spec(kind).build_seconds as f32 {
-            completions.push((building_entity, builder_entity, builder, kind, team));
-        } else if let Some(mut building) = world.get_mut::<Building>(building_entity) {
+        let build_seconds = building_spec(kind).build_seconds as f32;
+        let progress = (state.progress_seconds + seconds * working as f32).min(build_seconds);
+        if let Some(mut building) = world.get_mut::<Building>(building_entity) {
             building.construction.progress_seconds = progress;
         }
+        if progress >= build_seconds {
+            completions.push((building_entity, id, kind, team));
+        }
     }
 
-    for (building_entity, builder_entity, builder, kind, team) in completions {
+    if completions.is_empty() {
+        return;
+    }
+    // Mark and grant every completion before any release, so grants happen
+    // exactly once and a finishing worker cannot be handed to a site that
+    // completes on the same tick.
+    let completed: HashSet<BuildingId> = completions.iter().map(|(_, id, _, _)| *id).collect();
+    for (building_entity, _, kind, team) in completions {
         if let Some(mut building) = world.get_mut::<Building>(building_entity) {
             building.construction.complete = true;
-            building.construction.active_builder = None;
         }
-        world.entity_mut(builder_entity).insert(WorkerTask::Idle);
         grant_completion(world, building_entity, kind, team);
-        resume_nearest_unassigned_site(world, map, team, builder_entity, builder);
     }
+    release_completed_sites(world, map, &completed, &mut census);
 }
 
-fn resume_nearest_unassigned_site(
+/// Clears every construction assignment referencing a completed site, then
+/// releases each worker — walking or working — to another site or its
+/// remembered gathering source in stable `UnitId` order. Clearing all first
+/// frees the soon-replaced goals before the shared reservation map is seeded;
+/// the census follows each transfer.
+fn release_completed_sites(
     world: &mut World,
     map: &GridMap,
-    team: TeamId,
-    builder_entity: Entity,
-    builder: UnitId,
+    completed: &HashSet<BuildingId>,
+    census: &mut BuilderCensus,
 ) {
-    let Some(position) = world
-        .get::<SimPosition>(builder_entity)
-        .map(|position| position.current)
-    else {
-        return;
-    };
-    let mut candidates = {
-        let mut query = world.query::<(&Building, &Footprint)>();
-        query
-            .iter(world)
-            .filter_map(|(building, footprint)| {
-                (!building.construction.complete
-                    && building.construction.active_builder.is_none()
-                    && building.team == team)
-                    .then_some((
-                        footprint.closest_point(position).distance_squared(position),
-                        building.id,
-                    ))
-            })
-            .collect::<Vec<_>>()
-    };
-    candidates.sort_by(|(distance_a, id_a), (distance_b, id_b)| {
-        distance_a
-            .total_cmp(distance_b)
-            .then_with(|| id_a.cmp(id_b))
-    });
-    for (_, building) in candidates {
-        if apply_resume_construction(world, map, team, builder, building)
-            .reject
-            .is_none()
-        {
-            return;
+    let mut releases: Vec<(UnitId, Entity, TeamId, Option<ResourceId>)> = Vec::new();
+    {
+        let mut query = world.query::<(Entity, &WorkerTask, &Unit)>();
+        for (entity, task, unit) in query.iter(world) {
+            let resume = match task {
+                WorkerTask::ToConstruction {
+                    building, resume, ..
+                }
+                | WorkerTask::Constructing { building, resume }
+                    if completed.contains(building) =>
+                {
+                    *resume
+                }
+                _ => continue,
+            };
+            releases.push((unit.id, entity, unit.team, resume));
         }
+    }
+    releases.sort_by_key(|(id, _, _, _)| *id);
+    for (_, entity, _, _) in &releases {
+        if let Some(task) = world.get::<WorkerTask>(*entity).cloned() {
+            census.forget(&task);
+        }
+        cancel_unit_activity(world, *entity);
+    }
+
+    let mut used_by_team: HashMap<TeamId, HashMap<GridPos, usize>> = HashMap::new();
+    for (_, entity, team, resume) in releases {
+        let used = used_by_team
+            .entry(team)
+            .or_insert_with(|| seed_assignment_reservations(world, map, team, &[]));
+        release_builder(world, map, entity, resume, used, census);
     }
 }
 
@@ -1002,7 +1181,6 @@ pub fn spawn_completed_building(
         ConstructionState {
             progress_seconds: 0.0,
             complete: true,
-            active_builder: None,
         },
     );
     grant_completion(world, entity, kind, team);

@@ -1047,7 +1047,6 @@ fn survival_seed_creates_one_real_human_core_four_workers_and_economy() {
     for (building, footprint, dropoff, health) in &research_centers {
         assert_eq!(building.kind, BuildingKind::ResearchCenter);
         assert!(building.construction.complete);
-        assert_eq!(building.construction.active_builder, None);
         assert_eq!((footprint.width, footprint.height), (4, 4));
         assert_eq!(dropoff.team, building.team);
         let max_health = building_spec(building.kind).max_health;

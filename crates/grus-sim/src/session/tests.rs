@@ -236,6 +236,7 @@ fn frozen_fixed_steps_perform_no_gameplay_mutation() {
             WorkerTask::ToConstruction {
                 building: BuildingId(50),
                 slot: GridPos::new(20, 40),
+                resume: None,
             },
         ));
 
@@ -422,7 +423,7 @@ struct FreezeSnapshot {
     economies: Vec<(u8, ResourceStockpile)>,
     positions: Vec<(UnitId, Vec2, Vec2)>,
     cooldowns: Vec<(UnitId, f32)>,
-    constructions: Vec<(BuildingId, f32, bool, Option<UnitId>)>,
+    constructions: Vec<(BuildingId, f32, bool)>,
     production: Vec<(BuildingId, usize, f32, Option<RejectReason>)>,
 }
 
@@ -467,7 +468,6 @@ impl FreezeSnapshot {
                         *id,
                         building.construction.progress_seconds,
                         building.construction.complete,
-                        building.construction.active_builder,
                     )
                 })
             })

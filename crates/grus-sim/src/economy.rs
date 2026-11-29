@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 use bevy::math::Vec2;
 use bevy::prelude::{Component, Entity, Resource, World};
 
-use crate::buildings::{Building, BuildingIndex, worker_at_slot};
+use crate::buildings::{BuildingIndex, worker_at_slot};
 use crate::catalog::{BASE_GATHER_RATE, CARRY_LIMIT, Cost, ResourceKind, UnitKind};
 use crate::combat::{CombatOrder, PursuitBlocked};
 use crate::commands::{
@@ -142,10 +142,29 @@ pub enum WorkerTask {
     ToConstruction {
         building: BuildingId,
         slot: GridPos,
+        /// Gathering source to return to after this construction job; kept
+        /// across construction-to-construction transfers.
+        resume: Option<ResourceId>,
     },
     Constructing {
         building: BuildingId,
+        resume: Option<ResourceId>,
     },
+}
+
+/// The gathering source a worker should return to once its current job ends:
+/// the source it gathers or walks to, or the resume remembered by a
+/// construction task. `None` for an idle worker or a plain Move.
+pub(crate) fn resume_source(world: &World, worker: Entity) -> Option<ResourceId> {
+    match world.get::<WorkerTask>(worker)? {
+        WorkerTask::ToSource { source, .. }
+        | WorkerTask::Gathering { source }
+        | WorkerTask::ToDropoff { source, .. } => Some(*source),
+        WorkerTask::ToConstruction { resume, .. } | WorkerTask::Constructing { resume, .. } => {
+            *resume
+        }
+        WorkerTask::Idle => None,
+    }
 }
 
 /// One team's stock in the four currencies. `crystals` is stockpile surface
@@ -230,28 +249,12 @@ pub struct Dropoff {
     pub team: TeamId,
 }
 
-/// The one unit-activity cleanup path: clears any construction assignment
-/// the unit held, resets its gather progress, returns it to `Idle`, and
-/// drops its route and any combat order. Replacement commands cancel only
-/// after validating, and rejected commands never reach this. `Carry` is
-/// never touched.
+/// The one unit-activity cleanup path: resets its gather progress, returns it
+/// to `Idle`, and drops its route and any combat order. Construction
+/// assignments are derived from live tasks, so the task change releases the
+/// site on its own. Replacement commands cancel only after validating, and
+/// rejected commands never reach this. `Carry` is never touched.
 pub(crate) fn cancel_unit_activity(world: &mut World, entity: Entity) {
-    let building = match world.get::<WorkerTask>(entity) {
-        Some(WorkerTask::ToConstruction { building, .. })
-        | Some(WorkerTask::Constructing { building }) => Some(*building),
-        _ => None,
-    };
-    if let Some(building) = building {
-        let unit_id = world.get::<Unit>(entity).map(|unit| unit.id);
-        if let Some(building_entity) = world
-            .get_resource::<BuildingIndex>()
-            .and_then(|index| index.entity(building))
-            && let Some(mut state) = world.get_mut::<Building>(building_entity)
-            && state.construction.active_builder == unit_id
-        {
-            state.construction.active_builder = None;
-        }
-    }
     world.entity_mut(entity).insert(WorkerTask::Idle);
     world.entity_mut(entity).insert(GatherProgress::default());
     world.entity_mut(entity).remove::<MoveOrder>();
@@ -360,6 +363,42 @@ pub fn idle_worker_ids(world: &World, team: TeamId) -> Vec<UnitId> {
     ids
 }
 
+/// Seeds the fog-aware reference-counted reservations every assignment batch
+/// shares: each live unit's current cell the issuer owns or can see, plus
+/// every own unit's `MoveOrder` goal — a foreign goal is unobservable intent
+/// and never reserves. Units in `excluded` reserve nothing. Seed once per
+/// issuer batch, after any bulk position/task changes.
+pub(crate) fn seed_assignment_reservations(
+    world: &World,
+    map: &GridMap,
+    issuer: TeamId,
+    excluded: &[Entity],
+) -> HashMap<GridPos, usize> {
+    let mut used = HashMap::new();
+    let entities: Vec<Entity> = world
+        .get_resource::<UnitIndex>()
+        .map(|index| index.iter().map(|(_, entity)| *entity).collect())
+        .unwrap_or_default();
+    for entity in entities {
+        if excluded.contains(&entity) {
+            continue;
+        }
+        let unit_team = world.get::<Unit>(entity).map(|unit| unit.team);
+        if let Some(position) = world.get::<SimPosition>(entity) {
+            let cell = map.world_to_cell(position.current);
+            if unit_counts_as_occupancy(world, issuer, unit_team, cell) {
+                reserve_slot(&mut used, cell);
+            }
+        }
+        if let Some(order) = world.get::<MoveOrder>(entity)
+            && move_goal_counts_as_occupancy(issuer, unit_team)
+        {
+            reserve_slot(&mut used, order.goal);
+        }
+    }
+    used
+}
+
 /// Applies an accepted `Gather`: validates source knowledge, then owned
 /// workers and shared reservation state; then assigns unique
 /// immediate-perimeter slots.
@@ -413,25 +452,7 @@ pub(crate) fn apply_gather(
     // still hold. A hidden unit reserves nothing: its position must not
     // leak through a gather reject, the collision is resolved physically
     // instead.
-    let mut used: HashMap<GridPos, usize> = HashMap::new();
-    let entities: Vec<Entity> = world
-        .get_resource::<UnitIndex>()
-        .map(|index| index.iter().map(|(_, entity)| *entity).collect())
-        .unwrap_or_default();
-    for entity in entities {
-        let unit_team = world.get::<Unit>(entity).map(|unit| unit.team);
-        if let Some(position) = world.get::<SimPosition>(entity) {
-            let cell = map.world_to_cell(position.current);
-            if unit_counts_as_occupancy(world, issuer, unit_team, cell) {
-                reserve_slot(&mut used, cell);
-            }
-        }
-        if let Some(order) = world.get::<MoveOrder>(entity)
-            && move_goal_counts_as_occupancy(issuer, unit_team)
-        {
-            reserve_slot(&mut used, order.goal);
-        }
-    }
+    let mut used = seed_assignment_reservations(world, map, issuer, &[]);
 
     for id in workers {
         let entity = match owned_unit_entity(world, id, issuer) {
@@ -517,7 +538,7 @@ pub(crate) fn apply_gather(
 /// Picks the worker's slot: the first reachable walkable cell on the given
 /// candidates list, with its route waypoints. `Err(Crowded)` when no candidate
 /// slots exist at all, `Err(Unreachable)` when none of them is pathable.
-fn pick_reachable_slot(
+pub(crate) fn pick_reachable_slot(
     map: &GridMap,
     team: TeamId,
     start: GridPos,
@@ -836,18 +857,31 @@ fn move_on_to_next_source(
     worker: Entity,
     depleted: ResourceId,
 ) -> bool {
-    let Some(kind) = world
-        .get_resource::<ResourceIndex>()
-        .and_then(|index| index.depleted_kind(depleted))
-    else {
+    let used = seed_used_excluding(world, map, worker);
+    let Some((source, slot, route)) = pick_next_source(world, map, worker, depleted, &used) else {
         return false;
     };
-    let (Some(team), Some(position)) = (
-        world.get::<Unit>(worker).map(|unit| unit.team),
-        world.get::<SimPosition>(worker).map(|state| state.current),
-    ) else {
-        return false;
-    };
+    install_source_task(world, map, worker, source, slot, &route);
+    true
+}
+
+/// Nearest explored source of the depleted source's kind that the worker can
+/// reach, with a free immediate-perimeter slot under the supplied
+/// reservations. Exact distance ties break on `ResourceId`.
+fn pick_next_source(
+    world: &World,
+    map: &GridMap,
+    worker: Entity,
+    depleted: ResourceId,
+    used: &HashMap<GridPos, usize>,
+) -> Option<(ResourceId, GridPos, Vec<Vec2>)> {
+    let kind = world
+        .get_resource::<ResourceIndex>()?
+        .depleted_kind(depleted)?;
+    let team = world.get::<Unit>(worker).map(|unit| unit.team)?;
+    let position = world
+        .get::<SimPosition>(worker)
+        .map(|state| state.current)?;
     let start = map.world_to_cell(position);
 
     let mut candidates: Vec<(f32, ResourceId, Footprint)> = Vec::new();
@@ -872,30 +906,42 @@ fn move_on_to_next_source(
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
-    let used = seed_used_excluding(world, map, worker);
     let keys: HashSet<GridPos> = used.keys().copied().collect();
     for (_, source, footprint) in candidates {
         let slots = approach_slots(map, footprint, &keys, footprint.perimeter_cells().len());
         let Ok((slot, route)) = pick_reachable_slot(map, team, start, &slots) else {
             continue;
         };
-        world.entity_mut(worker).insert((
-            WorkerTask::ToSource { source, slot },
-            GatherProgress::default(),
-        ));
-        world.entity_mut(worker).remove::<MoveOrder>();
-        if !route.is_empty() {
-            world.entity_mut(worker).insert(MoveOrder {
-                waypoints: route,
-                next: 0,
-                goal: slot,
-                map_revision: map.revision(),
-                last_failed_replan: None,
-            });
-        }
-        return true;
+        return Some((source, slot, route));
     }
-    false
+    None
+}
+
+/// Installs a `ToSource` task and its route, resetting partial gather
+/// progress. An empty route removes any stale order so the worker does not
+/// walk away from the slot it already stands on.
+fn install_source_task(
+    world: &mut World,
+    map: &GridMap,
+    worker: Entity,
+    source: ResourceId,
+    slot: GridPos,
+    route: &[Vec2],
+) {
+    world.entity_mut(worker).insert((
+        WorkerTask::ToSource { source, slot },
+        GatherProgress::default(),
+    ));
+    world.entity_mut(worker).remove::<MoveOrder>();
+    if !route.is_empty() {
+        world.entity_mut(worker).insert(MoveOrder {
+            waypoints: route.to_vec(),
+            next: 0,
+            goal: slot,
+            map_revision: map.revision(),
+            last_failed_replan: None,
+        });
+    }
 }
 
 /// Routes a worker that just deposited back to its requested source, if the
@@ -905,6 +951,19 @@ fn route_back_to_source(
     map: &GridMap,
     worker: Entity,
     source: ResourceId,
+) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
+    let used = seed_used_excluding(world, map, worker);
+    route_to_source(world, map, worker, source, &used)
+}
+
+/// Routes a worker to a free reachable immediate-perimeter slot of `source`
+/// using the supplied reservations. Mutates nothing; the caller installs.
+fn route_to_source(
+    world: &World,
+    map: &GridMap,
+    worker: Entity,
+    source: ResourceId,
+    used: &HashMap<GridPos, usize>,
 ) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
     let source_entity = world
         .get_resource::<ResourceIndex>()
@@ -918,7 +977,6 @@ fn route_back_to_source(
         .get::<SimPosition>(worker)
         .ok_or(RejectReason::Unreachable)?;
     let start = map.world_to_cell(position.current);
-    let used = seed_used_excluding(world, map, worker);
     let keys: HashSet<GridPos> = used.keys().copied().collect();
     let candidates = approach_slots(map, footprint, &keys, footprint.perimeter_cells().len());
     let team = world
@@ -926,6 +984,129 @@ fn route_back_to_source(
         .map(|unit| unit.team)
         .ok_or(RejectReason::UnknownUnit)?;
     pick_reachable_slot(map, team, start, &candidates)
+}
+
+/// Routes a released builder back to its remembered gathering source using the
+/// supplied batch reservations. The worker must already be unassigned; on
+/// failure it stays `Idle` with its `Carry` preserved and no route feedback.
+/// Live source: carrying workers visit an own drop-off first, empty-handed
+/// workers walk to the source itself. A known-depleted source follows the
+/// existing same-kind fallback (drop-off first while carrying). A missing
+/// depletion record, inaccessible target, or no reachable drop-off returns
+/// false.
+pub(crate) fn return_worker_to_source(
+    world: &mut World,
+    map: &GridMap,
+    worker: Entity,
+    source: ResourceId,
+    used: &mut HashMap<GridPos, usize>,
+) -> bool {
+    let Some(position) = world.get::<SimPosition>(worker).map(|state| state.current) else {
+        return false;
+    };
+    let start = map.world_to_cell(position);
+    let old_goal = world.get::<MoveOrder>(worker).map(|order| order.goal);
+    release_slot(used, start);
+    if let Some(goal) = old_goal {
+        release_slot(used, goal);
+    }
+
+    let carrying = world
+        .get::<Carry>(worker)
+        .is_some_and(|carry| carry.amount_or_zero() > 0);
+    let depleted_kind = world
+        .get_resource::<ResourceIndex>()
+        .and_then(|index| index.depleted_kind(source));
+    let plan: Option<(WorkerTask, GridPos, Vec<Vec2>)> = if world
+        .get_resource::<ResourceIndex>()
+        .is_some_and(|index| index.entity(source).is_some())
+    {
+        if carrying {
+            nearest_reachable_dropoff(world, map, worker, used)
+                .ok()
+                .map(|(dropoff, slot, route)| {
+                    (
+                        WorkerTask::ToDropoff {
+                            source,
+                            dropoff,
+                            slot,
+                        },
+                        slot,
+                        route,
+                    )
+                })
+        } else {
+            route_to_source(world, map, worker, source, used)
+                .ok()
+                .map(|(slot, route)| (WorkerTask::ToSource { source, slot }, slot, route))
+        }
+    } else if depleted_kind.is_some() {
+        if carrying {
+            // Deposit first, then the existing post-deposit same-kind fallback
+            // runs in `step_economy`.
+            nearest_reachable_dropoff(world, map, worker, used)
+                .ok()
+                .map(|(dropoff, slot, route)| {
+                    (
+                        WorkerTask::ToDropoff {
+                            source,
+                            dropoff,
+                            slot,
+                        },
+                        slot,
+                        route,
+                    )
+                })
+        } else {
+            pick_next_source(world, map, worker, source, used).map(|(next, slot, route)| {
+                (WorkerTask::ToSource { source: next, slot }, slot, route)
+            })
+        }
+    } else {
+        // A source the index never knew has no remembered kind to fall back to.
+        None
+    };
+
+    let Some((task, slot, route)) = plan else {
+        reserve_slot(used, start);
+        if let Some(goal) = old_goal {
+            reserve_slot(used, goal);
+        }
+        return false;
+    };
+    world.entity_mut(worker).remove::<MoveOrder>();
+    match task {
+        WorkerTask::ToSource { source, slot } => {
+            install_source_task(world, map, worker, source, slot, &route);
+        }
+        WorkerTask::ToDropoff {
+            source,
+            dropoff,
+            slot,
+        } => {
+            world.entity_mut(worker).insert(GatherProgress::default());
+            world.entity_mut(worker).insert(WorkerTask::ToDropoff {
+                source,
+                dropoff,
+                slot,
+            });
+            if !route.is_empty() {
+                world.entity_mut(worker).insert(MoveOrder {
+                    waypoints: route.clone(),
+                    next: 0,
+                    goal: slot,
+                    map_revision: map.revision(),
+                    last_failed_replan: None,
+                });
+            }
+        }
+        _ => unreachable!("return planning only produces ToSource/ToDropoff"),
+    }
+    reserve_slot(used, start);
+    if !route.is_empty() {
+        reserve_slot(used, slot);
+    }
+    true
 }
 
 /// Seeds reference-counted reservations from every live unit's current cell

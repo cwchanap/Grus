@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::unit_spec;
+use crate::catalog::{MAX_BUILDERS_PER_SITE, unit_spec};
 use crate::combat::{CombatEvents, CombatTarget, destroy_building, step_combat};
 use crate::commands::{
     PlayerCommand, UnitCommand, UnitCommandKind, apply_player_command, spawn_unit,
@@ -42,6 +42,26 @@ fn setup_build_test() -> (World, GridMap, Entity) {
         .entity_mut(worker)
         .insert((Carry::Empty, GatherProgress::default(), WorkerTask::Idle));
     (world, map, worker)
+}
+
+/// Workers currently assigned to (walking to or working at) a site, in
+/// stable `UnitId` order — the live task census tests assert against.
+fn assigned_builders(world: &World, building: BuildingId) -> Vec<UnitId> {
+    let mut ids: Vec<UnitId> = world
+        .resource::<UnitIndex>()
+        .iter()
+        .filter_map(|(id, entity)| match world.get::<WorkerTask>(*entity) {
+            Some(WorkerTask::ToConstruction {
+                building: assigned, ..
+            })
+            | Some(WorkerTask::Constructing {
+                building: assigned, ..
+            }) if *assigned == building => Some(*id),
+            _ => None,
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 /// Opts the world into runtime fog and stamps the initial reveal.
@@ -339,7 +359,8 @@ fn setup_active_builder() -> (World, GridMap, Entity, Entity) {
         matches!(
             world.get::<WorkerTask>(worker),
             Some(WorkerTask::Constructing {
-                building: BuildingId(10)
+                building: BuildingId(10),
+                ..
             })
         ),
         "builder never reached Constructing"
@@ -373,17 +394,18 @@ fn make_active_site_complete_next_tick(
     builder: Entity,
     building: BuildingId,
 ) {
-    let slot = match world.get::<WorkerTask>(builder).expect("builder task") {
+    let (slot, resume) = match world.get::<WorkerTask>(builder).expect("builder task") {
         WorkerTask::ToConstruction {
             building: assigned,
             slot,
-        } if *assigned == building => *slot,
+            resume,
+        } if *assigned == building => (*slot, *resume),
         task => panic!("builder is not assigned to {building:?}: {task:?}"),
     };
     world.entity_mut(builder).remove::<MoveOrder>();
     world.entity_mut(builder).insert((
         SimPosition::new(map.cell_center(slot)),
-        WorkerTask::Constructing { building },
+        WorkerTask::Constructing { building, resume },
     ));
     let entity = world
         .resource::<BuildingIndex>()
@@ -429,15 +451,13 @@ fn completed_wall_resumes_the_nearest_reachable_old_site_after_a_freeze() {
     );
     assert_eq!(
         world.get::<WorkerTask>(builder),
-        Some(&WorkerTask::Constructing { building: active })
+        Some(&WorkerTask::Constructing {
+            building: active,
+            resume: None
+        })
     );
-    assert_eq!(
-        world
-            .get::<Building>(world.resource::<BuildingIndex>().entity(near).unwrap())
-            .unwrap()
-            .construction
-            .active_builder,
-        None,
+    assert!(
+        assigned_builders(&world, near).is_empty(),
         "a frozen tick must not hand off the builder"
     );
 
@@ -457,56 +477,50 @@ fn completed_wall_resumes_the_nearest_reachable_old_site_after_a_freeze() {
         ),
         "handoff chooses the closest reachable unfinished site"
     );
-    assert_eq!(
-        world
-            .get::<Building>(world.resource::<BuildingIndex>().entity(near).unwrap())
-            .unwrap()
-            .construction
-            .active_builder,
-        Some(UnitId(1))
-    );
-    assert_eq!(
-        world
-            .get::<Building>(world.resource::<BuildingIndex>().entity(far).unwrap())
-            .unwrap()
-            .construction
-            .active_builder,
-        None,
+    assert_eq!(assigned_builders(&world, near), vec![UnitId(1)]);
+    assert!(
+        assigned_builders(&world, far).is_empty(),
         "the farther old site remains unassigned"
     );
 }
 
 #[test]
-fn completed_wall_skips_busy_and_unreachable_sites_during_handoff() {
+fn completed_wall_skips_full_and_unreachable_sites_during_handoff() {
     let (mut world, mut map, builder) = setup_build_test();
-    let busy = place_test_wall(&mut world, &mut map, GridPos::new(14, 10));
+    let full = place_test_wall(&mut world, &mut map, GridPos::new(14, 10));
     let blocked = place_test_wall(&mut world, &mut map, GridPos::new(16, 10));
     let reachable = place_test_wall(&mut world, &mut map, GridPos::new(22, 10));
     let active = place_test_wall(&mut world, &mut map, GridPos::new(12, 10));
 
-    let second_builder = spawn_unit(
-        &mut world,
-        UnitId(2),
-        TeamId(1),
-        Vec2::new(14.5, 13.5),
-        UnitKind::Worker,
-        unit_spec(UnitKind::Worker).speed,
-    );
-    world.entity_mut(second_builder).insert((
-        Carry::Empty,
-        GatherProgress::default(),
-        WorkerTask::Idle,
-    ));
-    let assignment = apply_player_command(
-        &mut world,
-        &mut map,
-        PlayerCommand::ResumeConstruction {
-            issuer: TeamId(1),
-            builder: UnitId(2),
-            building: busy,
-        },
-    );
-    assert_eq!(assignment.reject, None, "busy site assignment rejected");
+    // Fill the nearer site to the four-builder cap so the finisher must skip
+    // it and try the farther reachable site.
+    let mut second_builder = Entity::PLACEHOLDER;
+    for id in 2..=5 {
+        let worker = spawn_unit(
+            &mut world,
+            UnitId(id),
+            TeamId(1),
+            Vec2::new(14.5, 13.5),
+            UnitKind::Worker,
+            unit_spec(UnitKind::Worker).speed,
+        );
+        world.entity_mut(worker).insert((
+            Carry::Empty,
+            GatherProgress::default(),
+            WorkerTask::Idle,
+        ));
+        let assignment = apply_player_command(
+            &mut world,
+            &mut map,
+            PlayerCommand::ResumeConstruction {
+                issuer: TeamId(1),
+                builder: UnitId(id),
+                building: full,
+            },
+        );
+        assert_eq!(assignment.reject, None, "site assignment {id} rejected");
+        second_builder = worker;
+    }
 
     let blocked_entity = world.resource::<BuildingIndex>().entity(blocked).unwrap();
     let blocked_footprint = *world.get::<Footprint>(blocked_entity).unwrap();
@@ -526,34 +540,16 @@ fn completed_wall_skips_busy_and_unreachable_sites_during_handoff() {
     assert!(
         matches!(
             world.get::<WorkerTask>(second_builder),
-            Some(WorkerTask::ToConstruction { building, .. }) if *building == busy
+            Some(WorkerTask::ToConstruction { building, .. }) if *building == full
         ),
-        "handoff leaves an already assigned site and builder alone"
+        "handoff leaves a full site's builders alone"
     );
+    assert_eq!(assigned_builders(&world, reachable), vec![UnitId(1)]);
     assert_eq!(
-        world
-            .get::<Building>(world.resource::<BuildingIndex>().entity(reachable).unwrap())
-            .unwrap()
-            .construction
-            .active_builder,
-        Some(UnitId(1))
+        assigned_builders(&world, full),
+        vec![UnitId(2), UnitId(3), UnitId(4), UnitId(5)]
     );
-    assert_eq!(
-        world
-            .get::<Building>(world.resource::<BuildingIndex>().entity(busy).unwrap())
-            .unwrap()
-            .construction
-            .active_builder,
-        Some(UnitId(2))
-    );
-    assert_eq!(
-        world
-            .get::<Building>(blocked_entity)
-            .unwrap()
-            .construction
-            .active_builder,
-        None
-    );
+    assert!(assigned_builders(&world, blocked).is_empty());
 }
 
 /// Drives movement + construction until the given worker is Constructing.
@@ -572,7 +568,7 @@ fn run_until_constructing(world: &mut World, map: &GridMap, worker: Entity) {
 }
 
 #[test]
-fn rejected_move_preserves_active_builder() {
+fn rejected_move_preserves_the_construction_assignment() {
     let (mut world, mut map, worker, building) = setup_active_builder();
     let old_task = world.get::<WorkerTask>(worker).unwrap().clone();
     let blocked = GridPos::new(20, 20);
@@ -595,12 +591,8 @@ fn rejected_move_preserves_active_builder() {
     );
     assert_eq!(world.get::<WorkerTask>(worker), Some(&old_task));
     assert_eq!(
-        world
-            .get::<Building>(building)
-            .unwrap()
-            .construction
-            .active_builder,
-        Some(UnitId(1))
+        assigned_builders(&world, world.get::<Building>(building).unwrap().id),
+        vec![UnitId(1)]
     );
 }
 
@@ -810,13 +802,15 @@ fn accepted_bunkhouse_deducts_fifty_scrap_and_blocks_four_cells() {
     assert_eq!(building.id, BuildingId(10));
     assert_eq!(building.team, TeamId(1));
     assert_eq!(building.kind, BuildingKind::Bunkhouse);
-    assert_eq!(building.construction.active_builder, Some(UnitId(1)));
     assert!(!building.construction.complete);
     assert_eq!(world.get::<Footprint>(building_entity), Some(&footprint));
 
     // The builder is tasked to an immediate-perimeter slot with a route.
     let task = world.get::<WorkerTask>(worker).unwrap();
-    let WorkerTask::ToConstruction { building: id, slot } = task else {
+    let WorkerTask::ToConstruction {
+        building: id, slot, ..
+    } = task
+    else {
         panic!("expected ToConstruction, got {task:?}");
     };
     assert_eq!(*id, BuildingId(10));
@@ -872,6 +866,7 @@ fn combat_buildings_get_attack_cooldown_only_when_construction_completes() {
 
         world.entity_mut(worker).insert(WorkerTask::Constructing {
             building: BuildingId(10),
+            resume: None,
         });
         step_construction(&mut world, &map, build_seconds);
 
@@ -1090,6 +1085,7 @@ fn completed_flame_tower_gains_cooldown_and_fires_on_swarmers() {
 
     world.entity_mut(worker).insert(WorkerTask::Constructing {
         building: BuildingId(10),
+        resume: None,
     });
     step_construction(&mut world, &map, 25.0);
     assert!(world.get::<Building>(entity).unwrap().construction.complete);
@@ -1116,10 +1112,13 @@ fn completed_flame_tower_gains_cooldown_and_fires_on_swarmers() {
     );
 }
 
+/// Resume appends a second builder: the first keeps its assignment, the two
+/// take distinct perimeter slots, and progress advances additively.
 #[test]
-fn two_builders_never_double_speed() {
+fn resume_appends_a_second_builder_without_evicting_the_first() {
     let (mut world, mut map, first, building) = setup_active_builder();
     let building_id = world.get::<Building>(building).unwrap().id;
+    assert_eq!(assigned_builders(&world, building_id), vec![UnitId(1)]);
 
     let second = spawn_unit(
         &mut world,
@@ -1133,7 +1132,6 @@ fn two_builders_never_double_speed() {
         .entity_mut(second)
         .insert((Carry::Empty, GatherProgress::default(), WorkerTask::Idle));
 
-    // Resuming with the second builder cancels the first's assignment.
     let result = apply_player_command(
         &mut world,
         &mut map,
@@ -1143,15 +1141,25 @@ fn two_builders_never_double_speed() {
             building: building_id,
         },
     );
-    assert_eq!(result.reject, None);
-    assert_eq!(world.get::<WorkerTask>(first), Some(&WorkerTask::Idle));
+    assert_eq!(result.reject, None, "append rejected: {result:?}");
+    assert!(
+        matches!(
+            world.get::<WorkerTask>(first),
+            Some(WorkerTask::Constructing { .. })
+        ),
+        "the existing builder must keep working"
+    );
     assert_eq!(
-        world
-            .get::<Building>(building)
-            .unwrap()
-            .construction
-            .active_builder,
-        Some(UnitId(2))
+        assigned_builders(&world, building_id),
+        vec![UnitId(1), UnitId(2)]
+    );
+    let first_cell = map.world_to_cell(world.get::<SimPosition>(first).unwrap().current);
+    let WorkerTask::ToConstruction { slot, .. } = world.get::<WorkerTask>(second).unwrap() else {
+        panic!("second builder must be tasked to the site");
+    };
+    assert_ne!(
+        first_cell, *slot,
+        "the appended builder takes a distinct perimeter slot"
     );
 
     run_until_constructing(&mut world, &map, second);
@@ -1161,7 +1169,7 @@ fn two_builders_never_double_speed() {
         .unwrap()
         .construction
         .progress_seconds;
-    for _ in 0..40 {
+    for _ in 0..20 {
         step_construction(&mut world, &map, SIM_STEP_SECONDS);
     }
     let end = world
@@ -1169,21 +1177,17 @@ fn two_builders_never_double_speed() {
         .unwrap()
         .construction
         .progress_seconds;
-    let expected = 40.0 * SIM_STEP_SECONDS;
+    let expected = 20.0 * SIM_STEP_SECONDS * 2.0;
     assert!(
         (end - start - expected).abs() < 1e-3,
-        "progress advanced {start} → {end}, expected a single builder's {expected}"
+        "progress advanced {start} → {end}, expected two builders' {expected}"
     );
-    assert_eq!(world.get::<WorkerTask>(first), Some(&WorkerTask::Idle));
 }
 
-/// A takeover frees the previous builder's en-route goal before the
-/// replacement's slot search runs: on a site with one free perimeter
-/// slot, the dead reservation must not force a spurious Unreachable.
-/// Regression: slot validation used to run before `active_builder` was
-/// looked up, so the about-to-be-cancelled order still reserved its goal.
+/// Full capacity without a free approach slot rejects the append and leaves
+/// the existing builder untouched — the single-worker command never evicts.
 #[test]
-fn resume_releases_the_previous_builders_goal_for_the_replacement() {
+fn resume_rejects_a_full_site_without_evicting_the_builder() {
     let (mut world, mut map, worker) = setup_build_test();
     let result = apply_player_command(
         &mut world,
@@ -1238,19 +1242,16 @@ fn resume_releases_the_previous_builders_goal_for_the_replacement() {
         },
     );
 
-    assert_eq!(result.reject, None);
-    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
-    assert!(world.get::<MoveOrder>(worker).is_none());
-    let task = world.get::<WorkerTask>(second).unwrap().clone();
-    let WorkerTask::ToConstruction { building, slot } = task else {
-        panic!("expected ToConstruction, got {task:?}");
-    };
-    assert_eq!(building, building_id);
-    assert_eq!(slot, claimed);
+    let before = world.get::<WorkerTask>(worker).unwrap().clone();
+    assert_eq!(result.reject, Some(RejectReason::Crowded));
     assert_eq!(
-        world.get::<MoveOrder>(second).map(|order| order.goal),
-        Some(claimed)
+        world.get::<WorkerTask>(worker),
+        Some(&before),
+        "the existing builder keeps its task and route"
     );
+    assert!(world.get::<MoveOrder>(worker).is_some());
+    assert_eq!(world.get::<WorkerTask>(second), Some(&WorkerTask::Idle));
+    assert!(world.get::<MoveOrder>(second).is_none());
 }
 
 #[test]
@@ -1287,14 +1288,7 @@ fn resume_keeps_accumulated_progress() {
     );
     assert_eq!(result.accepted_units, vec![UnitId(1)]);
     assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
-    assert_eq!(
-        world
-            .get::<Building>(building)
-            .unwrap()
-            .construction
-            .active_builder,
-        None
-    );
+    assert!(assigned_builders(&world, building_id).is_empty());
 
     // Walk the builder away before resuming so the resume has to route
     // back to the site.
@@ -1338,6 +1332,366 @@ fn resume_keeps_accumulated_progress() {
     );
 }
 
+/// A site advances by `seconds × min(arrived builders, MAX_BUILDERS_PER_SITE)`.
+/// Walking builders reserve capacity but contribute no progress, and an
+/// unstaffed site stands still.
+#[test]
+fn construction_progress_scales_with_arrived_builders_up_to_the_cap() {
+    for arrived in [0_usize, 1, 2, 4, 5] {
+        let (mut world, map, _) = setup_build_test();
+        let footprint = Footprint::new(GridPos::new(13, 10), 2, 2);
+        let site = world
+            .spawn((
+                Building {
+                    id: BuildingId(10),
+                    team: TeamId(1),
+                    kind: BuildingKind::Bunkhouse,
+                    construction: ConstructionState {
+                        progress_seconds: 0.0,
+                        complete: false,
+                    },
+                },
+                footprint,
+            ))
+            .id();
+        world
+            .get_resource_or_insert_with(BuildingIndex::default)
+            .insert(BuildingId(10), site);
+        let perimeter = footprint.perimeter_cells();
+        for (index, cell) in perimeter.iter().take(arrived).enumerate() {
+            let worker = spawn_unit(
+                &mut world,
+                UnitId(20 + index as u32),
+                TeamId(1),
+                map.cell_center(*cell),
+                UnitKind::Worker,
+                unit_spec(UnitKind::Worker).speed,
+            );
+            world.entity_mut(worker).insert((
+                Carry::Empty,
+                GatherProgress::default(),
+                WorkerTask::Constructing {
+                    building: BuildingId(10),
+                    resume: None,
+                },
+            ));
+        }
+        // Still walking to a distant slot: assigned, but not working.
+        let walker = spawn_unit(
+            &mut world,
+            UnitId(40),
+            TeamId(1),
+            Vec2::new(2.5, 2.5),
+            UnitKind::Worker,
+            unit_spec(UnitKind::Worker).speed,
+        );
+        world.entity_mut(walker).insert((
+            Carry::Empty,
+            GatherProgress::default(),
+            WorkerTask::ToConstruction {
+                building: BuildingId(10),
+                slot: perimeter[perimeter.len() - 1],
+                resume: None,
+            },
+        ));
+
+        step_construction(&mut world, &map, SIM_STEP_SECONDS);
+
+        let state = world.get::<Building>(site).unwrap().construction;
+        let expected = SIM_STEP_SECONDS * arrived.min(MAX_BUILDERS_PER_SITE) as f32;
+        assert!(
+            (state.progress_seconds - expected).abs() < 1e-4,
+            "arrived={arrived}: progress {} != {expected}",
+            state.progress_seconds
+        );
+        assert!(!state.complete);
+    }
+}
+
+/// En-route workers reserve capacity: four may be assigned, a fifth resume
+/// rejects `Crowded`, and every assigned worker gets a distinct slot.
+#[test]
+fn construction_capacity_counts_en_route_workers_and_uses_distinct_slots() {
+    let (mut world, mut map, _) = setup_build_test();
+    let placed = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            builder: UnitId(1),
+            kind: BuildingKind::Bunkhouse,
+            anchor: GridPos::new(13, 10),
+        },
+    );
+    assert_eq!(placed.reject, None, "placement rejected: {placed:?}");
+    let building = world
+        .resource::<BuildingIndex>()
+        .entity(BuildingId(10))
+        .expect("site registered");
+    let building_id = world.get::<Building>(building).unwrap().id;
+
+    for id in 2..=4 {
+        let worker = spawn_unit(
+            &mut world,
+            UnitId(id),
+            TeamId(1),
+            Vec2::new(8.5 + id as f32, 8.5),
+            UnitKind::Worker,
+            unit_spec(UnitKind::Worker).speed,
+        );
+        world.entity_mut(worker).insert((
+            Carry::Empty,
+            GatherProgress::default(),
+            WorkerTask::Idle,
+        ));
+        let assignment = apply_player_command(
+            &mut world,
+            &mut map,
+            PlayerCommand::ResumeConstruction {
+                issuer: TeamId(1),
+                builder: UnitId(id),
+                building: building_id,
+            },
+        );
+        assert_eq!(assignment.reject, None, "builder {id} append rejected");
+    }
+    assert_eq!(
+        assigned_builders(&world, building_id),
+        vec![UnitId(1), UnitId(2), UnitId(3), UnitId(4)],
+        "four en-route/working builders fill the site"
+    );
+
+    let fifth = spawn_unit(
+        &mut world,
+        UnitId(5),
+        TeamId(1),
+        Vec2::new(9.5, 9.5),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    world
+        .entity_mut(fifth)
+        .insert((Carry::Empty, GatherProgress::default(), WorkerTask::Idle));
+    let overflow = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::ResumeConstruction {
+            issuer: TeamId(1),
+            builder: UnitId(5),
+            building: building_id,
+        },
+    );
+    assert_eq!(overflow.reject, Some(RejectReason::Crowded));
+    assert_eq!(world.get::<WorkerTask>(fifth), Some(&WorkerTask::Idle));
+
+    let mut slots: Vec<GridPos> = world
+        .resource::<UnitIndex>()
+        .iter()
+        .filter_map(|(_, entity)| match world.get::<WorkerTask>(*entity) {
+            Some(WorkerTask::ToConstruction { building, slot, .. }) if *building == building_id => {
+                Some(*slot)
+            }
+            _ => None,
+        })
+        .collect();
+    let assigned = slots.len();
+    slots.sort_by_key(|cell| (cell.y, cell.x));
+    slots.dedup();
+    assert_eq!(assigned, 4);
+    assert_eq!(
+        slots.len(),
+        assigned,
+        "every builder claims a distinct slot"
+    );
+}
+
+/// Completion releases every worker referencing the site — including one
+/// still en route — in stable `UnitId` order, so the lower id wins the next
+/// site's only free slot and the walking worker falls back to idle.
+#[test]
+fn completion_releases_en_route_builders_in_unit_id_order() {
+    let (mut world, mut map, builder) = setup_build_test();
+    let active = place_test_wall(&mut world, &mut map, GridPos::new(12, 10));
+    let next = place_test_wall(&mut world, &mut map, GridPos::new(22, 10));
+    let active_footprint = *world
+        .get::<Footprint>(world.resource::<BuildingIndex>().entity(active).unwrap())
+        .unwrap();
+    let next_footprint = *world
+        .get::<Footprint>(world.resource::<BuildingIndex>().entity(next).unwrap())
+        .unwrap();
+    let only_slot = next_footprint.perimeter_cells()[0];
+    for cell in next_footprint.perimeter_cells() {
+        if cell != only_slot {
+            map.set_blocked(cell, true);
+        }
+    }
+
+    // Worker 1 finishes the active site next tick; worker 5 is still walking
+    // to it with the same site as its only assignment.
+    let slot = active_footprint.perimeter_cells()[0];
+    world.entity_mut(builder).remove::<MoveOrder>();
+    world.entity_mut(builder).insert((
+        SimPosition::new(map.cell_center(slot)),
+        WorkerTask::Constructing {
+            building: active,
+            resume: None,
+        },
+    ));
+    let walker = spawn_unit(
+        &mut world,
+        UnitId(5),
+        TeamId(1),
+        Vec2::new(4.5, 4.5),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    let walker_slot = active_footprint.perimeter_cells()[1];
+    world.entity_mut(walker).insert((
+        Carry::Empty,
+        GatherProgress::default(),
+        WorkerTask::ToConstruction {
+            building: active,
+            slot: walker_slot,
+            resume: None,
+        },
+        MoveOrder {
+            waypoints: vec![map.cell_center(walker_slot)],
+            next: 0,
+            goal: walker_slot,
+            map_revision: map.revision(),
+            last_failed_replan: None,
+        },
+    ));
+    let active_entity = world.resource::<BuildingIndex>().entity(active).unwrap();
+    world
+        .get_mut::<Building>(active_entity)
+        .unwrap()
+        .construction
+        .progress_seconds =
+        building_spec(BuildingKind::Wall).build_seconds as f32 - SIM_STEP_SECONDS;
+
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+
+    let state = world.get::<Building>(active_entity).unwrap().construction;
+    assert!(state.complete);
+    assert_eq!(
+        state.progress_seconds,
+        building_spec(BuildingKind::Wall).build_seconds as f32,
+        "completion clamps progress at the catalogue build time"
+    );
+    assert!(
+        matches!(
+            world.get::<WorkerTask>(builder),
+            Some(WorkerTask::ToConstruction { building, .. }) if *building == next
+        ),
+        "the lower UnitId wins the next site's only free slot"
+    );
+    assert_eq!(
+        world.get::<WorkerTask>(walker),
+        Some(&WorkerTask::Idle),
+        "the en-route worker is released too, and loses the ordered race"
+    );
+    let next_progress = world
+        .get::<Building>(world.resource::<BuildingIndex>().entity(next).unwrap())
+        .unwrap()
+        .construction
+        .progress_seconds;
+    assert_eq!(
+        next_progress, 0.0,
+        "a worker assigned during the release does not advance until a later tick"
+    );
+}
+
+/// Assignment remembers the worker's gathering source (from any gathering
+/// task state), and a construction-to-construction transfer keeps the
+/// original resume; an explicit stop discards it with the task.
+#[test]
+fn construction_assignment_remembers_and_preserves_the_gathering_source() {
+    for task in [
+        WorkerTask::ToSource {
+            source: ResourceId(7),
+            slot: GridPos::new(2, 2),
+        },
+        WorkerTask::Gathering {
+            source: ResourceId(7),
+        },
+        WorkerTask::ToDropoff {
+            source: ResourceId(7),
+            dropoff: BuildingId(99),
+            slot: GridPos::new(2, 2),
+        },
+    ] {
+        let (mut world, mut map, worker) = setup_build_test();
+        world.entity_mut(worker).insert(task.clone());
+        let placed = apply_player_command(
+            &mut world,
+            &mut map,
+            PlayerCommand::PlaceBuilding {
+                issuer: TeamId(1),
+                builder: UnitId(1),
+                kind: BuildingKind::Bunkhouse,
+                anchor: GridPos::new(13, 10),
+            },
+        );
+        assert_eq!(placed.reject, None, "{task:?} placement rejected");
+        assert!(
+            matches!(
+                world.get::<WorkerTask>(worker),
+                Some(WorkerTask::ToConstruction {
+                    building: BuildingId(10),
+                    resume: Some(ResourceId(7)),
+                    ..
+                })
+            ),
+            "{task:?}: the gathering source must be remembered"
+        );
+
+        // A transfer to another site keeps the original resume.
+        let wall = place_test_wall(&mut world, &mut map, GridPos::new(20, 10));
+        assert!(
+            matches!(
+                world.get::<WorkerTask>(worker),
+                Some(WorkerTask::ToConstruction {
+                    building,
+                    resume: Some(ResourceId(7)),
+                    ..
+                }) if *building == wall
+            ),
+            "{task:?}: the resume must survive construction-to-construction"
+        );
+
+        // An explicit stop discards the remembered source with the task.
+        let stop = apply_player_command(
+            &mut world,
+            &mut map,
+            PlayerCommand::Units(UnitCommand {
+                issuer: TeamId(1),
+                units: vec![UnitId(1)],
+                kind: UnitCommandKind::Stop,
+            }),
+        );
+        assert_eq!(stop.accepted_units, vec![UnitId(1)]);
+        assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+        let resumed = apply_player_command(
+            &mut world,
+            &mut map,
+            PlayerCommand::ResumeConstruction {
+                issuer: TeamId(1),
+                builder: UnitId(1),
+                building: wall,
+            },
+        );
+        assert_eq!(resumed.reject, None);
+        assert!(
+            matches!(
+                world.get::<WorkerTask>(worker),
+                Some(WorkerTask::ToConstruction { resume: None, .. })
+            ),
+            "{task:?}: Stop must discard the remembered source"
+        );
+    }
+}
+
 #[test]
 fn completed_depot_gains_dropoff_exactly_once() {
     let (mut world, mut map, worker) = setup_build_test();
@@ -1378,7 +1732,6 @@ fn completed_depot_gains_dropoff_exactly_once() {
     }
     let state = world.get::<Building>(building_entity).unwrap();
     assert!(state.construction.complete);
-    assert_eq!(state.construction.active_builder, None);
     assert_eq!(
         world.get::<Dropoff>(building_entity),
         Some(&Dropoff { team: TeamId(1) })
@@ -1931,7 +2284,6 @@ fn spawn_enemy_building(world: &mut World, map: &mut GridMap, team: TeamId, anch
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete: true,
-                    active_builder: None,
                 },
             },
             footprint,
@@ -1954,7 +2306,6 @@ fn spawn_enemy_wall(world: &mut World, map: &mut GridMap, cell: GridPos) {
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete: true,
-                    active_builder: None,
                 },
             },
             Footprint::new(cell, 1, 1),
@@ -2371,6 +2722,7 @@ fn placement_slot_is_not_assigned_onto_a_live_unit() {
     let WorkerTask::ToConstruction {
         building: BuildingId(10),
         slot,
+        ..
     } = task
     else {
         panic!("expected ToConstruction, got {task:?}");
@@ -2485,13 +2837,8 @@ fn abandoned_site_never_progresses_without_a_builder() {
         }),
     );
     assert_eq!(stop.accepted_units, vec![UnitId(1)]);
-    assert_eq!(
-        world
-            .get::<Building>(building)
-            .unwrap()
-            .construction
-            .active_builder,
-        None,
+    assert!(
+        assigned_builders(&world, world.get::<Building>(building).unwrap().id).is_empty(),
         "Stop must release the construction claim"
     );
     let progress_before = world
@@ -2589,7 +2936,6 @@ fn resume_construction_reject_codes_are_deterministic() {
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete: false,
-                    active_builder: None,
                 },
             },
             Footprint::new(GridPos::new(20, 20), 2, 2),
@@ -2711,7 +3057,6 @@ fn hidden_enemy_worker_with_site(
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete: false,
-                    active_builder: Some(UnitId(5)),
                 },
             },
             site_footprint,
@@ -2768,6 +3113,7 @@ fn placement_retargets_a_hidden_workers_task_slot_off_the_footprint() {
         WorkerTask::ToConstruction {
             building: BuildingId(50),
             slot,
+            resume: None,
         },
         Some(MoveOrder {
             waypoints: route,
@@ -2827,7 +3173,8 @@ fn placement_retargets_a_hidden_workers_task_slot_off_the_footprint() {
         matches!(
             world.get::<WorkerTask>(worker),
             Some(WorkerTask::Constructing {
-                building: BuildingId(50)
+                building: BuildingId(50),
+                ..
             })
         ),
         "the retargeted worker must reach Constructing again"
@@ -2857,6 +3204,7 @@ fn displacement_reroutes_a_constructing_worker_to_an_adjacent_slot() {
         GridPos::new(15, 10),
         WorkerTask::Constructing {
             building: BuildingId(50),
+            resume: None,
         },
         None,
     );
@@ -2933,7 +3281,6 @@ fn resume_on_a_hidden_enemy_building_answers_building_missing() {
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete: false,
-                    active_builder: None,
                 },
             },
             Footprint::new(GridPos::new(40, 40), 2, 2),
@@ -3033,7 +3380,6 @@ fn authored_gun_turret_is_combat_ready_and_fires() {
     assert_eq!(building.team, TeamId(1));
     assert_eq!(building.kind, BuildingKind::GunTurret);
     assert!(building.construction.complete);
-    assert_eq!(building.construction.active_builder, None);
     let spec = building_spec(BuildingKind::GunTurret);
     assert_eq!(
         world.get::<Footprint>(entity),
