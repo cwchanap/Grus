@@ -60,7 +60,7 @@ Bevy remains fully authoritative for gameplay. A typed catalogue (`crates/grus-s
 
 - **commands** — player command application, ownership validation, `RejectReason` codes, unit spawning
 - **economy** — worker tasks, gather/carry/deposit, resource sources, drop-off routing
-- **buildings** — placement validation, construction, completion grants (Dropoff, production queues, turret combat)
+- **buildings** — placement validation, automatic staffing, construction, completion grants (Dropoff, production queues, turret combat)
 - **production** — FIFO queues, combined surface/Shelter population caps, spawn clearance, rally points
 - **underground** — one paid dig, four room slots per completed level, independent construction timers and fractional room income
 - **heat / research** — live surface efficiency plus geothermal supply, and heat-scaled surface research plus cold-independent Labs
@@ -222,7 +222,7 @@ The full reference:
 - Middle drag: pan the camera
 - Arrow keys, or resting the mouse on a window edge: pan the camera (WASD stays free for unit orders); the view stays on the map
 - Minimap (bottom left): left-click recenters the camera on that map cell (view only — no commands, no reveal)
-- Build buttons (bottom panel): arm placement for Bunkhouse/Depot/Barracks/Gun Turret/Coal Furnace plus the research-gated Flame Tower (25%) and Crystal Lance (50%); Wall and Gate placement stays armed for consecutive left-clicks. Locked towers show their unlock threshold in the tooltip and enable when banked research reaches it. The ground preview renders green when valid and red when blocked; right-click or `Esc` cancels placement without issuing a world command.
+- Build buttons (bottom panel): arm placement for Bunkhouse/Depot/Barracks/Gun Turret/Coal Furnace plus the research-gated Flame Tower (25%) and Crystal Lance (50%); Wall and Gate placement stays armed for consecutive left-clicks. Locked towers show their unlock threshold in the tooltip and enable when banked research reaches it. Placement needs no worker selection — no selection, a soldier or a building selection all place the same way without changing it: a valid footprint is paid once and staffed automatically by up to four idle or gathering workers, and a site with no reachable worker waits without progress. A footprint with no possible approach cell rejects. The ground preview renders green when valid and red when blocked; right-click or `Esc` cancels placement without issuing a world command.
 - Train buttons: queue Worker on a selected Research Center, or Guard/Rifleman on a selected Barracks
 - Analyze button (top-centre research card): enabled while Playing whenever the owned Research Center is alive — no selection required — converts 10 Crystals into +90 research points; the sim's typed reject shows in the status line when Crystals are short
 - Idle button (top right): selects and navigates to the next idle worker

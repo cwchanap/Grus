@@ -202,7 +202,7 @@ func _defense_placement_anchor(
 				if maxi(absi(x), absi(y)) != radius:
 					continue
 				var candidate := origin + Vector2i(x, y)
-				var preview: Dictionary = GrusBridge.placement_preview(builder_id, kind, candidate.x, candidate.y)
+				var preview: Dictionary = GrusBridge.placement_preview(kind, candidate.x, candidate.y)
 				if not bool(preview.get("valid", false)):
 					continue
 				var footprint := Rect2i(
@@ -3269,7 +3269,7 @@ func _run() -> void:
 				var candidate := Vector2i(floori(probe_ground.x) + x, floori(probe_ground.z) + y)
 				# A valid 2x2 Bunkhouse preview proves the pair is free,
 				# buildable ground; the probe view is presentation-only.
-				var probe_preview: Dictionary = GrusBridge.placement_preview(1, "Bunkhouse", candidate.x, candidate.y)
+				var probe_preview: Dictionary = GrusBridge.placement_preview("Bunkhouse", candidate.x, candidate.y)
 				if not bool(probe_preview.get("valid", false)):
 					continue
 				var probe_center_screen := camera.unproject_position(Vector3(float(candidate.x) + lance_width * 0.5, 0.0, float(candidate.y) + lance_depth * 0.5))
@@ -5016,7 +5016,7 @@ func _run() -> void:
 	if spending_anchor.x < 0:
 		_fail("could not find a valid pre-spend GunTurret anchor for Worker 2")
 		return
-	var spending_preview: Dictionary = GrusBridge.placement_preview(2, "GunTurret", spending_anchor.x, spending_anchor.y)
+	var spending_preview: Dictionary = GrusBridge.placement_preview("GunTurret", spending_anchor.x, spending_anchor.y)
 	var reserved_footprints: Array[Rect2i] = [Rect2i(
 		Vector2i(int(spending_preview.get("anchor_x", spending_anchor.x)), int(spending_preview.get("anchor_y", spending_anchor.y))),
 		Vector2i(int(spending_preview.get("width", 1)), int(spending_preview.get("height", 1))))]
@@ -5024,12 +5024,12 @@ func _run() -> void:
 	if rejected_anchor.x < 0:
 		_fail("could not find a non-overlapping valid GunTurret anchor for the delayed rejection probe")
 		return
-	var rejected_preview: Dictionary = GrusBridge.placement_preview(1, "GunTurret", rejected_anchor.x, rejected_anchor.y)
+	var rejected_preview: Dictionary = GrusBridge.placement_preview("GunTurret", rejected_anchor.x, rejected_anchor.y)
 	if not bool(spending_preview.get("valid", false)) or not bool(rejected_preview.get("valid", false)):
 		_fail("both turret previews must be valid before the queued spend executes")
 		return
 	var buildings_before_delayed_reject := get_tree().get_nodes_in_group("building_views").size()
-	if not GrusBridge.place_building(2, "GunTurret", spending_anchor.x, spending_anchor.y):
+	if not GrusBridge.place_building("GunTurret", spending_anchor.x, spending_anchor.y):
 		_fail("pre-spend GunTurret command was not queued")
 		return
 	var feedback_before_delayed_reject := int(GrusBridge.command_feedback_revision())
@@ -5691,14 +5691,14 @@ func _run() -> void:
 		return absf(a.x + 0.5 - rc_ground_x) < absf(b.x + 0.5 - rc_ground_x))
 	var wall_anchor := Vector2i(-1, -1)
 	for candidate_anchor in anchor_candidates:
-		var anchor_preview: Dictionary = GrusBridge.placement_preview(1, "Wall", candidate_anchor.x, candidate_anchor.y)
+		var anchor_preview: Dictionary = GrusBridge.placement_preview("Wall", candidate_anchor.x, candidate_anchor.y)
 		if bool(anchor_preview.get("valid", false)):
 			wall_anchor = candidate_anchor
 			break
 	if wall_anchor.x < 0:
 		_fail("no valid Wall anchor along the Research Center's north edge")
 		return
-	if not GrusBridge.place_building(1, "Wall", wall_anchor.x, wall_anchor.y):
+	if not GrusBridge.place_building("Wall", wall_anchor.x, wall_anchor.y):
 		_fail("radius-steal Wall placement was not queued")
 		return
 	if not GrusBridge.set_sim_speed(20.0):
@@ -6051,7 +6051,7 @@ func _run() -> void:
 					break
 			if near_unit:
 				continue
-			var preview: Dictionary = GrusBridge.placement_preview(1, "Gate", candidate.x, candidate.y)
+			var preview: Dictionary = GrusBridge.placement_preview("Gate", candidate.x, candidate.y)
 			if not bool(preview.get("valid", false)):
 				continue
 			var cell_screen := camera.unproject_position(Vector3(float(candidate.x) + 0.5, 0.0, float(candidate.y) + 0.5))
@@ -6065,7 +6065,7 @@ func _run() -> void:
 	if gate_anchor.x < 0:
 		_fail("no valid on-screen Gate anchor south of the Research Center for the corridor click")
 		return
-	if not GrusBridge.place_building(1, "Gate", gate_anchor.x, gate_anchor.y):
+	if not GrusBridge.place_building("Gate", gate_anchor.x, gate_anchor.y):
 		_fail("the corridor-click Gate placement was not queued")
 		return
 	var gate_box := [null]
@@ -6104,17 +6104,48 @@ func _run() -> void:
 	if not GrusBridge.set_sim_speed(0.25):
 		_fail("could not slow the sim for the gate corridor crossing")
 		return
-	if not GrusBridge.move_units(PackedInt32Array([int(gate_worker.get_meta("unit_id", -1))]), Vector2(float(gate_anchor.x) + 0.5, float(gate_anchor.y) - 0.5)):
-		_fail("the gate crossing move was not queued")
-		return
-	if not await _wait_until(_accepted_since.bind(corridor_revision), 10.0,
-			"the gate crossing move was not accepted by the sim"):
-		return
 	var gate_worker_id := int(gate_worker.get_meta("unit_id", -1))
+	# A released builder can idle on the direct outside cell, in which case
+	# the sim assigns a neighbour and the route never enters the corridor.
+	# Try the north neighbours until the sim assigns the requested goal
+	# itself — that exact-goal acceptance is what proves the direct route.
+	var crossing_goals: Array[Vector2] = []
+	for cell in [
+		Vector2i(gate_anchor.x, gate_anchor.y - 1),
+		Vector2i(gate_anchor.x - 1, gate_anchor.y - 1),
+		Vector2i(gate_anchor.x + 1, gate_anchor.y - 1),
+		Vector2i(gate_anchor.x, gate_anchor.y - 2),
+		Vector2i(gate_anchor.x - 1, gate_anchor.y - 2),
+		Vector2i(gate_anchor.x + 1, gate_anchor.y - 2),
+	]:
+		crossing_goals.append(Vector2(cell.x + 0.5, cell.y + 0.5))
+	var assigned_goal := false
+	for candidate in crossing_goals:
+		if not GrusBridge.move_units(PackedInt32Array([gate_worker_id]), candidate):
+			continue
+		if not await _wait_until(_accepted_since.bind(corridor_revision), 10.0,
+				"the gate crossing move was not accepted by the sim"):
+			return
+		var goal_snapshot: Dictionary = GrusBridge.unit_task_snapshot(gate_worker_id)
+		if int(goal_snapshot.get("move_goal_x", -1)) == floori(candidate.x) \
+				and int(goal_snapshot.get("move_goal_y", -1)) == floori(candidate.y):
+			assigned_goal = true
+			break
+		corridor_revision = int(GrusBridge.command_feedback_revision())
+	if not assigned_goal:
+		_fail("no direct gate crossing goal was assignable; snapshot=%s" % [
+			str(GrusBridge.unit_task_snapshot(gate_worker_id))])
+		return
 	if not await _wait_until(func():
 			var view := _unit_view(gate_worker_id)
 			return view != null and Vector2(view.global_position.x, view.global_position.z).distance_to(gate_center) <= 0.15,
-			10.0, "the crossing worker never entered the Gate corridor"):
+			10.0, "the crossing worker never entered the Gate corridor",
+			func():
+				var view := _unit_view(gate_worker_id)
+				return "id=%d task=%s pos=%s gate=%s anchor=%s" % [
+					gate_worker_id, str(GrusBridge.unit_task_snapshot(gate_worker_id)),
+					str(Vector2(view.global_position.x, view.global_position.z)) if view != null else "gone",
+					str(gate_center), str(gate_anchor)]):
 		return
 	if not GrusBridge.stop_units(PackedInt32Array([gate_worker_id])):
 		_fail("the corridor stop was not queued")

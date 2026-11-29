@@ -38,7 +38,6 @@ pub enum PlayerCommand {
     Units(UnitCommand),
     PlaceBuilding {
         issuer: TeamId,
-        builder: UnitId,
         kind: BuildingKind,
         anchor: GridPos,
     },
@@ -217,10 +216,9 @@ pub fn apply_player_command(
         PlayerCommand::Units(units) => apply_unit_command(world, map, units),
         PlayerCommand::PlaceBuilding {
             issuer,
-            builder,
             kind,
             anchor,
-        } => apply_place_building(world, map, issuer, builder, kind, anchor),
+        } => apply_place_building(world, map, issuer, kind, anchor),
         PlayerCommand::ResumeConstruction {
             issuer,
             builder,

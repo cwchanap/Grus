@@ -1,11 +1,11 @@
 //! An outside gatherer must keep depositing at the Research Center
 //! after a Wall ring + Gate closes around it.
 
-use bevy::prelude::World;
+use bevy::prelude::{Entity, World};
 use grus_sim::{
-    BuildingKind, GridMap, GridPos, MapFixture, PlayerCommand, ResourceId, SIM_STEP_SECONDS,
-    TeamEconomy, TeamId, UnitId, UnitIndex, WorkerTask, apply_player_command, seed_skirmish,
-    step_construction, step_economy, step_movement,
+    BuildingId, BuildingKind, GridMap, GridPos, MapFixture, PlayerCommand, ResourceId,
+    SIM_STEP_SECONDS, TeamEconomy, TeamId, UnitId, UnitIndex, WorkerTask, apply_player_command,
+    seed_skirmish, step_construction, step_economy, step_movement,
 };
 
 const TEAM: TeamId = TeamId(1);
@@ -66,6 +66,26 @@ fn gatherer_deposits_through_gate_after_ring_closes() {
     }
     assert_eq!(ring.len(), 28);
 
+    // Automatic staffing would recruit these workers onto the ring sites and
+    // park their approach goals on later ring cells, so the rapid ring
+    // placement is staged with every worker on a dummy distant assignment.
+    // The gatherer's real task is restored before the deposit leg; this test
+    // is about Gate passability, not staffing.
+    let parked: Vec<(Entity, WorkerTask)> = world
+        .resource::<UnitIndex>()
+        .iter()
+        .map(|(_, entity)| (*entity, world.get::<WorkerTask>(*entity).unwrap().clone()))
+        .collect();
+    for (entity, _) in &parked {
+        world
+            .entity_mut(*entity)
+            .insert(WorkerTask::ToConstruction {
+                building: BuildingId(99),
+                slot: GridPos::new(0, 0),
+                resume: None,
+            });
+    }
+
     // Place the Gate first, then walls as fast as the sim accepts them,
     // driving a few ticks between placements like the real smoke.
     for (i, cell) in ring.iter().enumerate() {
@@ -79,13 +99,15 @@ fn gatherer_deposits_through_gate_after_ring_closes() {
             &mut map,
             PlayerCommand::PlaceBuilding {
                 issuer: TEAM,
-                builder: UnitId(4),
                 kind,
                 anchor: *cell,
             },
         );
         assert_eq!(outcome.reject, None, "placement {i} at {cell:?} rejected");
         drive(&mut world, &mut map, 40); // 2 sim-s between placements
+    }
+    for (entity, task) in parked {
+        world.entity_mut(entity).insert(task);
     }
 
     // The ring is now fully placed (every cell blocked): deposits after this
