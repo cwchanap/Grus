@@ -97,7 +97,6 @@ fn spawn_building(
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete: true,
-                    active_builder: None,
                 },
             },
             footprint,
@@ -1018,6 +1017,7 @@ fn destroying_a_construction_site_cancels_every_tasking_worker() {
         WorkerTask::ToConstruction {
             building: BuildingId(1),
             slot: GridPos::new(11, 10),
+            resume: None,
         },
         MoveOrder {
             waypoints: vec![map.cell_center(GridPos::new(11, 10))],
@@ -1038,14 +1038,9 @@ fn destroying_a_construction_site_cancels_every_tasking_worker() {
         GatherProgress::default(),
         WorkerTask::Constructing {
             building: BuildingId(1),
+            resume: None,
         },
     ));
-    world
-        .get_mut::<Building>(site)
-        .unwrap()
-        .construction
-        .active_builder = Some(UnitId(3));
-
     spawn_combatant(
         &mut world,
         UnitId(1),

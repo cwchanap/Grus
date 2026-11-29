@@ -57,7 +57,6 @@ fn complete_building(
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete: true,
-                    active_builder: None,
                 },
             },
             footprint,
@@ -91,7 +90,6 @@ fn incomplete_building(
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete: false,
-                    active_builder: None,
                 },
             },
             footprint,

@@ -260,7 +260,6 @@ pub fn seed_skirmish(world: &mut World, map: &mut GridMap, fixture: &MapFixture)
                     construction: ConstructionState {
                         progress_seconds: 0.0,
                         complete: true,
-                        active_builder: None,
                     },
                 },
                 footprint,

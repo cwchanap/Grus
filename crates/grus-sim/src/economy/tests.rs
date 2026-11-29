@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use bevy::math::Vec2;
 
 use super::*;
+use crate::buildings::Building;
 use crate::catalog::unit_spec;
 use crate::commands::{
     PlayerCommand, UnitCommand, UnitCommandKind, apply_player_command, spawn_unit,
@@ -624,7 +625,6 @@ fn walled_in_gatherer_idles_through_cleanup_preserving_carry() {
                 construction: crate::buildings::ConstructionState {
                     progress_seconds: 0.0,
                     complete: true,
-                    active_builder: None,
                 },
             },
             Footprint::new(GridPos::new(16, 16), 4, 4),
@@ -734,7 +734,6 @@ fn nearest_dropoff_orders_by_geometric_center_not_anchor() {
                 construction: crate::buildings::ConstructionState {
                     progress_seconds: 0.0,
                     complete: true,
-                    active_builder: None,
                 },
             },
             Footprint::new(GridPos::new(12, 46), 4, 4),
@@ -753,7 +752,6 @@ fn nearest_dropoff_orders_by_geometric_center_not_anchor() {
                 construction: crate::buildings::ConstructionState {
                     progress_seconds: 0.0,
                     complete: true,
-                    active_builder: None,
                 },
             },
             Footprint::new(GridPos::new(13, 44), 2, 2),
@@ -813,7 +811,6 @@ fn nearest_dropoff_breaks_distance_ties_on_building_id() {
                     construction: crate::buildings::ConstructionState {
                         progress_seconds: 0.0,
                         complete: true,
-                        active_builder: None,
                     },
                 },
                 Footprint::new(anchor, 2, 2),
@@ -1151,7 +1148,6 @@ fn deposited_workers_route_back_to_their_finite_source() {
                 construction: crate::buildings::ConstructionState {
                     progress_seconds: 0.0,
                     complete: true,
-                    active_builder: None,
                 },
             },
             Footprint::new(GridPos::new(16, 16), 4, 4),
@@ -1563,5 +1559,441 @@ fn cold_surface_efficiency_does_not_slow_gathering() {
             amount: NonZeroU32::new(1).unwrap()
         }),
         "cold must leave the gather cadence at real time"
+    );
+}
+
+/// Spawns a completed Team-1 Depot at `anchor`, blocking its footprint — the
+/// drop-off target for the automatic-return tests.
+fn return_depot(world: &mut World, map: &mut GridMap, id: BuildingId, anchor: GridPos) -> Entity {
+    let entity = world
+        .spawn((
+            Building {
+                id,
+                team: TeamId(1),
+                kind: crate::catalog::BuildingKind::Depot,
+                construction: crate::buildings::ConstructionState {
+                    progress_seconds: 0.0,
+                    complete: true,
+                },
+            },
+            Footprint::new(anchor, 2, 2),
+            Dropoff { team: TeamId(1) },
+        ))
+        .id();
+    for cell in Footprint::new(anchor, 2, 2).cells() {
+        map.set_blocked(cell, true);
+    }
+    world
+        .get_resource_or_insert_with(BuildingIndex::default)
+        .insert(id, entity);
+    entity
+}
+
+fn carrying(kind: ResourceKind, amount: u32) -> Carry {
+    Carry::Holding {
+        kind,
+        amount: NonZeroU32::new(amount).unwrap(),
+    }
+}
+
+/// Live source, empty-handed: the released builder walks to the original
+/// source and reserves its current cell plus the new nonempty goal.
+#[test]
+fn return_to_a_live_source_walks_the_empty_handed_worker_back() {
+    let mut world = World::new();
+    let mut map = GridMap::new(24, 24);
+    test_economy(&mut world);
+
+    let source = ResourceId(1);
+    let source_entity = spawn_resource_source(
+        &mut world,
+        &mut map,
+        source,
+        ResourceKind::Food,
+        GridPos::new(4, 16),
+        40,
+    );
+    let worker = spawn_worker(&mut world, UnitId(1), Vec2::new(10.5, 10.5));
+    let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
+
+    assert!(return_worker_to_source(
+        &mut world, &map, worker, source, &mut used
+    ));
+
+    let WorkerTask::ToSource {
+        source: assigned,
+        slot,
+    } = world.get::<WorkerTask>(worker).unwrap()
+    else {
+        panic!(
+            "expected ToSource, got {:?}",
+            world.get::<WorkerTask>(worker)
+        );
+    };
+    assert_eq!(*assigned, source);
+    let footprint = *world.get::<Footprint>(source_entity).unwrap();
+    assert!(footprint.is_immediately_adjacent(*slot));
+    assert_eq!(
+        world.get::<MoveOrder>(worker).map(|order| order.goal),
+        Some(*slot)
+    );
+    assert_eq!(used.get(&GridPos::new(10, 10)), Some(&1));
+    assert_eq!(used.get(slot), Some(&1));
+}
+
+/// Live source while carrying: deposit at an own drop-off first, retaining the
+/// original source id for the post-deposit return.
+#[test]
+fn return_to_a_live_source_deposits_carry_first() {
+    let mut world = World::new();
+    let mut map = GridMap::new(24, 24);
+    test_economy(&mut world);
+
+    let source = ResourceId(1);
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        source,
+        ResourceKind::Food,
+        GridPos::new(4, 16),
+        40,
+    );
+    return_depot(&mut world, &mut map, BuildingId(7), GridPos::new(16, 16));
+    let worker = spawn_worker(&mut world, UnitId(1), Vec2::new(10.5, 10.5));
+    world
+        .entity_mut(worker)
+        .insert(carrying(ResourceKind::Food, 5));
+    let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
+
+    assert!(return_worker_to_source(
+        &mut world, &map, worker, source, &mut used
+    ));
+
+    let WorkerTask::ToDropoff {
+        source: assigned,
+        dropoff,
+        ..
+    } = world.get::<WorkerTask>(worker).unwrap()
+    else {
+        panic!(
+            "expected ToDropoff, got {:?}",
+            world.get::<WorkerTask>(worker)
+        );
+    };
+    assert_eq!(*assigned, source);
+    assert_eq!(*dropoff, BuildingId(7));
+    assert_eq!(
+        world.get::<Carry>(worker),
+        Some(&carrying(ResourceKind::Food, 5)),
+        "automatic return never discards Carry"
+    );
+}
+
+/// Known-depleted source while carrying: deposit at an own drop-off with the
+/// original depleted source id, so the existing post-deposit same-kind
+/// fallback runs afterwards.
+#[test]
+fn return_after_depletion_deposits_before_the_same_kind_fallback() {
+    let mut world = World::new();
+    let mut map = GridMap::new(24, 24);
+    test_economy(&mut world);
+
+    let depleted = ResourceId(1);
+    let source_entity = spawn_resource_source(
+        &mut world,
+        &mut map,
+        depleted,
+        ResourceKind::Food,
+        GridPos::new(4, 16),
+        0,
+    );
+    for cell in world.get::<Footprint>(source_entity).unwrap().cells() {
+        map.set_blocked(cell, false);
+    }
+    world.despawn(source_entity);
+    world
+        .resource_mut::<ResourceIndex>()
+        .remove_depleted(depleted, ResourceKind::Food);
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        ResourceId(2),
+        ResourceKind::Food,
+        GridPos::new(20, 20),
+        40,
+    );
+    return_depot(&mut world, &mut map, BuildingId(7), GridPos::new(16, 16));
+    let worker = spawn_worker(&mut world, UnitId(1), Vec2::new(10.5, 10.5));
+    world
+        .entity_mut(worker)
+        .insert(carrying(ResourceKind::Food, 5));
+    let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
+
+    assert!(return_worker_to_source(
+        &mut world, &map, worker, depleted, &mut used
+    ));
+
+    let WorkerTask::ToDropoff {
+        source: assigned,
+        dropoff,
+        ..
+    } = world.get::<WorkerTask>(worker).unwrap()
+    else {
+        panic!(
+            "expected ToDropoff, got {:?}",
+            world.get::<WorkerTask>(worker)
+        );
+    };
+    assert_eq!(*assigned, depleted, "the depleted source id is retained");
+    assert_eq!(*dropoff, BuildingId(7));
+}
+
+/// Known-depleted source while empty-handed: use the existing nearest
+/// explored same-kind source selection, with a stable `ResourceId` tie-break.
+#[test]
+fn return_after_depletion_picks_the_nearest_explored_same_kind_source() {
+    let mut world = World::new();
+    let mut map = GridMap::new(24, 24);
+    test_economy(&mut world);
+
+    let depleted = ResourceId(1);
+    let source_entity = spawn_resource_source(
+        &mut world,
+        &mut map,
+        depleted,
+        ResourceKind::Food,
+        GridPos::new(10, 2),
+        0,
+    );
+    for cell in world.get::<Footprint>(source_entity).unwrap().cells() {
+        map.set_blocked(cell, false);
+    }
+    world.despawn(source_entity);
+    world
+        .resource_mut::<ResourceIndex>()
+        .remove_depleted(depleted, ResourceKind::Food);
+    // Two same-kind sources exactly equidistant from the worker: the lower
+    // ResourceId must win regardless of index iteration order.
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        ResourceId(3),
+        ResourceKind::Food,
+        GridPos::new(16, 16),
+        40,
+    );
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        ResourceId(2),
+        ResourceKind::Food,
+        GridPos::new(4, 4),
+        40,
+    );
+    let worker = spawn_worker(&mut world, UnitId(1), Vec2::new(10.5, 10.5));
+    let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
+
+    assert!(return_worker_to_source(
+        &mut world, &map, worker, depleted, &mut used
+    ));
+
+    let WorkerTask::ToSource {
+        source: assigned, ..
+    } = world.get::<WorkerTask>(worker).unwrap()
+    else {
+        panic!(
+            "expected ToSource, got {:?}",
+            world.get::<WorkerTask>(worker)
+        );
+    };
+    assert_eq!(
+        *assigned,
+        ResourceId(2),
+        "the lower ResourceId wins an exact distance tie"
+    );
+}
+
+/// A missing source with no depletion record fails silently even when a
+/// drop-off is available: the released worker stays Idle, its Carry survives,
+/// no route feedback is recorded, and its own reservations are restored.
+#[test]
+fn failed_return_idles_without_carry_loss_or_feedback() {
+    let mut world = World::new();
+    let mut map = GridMap::new(24, 24);
+    test_economy(&mut world);
+    return_depot(&mut world, &mut map, BuildingId(7), GridPos::new(16, 16));
+
+    let worker = spawn_worker(&mut world, UnitId(1), Vec2::new(10.5, 10.5));
+    world
+        .entity_mut(worker)
+        .insert(carrying(ResourceKind::Food, 5));
+    let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
+
+    assert!(!return_worker_to_source(
+        &mut world,
+        &map,
+        worker,
+        ResourceId(9_999),
+        &mut used
+    ));
+
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    assert!(world.get::<MoveOrder>(worker).is_none());
+    assert_eq!(
+        world.get::<Carry>(worker),
+        Some(&carrying(ResourceKind::Food, 5)),
+        "a failed return never discards Carry"
+    );
+    assert_eq!(used.get(&GridPos::new(10, 10)), Some(&1));
+    assert!(
+        world.get_resource::<LastRouteReject>().is_none(),
+        "automatic return failures never surface as route feedback"
+    );
+}
+
+/// Live source, carrying, but no reachable drop-off: fail with Carry intact,
+/// Idle, and no typed feedback.
+#[test]
+fn return_without_a_reachable_dropoff_idles_silently() {
+    let mut world = World::new();
+    let mut map = GridMap::new(24, 24);
+    test_economy(&mut world);
+
+    let source = ResourceId(1);
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        source,
+        ResourceKind::Food,
+        GridPos::new(4, 16),
+        40,
+    );
+    let worker = spawn_worker(&mut world, UnitId(1), Vec2::new(10.5, 10.5));
+    world
+        .entity_mut(worker)
+        .insert(carrying(ResourceKind::Food, 5));
+    let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
+
+    assert!(!return_worker_to_source(
+        &mut world, &map, worker, source, &mut used
+    ));
+
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    assert_eq!(
+        world.get::<Carry>(worker),
+        Some(&carrying(ResourceKind::Food, 5))
+    );
+    assert!(world.get_resource::<LastRouteReject>().is_none());
+}
+
+/// Two released workers competing for the same source get distinct slots from
+/// one shared reservation map.
+#[test]
+fn competing_returns_take_distinct_source_slots() {
+    let mut world = World::new();
+    let mut map = GridMap::new(24, 24);
+    test_economy(&mut world);
+
+    let source = ResourceId(1);
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        source,
+        ResourceKind::Food,
+        GridPos::new(10, 16),
+        40,
+    );
+    let first = spawn_worker(&mut world, UnitId(1), Vec2::new(8.5, 10.5));
+    let second = spawn_worker(&mut world, UnitId(2), Vec2::new(12.5, 10.5));
+    let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
+
+    assert!(return_worker_to_source(
+        &mut world, &map, first, source, &mut used
+    ));
+    assert!(return_worker_to_source(
+        &mut world, &map, second, source, &mut used
+    ));
+
+    let slot_of = |worker| match world.get::<WorkerTask>(worker).unwrap() {
+        WorkerTask::ToSource { slot, .. } => *slot,
+        task => panic!("expected ToSource, got {task:?}"),
+    };
+    let (first_slot, second_slot) = (slot_of(first), slot_of(second));
+    assert_ne!(first_slot, second_slot);
+    assert_eq!(used.get(&first_slot), Some(&1));
+    assert_eq!(used.get(&second_slot), Some(&1));
+}
+
+/// Automatic return trusts the caller's fog-aware reservations: a hidden enemy
+/// on the source's only free approach cell never blocks the released builder,
+/// while the same cell reserves once it is on camera.
+#[test]
+fn automatic_return_ignores_hidden_foreign_occupancy() {
+    let (mut world, mut map) = skirmish_world();
+    reveal(&mut world, &map);
+
+    let (source, entity) = world
+        .resource::<ResourceIndex>()
+        .iter()
+        .filter(|(_, entity)| world.get::<Building>(**entity).is_none())
+        .max_by_key(|(_, entity)| {
+            let footprint = world.get::<Footprint>(**entity).unwrap();
+            footprint.center().x as i32
+        })
+        .map(|(id, entity)| (*id, *entity))
+        .unwrap();
+    let footprint = *world.get::<Footprint>(entity).unwrap();
+    let free = footprint
+        .perimeter_cells()
+        .into_iter()
+        .filter(|cell| map.is_walkable(*cell))
+        .min_by_key(|cell| cell.x)
+        .unwrap();
+    for cell in footprint.perimeter_cells() {
+        if cell != free {
+            map.set_blocked(cell, true);
+        }
+    }
+
+    // Explore the source, then leave: its ground stays explored while the
+    // approach cell leaves current vision.
+    let scout = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
+    world.entity_mut(scout).insert(SimPosition::new(
+        map.cell_center(GridPos::new(free.x - 5, free.y)),
+    ));
+    refresh_visibility(&mut world, &map);
+    assert!(explored_by(&world, TeamId(1), footprint));
+    world
+        .entity_mut(scout)
+        .insert(SimPosition::new(map.cell_center(GridPos::new(20, 44))));
+    refresh_visibility(&mut world, &map);
+    assert!(!visible_to(&world, TeamId(1), free));
+
+    let enemy = spawn_worker(&mut world, UnitId(80), map.cell_center(free));
+    world.entity_mut(enemy).insert(Unit {
+        id: UnitId(80),
+        team: TeamId(2),
+        kind: UnitKind::Worker,
+        speed: 6.0,
+    });
+    refresh_visibility(&mut world, &map);
+    assert!(!visible_to(&world, TeamId(1), free));
+
+    let released = spawn_worker(
+        &mut world,
+        UnitId(90),
+        map.cell_center(GridPos::new(30, 44)),
+    );
+    let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
+    assert!(!used.contains_key(&free));
+    assert!(return_worker_to_source(
+        &mut world, &map, released, source, &mut used
+    ));
+    assert!(
+        matches!(
+            world.get::<WorkerTask>(released),
+            Some(WorkerTask::ToSource { slot, .. }) if *slot == free
+        ),
+        "a hidden occupant never reserves the automatic return slot"
     );
 }

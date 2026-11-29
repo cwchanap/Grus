@@ -1065,7 +1065,7 @@ pub(crate) fn destroy_building(world: &mut World, map: &mut GridMap, entity: Ent
         for (worker, task) in query.iter(world) {
             let references_destroyed = match *task {
                 WorkerTask::ToConstruction { building, .. }
-                | WorkerTask::Constructing { building } => Some(building) == building_id,
+                | WorkerTask::Constructing { building, .. } => Some(building) == building_id,
                 WorkerTask::ToDropoff { dropoff, .. } => Some(dropoff) == building_id,
                 WorkerTask::ToSource { .. } | WorkerTask::Gathering { .. } | WorkerTask::Idle => {
                     false

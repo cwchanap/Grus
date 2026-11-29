@@ -129,7 +129,7 @@ fn production_completion_spawns_after_movement_so_the_rallied_unit_marches_next_
     assert!(
         matches!(
             world.get::<WorkerTask>(builder),
-            Some(WorkerTask::Constructing { building }) if *building == BARRACKS
+            Some(WorkerTask::Constructing { building, .. }) if *building == BARRACKS
         ),
         "the builder arrival must transition inside this tick's construction step"
     );
@@ -645,7 +645,6 @@ fn seed_completed_building(
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete: true,
-                    active_builder: None,
                 },
             },
             footprint,
@@ -828,7 +827,7 @@ fn movement_arrival_is_visible_to_construction_and_economy_in_the_same_tick() {
 
     let builder = world.resource::<UnitIndex>().entity(UnitId(2)).unwrap();
     let (barracks_id, build_slot) = match world.get::<WorkerTask>(builder).unwrap() {
-        WorkerTask::ToConstruction { building, slot } => (*building, *slot),
+        WorkerTask::ToConstruction { building, slot, .. } => (*building, *slot),
         other => panic!("placement must task its builder, got {other:?}"),
     };
     world.entity_mut(builder).remove::<MoveOrder>();
@@ -859,7 +858,7 @@ fn movement_arrival_is_visible_to_construction_and_economy_in_the_same_tick() {
     assert!(
         matches!(
             world.get::<WorkerTask>(builder),
-            Some(WorkerTask::Constructing { building }) if *building == barracks_id
+            Some(WorkerTask::Constructing { building, .. }) if *building == barracks_id
         ),
         "the build arrival must transition inside this tick's construction step"
     );
@@ -957,6 +956,7 @@ fn construction_completion_feeds_production_in_the_same_tick() {
         SimPosition::new(map.cell_center(slot)),
         WorkerTask::Constructing {
             building: bunkhouse_id,
+            resume: None,
         },
     ));
     world

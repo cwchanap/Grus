@@ -45,7 +45,6 @@ fn spawn_building(
                 construction: ConstructionState {
                     progress_seconds: 0.0,
                     complete,
-                    active_builder: None,
                 },
             },
             footprint,
