@@ -20,6 +20,7 @@ use crate::tick::step_tick;
 use crate::visibility::{VisibilityMap, explored_by, refresh_visibility, visible_to};
 use crate::waves::WaveState;
 use bevy::math::Vec2;
+use bevy::prelude::{Add, On, ResMut};
 
 fn setup_build_test() -> (World, GridMap, Entity) {
     let mut world = World::new();
@@ -5005,29 +5006,49 @@ fn seal_worker_in(world: &World, map: &mut GridMap, worker: Entity) -> Vec<GridP
     sealed
 }
 
-/// A destroyed site is gone from the index and its cells walkable before any
-/// release; the affected builders — captured regardless of ECS insertion
-/// order — are released in stable `UnitId` order: the lowest id takes the one
-/// alternate slot, the next returns to its remembered source, and the rest
-/// idle. No completion effect is granted because the site never completed.
+/// Records every `Dropoff` grant so a destroyed grant-bearing site can prove
+/// the completion path never ran before despawn.
+#[derive(Resource, Default)]
+struct GrantLog(Vec<Entity>);
+
+/// A destroyed grant-bearing site is gone from the index, despawned, and never
+/// runs the completion grant. Every affected assignment — arrived or walking,
+/// even a later worker's live goal on the only slot the surviving site can
+/// offer — is captured and cleared before the shared reservation map is
+/// seeded, so the lowest id takes that slot and the old orders disappear.
 #[test]
 fn destruction_releases_builders_to_site_source_and_idle_in_unit_id_order() {
-    let (mut world, mut map, _idle) = setup_build_test();
+    let (mut world, mut map, arrived) = setup_build_test();
+    world.insert_resource(GrantLog::default());
+    world.add_observer(|add: On<Add, Dropoff>, mut log: ResMut<GrantLog>| {
+        log.0.push(add.entity);
+    });
+
+    // The destroyed site is a Depot: completion would grant a Dropoff, so the
+    // observer above proves destruction never runs the grant.
     let destroyed = spawn_incomplete_site(
         &mut world,
         &mut map,
         BuildingId(50),
-        BuildingKind::Wall,
-        GridPos::new(30, 30),
+        BuildingKind::Depot,
+        GridPos::new(20, 20),
     );
-    spawn_incomplete_site(
+    let surviving = spawn_incomplete_site(
         &mut world,
         &mut map,
         BuildingId(51),
-        BuildingKind::Wall,
-        GridPos::new(40, 30),
+        BuildingKind::Depot,
+        GridPos::new(23, 20),
     );
-    let only_slot = leave_one_approach_cell(&mut map, GridPos::new(40, 30));
+    // (22,20) is on both footprints' perimeter and is the surviving site's
+    // only approach cell.
+    let shared_slot = GridPos::new(22, 20);
+    let surviving_footprint = Footprint::new(GridPos::new(23, 20), 2, 2);
+    for cell in surviving_footprint.perimeter_cells() {
+        if cell != shared_slot {
+            map.set_blocked(cell, true);
+        }
+    }
     spawn_test_source(
         &mut world,
         &mut map,
@@ -5038,28 +5059,52 @@ fn destruction_releases_builders_to_site_source_and_idle_in_unit_id_order() {
     );
     let source_slot = leave_one_approach_cell(&mut map, GridPos::new(50, 50));
 
-    // ECS insertion order deliberately differs from UnitId order.
-    for (id, resume) in [
-        (9u32, None),
-        (5, Some(ResourceId(1))),
-        (7, None),
-        (3, Some(ResourceId(1))),
-        (2, None),
+    // The lowest id already arrived on the destroyed site's west perimeter.
+    world.entity_mut(arrived).insert((
+        SimPosition::new(map.cell_center(GridPos::new(19, 20))),
+        WorkerTask::Constructing {
+            building: BuildingId(50),
+            resume: None,
+        },
+    ));
+
+    // ECS insertion order deliberately differs from UnitId order. Worker 9 is
+    // a later id whose live old order claims the only cell the first release
+    // could otherwise take; worker 2 is walking to another old goal.
+    for (id, slot, resume, order) in [
+        (9u32, shared_slot, None, Some(shared_slot)),
+        (5, GridPos::new(19, 22), Some(ResourceId(1)), None),
+        (7, GridPos::new(21, 22), None, None),
+        (3, GridPos::new(19, 21), Some(ResourceId(1)), None),
+        (2, GridPos::new(20, 19), None, Some(GridPos::new(20, 19))),
     ] {
-        spawn_test_worker(
+        let entity = spawn_test_worker(
             &mut world,
             id,
             Vec2::new(10.5 + id as f32, 20.5),
             WorkerTask::ToConstruction {
                 building: BuildingId(50),
-                slot: GridPos::new(30, 29),
+                slot,
                 resume,
             },
         );
+        if let Some(goal) = order {
+            world.entity_mut(entity).insert(MoveOrder {
+                waypoints: vec![map.cell_center(goal)],
+                next: 0,
+                goal,
+                map_revision: map.revision(),
+                last_failed_replan: None,
+            });
+        }
     }
 
     destroy_building(&mut world, &mut map, destroyed);
 
+    assert!(
+        world.get_entity(destroyed).is_err(),
+        "the destroyed site entity is despawned before any release"
+    );
     assert!(
         world
             .resource::<BuildingIndex>()
@@ -5067,10 +5112,12 @@ fn destruction_releases_builders_to_site_source_and_idle_in_unit_id_order() {
             .is_none(),
         "a destroyed site leaves the stable index before any release"
     );
-    assert!(
-        map.is_walkable(GridPos::new(30, 30)),
-        "the destroyed footprint is free ground before any release"
-    );
+    for cell in Footprint::new(GridPos::new(20, 20), 2, 2).cells() {
+        assert!(
+            map.is_walkable(cell),
+            "the destroyed footprint {cell:?} is free ground before any release"
+        );
+    }
 
     let task = |id: u32| {
         world
@@ -5080,12 +5127,18 @@ fn destruction_releases_builders_to_site_source_and_idle_in_unit_id_order() {
     };
     assert!(
         matches!(
-            task(2),
+            task(1),
             Some(WorkerTask::ToConstruction { building, slot, .. })
-                if building == BuildingId(51) && slot == only_slot
+                if building == BuildingId(51) && slot == shared_slot
         ),
-        "the lowest UnitId takes the one alternate slot: {:?}",
-        task(2)
+        "the arrived lowest UnitId takes the later worker's old goal slot: {:?}",
+        task(1)
+    );
+    let winner = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
+    assert_eq!(
+        world.get::<MoveOrder>(winner).map(|order| order.goal),
+        Some(shared_slot),
+        "the winning route targets the shared slot"
     );
     assert!(
         matches!(
@@ -5096,20 +5149,49 @@ fn destruction_releases_builders_to_site_source_and_idle_in_unit_id_order() {
         "the next builder returns to its remembered source: {:?}",
         task(3)
     );
-    for id in [5, 7, 9] {
+    for id in [2, 5, 7, 9] {
         assert_eq!(
             task(id),
             Some(WorkerTask::Idle),
             "a worker with no free slot or source idles: {id}"
         );
         let entity = world.resource::<UnitIndex>().entity(UnitId(id)).unwrap();
-        assert!(world.get::<MoveOrder>(entity).is_none());
+        assert!(
+            world.get::<MoveOrder>(entity).is_none(),
+            "worker {id}'s old order must be cleared before the batch releases"
+        );
     }
-    assert_eq!(assigned_builders(&world, BuildingId(51)), vec![UnitId(2)]);
-    // The destroyed site's progress and identity never grant completion.
+    assert_eq!(assigned_builders(&world, BuildingId(51)), vec![UnitId(1)]);
     assert_eq!(
         assigned_builders(&world, BuildingId(50)),
         Vec::<UnitId>::new()
+    );
+    let grants = world.resource::<GrantLog>();
+    assert!(
+        !grants.0.contains(&destroyed),
+        "destroying an incomplete Depot never grants its Dropoff"
+    );
+
+    // Positive control: the observer does see a real completion grant, so the
+    // assertion above cannot pass vacuously.
+    let completed = spawn_completed_building(
+        &mut world,
+        &mut map,
+        TeamId(1),
+        BuildingKind::Depot,
+        GridPos::new(40, 50),
+    );
+    let completed_entity = world
+        .resource::<BuildingIndex>()
+        .entity(completed)
+        .expect("authored Depot is indexed");
+    assert!(
+        world.resource::<GrantLog>().0.contains(&completed_entity),
+        "the Dropoff observer sees a genuine completion grant"
+    );
+    assert!(
+        world.get::<Dropoff>(surviving).is_none(),
+        "the surviving incomplete Depot still has no Dropoff"
     );
 }
 
@@ -5156,6 +5238,63 @@ fn failed_construction_route_releases_after_writeback_to_the_next_site() {
         Some(&RejectReason::Unreachable),
         "a real issued route keeps its typed reject"
     );
+}
+
+/// A failed construction handoff is released only after *every* movement
+/// writeback, including a non-failing mover that started on the alternate
+/// site's only approach cell and leaves it this step. Seeding reservations
+/// from the pre-step positions would keep that cell claimed and leave the
+/// builder without the slot.
+#[test]
+fn failed_construction_release_sees_a_later_movers_writeback() {
+    let (mut world, mut map, builder) = setup_build_test();
+    let active = place_test_wall(&mut world, &mut map, GridPos::new(12, 10));
+    let alternate = place_test_wall(&mut world, &mut map, GridPos::new(24, 10));
+    let slot = leave_one_approach_cell(&mut map, GridPos::new(24, 10));
+
+    // A non-failing mover starts on the alternate site's only approach cell
+    // and walks three cells north in this one step; its goal is nowhere near
+    // the slot, so only its old position could block the handoff.
+    let mover = spawn_test_worker(&mut world, 5, map.cell_center(slot), WorkerTask::Idle);
+    let destination = GridPos::new(slot.x, slot.y - 3);
+    world.entity_mut(mover).insert(MoveOrder {
+        waypoints: vec![map.cell_center(destination)],
+        next: 0,
+        goal: destination,
+        map_revision: map.revision(),
+        last_failed_replan: None,
+    });
+
+    let active_slot = match world.get::<WorkerTask>(builder) {
+        Some(WorkerTask::ToConstruction { building, slot, .. }) if *building == active => *slot,
+        other => panic!("placement must task the builder, got {other:?}"),
+    };
+    map.set_blocked(active_slot, true);
+
+    step_movement(&mut world, &map, 1.0);
+
+    assert_ne!(
+        map.world_to_cell(world.get::<SimPosition>(mover).unwrap().current),
+        slot,
+        "premise: the mover vacates the shared cell in this step"
+    );
+    assert!(
+        world.get::<MoveOrder>(mover).is_none(),
+        "premise: the mover's route finished inside this step"
+    );
+    assert!(
+        matches!(
+            world.get::<WorkerTask>(builder),
+            Some(WorkerTask::ToConstruction { building, slot: assigned, .. })
+                if *building == alternate && *assigned == slot
+        ),
+        "the release must see the mover's final writeback and take the vacated slot: {:?}",
+        world.get::<WorkerTask>(builder)
+    );
+    let order = world
+        .get::<MoveOrder>(builder)
+        .expect("the replacement route is installed");
+    assert_eq!(order.goal, slot);
 }
 
 /// Multiple construction routes may fail in one movement tick. Captured after
