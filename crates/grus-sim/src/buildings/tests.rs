@@ -12,7 +12,7 @@ use crate::ids::IdAllocator;
 use crate::movement::{SIM_STEP_SECONDS, step_movement};
 use crate::research::{ResearchState, unlock_points};
 use crate::session::{MatchPhase, MatchSession};
-use crate::visibility::{VisibilityMap, explored_by, refresh_visibility};
+use crate::visibility::{VisibilityMap, explored_by, refresh_visibility, visible_to};
 
 fn setup_build_test() -> (World, GridMap, Entity) {
     let mut world = World::new();
@@ -2857,6 +2857,379 @@ fn abandoned_site_never_progresses_without_a_builder() {
         state.progress_seconds, progress_before,
         "a site with no active builder must not advance"
     );
+}
+
+/// Review round 1, finding 1: placement validates and reserves an approach
+/// slot, then displaces a hidden occupant onto it. The command must install
+/// the validated task (keeping the remembered gathering source), not charge
+/// and leave the worker idle after a second, failing search.
+#[test]
+fn placement_keeps_the_validated_slot_when_displacement_claims_it() {
+    let (mut world, mut map, worker) = setup_build_test();
+    let anchor = GridPos::new(20, 20);
+    let only_slot = GridPos::new(19, 19);
+
+    // Explore the future footprint from close range, then step north: the
+    // footprint stays explored while its anchor leaves current vision, so
+    // the hidden occupant never surfaces to validation.
+    world
+        .entity_mut(worker)
+        .insert(SimPosition::new(Vec2::new(20.5, 21.5)));
+    reveal(&mut world, &map);
+    assert!(explored_by(&world, TeamId(1), anchor));
+    world
+        .entity_mut(worker)
+        .insert(SimPosition::new(Vec2::new(19.5, 9.5)));
+    refresh_visibility(&mut world, &map);
+    assert!(explored_by(&world, TeamId(1), anchor));
+    assert!(!visible_to(&world, TeamId(1), anchor));
+    assert!(visible_to(&world, TeamId(1), only_slot));
+
+    // Leave exactly one approach cell walkable; a hidden enemy stands on the
+    // anchor and will be displaced onto that cell.
+    for cell in Footprint::new(anchor, 1, 1).perimeter_cells() {
+        if cell != only_slot {
+            map.set_blocked(cell, true);
+        }
+    }
+    let enemy = spawn_unit(
+        &mut world,
+        UnitId(9),
+        TeamId(2),
+        map.cell_center(anchor),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    refresh_visibility(&mut world, &map);
+    assert!(!visible_to(&world, TeamId(1), anchor));
+
+    world.entity_mut(worker).insert(WorkerTask::Gathering {
+        source: ResourceId(7),
+    });
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            builder: UnitId(1),
+            kind: BuildingKind::Wall,
+            anchor,
+        },
+    );
+    assert_eq!(result.reject, None, "placement rejected: {result:?}");
+
+    let site = world
+        .resource::<BuildingIndex>()
+        .entity(BuildingId(10))
+        .expect("site registered");
+    assert!(!world.get::<Building>(site).unwrap().construction.complete);
+    assert_eq!(
+        map.world_to_cell(world.get::<SimPosition>(enemy).unwrap().current),
+        only_slot,
+        "the hidden occupant is displaced onto the planned slot"
+    );
+    let WorkerTask::ToConstruction {
+        building,
+        slot,
+        resume,
+    } = world.get::<WorkerTask>(worker).unwrap()
+    else {
+        panic!(
+            "a charge must not drop the builder to Idle: {:?}",
+            world.get::<WorkerTask>(worker)
+        );
+    };
+    assert_eq!(*building, BuildingId(10));
+    assert_eq!(*slot, only_slot, "the validated slot is installed");
+    assert_eq!(
+        *resume,
+        Some(ResourceId(7)),
+        "the gathering source survives"
+    );
+    assert!(world.get::<MoveOrder>(worker).is_some());
+}
+
+/// Review round 1, finding 2: the assignment seed includes the candidate's
+/// own cell, and the helper releases it exactly once, so another worker's
+/// goal at the same cell keeps the slot reserved.
+#[test]
+fn resume_cannot_double_book_a_slot_another_worker_claims() {
+    let (mut world, mut map, walker) = setup_build_test();
+    let placed = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            builder: UnitId(1),
+            kind: BuildingKind::Bunkhouse,
+            anchor: GridPos::new(13, 10),
+        },
+    );
+    assert_eq!(placed.reject, None, "placement rejected: {placed:?}");
+    let footprint = Footprint::new(GridPos::new(13, 10), 2, 2);
+    let claimed = world.get::<MoveOrder>(walker).expect("walker route").goal;
+    assert!(footprint.is_immediately_adjacent(claimed));
+    for cell in footprint.perimeter_cells() {
+        if cell != claimed {
+            map.set_blocked(cell, true);
+        }
+    }
+
+    // Another worker stands on the only slot while the first is still
+    // walking there; its current cell and the walker's goal are two
+    // references to the same reservation.
+    let other = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(1),
+        map.cell_center(claimed),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    world
+        .entity_mut(other)
+        .insert((Carry::Empty, GatherProgress::default(), WorkerTask::Idle));
+
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::ResumeConstruction {
+            issuer: TeamId(1),
+            builder: UnitId(2),
+            building: BuildingId(10),
+        },
+    );
+    assert_eq!(
+        result.reject,
+        Some(RejectReason::Crowded),
+        "the walker's claimed slot must stay reserved"
+    );
+    assert_eq!(world.get::<WorkerTask>(other), Some(&WorkerTask::Idle));
+    assert!(world.get::<MoveOrder>(other).is_none());
+    assert!(matches!(
+        world.get::<WorkerTask>(walker),
+        Some(WorkerTask::ToConstruction {
+            building: BuildingId(10),
+            ..
+        })
+    ));
+    assert_eq!(world.get::<MoveOrder>(walker).unwrap().goal, claimed);
+}
+
+/// Review round 1, finding 3: the census counts only live same-team workers,
+/// so foreign tasks and task-only entities consume neither progress nor
+/// capacity.
+#[test]
+fn foreign_construction_tasks_consume_neither_progress_nor_capacity() {
+    let (mut world, mut map, _) = setup_build_test();
+    let footprint = Footprint::new(GridPos::new(13, 10), 2, 2);
+    let perimeter = footprint.perimeter_cells();
+    let site = world
+        .spawn((
+            Building {
+                id: BuildingId(10),
+                team: TeamId(1),
+                kind: BuildingKind::Bunkhouse,
+                construction: ConstructionState {
+                    progress_seconds: 0.0,
+                    complete: false,
+                },
+            },
+            footprint,
+        ))
+        .id();
+    world
+        .get_resource_or_insert_with(BuildingIndex::default)
+        .insert(BuildingId(10), site);
+
+    // One foreign working task, four foreign en-route tasks, and one
+    // task-only entity with no `Unit`: none may advance or fill the site.
+    let foreign_worker = spawn_unit(
+        &mut world,
+        UnitId(50),
+        TeamId(2),
+        map.cell_center(perimeter[0]),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    world.entity_mut(foreign_worker).insert((
+        Carry::Empty,
+        GatherProgress::default(),
+        WorkerTask::Constructing {
+            building: BuildingId(10),
+            resume: None,
+        },
+    ));
+    for (index, slot) in perimeter.iter().enumerate().skip(1).take(4) {
+        let foreign = spawn_unit(
+            &mut world,
+            UnitId(50 + index as u32),
+            TeamId(2),
+            map.cell_center(*slot),
+            UnitKind::Worker,
+            unit_spec(UnitKind::Worker).speed,
+        );
+        world.entity_mut(foreign).insert((
+            Carry::Empty,
+            GatherProgress::default(),
+            WorkerTask::ToConstruction {
+                building: BuildingId(10),
+                slot: *slot,
+                resume: None,
+            },
+        ));
+    }
+    world.spawn(WorkerTask::Constructing {
+        building: BuildingId(10),
+        resume: None,
+    });
+
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+
+    let state = world.get::<Building>(site).unwrap().construction;
+    assert_eq!(
+        state.progress_seconds, 0.0,
+        "foreign tasks must not advance a Team-1 site"
+    );
+    assert!(!state.complete);
+
+    // Team-1 capacity is untouched: a legitimate resume still fits.
+    let ally = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(1),
+        Vec2::new(2.5, 2.5),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    world
+        .entity_mut(ally)
+        .insert((Carry::Empty, GatherProgress::default(), WorkerTask::Idle));
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::ResumeConstruction {
+            issuer: TeamId(1),
+            builder: UnitId(2),
+            building: BuildingId(10),
+        },
+    );
+    assert_eq!(
+        result.reject, None,
+        "foreign tasks must not fill Team-1 capacity: {result:?}"
+    );
+    assert!(matches!(
+        world.get::<WorkerTask>(ally),
+        Some(WorkerTask::ToConstruction {
+            building: BuildingId(10),
+            ..
+        })
+    ));
+}
+
+/// Review round 1, finding 4: when a new footprint covers several en-route
+/// construction goals, each worker is reassigned its own reachable perimeter
+/// slot instead of the generic rewrite collapsing both onto one cell.
+#[test]
+fn retargeted_construction_goals_never_share_one_slot() {
+    let (mut world, mut map, _) = setup_build_test();
+    let enemy_anchor = GridPos::new(22, 20);
+    let enemy_footprint = Footprint::new(enemy_anchor, 2, 2);
+    let free = GridPos::new(21, 19);
+    let site = world
+        .spawn((
+            Building {
+                id: BuildingId(50),
+                team: TeamId(2),
+                kind: BuildingKind::Bunkhouse,
+                construction: ConstructionState {
+                    progress_seconds: 0.0,
+                    complete: false,
+                },
+            },
+            enemy_footprint,
+        ))
+        .id();
+    world
+        .get_resource_or_insert_with(BuildingIndex::default)
+        .insert(BuildingId(50), site);
+    // Only (21,19) survives outside the future Team-1 footprint; the two
+    // builders' current goals (21,20)/(21,21) sit under it but stay walkable
+    // until the claim, as placement validation requires.
+    let new_footprint = Footprint::new(GridPos::new(20, 20), 2, 2);
+    for cell in enemy_footprint
+        .cells()
+        .into_iter()
+        .chain(enemy_footprint.perimeter_cells())
+    {
+        if cell != free && !new_footprint.cells().contains(&cell) {
+            map.set_blocked(cell, true);
+        }
+    }
+    for (index, slot) in [(0_u32, GridPos::new(21, 20)), (1, GridPos::new(21, 21))] {
+        let worker = spawn_unit(
+            &mut world,
+            UnitId(50 + index),
+            TeamId(2),
+            Vec2::new(30.5, 30.5 + index as f32),
+            UnitKind::Worker,
+            unit_spec(UnitKind::Worker).speed,
+        );
+        world.entity_mut(worker).insert((
+            Carry::Empty,
+            GatherProgress::default(),
+            WorkerTask::ToConstruction {
+                building: BuildingId(50),
+                slot,
+                resume: None,
+            },
+            MoveOrder {
+                waypoints: vec![map.cell_center(slot)],
+                next: 0,
+                goal: slot,
+                map_revision: map.revision(),
+                last_failed_replan: None,
+            },
+        ));
+    }
+
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            builder: UnitId(1),
+            kind: BuildingKind::Bunkhouse,
+            anchor: GridPos::new(20, 20),
+        },
+    );
+    assert_eq!(result.reject, None, "placement rejected: {result:?}");
+
+    let mut assigned: Vec<(UnitId, GridPos)> = world
+        .resource::<UnitIndex>()
+        .iter()
+        .filter_map(|(id, entity)| match world.get::<WorkerTask>(*entity) {
+            Some(WorkerTask::ToConstruction {
+                building: BuildingId(50),
+                slot,
+                ..
+            }) => Some((*id, *slot)),
+            _ => None,
+        })
+        .collect();
+    assigned.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        assigned.len(),
+        2,
+        "both en-route builders keep a site assignment: {assigned:?}"
+    );
+    assert_ne!(
+        assigned[0].1, assigned[1].1,
+        "retargeted builders must never share one slot: {assigned:?}"
+    );
+    for (_, slot) in &assigned {
+        assert!(enemy_footprint.is_immediately_adjacent(*slot));
+    }
 }
 
 #[test]
