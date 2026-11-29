@@ -219,14 +219,6 @@ func _run() -> void:
 				defense_kind, id, defense_art_error])
 			return
 
-	# Automatic staffing pulls gatherers into the ring build, and a builder
-	# cut off by a later ring cell can idle with a partial load. Now that the
-	# ring is complete, retask every worker to the scrap source through the
-	# real bridge command so the turret funding leg has actual gatherers.
-	if not GrusBridge.gather(PackedInt32Array([1, 2, 3, 4]), scrap_source_id):
-		_fail("could not retask the completed ring's workers to gather for the turret")
-		return
-
 	# This ground goal is outside the one-cell Gate. With the ring closed, a
 	# successful route proves humans traverse the Gate while it is complete.
 	# Automatic staffing can leave the last builder on an outer approach
@@ -237,6 +229,23 @@ func _run() -> void:
 		_fail("no friendly Worker inside the closed ring for the Gate traversal proof")
 		return
 	if not await _select_worker(traverser):
+		return
+	# The measured move must start strictly inside: cancel any leftover
+	# completion-handoff order and require a settled interior position before
+	# taking the dispatch baseline.
+	var traverser_id := int(traverser.get_meta("unit_id", -1))
+	if not GrusBridge.stop_units(PackedInt32Array([traverser_id])):
+		_fail("could not stop the traversal Worker before the measured move")
+		return
+	if not await _wait_until(func():
+			var view := _find_view("unit_views", "unit_id", traverser_id)
+			return view != null \
+				and str(GrusBridge.unit_task_snapshot(traverser_id).get("task", "")) == "Idle" \
+				and _inside_ring(view.global_position),
+			5.0, "the traversal Worker did not settle inside the ring before the measured move"):
+		return
+	if not _inside_ring(traverser.global_position):
+		_fail("the traversal Worker left the ring before the measured move")
 		return
 	var move_revision := int(GrusBridge.command_feedback_revision())
 	SmokeHelpers.push_mouse_click(get_tree(), _cell_screen(outside_gate), MOUSE_BUTTON_RIGHT)
@@ -251,6 +260,15 @@ func _run() -> void:
 	if not await _wait_until(func():
 			return traverser.global_position.distance_to(_cell_world(outside_gate)) < 0.8,
 			8.0, "the Worker did not cross the completed Gate"):
+		return
+
+	# Automatic staffing pulls gatherers into the ring build, and a builder
+	# cut off by a later ring cell can idle with a partial load. Now that the
+	# traversal proof has its measured interior start, retask every worker to
+	# the scrap source through the real bridge command so the turret funding
+	# leg has actual gatherers.
+	if not GrusBridge.gather(PackedInt32Array([1, 2, 3, 4]), scrap_source_id):
+		_fail("could not retask the completed ring's workers to gather for the turret")
 		return
 	if not await _wait_until(func(): return int(GrusBridge.economy_snapshot().get("scrap", 0)) >= turret_scrap,
 			8.0, "the independent Worker did not gather enough Scrap during wall construction"):

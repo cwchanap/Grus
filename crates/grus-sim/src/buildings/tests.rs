@@ -2866,16 +2866,37 @@ fn placement_with_no_workers_pays_once_and_never_progresses() {
     assert!(!state.complete);
 }
 
-/// A new site never steals from an existing construction assignment; the
-/// unstaffed site simply waits at zero progress.
+/// A new site never steals from an existing construction assignment or an
+/// accepted explicit Move; the unstaffed site simply waits at zero progress.
 #[test]
-fn placement_does_not_steal_from_another_site() {
+fn placement_does_not_steal_from_another_site_or_accepted_move() {
     let (mut world, mut map, worker) = setup_build_test();
     let first = place_test_wall(&mut world, &mut map, GridPos::new(13, 10));
     assert!(matches!(
         world.get::<WorkerTask>(worker),
         Some(WorkerTask::ToConstruction { building, .. }) if *building == first
     ));
+
+    // A second worker under a real accepted Move is equally unavailable:
+    // placement must preserve the exact order and leave its task Idle.
+    let mover = spawn_test_worker(&mut world, 2, Vec2::new(8.5, 8.5), WorkerTask::Idle);
+    let move_target = map.cell_center(GridPos::new(8, 12));
+    let move_outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::Units(UnitCommand {
+            issuer: TeamId(1),
+            units: vec![UnitId(2)],
+            kind: UnitCommandKind::Move {
+                target: move_target,
+            },
+        }),
+    );
+    assert_eq!(move_outcome.accepted_units, vec![UnitId(2)]);
+    let order_before = world
+        .get::<MoveOrder>(mover)
+        .expect("an accepted Move installs its order")
+        .clone();
 
     let second = place_test_wall(&mut world, &mut map, GridPos::new(20, 20));
     assert!(assigned_builders(&world, second).is_empty());
@@ -2889,28 +2910,45 @@ fn placement_does_not_steal_from_another_site() {
         0.0
     );
     assert_eq!(assigned_builders(&world, first), vec![UnitId(1)]);
+    assert_eq!(
+        world.get::<WorkerTask>(mover),
+        Some(&WorkerTask::Idle),
+        "automatic staffing must not cancel an accepted explicit Move"
+    );
+    let order_after = world
+        .get::<MoveOrder>(mover)
+        .expect("the accepted Move order survives the placement");
+    assert_eq!(order_after.goal, order_before.goal);
+    assert_eq!(order_after.next, order_before.next);
+    assert_eq!(order_after.waypoints, order_before.waypoints);
+    assert_eq!(order_after.map_revision, order_before.map_revision);
+    assert_eq!(
+        order_after.last_failed_replan,
+        order_before.last_failed_replan
+    );
 }
 
-/// Ranking recruits idle workers before nearer gatherers, then by squared
-/// distance; with five candidates the farthest never joins the four.
+/// Ranking recruits idle workers before gatherers even when a gatherer is
+/// nearer, then by squared distance inside each group: the higher-ID but
+/// nearer gatherer wins the only gatherer slot.
 #[test]
 fn placement_ranks_idle_before_gatherers_and_never_admits_a_fifth() {
     let (mut world, mut map, _) = setup_build_test();
     spawn_test_worker(&mut world, 2, Vec2::new(45.5, 45.5), WorkerTask::Idle);
     spawn_test_worker(&mut world, 3, Vec2::new(46.5, 46.5), WorkerTask::Idle);
-    spawn_test_worker(
+    let farther_gatherer = spawn_test_worker(
         &mut world,
         4,
-        Vec2::new(29.5, 29.5),
+        Vec2::new(28.5, 28.5),
         WorkerTask::ToSource {
             source: ResourceId(1),
-            slot: GridPos::new(29, 29),
+            slot: GridPos::new(28, 28),
         },
     );
-    let nearer_gatherer = spawn_test_worker(
+    spawn_test_worker(
         &mut world,
         5,
-        Vec2::new(28.5, 28.5),
+        Vec2::new(29.5, 29.5),
         WorkerTask::Gathering {
             source: ResourceId(2),
         },
@@ -2927,19 +2965,21 @@ fn placement_ranks_idle_before_gatherers_and_never_admits_a_fifth() {
     );
     assert_eq!(result.reject, None, "placement rejected: {result:?}");
 
-    // The three idle workers and the nearer (id 4) gatherer fill the four
-    // slots; the closer id-5 gatherer stays on its job.
+    // The three idle workers and the nearer higher-ID (5) gatherer fill the
+    // four slots; a `(group, UnitId)` comparator would pick the farther id 4
+    // and fail here. The farther id-4 gatherer stays on its job.
     assert_eq!(
         assigned_builders(&world, BuildingId(10)),
-        vec![UnitId(1), UnitId(2), UnitId(3), UnitId(4)]
+        vec![UnitId(1), UnitId(2), UnitId(3), UnitId(5)]
     );
     assert_eq!(
-        world.get::<WorkerTask>(nearer_gatherer),
-        Some(&WorkerTask::Gathering {
-            source: ResourceId(2)
+        world.get::<WorkerTask>(farther_gatherer),
+        Some(&WorkerTask::ToSource {
+            source: ResourceId(1),
+            slot: GridPos::new(28, 28)
         })
     );
-    let mut slots: Vec<GridPos> = [UnitId(1), UnitId(2), UnitId(3), UnitId(4)]
+    let mut slots: Vec<GridPos> = [UnitId(1), UnitId(2), UnitId(3), UnitId(5)]
         .into_iter()
         .map(|id| {
             let entity = world.resource::<UnitIndex>().entity(id).unwrap();
@@ -3142,6 +3182,72 @@ fn abandoned_site_never_progresses_without_a_builder() {
 /// A hidden occupant displaced onto the only approach cell leaves the paid
 /// site waiting: the assignment skips the now-visible live cell instead of
 /// charging and then dropping the gathering worker to Idle.
+/// A friendly non-worker squatting on the only walkable perimeter cell still
+/// passes preview/apply — the floor is knowledge-based and ignores temporary
+/// unit claims — but staffing cannot hand that reserved cell to a worker, so
+/// the paid site waits empty at zero progress.
+#[test]
+fn non_worker_perimeter_occupancy_passes_the_floor_but_not_staffing() {
+    let (mut world, mut map, worker) = setup_build_test();
+    let anchor = GridPos::new(30, 30);
+    let only_cell = GridPos::new(29, 30);
+    let footprint = Footprint::new(anchor, 1, 1);
+    for cell in footprint.perimeter_cells() {
+        if cell != only_cell {
+            map.set_blocked(cell, true);
+        }
+    }
+    let guard = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(1),
+        map.cell_center(only_cell),
+        UnitKind::Guard,
+        unit_spec(UnitKind::Guard).speed,
+    );
+    let guard_position = world.get::<SimPosition>(guard).unwrap().current;
+
+    assert_eq!(
+        validate_placement(&world, &map, TeamId(1), BuildingKind::Wall, anchor),
+        Ok(footprint),
+        "the floor must not reject a footprint whose only perimeter cell is unit-occupied"
+    );
+
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            kind: BuildingKind::Wall,
+            anchor,
+        },
+    );
+    assert_eq!(result.reject, None, "placement rejected: {result:?}");
+    let site = world
+        .resource::<BuildingIndex>()
+        .entity(BuildingId(10))
+        .expect("site registered");
+    assert_eq!(
+        world
+            .get::<Building>(site)
+            .unwrap()
+            .construction
+            .progress_seconds,
+        0.0
+    );
+    assert!(
+        assigned_builders(&world, BuildingId(10)).is_empty(),
+        "a non-eligible occupant still reserves the only approach cell"
+    );
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    assert!(world.get::<MoveOrder>(worker).is_none());
+    assert_eq!(
+        world.get::<SimPosition>(guard).unwrap().current,
+        guard_position,
+        "the occupying unit is left untouched"
+    );
+}
+
 #[test]
 fn placement_waits_when_displacement_claims_the_only_approach_cell() {
     let (mut world, mut map, worker) = setup_build_test();
