@@ -171,19 +171,34 @@ func _accepted_since(revision: int) -> bool:
 	return int(GrusBridge.command_feedback_revision()) > revision \
 		and str(GrusBridge.command_feedback()).begins_with("Command accepted")
 
-## The sim's per-unit count from one command feedback string: the accepted
-## total, the all-unreachable summary, or the mixed summary's per-kind sum.
-## Used to prove a batch command carried every selected unit, regardless of
-## whether each one was accepted, a no-op or rejected.
-func _reported_unit_count(text: String) -> int:
-	if text.begins_with("Command accepted for ") or text.begins_with("Destination unreachable for "):
-		return text.get_slice(" ", 3).to_int()
-	if text.begins_with("Command: "):
-		var total := 0
-		for part in text.trim_prefix("Command: ").split(", "):
-			total += part.get_slice(" ", 0).to_int()
-		return total
-	return 0
+## How many live workers currently hold a construction task for this site.
+## Unity with `_assigned_to_site`, for choosing a site with free capacity.
+func _assigned_builder_count(building_id: int) -> int:
+	var count := 0
+	for node in get_tree().get_nodes_in_group("unit_views"):
+		var view := node as Node3D
+		if view != null and int(view.get_meta("team_id", -1)) == 1 \
+				and int(GrusBridge.unit_task_snapshot(int(view.get_meta("unit_id", -1))).get("building", -1)) == building_id:
+			count += 1
+	return count
+
+## A worker holds a construction task naming exactly this site — the batch
+## resume's per-unit proof, stronger than a generic feedback count.
+func _assigned_to_site(unit_id: int, building_id: int) -> bool:
+	var snapshot: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
+	var task := str(snapshot.get("task", ""))
+	return int(snapshot.get("building", -1)) == building_id \
+		and (task == "ToConstruction" or task == "Constructing")
+
+## The first completed building view of `kind`, or null while it is still a
+## construction site.
+func _completed_building(kind: String) -> Node3D:
+	for node in get_tree().get_nodes_in_group("building_views"):
+		var view := node as Node3D
+		if view != null and str(view.get_meta("building_kind", "")) == kind \
+				and bool(GrusBridge.building_snapshot(int(view.get_meta("building_id", -1))).get("complete", false)):
+			return view
+	return null
 
 ## The view transform can lag a marching unit by several ticks under slow
 ## windowed rendering, so click-picking a mover is frame-rate sensitive;
@@ -5398,74 +5413,145 @@ func _run() -> void:
 		_fail("selection-free affordable Analyze was not accepted: %s" % GrusBridge.command_feedback())
 		return
 
-	var roof_bunkhouse: Node3D = null
-	var roof_bunkhouse_id := -1
-	var resume_bunkhouse: Node3D = null
-	var resume_bunkhouse_id := -1
+	# Required real-input batch resume. The Analyze leg settled every live
+	# worker far from the base, so none is auto-staffed and two can join a
+	# known incomplete site with room (four-builder cap, so at most two
+	# assigned). Prefer an unstaffed Bunkhouse, which also becomes the roof
+	# candidate; fall back to the pre-spend GunTurret, then any incomplete
+	# friendly site. Right-click through the controller and prove each worker's
+	# own sim task names that site.
+	var batch_target: Node3D = null
 	for node in get_tree().get_nodes_in_group("building_views"):
 		var view := node as Node3D
-		if str(view.get_meta("building_kind", "")) != "Bunkhouse":
+		if view == null or str(view.get_meta("building_kind", "")) != "Bunkhouse":
 			continue
 		var id := int(view.get_meta("building_id", -1))
-		if bool(GrusBridge.building_snapshot(id).get("complete", false)):
-			roof_bunkhouse = view
-			roof_bunkhouse_id = id
+		if not bool(GrusBridge.building_snapshot(id).get("complete", false)) \
+				and _assigned_builder_count(id) <= 2:
+			batch_target = view
 			break
-		resume_bunkhouse = view
-		resume_bunkhouse_id = id
-	if roof_bunkhouse == null and resume_bunkhouse != null:
-		# Batch resume through the real controller path: select two live
-		# workers in the sim, recenter/click the incomplete Bunkhouse, and
-		# prove both ids rode the one command — the sim's verdict counts the
-		# units whether they are accepted, no-ops, or per-unit rejects.
-		var live_workers: Array[int] = []
-		for node in get_tree().get_nodes_in_group("unit_views"):
+	if batch_target == null:
+		for node in get_tree().get_nodes_in_group("building_views"):
 			var view := node as Node3D
-			var id := int(view.get_meta("unit_id", -1)) if view != null else -1
-			if id > 0 and int(view.get_meta("team_id", -1)) == 1 \
-					and str(view.get_meta("unit_kind", "")) == "Worker":
-				live_workers.append(id)
-		live_workers.sort()
-		if live_workers.size() < 2:
-			_fail("batch resume needs two live Worker views, found %s" % str(live_workers))
+			if view == null or str(view.get_meta("building_kind", "")) != "GunTurret":
+				continue
+			var id := int(view.get_meta("building_id", -1))
+			if not bool(GrusBridge.building_snapshot(id).get("complete", false)) \
+					and _assigned_builder_count(id) <= 2:
+				batch_target = view
+				break
+	if batch_target == null:
+		for node in get_tree().get_nodes_in_group("building_views"):
+			var view := node as Node3D
+			if view == null or int(view.get_meta("team_id", -1)) != 1:
+				continue
+			var id := int(view.get_meta("building_id", -1))
+			if not bool(GrusBridge.building_snapshot(id).get("complete", false)) \
+					and _assigned_builder_count(id) <= 2:
+				batch_target = view
+				break
+	if batch_target == null:
+		_fail("no incomplete site with room for two workers exists for the batch resume")
+		return
+	var batch_target_id := int(batch_target.get_meta("building_id"))
+	var batch_workers: Array[int] = []
+	for node in get_tree().get_nodes_in_group("unit_views"):
+		var view := node as Node3D
+		var id := int(view.get_meta("unit_id", -1)) if view != null else -1
+		if id > 0 and int(view.get_meta("team_id", -1)) == 1 \
+				and str(view.get_meta("unit_kind", "")) == "Worker":
+			batch_workers.append(id)
+	batch_workers.sort()
+	if batch_workers.size() < 2:
+		_fail("batch resume needs two live Worker views, found %s" % str(batch_workers))
+		return
+	var batch_crew: Array[int] = [batch_workers[0], batch_workers[1]]
+	for unit_id in batch_crew:
+		if int(GrusBridge.unit_task_snapshot(unit_id).get("building", -1)) == batch_target_id:
+			_fail("worker %d was already assigned to the batch-resume site" % unit_id)
 			return
-		var crew: Array[int] = [live_workers[0], live_workers[1]]
-		SmokeHelpers.push_mouse_click(get_tree(),
-			_minimap_click_point(minimap, Vector2(resume_bunkhouse.global_position.x, resume_bunkhouse.global_position.z)),
-			MOUSE_BUTTON_LEFT)
-		await get_tree().process_frame
-		await get_tree().process_frame
-		main.selected_building_id = -1
-		main.selected_ids = crew.duplicate()
-		main.call("_apply_selection")
-		await get_tree().process_frame
-		if (main.selected_ids as Array) != crew:
-			_fail("batch resume staging did not select both workers: %s" % str(main.selected_ids))
-			return
-		var resume_revision := int(GrusBridge.command_feedback_revision())
-		_mouse_click(camera.unproject_position(resume_bunkhouse.global_position), MOUSE_BUTTON_RIGHT)
-		if not await _wait_until(func(): return int(GrusBridge.command_feedback_revision()) > resume_revision,
-				10.0, "multi-worker right-click resume produced no sim verdict"):
-			return
-		if _reported_unit_count(str(GrusBridge.command_feedback())) != crew.size():
-			_fail("multi-worker right-click resume did not report both workers: %s" % GrusBridge.command_feedback())
-			return
-		print("SMOKE_BATCH_RESUME workers=%s feedback=%s" % [str(crew), GrusBridge.command_feedback()])
+	SmokeHelpers.push_mouse_click(get_tree(),
+		_minimap_click_point(minimap, Vector2(batch_target.global_position.x, batch_target.global_position.z)),
+		MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	main.selected_building_id = -1
+	main.selected_ids = batch_crew.duplicate()
+	main.call("_apply_selection")
+	await get_tree().process_frame
+	if (main.selected_ids as Array) != batch_crew:
+		_fail("batch resume staging did not select both workers: %s" % str(main.selected_ids))
+		return
+	var resume_revision := int(GrusBridge.command_feedback_revision())
+	_mouse_click(camera.unproject_position(batch_target.global_position), MOUSE_BUTTON_RIGHT)
+	if not await _wait_until(func():
+			return int(GrusBridge.command_feedback_revision()) > resume_revision,
+			10.0, "multi-worker right-click resume produced no sim verdict"):
+		return
+	if not await _wait_until(func():
+			return _assigned_to_site(batch_crew[0], batch_target_id) \
+				and _assigned_to_site(batch_crew[1], batch_target_id),
+			10.0, "right-click resume did not assign both staged workers to the site",
+			func():
+				return "workers=%s site=%d feedback=%s tasks=%s/%s" % [
+					str(batch_crew), batch_target_id, GrusBridge.command_feedback(),
+					str(GrusBridge.unit_task_snapshot(batch_crew[0])),
+					str(GrusBridge.unit_task_snapshot(batch_crew[1]))]):
+		return
+	print("SMOKE_BATCH_RESUME site=%d workers=%s feedback=%s" % [
+		batch_target_id, str(batch_crew), GrusBridge.command_feedback()])
+	if not GrusBridge.set_sim_speed(20.0):
+		_fail("could not accelerate the batch-resume site completion")
+		return
+	if not await _wait_until(func():
+			return bool(GrusBridge.building_snapshot(batch_target_id).get("complete", false)),
+			5.0, "batch-resume site never completed at 20x",
+			func():
+				var snap: Dictionary = GrusBridge.building_snapshot(batch_target_id)
+				return "phase=%s wave_elapsed=%s progress=%s builders=%d feedback=%s tasks=%s/%s" % [
+					str(GrusBridge.session_snapshot().get("phase", "")),
+					str(GrusBridge.wave_snapshot().get("elapsed_seconds")),
+					str(snap.get("construction_progress")), _assigned_builder_count(batch_target_id),
+					GrusBridge.command_feedback(),
+					str(GrusBridge.unit_task_snapshot(batch_crew[0])),
+					str(GrusBridge.unit_task_snapshot(batch_crew[1]))]):
+		return
+	if not GrusBridge.set_sim_speed(1.0):
+		_fail("could not restore sim speed after the batch-resume completion")
+		return
+
+	var roof_bunkhouse := _completed_building("Bunkhouse")
+	if roof_bunkhouse == null:
+		# No Bunkhouse finished before this leg; let any assignment still in
+		# flight finish without issuing another resume.
 		if not GrusBridge.set_sim_speed(20.0):
-			_fail("could not accelerate the Bunkhouse completion for the roof pick")
+			_fail("could not accelerate the remaining Bunkhouse completion")
 			return
-		if not await _wait_until(func():
-				return bool(GrusBridge.building_snapshot(resume_bunkhouse_id).get("complete", false)),
-				20.0, "roof-pick Bunkhouse never completed after resume_construction"):
+		if not await _wait_until(func(): return _completed_building("Bunkhouse") != null,
+				5.0, "no Bunkhouse completed for the roof silhouette pick",
+				func():
+					var states := PackedStringArray()
+					for node in get_tree().get_nodes_in_group("building_views"):
+						var view := node as Node3D
+						if str(view.get_meta("building_kind", "")) != "Bunkhouse":
+							continue
+						var id := int(view.get_meta("building_id", -1))
+						var snap: Dictionary = GrusBridge.building_snapshot(id)
+						states.append("%d:complete=%s progress=%s builders=%d" % [
+							id, str(snap.get("complete")), str(snap.get("construction_progress")),
+							_assigned_builder_count(id)])
+					return "phase=%s wave_elapsed=%s bunkhouses=%s" % [
+						str(GrusBridge.session_snapshot().get("phase", "")),
+						str(GrusBridge.wave_snapshot().get("elapsed_seconds")), str(states)]):
 			return
 		if not GrusBridge.set_sim_speed(1.0):
 			_fail("could not restore sim speed after the Bunkhouse completion")
 			return
-		roof_bunkhouse = resume_bunkhouse
-		roof_bunkhouse_id = resume_bunkhouse_id
+		roof_bunkhouse = _completed_building("Bunkhouse")
 	if roof_bunkhouse == null:
 		_fail("no placed Bunkhouse exists for the roof silhouette pick")
 		return
+	var roof_bunkhouse_id := int(roof_bunkhouse.get_meta("building_id", -1))
 	if not await _wait_until(func():
 			return SmokeHelpers.building_model_error(roof_bunkhouse, "Bunkhouse", true).is_empty(),
 			10.0, "completed Bunkhouse never displayed its painted sprite"):
