@@ -1546,6 +1546,34 @@ func _hop_worker(unit: Node3D, target: Vector2, tolerance: float, why: String) -
 		return false
 	return true
 
+## Placed sites that have not completed yet, as `Kind id` strings — the
+## automatic staffing clock's live work list.
+func _incomplete_site_ids() -> Array:
+	var ids := []
+	for node in get_tree().get_nodes_in_group("building_views"):
+		var view := node as Node3D
+		var id := int(view.get_meta("building_id", -1))
+		if not bool(GrusBridge.building_snapshot(id).get("complete", true)):
+			ids.append("%s %d" % [str(view.get_meta("building_kind", "")), id])
+	return ids
+
+## The automatic idle sweep hires any Idle worker as soon as its move order
+## completes, so a parked-worker leg must run with no understaffed site alive.
+## Accelerate until every placed site reports complete; a worker left Idle then
+## stays parked.
+func _drain_construction_sites(why: String) -> bool:
+	if not GrusBridge.set_sim_speed(20.0):
+		_fail("could not accelerate the sim for the %s site drain" % why)
+		return false
+	var drained := await _wait_until(func():
+		return _incomplete_site_ids().is_empty(),
+		3.0, "understaffed sites stayed unfinished for the %s parked-worker leg" % why,
+		func(): return "incomplete=%s" % str(_incomplete_site_ids()))
+	if not GrusBridge.set_sim_speed(1.0):
+		_fail("could not restore sim speed after the %s site drain" % why)
+		return false
+	return drained
+
 ## Hop one worker through the real bridge move path to the first candidate
 ## cell whose move the sim accepts, then wait for arrival, settle and Idle.
 ## Used where the target ground's walkability is not knowable in advance, so
@@ -5627,6 +5655,10 @@ func _run() -> void:
 	var corner_hit: Dictionary = main.call("_building_hit_at", empty_corner, 0)
 	if corner_hit.get("view") != null or not is_inf(float(corner_hit.get("depth", INF))):
 		_fail("the Research Center empty corner is not a transparent miss: hit=%s" % str(corner_hit))
+		return
+	# Parked-worker leg: drain every incomplete site first so the idle sweep
+	# cannot hire the hopped worker the moment its move order completes.
+	if not await _drain_construction_sites("transparent-corner"):
 		return
 	var corner_workers: Array[Node3D] = []
 	for unit_node in get_tree().get_nodes_in_group("unit_views"):

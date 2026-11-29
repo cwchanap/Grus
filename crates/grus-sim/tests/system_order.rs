@@ -125,6 +125,27 @@ fn production_completion_spawns_after_movement_so_the_rallied_unit_marches_next_
             _ => {}
         }
         apply_queued_test_commands(&mut world, &mut map);
+        if tick == 296 {
+            // The idle sweep may have re-staffed the gatherer onto the
+            // Barracks since tick 270; the Gather command above replaces that
+            // task. Park it one movement leg outside the assigned slot so only
+            // this tick's movement step can complete the arrival the economy
+            // step below must consume.
+            let slot = match world.get::<WorkerTask>(gatherer) {
+                Some(WorkerTask::ToSource { slot, .. }) => *slot,
+                other => panic!("tick 296 must task the gatherer, got {other:?}"),
+            };
+            world.entity_mut(gatherer).insert((
+                SimPosition::new(border_position(&map, slot)),
+                MoveOrder {
+                    waypoints: vec![map.cell_center(slot)],
+                    next: 0,
+                    goal: slot,
+                    map_revision: map.revision(),
+                    last_failed_replan: None,
+                },
+            ));
+        }
         step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
     }
     // The completion tick: both arrivals are visible to their consumers in

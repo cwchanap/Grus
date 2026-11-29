@@ -471,7 +471,11 @@ func _worker_inside_ring() -> Node3D:
 		if view == null or str(view.get_meta("unit_kind", "")) != "Worker" \
 				or int(view.get_meta("team_id", -1)) != 1:
 			continue
-		if view.is_visible_in_tree() and _inside_ring(view.global_position):
+		# The rendered transform lags the authoritative tick and automatic
+		# staffing can leave builders walking across the ring edge, so pick by
+		# the sim position the settle check actually reads.
+		var snapshot: Dictionary = GrusBridge.unit_task_snapshot(int(view.get_meta("unit_id", -1)))
+		if view.is_visible_in_tree() and _snapshot_inside_ring(snapshot):
 			return view
 	return null
 

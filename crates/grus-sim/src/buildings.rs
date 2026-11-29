@@ -14,9 +14,9 @@ use crate::commands::{
     reserve_slot,
 };
 use crate::economy::{
-    Dropoff, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity, is_idle_worker,
-    pick_reachable_slot, resume_source, return_worker_to_source, seed_assignment_reservations,
-    try_spend,
+    Dropoff, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity,
+    idle_worker_on_route_failure, is_idle_worker, pick_reachable_slot, resume_source,
+    return_worker_to_source, seed_assignment_reservations, try_spend,
 };
 use crate::ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};
 use crate::map::{Footprint, GridMap, GridPos};
@@ -300,15 +300,21 @@ fn assign_builder_at_site(
 /// same-team understaffed site (squared footprint distance, then `BuildingId`),
 /// otherwise return it to its remembered gathering source, otherwise leave it
 /// `Idle`. `Carry` is never touched and failed automatic routing is silent.
+/// `skip` names a site the worker's route just failed toward: retrying it
+/// here cannot succeed, so the bounded idle sweep may retry it later.
 pub(crate) fn release_builder(
     world: &mut World,
     map: &GridMap,
     worker: Entity,
     resume: Option<ResourceId>,
+    skip: Option<BuildingId>,
     used: &mut HashMap<GridPos, usize>,
     census: &mut BuilderCensus,
 ) {
     for site in understaffed_sites(world, worker, census) {
+        if Some(site) == skip {
+            continue;
+        }
         if assign_builder(world, map, worker, site, resume, used, census).is_ok() {
             return;
         }
@@ -349,6 +355,87 @@ fn understaffed_sites(world: &World, worker: Entity, census: &BuilderCensus) -> 
             .then_with(|| id_a.cmp(id_b))
     });
     sites.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Releases construction workers captured from a destroyed site, after the
+/// site's `BuildingIndex` entry and entity are already gone. Every affected
+/// assignment is cleared first, so the destroyed site can never be chosen as a
+/// replacement target and no completion effect is granted.
+pub(crate) fn release_destroyed_builders(
+    world: &mut World,
+    map: &GridMap,
+    affected: Vec<(UnitId, Entity, TeamId, Option<ResourceId>)>,
+) {
+    for (_, entity, _, _) in &affected {
+        cancel_unit_activity(world, *entity);
+    }
+    let releases = affected
+        .into_iter()
+        .map(|(id, entity, team, resume)| (id, entity, team, resume, None));
+    release_construction_batch(world, map, releases.collect());
+}
+
+/// Releases `ToConstruction` workers whose movement route failed, after every
+/// movement snapshot writeback finished. The failed route keeps its typed
+/// reject — it was a real, issued route, not a silent automatic candidate
+/// probe — and the just-failed site is skipped: the idle sweep retries it on a
+/// later whole second.
+pub(crate) fn release_failed_construction_routes(
+    world: &mut World,
+    map: &GridMap,
+    mut workers: Vec<Entity>,
+) {
+    workers.sort_by_key(|entity| world.get::<Unit>(*entity).map(|unit| unit.id));
+    workers.dedup();
+    let mut affected = Vec::new();
+    for worker in workers {
+        let Some(task) = world.get::<WorkerTask>(worker).cloned() else {
+            continue;
+        };
+        let WorkerTask::ToConstruction {
+            building, resume, ..
+        } = task
+        else {
+            continue;
+        };
+        let Some(unit) = world.get::<Unit>(worker).copied() else {
+            continue;
+        };
+        idle_worker_on_route_failure(world, worker, RejectReason::Unreachable);
+        affected.push((unit.id, worker, unit.team, resume, Some(building)));
+    }
+    release_construction_batch(world, map, affected);
+}
+
+/// One pending construction release: stable id, entity, owner, the remembered
+/// gathering source, and an optional just-failed site to skip.
+type ConstructionRelease = (
+    UnitId,
+    Entity,
+    TeamId,
+    Option<ResourceId>,
+    Option<BuildingId>,
+);
+
+/// The shared release loop: stable `UnitId` order, one transient census, and
+/// one fog-aware reservation map per team seeded lazily after every affected
+/// assignment was cleared, so a later worker in the same batch sees each
+/// earlier assignment and can never double-book its slot. `skip` names a site
+/// the worker's route just failed toward (that retry cannot succeed).
+fn release_construction_batch(
+    world: &mut World,
+    map: &GridMap,
+    mut releases: Vec<ConstructionRelease>,
+) {
+    releases.sort_by_key(|(id, ..)| *id);
+    let mut census = BuilderCensus::new(world);
+    let mut used_by_team: HashMap<TeamId, HashMap<GridPos, usize>> = HashMap::new();
+    for (_, entity, team, resume, skip) in releases {
+        let used = used_by_team
+            .entry(team)
+            .or_insert_with(|| seed_assignment_reservations(world, map, team, &[]));
+        release_builder(world, map, entity, resume, skip, used, &mut census);
+    }
 }
 
 /// Authoritative placement validation. Checks, in order: kind
@@ -643,7 +730,7 @@ fn staff_new_site(
     site: BuildingId,
     footprint: Footprint,
 ) {
-    let candidates = auto_staff_candidates(world, issuer, footprint);
+    let candidates = auto_staff_candidates(world, issuer, footprint, false);
     if candidates.is_empty() {
         return;
     }
@@ -659,9 +746,18 @@ fn staff_new_site(
 }
 
 /// The automatic-staffing candidate order, excluding every worker already
-/// building, carrying an explicit order, or of another team/kind. Returned
-/// as entities; the caller assigns them one by one.
-fn auto_staff_candidates(world: &World, issuer: TeamId, footprint: Footprint) -> Vec<Entity> {
+/// building, carrying an explicit order, or of another team/kind. Idle workers
+/// with no active move or combat order rank first, then gatherers
+/// (`ToSource`/`Gathering`/`ToDropoff`); each group is ordered by squared
+/// distance to the footprint and stable `UnitId`. `idle_only` keeps the
+/// gatherers out for the idle sweep, which never steals a gathering worker.
+/// Returned as entities; the caller assigns them one by one.
+fn auto_staff_candidates(
+    world: &World,
+    issuer: TeamId,
+    footprint: Footprint,
+    idle_only: bool,
+) -> Vec<Entity> {
     let Some(index) = world.get_resource::<UnitIndex>() else {
         return Vec::new();
     };
@@ -686,7 +782,7 @@ fn auto_staff_candidates(world: &World, issuer: TeamId, footprint: Footprint) ->
                 WorkerTask::ToSource { .. }
                 | WorkerTask::Gathering { .. }
                 | WorkerTask::ToDropoff { .. },
-            ) => 1,
+            ) if !idle_only => 1,
             _ => continue,
         };
         let Some(position) = world.get::<SimPosition>(*entity) else {
@@ -1015,7 +1111,15 @@ fn reassign_construction_legs(
             .entry(team)
             .or_insert_with(|| seed_assignment_reservations(world, map, team, &[]));
         if assign_builder(world, map, entity, building, resume, used, &mut census).is_err() {
-            release_builder(world, map, entity, resume, used, &mut census);
+            release_builder(
+                world,
+                map,
+                entity,
+                resume,
+                Some(building),
+                used,
+                &mut census,
+            );
         }
     }
 }
@@ -1078,15 +1182,29 @@ pub(crate) fn nearest_open_cell(
     None
 }
 
-/// Advances construction one fixed tick. Arrivals transition
-/// `ToConstruction → Constructing`, carrying the remembered gathering source.
-/// Each site advances by `seconds × min(working builders, MAX_BUILDERS_PER_SITE)`
-/// and clamps at its catalogue build time; workers still walking contribute
-/// nothing. All completions are marked and granted exactly once before every
-/// worker referencing a completed site — en route or working — is released in
-/// stable `UnitId` order. Newly assigned workers do not advance until a later
-/// tick.
+/// Advances construction one isolated fixed tick — arrivals, progress and
+/// completion handoff only, never the idle sweep. The canonical `step_tick`
+/// calls `step_construction_tick` with the wave clock's whole-second crossing;
+/// tests that deliberately stop mid-tick use this public wrapper.
 pub fn step_construction(world: &mut World, map: &GridMap, seconds: f32) {
+    step_construction_tick(world, map, seconds, false);
+}
+
+/// One construction tick plus, when `sweep_due` (a whole simulated second
+/// crossed in this same tick's `step_waves_tick`), the idle-only staffing
+/// sweep. Arrivals transition `ToConstruction → Constructing`, carrying the
+/// remembered gathering source. Each site advances by
+/// `seconds × min(working builders, MAX_BUILDERS_PER_SITE)` and clamps at its
+/// catalogue build time; workers still walking contribute nothing. All
+/// completions are marked and granted exactly once before every worker
+/// referencing a completed site — en route or working — is released in stable
+/// `UnitId` order. Newly assigned workers do not advance until a later tick.
+pub(crate) fn step_construction_tick(
+    world: &mut World,
+    map: &GridMap,
+    seconds: f32,
+    sweep_due: bool,
+) {
     if !gameplay_active(world) {
         return;
     }
@@ -1118,7 +1236,7 @@ pub fn step_construction(world: &mut World, map: &GridMap, seconds: f32) {
     }
 
     // The census is transient and derives every count from live tasks.
-    let mut census = BuilderCensus::new(world);
+    let census = BuilderCensus::new(world);
     let buildings: Vec<(Entity, BuildingId, BuildingKind, TeamId, ConstructionState)> = {
         let mut query = world.query::<(Entity, &Building)>();
         query
@@ -1154,33 +1272,30 @@ pub fn step_construction(world: &mut World, map: &GridMap, seconds: f32) {
         }
     }
 
-    if completions.is_empty() {
-        return;
-    }
-    // Mark and grant every completion before any release, so grants happen
-    // exactly once and a finishing worker cannot be handed to a site that
-    // completes on the same tick.
-    let completed: HashSet<BuildingId> = completions.iter().map(|(_, id, _, _)| *id).collect();
-    for (building_entity, _, kind, team) in completions {
-        if let Some(mut building) = world.get_mut::<Building>(building_entity) {
-            building.construction.complete = true;
+    if !completions.is_empty() {
+        // Mark and grant every completion before any release, so grants happen
+        // exactly once and a finishing worker cannot be handed to a site that
+        // completes on the same tick.
+        let completed: HashSet<BuildingId> = completions.iter().map(|(_, id, _, _)| *id).collect();
+        for (building_entity, _, kind, team) in completions {
+            if let Some(mut building) = world.get_mut::<Building>(building_entity) {
+                building.construction.complete = true;
+            }
+            grant_completion(world, building_entity, kind, team);
         }
-        grant_completion(world, building_entity, kind, team);
+        release_completed_sites(world, map, &completed);
     }
-    release_completed_sites(world, map, &completed, &mut census);
+
+    if sweep_due {
+        sweep_idle_workers(world, map);
+    }
 }
 
 /// Clears every construction assignment referencing a completed site, then
 /// releases each worker — walking or working — to another site or its
 /// remembered gathering source in stable `UnitId` order. Clearing all first
-/// frees the soon-replaced goals before the shared reservation map is seeded;
-/// the census follows each transfer.
-fn release_completed_sites(
-    world: &mut World,
-    map: &GridMap,
-    completed: &HashSet<BuildingId>,
-    census: &mut BuilderCensus,
-) {
+/// frees the soon-replaced goals before the shared reservation map is seeded.
+fn release_completed_sites(world: &mut World, map: &GridMap, completed: &HashSet<BuildingId>) {
     let mut releases: Vec<(UnitId, Entity, TeamId, Option<ResourceId>)> = Vec::new();
     {
         let mut query = world.query::<(Entity, &WorkerTask, &Unit)>();
@@ -1199,21 +1314,69 @@ fn release_completed_sites(
             releases.push((unit.id, entity, unit.team, resume));
         }
     }
-    releases.sort_by_key(|(id, _, _, _)| *id);
-    for (_, entity, team, _) in &releases {
-        if let Some(task) = world.get::<WorkerTask>(*entity).cloned() {
-            census.forget(&task, *team);
-        }
+    for (_, entity, _, _) in &releases {
         cancel_unit_activity(world, *entity);
     }
+    let releases = releases
+        .into_iter()
+        .map(|(id, entity, team, resume)| (id, entity, team, resume, None));
+    release_construction_batch(world, map, releases.collect());
+}
 
-    let mut used_by_team: HashMap<TeamId, HashMap<GridPos, usize>> = HashMap::new();
-    for (_, entity, team, resume) in releases {
-        let used = used_by_team
-            .entry(team)
-            .or_insert_with(|| seed_assignment_reservations(world, map, team, &[]));
-        release_builder(world, map, entity, resume, used, census);
+/// Idle-only automatic staffing on the wave clock's whole-second cadence:
+/// incomplete same-team sites are visited in stable `BuildingId` order, and
+/// each takes its nearest eligible idle worker (distance, then `UnitId`) up to
+/// the four-builder cap. Never steals from another site, a gatherer or an
+/// explicit move/combat order. A full site is skipped before any candidate
+/// scan, and the shared assignment helper tests approach slots before A*, so a
+/// batch with no room or no free perimeter cell runs no path search at all.
+fn sweep_idle_workers(world: &mut World, map: &GridMap) {
+    let sites = incomplete_sites_in_id_order(world);
+    if sites.is_empty() {
+        return;
     }
+    let mut census = BuilderCensus::new(world);
+    let mut used_by_team: HashMap<TeamId, HashMap<GridPos, usize>> = HashMap::new();
+    for (site, team, footprint) in sites {
+        if !census.has_room(team, site) {
+            continue;
+        }
+        for entity in auto_staff_candidates(world, team, footprint, true) {
+            if !census.has_room(team, site) {
+                break;
+            }
+            // An earlier site in this same sweep may already have taken the
+            // worker; never steal it back for a later site.
+            if !is_idle_worker(world, entity) {
+                continue;
+            }
+            let used = used_by_team
+                .entry(team)
+                .or_insert_with(|| seed_assignment_reservations(world, map, team, &[]));
+            let _ = assign_builder(world, map, entity, site, None, used, &mut census);
+        }
+    }
+}
+
+/// Every incomplete site with its owner and footprint, ordered by stable
+/// `BuildingId` — the idle sweep's deterministic site order, unlike the
+/// `BuildingIndex` hash iteration order.
+fn incomplete_sites_in_id_order(world: &World) -> Vec<(BuildingId, TeamId, Footprint)> {
+    let Some(index) = world.get_resource::<BuildingIndex>() else {
+        return Vec::new();
+    };
+    let mut sites: Vec<(BuildingId, TeamId, Footprint)> = index
+        .iter()
+        .filter_map(|(id, entity)| {
+            let building = world.get::<Building>(*entity)?;
+            if building.construction.complete {
+                return None;
+            }
+            Some((*id, building.team, *world.get::<Footprint>(*entity)?))
+        })
+        .collect();
+    sites.sort_by_key(|(id, _, _)| *id);
+    sites
 }
 
 /// A worker has reached its stored slot when its current cell equals the slot.

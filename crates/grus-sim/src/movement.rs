@@ -60,6 +60,11 @@ struct MovementSnapshot {
     /// workers whose task is `Idle` — keep the HPA-470 preserve-and-wait
     /// policy instead.
     active_worker_task: bool,
+    /// True when that task is `ToConstruction`: a failed route is released
+    /// to another site/source after every snapshot writeback, not idled
+    /// inside this loop where this entity's writeback would erase the new
+    /// assignment.
+    construction_task: bool,
 }
 
 pub fn step_movement(world: &mut World, map: &GridMap, delta_seconds: f32) {
@@ -78,17 +83,24 @@ pub fn step_movement(world: &mut World, map: &GridMap, delta_seconds: f32) {
         let mut query = world.query::<(Entity, &Unit, &SimPosition, Option<&MoveOrder>)>();
         query
             .iter(world)
-            .map(|(entity, unit, position, order)| MovementSnapshot {
-                entity,
-                unit: *unit,
-                position: *position,
-                order: order.cloned(),
-                active_worker_task: world
-                    .get::<WorkerTask>(entity)
-                    .is_some_and(|task| !matches!(task, WorkerTask::Idle)),
+            .map(|(entity, unit, position, order)| {
+                let task = world.get::<WorkerTask>(entity);
+                MovementSnapshot {
+                    entity,
+                    unit: *unit,
+                    position: *position,
+                    order: order.cloned(),
+                    active_worker_task: task.is_some_and(|task| !matches!(task, WorkerTask::Idle)),
+                    construction_task: matches!(task, Some(WorkerTask::ToConstruction { .. })),
+                }
             })
             .collect::<Vec<_>>()
     };
+
+    // Construction route failures are released only after every snapshot
+    // writeback below: this entity's own writeback removes its failed order,
+    // which would erase a MoveOrder the release just installed.
+    let mut construction_route_failures: Vec<Entity> = Vec::new();
 
     for snapshot in &snapshots {
         let mut position = snapshot.position;
@@ -182,8 +194,20 @@ pub fn step_movement(world: &mut World, map: &GridMap, delta_seconds: f32) {
             }
         }
         if worker_route_failed {
-            idle_worker_on_route_failure(world, snapshot.entity, RejectReason::Unreachable);
+            if snapshot.construction_task {
+                construction_route_failures.push(snapshot.entity);
+            } else {
+                idle_worker_on_route_failure(world, snapshot.entity, RejectReason::Unreachable);
+            }
         }
+    }
+
+    if !construction_route_failures.is_empty() {
+        crate::buildings::release_failed_construction_routes(
+            world,
+            map,
+            construction_route_failures,
+        );
     }
 }
 
