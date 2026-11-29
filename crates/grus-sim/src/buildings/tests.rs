@@ -1666,6 +1666,151 @@ fn resume_batch_partially_fills_capacity_without_evicting() {
     assert_eq!(slots.len(), assigned, "batch builders claim distinct slots");
 }
 
+/// The unchecked-id assignment wrapper still enforces the site's ownership,
+/// incompleteness and existence for callers that start from a raw id
+/// (placement staffing, displacement fallback, release), leaving the worker
+/// untouched on each reject.
+#[test]
+fn unchecked_assignment_wrapper_still_rejects_stale_sites() {
+    let (mut world, mut map, worker) = setup_build_test();
+    let _occupied = place_test_wall(&mut world, &mut map, GridPos::new(13, 10));
+    let task_before = world.get::<WorkerTask>(worker).unwrap().clone();
+    let order_before = world
+        .get::<MoveOrder>(worker)
+        .map(|order| (order.goal, order.next, order.waypoints.clone()));
+    let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
+    let mut census = BuilderCensus::new(&mut world);
+
+    let enemy = world
+        .spawn((
+            Building {
+                id: BuildingId(11),
+                team: TeamId(2),
+                kind: BuildingKind::Wall,
+                construction: ConstructionState {
+                    progress_seconds: 0.0,
+                    complete: false,
+                },
+            },
+            Footprint::new(GridPos::new(20, 20), 1, 1),
+        ))
+        .id();
+    world
+        .resource_mut::<BuildingIndex>()
+        .insert(BuildingId(11), enemy);
+    assert_eq!(
+        assign_builder(
+            &mut world,
+            &map,
+            worker,
+            BuildingId(11),
+            None,
+            &mut used,
+            &mut census,
+        ),
+        Err(RejectReason::NotOwned)
+    );
+
+    let complete = world
+        .spawn((
+            Building {
+                id: BuildingId(12),
+                team: TeamId(1),
+                kind: BuildingKind::Wall,
+                construction: ConstructionState {
+                    progress_seconds: 0.0,
+                    complete: true,
+                },
+            },
+            Footprint::new(GridPos::new(22, 20), 1, 1),
+        ))
+        .id();
+    world
+        .resource_mut::<BuildingIndex>()
+        .insert(BuildingId(12), complete);
+    assert_eq!(
+        assign_builder(
+            &mut world,
+            &map,
+            worker,
+            BuildingId(12),
+            None,
+            &mut used,
+            &mut census,
+        ),
+        Err(RejectReason::Locked)
+    );
+    assert_eq!(
+        assign_builder(
+            &mut world,
+            &map,
+            worker,
+            BuildingId(999),
+            None,
+            &mut used,
+            &mut census,
+        ),
+        Err(RejectReason::BuildingMissing)
+    );
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&task_before));
+    assert_eq!(
+        world.get::<MoveOrder>(worker).map(|order| (
+            order.goal,
+            order.next,
+            order.waypoints.clone()
+        )),
+        order_before
+    );
+}
+
+/// A batch target resolved once is self-contained: the shared assignment body
+/// needs no site lookup, ownership/completion read or footprint re-read, so a
+/// command validates its target exactly once and the unchecked wrapper remains
+/// the only stale-id guard.
+#[test]
+fn validated_site_assignment_uses_the_resolved_snapshot_without_rechecking() {
+    let (mut world, mut map, _worker) = setup_build_test();
+    let site = place_test_wall(&mut world, &mut map, GridPos::new(20, 10));
+    let candidate = spawn_test_worker(&mut world, 2, Vec2::new(15.5, 10.5), WorkerTask::Idle);
+    let validated = validate_resume_target(&world, TeamId(1), site).expect("site validated");
+
+    let entity = world.resource::<BuildingIndex>().entity(site).unwrap();
+    world.entity_mut(entity).remove::<Footprint>();
+    let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
+    let mut census = BuilderCensus::new(&mut world);
+    assert_eq!(
+        assign_builder(
+            &mut world,
+            &map,
+            candidate,
+            site,
+            None,
+            &mut used,
+            &mut census,
+        ),
+        Err(RejectReason::BuildingMissing),
+        "the unchecked wrapper re-resolves the site and rejects missing metadata"
+    );
+    assert_eq!(world.get::<WorkerTask>(candidate), Some(&WorkerTask::Idle));
+    assert_eq!(
+        assign_builder_at_site(
+            &mut world,
+            &map,
+            candidate,
+            validated,
+            None,
+            &mut used,
+            &mut census,
+        ),
+        Ok(()),
+        "the prevalidated snapshot assigns without touching the site entity again"
+    );
+    assert!(matches!(
+        world.get::<WorkerTask>(candidate),
+        Some(WorkerTask::ToConstruction { building, .. }) if *building == site
+    ));
+}
+
 /// An explicit construction-to-construction transfer keeps the remembered
 /// gathering source and `Carry`; an unreachable candidate is rejected with
 /// `Unreachable` and keeps its task, carry and empty order untouched.

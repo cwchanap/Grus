@@ -135,6 +135,53 @@ impl BuilderCensus {
     }
 }
 
+/// A site already resolved against one team and confirmed owned and
+/// incomplete, with its footprint read once. Batch commands resolve their
+/// target into this value once per command and reuse it for every candidate;
+/// `assign_builder` builds one for callers that still start from an unchecked
+/// id so a stale id can never be staffed across teams.
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedSite {
+    id: BuildingId,
+    footprint: Footprint,
+}
+
+fn validated_site_from_entity(
+    world: &World,
+    team: TeamId,
+    site: BuildingId,
+    entity: Entity,
+) -> Result<ValidatedSite, RejectReason> {
+    let building = world
+        .get::<Building>(entity)
+        .ok_or(RejectReason::BuildingMissing)?;
+    if building.team != team {
+        return Err(RejectReason::NotOwned);
+    }
+    if building.construction.complete {
+        return Err(RejectReason::Locked);
+    }
+    let footprint = *world
+        .get::<Footprint>(entity)
+        .ok_or(RejectReason::BuildingMissing)?;
+    Ok(ValidatedSite {
+        id: site,
+        footprint,
+    })
+}
+
+fn validated_site(
+    world: &World,
+    team: TeamId,
+    site: BuildingId,
+) -> Result<ValidatedSite, RejectReason> {
+    let entity = world
+        .get_resource::<BuildingIndex>()
+        .and_then(|index| index.entity(site))
+        .ok_or(RejectReason::BuildingMissing)?;
+    validated_site_from_entity(world, team, site, entity)
+}
+
 /// Assigns one worker to an incomplete owned site: capacity, a free
 /// immediate-perimeter slot, then a route. Only a fully validated assignment
 /// cancels the old task; a rejection leaves the old task, its reservation, the
@@ -144,13 +191,37 @@ impl BuilderCensus {
 /// `used` must be seeded from every issuer-visible claim **including this
 /// candidate's own** current cell and `MoveOrder` goal; this helper releases
 /// those exactly once, so a second worker's claim on the same cell keeps it
-/// reserved. The site owner is rechecked here so a stale id can never be
-/// staffed across teams.
+/// reserved. The unchecked id is resolved here once so a stale site can never
+/// be staffed across teams; batch callers that already resolved the target
+/// use the prevalidated helper instead of repeating this lookup.
 pub(crate) fn assign_builder(
     world: &mut World,
     map: &GridMap,
     worker: Entity,
     site: BuildingId,
+    resume: Option<ResourceId>,
+    used: &mut HashMap<GridPos, usize>,
+    census: &mut BuilderCensus,
+) -> Result<(), RejectReason> {
+    if world.get::<SimPosition>(worker).is_none() {
+        return Err(RejectReason::UnknownUnit);
+    }
+    let team = world
+        .get::<Unit>(worker)
+        .map(|unit| unit.team)
+        .ok_or(RejectReason::UnknownUnit)?;
+    let site = validated_site(world, team, site)?;
+    assign_builder_at_site(world, map, worker, site, resume, used, census)
+}
+
+/// The shared assignment body for an already validated site: capacity, a free
+/// immediate-perimeter slot, then a route, followed by the atomic task/order
+/// swap and reservation/census updates. Never re-reads or rechecks the site.
+fn assign_builder_at_site(
+    world: &mut World,
+    map: &GridMap,
+    worker: Entity,
+    site: ValidatedSite,
     resume: Option<ResourceId>,
     used: &mut HashMap<GridPos, usize>,
     census: &mut BuilderCensus,
@@ -170,27 +241,16 @@ pub(crate) fn assign_builder(
     }
 
     let assignment = (|| {
-        let site_entity = world
-            .get_resource::<BuildingIndex>()
-            .and_then(|index| index.entity(site))
-            .ok_or(RejectReason::BuildingMissing)?;
-        let building = world
-            .get::<Building>(site_entity)
-            .ok_or(RejectReason::BuildingMissing)?;
-        if building.team != team {
-            return Err(RejectReason::NotOwned);
-        }
-        if building.construction.complete {
-            return Err(RejectReason::Locked);
-        }
-        if !census.has_room(team, site) {
+        if !census.has_room(team, site.id) {
             return Err(RejectReason::Crowded);
         }
-        let footprint = *world
-            .get::<Footprint>(site_entity)
-            .ok_or(RejectReason::BuildingMissing)?;
         let keys: HashSet<GridPos> = used.keys().copied().collect();
-        let candidates = approach_slots(map, footprint, &keys, footprint.perimeter_cells().len());
+        let candidates = approach_slots(
+            map,
+            site.footprint,
+            &keys,
+            site.footprint.perimeter_cells().len(),
+        );
         if candidates.is_empty() {
             return Err(RejectReason::Crowded);
         }
@@ -202,7 +262,7 @@ pub(crate) fn assign_builder(
             let routed = !route.is_empty();
             cancel_unit_activity(world, worker);
             let task = WorkerTask::ToConstruction {
-                building: site,
+                building: site.id,
                 slot,
                 resume,
             };
@@ -667,15 +727,19 @@ pub(crate) fn apply_resume_construction(
     building: BuildingId,
 ) -> CommandResult {
     let mut result = CommandResult::default();
-    if let Err(reason) = validate_resume_target(world, issuer, building) {
-        result.reject = Some(reason);
-        return result;
-    }
+    let site = match validate_resume_target(world, issuer, building) {
+        Ok(site) => site,
+        Err(reason) => {
+            result.reject = Some(reason);
+            return result;
+        }
+    };
     workers.sort_unstable();
     workers.dedup();
 
     // One fog-aware reservation map and one transient census for the whole
     // batch: each accepted transfer updates both before the next candidate.
+    // The target was resolved once above, so no candidate repeats that lookup.
     let mut used = seed_assignment_reservations(world, map, issuer, &[]);
     let mut census = BuilderCensus::new(world);
     for id in workers {
@@ -704,7 +768,7 @@ pub(crate) fn apply_resume_construction(
             continue;
         }
         let resume = resume_source(world, entity);
-        match assign_builder(world, map, entity, building, resume, &mut used, &mut census) {
+        match assign_builder_at_site(world, map, entity, site, resume, &mut used, &mut census) {
             Ok(()) => result.accepted_units.push(id),
             Err(reason) => result.rejected_units.push((id, reason)),
         }
@@ -764,24 +828,15 @@ pub(crate) fn commandable_completed_building(
     Ok(building_entity)
 }
 
-/// Resume target validation: building exists → visible/owned → incomplete.
-/// The target is validated once per command; workers are validated after.
+/// Resume target validation: building exists (fog-aware) → owned →
+/// incomplete, returning the footprint read once for the whole batch.
 fn validate_resume_target(
     world: &World,
     issuer: TeamId,
     building: BuildingId,
-) -> Result<Entity, RejectReason> {
-    let building_entity = commandable_building_entity(world, issuer, building)?;
-    let state = world
-        .get::<Building>(building_entity)
-        .ok_or(RejectReason::BuildingMissing)?;
-    if state.team != issuer {
-        return Err(RejectReason::NotOwned);
-    }
-    if state.construction.complete {
-        return Err(RejectReason::Locked);
-    }
-    Ok(building_entity)
+) -> Result<ValidatedSite, RejectReason> {
+    let entity = commandable_building_entity(world, issuer, building)?;
+    validated_site_from_entity(world, issuer, building, entity)
 }
 
 /// Pushes every unit standing inside `footprint` onto the nearest open cell
