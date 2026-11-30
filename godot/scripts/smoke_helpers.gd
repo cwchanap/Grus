@@ -348,6 +348,8 @@ static func capture_enabled() -> bool:
 ## written unless GRUS_CAPTURE_DIR names a directory; the headless dummy
 ## renderer returns before waiting on any render signal. Returns "" on success
 ## (or when disabled) and an explicit error string the caller can fail with.
+## The saved image must match the root viewport exactly: a different size would
+## mean the frame was stretched, not rendered at the requested content size.
 ## Presentation only: it reads the current frame and never touches gameplay.
 static func capture_frame(tree: SceneTree, file_name: String) -> String:
 	if not capture_enabled():
@@ -358,6 +360,10 @@ static func capture_frame(tree: SceneTree, file_name: String) -> String:
 		return "cannot create GRUS_CAPTURE_DIR %s: %s" % [directory, error_string(directory_error)]
 	await RenderingServer.frame_post_draw
 	var image := tree.root.get_texture().get_image()
+	var viewport_size := Vector2i(tree.root.get_visible_rect().size)
+	if Vector2i(image.get_width(), image.get_height()) != viewport_size:
+		return "capture %s is %dx%d but the root viewport is %dx%d (no upscaling)" % [
+			file_name, image.get_width(), image.get_height(), viewport_size.x, viewport_size.y]
 	var path := directory.path_join("%s.png" % file_name)
 	var save_error := image.save_png(path)
 	if save_error != OK:
