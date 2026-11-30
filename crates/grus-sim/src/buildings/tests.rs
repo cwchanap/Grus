@@ -5508,9 +5508,10 @@ fn idle_sweep_retries_only_on_the_canonical_whole_second_crossing() {
 
     step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
     let after_first = map.path_call_count();
-    assert!(
-        after_first > base,
-        "the first whole-second boundary attempts the unreachable site"
+    assert_eq!(
+        after_first - base,
+        1,
+        "exactly one reachability search at the first whole-second boundary"
     );
     assert_eq!(
         world.get::<WorkerTask>(worker),
@@ -5527,8 +5528,9 @@ fn idle_sweep_retries_only_on_the_canonical_whole_second_crossing() {
         "no repeated attempt inside the next second"
     );
     step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
-    assert!(
-        map.path_call_count() > after_first,
+    assert_eq!(
+        map.path_call_count() - after_first,
+        1,
         "the next boundary retries exactly once"
     );
 }
@@ -5935,4 +5937,265 @@ fn idle_sweep_never_steals_gatherers_or_explicit_moves() {
         assigned_builders(&world, BuildingId(50)),
         Vec::<UnitId>::new()
     );
+}
+
+/// A valid site sealed inside a walled pocket is a legal but unreachable
+/// destination: the idle sweep must not run one failed A* per approach cell on
+/// every whole second. One component flood answers every approach cell for the
+/// first worker, every later worker in the same component answers from the
+/// batch memo with no search at all, and the pocket's opening is staffed on the
+/// next boundary.
+#[test]
+fn idle_sweep_sealed_site_costs_one_component_search_and_staffs_when_it_opens() {
+    let (mut world, mut map, _worker) = setup_build_test();
+    let anchor = GridPos::new(30, 30);
+    let footprint = Footprint::new(anchor, 2, 2);
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Bunkhouse,
+        anchor,
+    );
+    // Block the ring two cells out from the footprint. The site's twelve
+    // approach cells stay walkable but sealed away from the four workers.
+    let mut sealed = Vec::new();
+    for y in anchor.y - 2..=anchor.y + 3 {
+        for x in anchor.x - 2..=anchor.x + 3 {
+            if x > anchor.x - 2 && x < anchor.x + 3 && y > anchor.y - 2 && y < anchor.y + 3 {
+                continue;
+            }
+            let cell = GridPos::new(x, y);
+            map.set_blocked(cell, true);
+            sealed.push(cell);
+        }
+    }
+    for id in [2u32, 3, 4] {
+        spawn_test_worker(
+            &mut world,
+            id,
+            Vec2::new(5.5 + id as f32, 47.5),
+            WorkerTask::Idle,
+        );
+    }
+    assert_eq!(
+        footprint
+            .perimeter_cells()
+            .iter()
+            .filter(|cell| map.is_walkable(**cell))
+            .count(),
+        12,
+        "the pocket holds the full twelve-cell approach ring"
+    );
+
+    let base = map.path_call_count();
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    let first_sweep = map.path_call_count() - base;
+    assert_eq!(
+        first_sweep, 1,
+        "one component flood answers every approach cell and every worker in the component"
+    );
+    assert_eq!(
+        assigned_builders(&world, BuildingId(50)),
+        Vec::<UnitId>::new(),
+        "an unreachable site keeps waiting"
+    );
+
+    for _ in 0..19 {
+        step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, false);
+    }
+    assert_eq!(
+        map.path_call_count(),
+        base + first_sweep,
+        "no search between whole-second boundaries"
+    );
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    let second_sweep = map.path_call_count() - base - first_sweep;
+    assert_eq!(
+        second_sweep, 1,
+        "a repeated sweep runs one component search, not one per approach cell"
+    );
+
+    for cell in sealed {
+        map.set_blocked(cell, false);
+    }
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(
+        assigned_builders(&world, BuildingId(50)),
+        vec![UnitId(1), UnitId(2), UnitId(3), UnitId(4)],
+        "opening the pocket staffs the waiting site on the next boundary"
+    );
+}
+
+/// A hidden enemy unit can sit in a pocket deeper than the old seven-ring
+/// displacement cap. The whole-map landing search pushes it outside the sealed
+/// pocket before the footprint blocks, so the accepted site never leaves it on
+/// an unwalkable start cell.
+#[test]
+fn hidden_unit_in_a_sealed_pocket_is_displaced_past_the_old_ring_cap() {
+    let (mut world, mut map, worker) = setup_build_test();
+    let anchor = GridPos::new(13, 10);
+    let footprint = Footprint::new(anchor, 1, 1);
+    reveal(&mut world, &map);
+    world
+        .entity_mut(worker)
+        .insert(SimPosition::new(Vec2::new(55.5, 55.5)));
+    refresh_visibility(&mut world, &map);
+    assert!(
+        explored_by(&world, TeamId(1), anchor) && !visible_to(&world, TeamId(1), anchor),
+        "the pocket is explored fog, not current vision"
+    );
+
+    let enemy = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(2),
+        map.cell_center(anchor),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    // The one unblocked approach cell is itself a hidden enemy Wall: the
+    // preview rightly treats it as potential, and every real approach cell
+    // around the site is blocked.
+    spawn_completed_building(
+        &mut world,
+        &mut map,
+        TeamId(2),
+        BuildingKind::Wall,
+        GridPos::new(14, 10),
+    );
+    for dy in -7..=7 {
+        for dx in -7..=7 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            map.set_blocked(GridPos::new(anchor.x + dx, anchor.y + dy), true);
+        }
+    }
+    assert_eq!(
+        footprint
+            .perimeter_cells()
+            .iter()
+            .filter(|cell| map.is_walkable(**cell))
+            .count(),
+        0,
+        "no real approach cell survives"
+    );
+    assert!(
+        !visible_to(&world, TeamId(1), GridPos::new(14, 10)),
+        "the blocking Wall is hidden"
+    );
+    assert!(
+        validate_placement(&world, &map, TeamId(1), BuildingKind::Wall, anchor).is_ok(),
+        "a hidden potential approach keeps the preview valid"
+    );
+
+    let scrap_before = world.resource::<TeamEconomy>().0[&TeamId(1)]
+        .stockpile
+        .scrap;
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            kind: BuildingKind::Wall,
+            anchor,
+        },
+    );
+    assert_eq!(result.reject, None, "placement rejected: {result:?}");
+    assert_eq!(
+        scrap_before
+            - world.resource::<TeamEconomy>().0[&TeamId(1)]
+                .stockpile
+                .scrap,
+        building_spec(BuildingKind::Wall).cost.scrap,
+        "the accepted site is paid once"
+    );
+    let cell = map.world_to_cell(world.get::<SimPosition>(enemy).unwrap().current);
+    assert!(
+        !footprint.cells().contains(&cell) && map.is_walkable(cell),
+        "the hidden unit was pushed outside the sealed pocket: {cell:?}"
+    );
+    assert!(
+        map.find_path(TeamId(2), cell, GridPos::new(50, 50))
+            .is_some(),
+        "the displaced unit is not entombed: the route planner can leave {cell:?}"
+    );
+}
+
+/// When even a whole-map landing search finds no open cell, the authoritative
+/// commit rejects before spending. Nothing is charged, the map is untouched,
+/// and a hidden unit keeps its walkable cell instead of being sealed under the
+/// new footprint.
+#[test]
+fn placement_rejects_before_spending_when_a_hidden_occupant_has_nowhere_to_land() {
+    let (mut world, mut map, worker) = setup_build_test();
+    let anchor = GridPos::new(13, 10);
+    reveal(&mut world, &map);
+    world
+        .entity_mut(worker)
+        .insert(SimPosition::new(Vec2::new(55.5, 55.5)));
+    refresh_visibility(&mut world, &map);
+
+    let enemy = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(2),
+        map.cell_center(anchor),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    spawn_completed_building(
+        &mut world,
+        &mut map,
+        TeamId(2),
+        BuildingKind::Wall,
+        GridPos::new(14, 10),
+    );
+    // Only the hidden unit's own cell is open ground; the hidden Wall keeps
+    // the preview's approach floor satisfied without revealing anything.
+    map.set_blocked_rect(
+        GridPos::new(0, 0),
+        GridPos::new(map.width() - 1, map.height() - 1),
+    );
+    map.set_blocked(anchor, false);
+    assert!(
+        footprint_landings(&world, &map, Footprint::new(anchor, 1, 1)).is_none(),
+        "the commit preflight sees the occupant and finds no landing"
+    );
+
+    let stockpile_before = world.resource::<TeamEconomy>().0[&TeamId(1)].stockpile;
+    let revision_before = map.revision();
+    let buildings_before = world.resource::<BuildingIndex>().iter().count();
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            kind: BuildingKind::Wall,
+            anchor,
+        },
+    );
+    assert_eq!(
+        result.reject,
+        Some(RejectReason::Occupied),
+        "no legal landing rejects as occupied"
+    );
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TeamId(1)].stockpile,
+        stockpile_before,
+        "the rejected placement spends nothing"
+    );
+    assert_eq!(map.revision(), revision_before, "the map is untouched");
+    assert_eq!(
+        world.resource::<BuildingIndex>().iter().count(),
+        buildings_before,
+        "no site was spawned"
+    );
+    assert_eq!(
+        map.world_to_cell(world.get::<SimPosition>(enemy).unwrap().current),
+        anchor,
+        "the hidden unit keeps its cell"
+    );
+    assert!(map.is_walkable(anchor), "the unit's cell was never blocked");
 }

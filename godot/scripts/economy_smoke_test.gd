@@ -7,6 +7,8 @@ extends Node
 ## combat unit on the single Barracks producer. GrusBridge snapshots are used
 ## for assertions only; every gameplay write rides the UI.
 
+## The 1280x720 CI default; an opt-in capture run may request native pixels
+## through GRUS_CAPTURE_SIZE (see `_journey_viewport_size`).
 const TEST_VIEWPORT_SIZE := Vector2i(1280, 720)
 
 ## RejectReason discriminant values (declaration order in
@@ -200,6 +202,22 @@ func _capture_at_1x(file_name: String) -> String:
 	var error := await SmokeHelpers.capture_frame(get_tree(), file_name)
 	_restore_march(march)
 	return error
+
+## The journey's content/window size: the 1280x720 CI baseline unless this is
+## an opt-in capture run that also asks for native pixels with
+## GRUS_CAPTURE_SIZE="1920x1080". The capture helper reads the root viewport,
+## so an accepted size must be the real rendered content, never an upscale.
+func _journey_viewport_size() -> Vector2i:
+	var requested := OS.get_environment("GRUS_CAPTURE_SIZE")
+	if requested.is_empty() or not SmokeHelpers.capture_enabled():
+		return TEST_VIEWPORT_SIZE
+	var parts := requested.split("x")
+	if parts.size() == 2 and parts[0].is_valid_int() and parts[1].is_valid_int():
+		var size := Vector2i(parts[0].to_int(), parts[1].to_int())
+		if size.x > 0 and size.y > 0:
+			return size
+	_fail("GRUS_CAPTURE_SIZE must be a positive WxH size, got \"%s\"" % requested)
+	return Vector2i.ZERO
 
 func _click_view(view: Node3D, button: int, fog_settle := false) -> void:
 	var march := _slow_for_input()
@@ -2165,14 +2183,18 @@ func _run() -> void:
 	_staging_vanish_probe = OS.get_environment("GRUS_ECONOMY_STAGING_VANISH_PROBE") == "1"
 	_staging_reject_interleave_remaining = OS.get_environment(
 		"GRUS_ECONOMY_STAGING_REJECT_INTERLEAVE").to_int()
+	var journey_size := _journey_viewport_size()
+	if journey_size == Vector2i.ZERO:
+		return
 	var window := get_window()
-	window.content_scale_size = TEST_VIEWPORT_SIZE
-	window.size = TEST_VIEWPORT_SIZE
+	window.content_scale_size = journey_size
+	window.size = journey_size
 	await get_tree().process_frame
 
 	var viewport_size := get_viewport().get_visible_rect().size
-	if viewport_size != Vector2(TEST_VIEWPORT_SIZE):
-		_fail("economy smoke viewport did not resize to project baseline: %s" % viewport_size)
+	if viewport_size != Vector2(journey_size):
+		_fail("economy smoke viewport did not resize to the requested %s: %s" % [
+			journey_size, viewport_size])
 		return
 	_camera = get_node("Main/Camera3D") as Camera3D
 	_authored_camera_transform = _camera.global_transform

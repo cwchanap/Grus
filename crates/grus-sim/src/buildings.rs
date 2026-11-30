@@ -14,8 +14,8 @@ use crate::commands::{
     reserve_slot,
 };
 use crate::economy::{
-    Dropoff, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity,
-    idle_worker_on_route_failure, is_idle_worker, pick_reachable_slot, resume_source,
+    Dropoff, ReachabilityCache, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity,
+    idle_worker_on_route_failure, is_idle_worker, pick_reachable_slot_memoized, resume_source,
     return_worker_to_source, seed_assignment_reservations, try_spend,
 };
 use crate::ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};
@@ -78,6 +78,10 @@ impl BuildingIndex {
 pub(crate) struct BuilderCensus {
     assigned: HashMap<(TeamId, BuildingId), usize>,
     working: HashMap<(TeamId, BuildingId), usize>,
+    /// Negative reachability memo for the same batch. A batch creates exactly
+    /// one census, so every candidate it assigns shares the component a
+    /// failed route search already proved; it dies with the census.
+    reachability: ReachabilityCache,
 }
 
 impl BuilderCensus {
@@ -270,7 +274,7 @@ fn assign_builder_at_site(
         if candidates.is_empty() {
             return Err(RejectReason::Crowded);
         }
-        pick_reachable_slot(map, team, start, &candidates)
+        pick_reachable_slot_memoized(map, team, start, &candidates, &mut census.reachability)
     })();
 
     match assignment {
@@ -654,11 +658,13 @@ fn spawn_building(
 }
 
 /// Applies an accepted `PlaceBuilding`: validates first, re-checks real
-/// occupancy, then spends the cost atomically — all before any map, task or
-/// entity change — and finally allocates the `BuildingId`, displaces hidden
-/// occupants and retargets stranded goals, claims the footprint, spawns the
-/// incomplete site at zero progress and staffs it automatically against the
-/// committed map.
+/// occupancy and preflights a landing cell for every hidden occupant, then
+/// spends the cost atomically — all before any map, task or entity change —
+/// and finally allocates the `BuildingId`, displaces hidden occupants and
+/// retargets stranded goals, claims the footprint, spawns the incomplete site
+/// at zero progress and staffs it automatically against the committed map.
+/// `footprint_landings` refuses a placement whose occupants have nowhere to
+/// land before the charge, so acceptance can never entomb a unit.
 pub(crate) fn apply_place_building(
     world: &mut World,
     map: &mut GridMap,
@@ -686,6 +692,15 @@ pub(crate) fn apply_place_building(
         return result;
     }
 
+    // A hidden occupant inside the footprint must have a landing cell outside
+    // it. This whole-map search runs before the spend: if even one has none,
+    // reject here rather than claim the cells and entomb a unit on an
+    // unwalkable start the route planner can never leave.
+    let Some(landings) = footprint_landings(world, map, footprint) else {
+        result.reject = Some(RejectReason::Occupied);
+        return result;
+    };
+
     // Spend before any side effect: a failed `try_spend` here (validation
     // passed but the stockpile moved between preview and apply, or a caller
     // drove apply on a changed world) must leave the map, every task and
@@ -699,14 +714,15 @@ pub(crate) fn apply_place_building(
     let id = world.resource_mut::<IdAllocator>().allocate_building();
 
     // A hidden enemy unit can stand inside an accepted footprint — its cell
-    // was excluded from occupancy — so push occupants out before the cells
-    // block; otherwise it would be entombed on an unwalkable start cell that
-    // `find_path` can never route from. A hidden move goal inside the
-    // footprint is likewise retargeted to open ground so the preserved
-    // order can never strand on blocked cells. Construction legs are only
-    // cleared here; they are reassigned after the claim so their slots and
-    // routes see the committed footprint instead of walking into it.
-    let mut construction_legs = displace_footprint_occupants(world, map, footprint);
+    // was excluded from occupancy — so push the preflighted occupants out
+    // before the cells block; otherwise it would be entombed on an
+    // unwalkable start cell that `find_path` can never route from. A hidden
+    // move goal inside the footprint is likewise retargeted to open ground so
+    // the preserved order can never strand on blocked cells. Construction
+    // legs are only cleared here; they are reassigned after the claim so
+    // their slots and routes see the committed footprint instead of walking
+    // into it.
+    let mut construction_legs = displace_footprint_occupants(world, map, &landings);
     construction_legs.extend(retarget_footprint_goals(world, map, footprint));
 
     claim_footprint_cells(map, kind, footprint);
@@ -951,23 +967,22 @@ fn validate_resume_target(
     validated_site_from_entity(world, issuer, building, entity)
 }
 
-/// Pushes every unit standing inside `footprint` onto the nearest open cell
-/// outside it. Runs just before the footprint blocks: validation only rejects
-/// occupancy the issuer can see, so a hidden enemy unit can be inside an
-/// accepted footprint, and leaving it there would entomb it. Displaced
-/// construction workers have their legs cleared and returned; the caller
-/// reassigns them only after the claim, against the committed map.
-fn displace_footprint_occupants(
-    world: &mut World,
+/// Every unit standing inside `footprint` with the nearest open cell it will
+/// be pushed to, or `None` when even a whole-map search finds no landing for
+/// one of them. The caller must run this before spending and reject on `None`:
+/// claiming the footprint would block the occupant's only cell, leaving it on
+/// an unwalkable start the route planner can never leave.
+fn footprint_landings(
+    world: &World,
     map: &GridMap,
     footprint: Footprint,
-) -> Vec<(Entity, TeamId, BuildingId, Option<ResourceId>)> {
+) -> Option<Vec<(Entity, GridPos)>> {
     let footprint_cells: HashSet<GridPos> = footprint.cells().into_iter().collect();
     let entities: Vec<Entity> = world
         .get_resource::<UnitIndex>()
         .map(|index| index.iter().map(|(_, entity)| *entity).collect())
         .unwrap_or_default();
-    let mut displaced: Vec<(Entity, TeamId, BuildingId, Option<ResourceId>)> = Vec::new();
+    let mut landings = Vec::new();
     for entity in entities {
         let Some(cell) = world
             .get::<SimPosition>(entity)
@@ -978,18 +993,33 @@ fn displace_footprint_occupants(
         if !footprint_cells.contains(&cell) {
             continue;
         }
-        let Some(open) = nearest_open_cell(map, cell, &footprint_cells) else {
-            continue;
-        };
-        let center = map.cell_center(open);
-        if let Some(mut position) = world.get_mut::<SimPosition>(entity) {
+        landings.push((entity, nearest_open_cell(map, cell, &footprint_cells)?));
+    }
+    Some(landings)
+}
+
+/// Pushes the preflighted `landings` onto their open cells outside the
+/// footprint. Runs just before the footprint blocks: validation only rejects
+/// occupancy the issuer can see, so a hidden enemy unit can be inside an
+/// accepted footprint, and leaving it there would entomb it. Displaced
+/// construction workers have their legs cleared and returned; the caller
+/// reassigns them only after the claim, against the committed map.
+fn displace_footprint_occupants(
+    world: &mut World,
+    map: &GridMap,
+    landings: &[(Entity, GridPos)],
+) -> Vec<(Entity, TeamId, BuildingId, Option<ResourceId>)> {
+    let mut displaced: Vec<(Entity, TeamId, BuildingId, Option<ResourceId>)> = Vec::new();
+    for (entity, open) in landings {
+        let center = map.cell_center(*open);
+        if let Some(mut position) = world.get_mut::<SimPosition>(*entity) {
             // Teleport semantics: `previous` collapses onto `current` so the
             // interpolated Godot view does not slide across the displacement.
             position.previous = center;
             position.current = center;
         }
-        let task = world.get::<WorkerTask>(entity).cloned();
-        let Some(team) = world.get::<Unit>(entity).map(|unit| unit.team) else {
+        let task = world.get::<WorkerTask>(*entity).cloned();
+        let Some(team) = world.get::<Unit>(*entity).map(|unit| unit.team) else {
             continue;
         };
         if let Some(
@@ -999,8 +1029,8 @@ fn displace_footprint_occupants(
             | WorkerTask::Constructing { building, resume },
         ) = task
         {
-            cancel_unit_activity(world, entity);
-            displaced.push((entity, team, building, resume));
+            cancel_unit_activity(world, *entity);
+            displaced.push((*entity, team, building, resume));
         }
     }
     displaced
@@ -1172,17 +1202,18 @@ fn first_open_perimeter_cell(
 }
 
 /// The nearest walkable cell outside `excluded`, searched by expanding
-/// Chebyshev rings row-major. Radius 0 first, so callers may ask about the
-/// cell itself.
-/// ponytail: capped at ring 7; a fully blocked 15×15 pocket around the
-/// cell returns None (displacement then leaves the unit in place) — a
-/// full-map scan if an authored map ever produces such a pocket.
+/// Chebyshev rings row-major over the whole map. Radius 0 first, so callers
+/// may ask about the cell itself. A caller that accepts a placement over a
+/// hidden occupant must reject before committing when this returns None:
+/// leaving the unit on a cell that is about to block would entomb it on an
+/// unwalkable start cell the route planner can never leave.
 pub(crate) fn nearest_open_cell(
     map: &GridMap,
     cell: GridPos,
     excluded: &HashSet<GridPos>,
 ) -> Option<GridPos> {
-    for radius in 0_i32..8 {
+    let limit = map.width().max(map.height());
+    for radius in 0_i32..=limit {
         for dy in -radius..=radius {
             for dx in -radius..=radius {
                 if dx.abs() != radius && dy.abs() != radius {
