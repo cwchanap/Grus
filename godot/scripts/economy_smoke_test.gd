@@ -1313,6 +1313,61 @@ func _far_bunkhouse_anchor(research_center: Node3D, away_from: Vector2i) -> Vect
 				best = candidate
 	return best
 
+## One real placement attempt with no selection: arm, hover, assert the real
+## green ghost against the same read-only Rust preview the click uses, send
+## exactly one left click, and wait for this generation's accepted ticket plus
+## exactly one new build view. No retry — a refused or mis-tinted first click
+## fails here.
+func _place_once(button: Button, anchor: Vector2i, kind: String) -> Node3D:
+	var main := get_node("Main") as Node3D
+	var preview_box := get_node("Main/PlacementPreview") as MeshInstance3D
+	if not await _clear_selection_for_placement():
+		return null
+	await _click_button(button)
+	if str(main.get("_placement_kind")) != kind:
+		_fail("%s build tile did not arm placement with nothing selected" % kind)
+		return null
+	var preview: Dictionary = GrusBridge.placement_preview(kind, anchor.x, anchor.y)
+	if not bool(preview.get("valid", false)):
+		_fail("%s anchor %s is not a valid explored footprint: %s" % [kind, anchor, preview])
+		return null
+	await _hover_world(anchor)
+	var material := preview_box.material_override as StandardMaterial3D
+	if preview_box == null or not preview_box.visible or material == null \
+			or not (material.albedo_color.g > 0.7 and material.albedo_color.r < 0.5):
+		_fail("%s ghost at %s is not the green placement ghost: %s" % [
+			kind, anchor, material.albedo_color if material != null else null])
+		return null
+	if not _selected_ids().is_empty() or int(main.get("selected_building_id")) > 0:
+		_fail("%s placement was armed with a live selection: units=%s building=%d" % [
+			kind, _selected_ids(), int(main.get("selected_building_id"))])
+		return null
+	var generation := int(main.get("_placement_generation"))
+	var before := _placement_view_ids(kind)
+	await _click_world(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT)
+	if not await _wait_until(func():
+			var verdict: Dictionary = main.get("_last_placement_verdict")
+			return int(verdict.get("generation", -1)) == generation \
+				and str(verdict.get("kind", "")) == kind \
+				and bool(verdict.get("accepted", false)) \
+				and _placement_view_ids(kind).size() == before.size() + 1 \
+				and not _placement_request_pending(generation, kind) \
+				and str(main.get("_placement_kind")) == "",
+			10.0, "one armed click did not produce one accepted %s site" % kind,
+			func():
+				return "generation=%d pending=%s verdict=%s views=%s status=%s" % [
+					generation, str(main.get("_pending_placement_requests")),
+					str(main.get("_last_placement_verdict")), str(_placement_view_ids(kind)),
+					_controller_status_text()]):
+		return null
+	for node in get_tree().get_nodes_in_group("building_views"):
+		if str(node.get_meta("building_kind", "")) == kind \
+				and not before.has(int(node.get_meta("building_id", -1))):
+			_building_ids[int(node.get_meta("building_id", -1))] = true
+			return node as Node3D
+	_fail("accepted %s placement produced no new view outside the baseline" % kind)
+	return null
+
 ## The shared SelectionLabel geometry contract: 384×34 px at font 13,
 ## shaped text inside that rect on both axes, inside the padded selection
 ## panel and clear of every other visible row. The same rect every building
@@ -1322,7 +1377,13 @@ func _selection_label_fit_error(where: String) -> String:
 	var panel := get_node("Main/HUD/SelectionPanel") as Control
 	var sockets := get_node("Main/HUD/SelectionPanel/QueueSockets") as Control
 	var carry := get_node("Main/HUD/SelectionPanel/CarryBar") as Control
-	if label == null or panel == null or sockets == null or carry == null:
+	var name_label := get_node("Main/HUD/SelectionPanel/SelectionName") as Control
+	var health_bar := get_node("Main/HUD/SelectionPanel/HealthBar") as Control
+	var health_label := get_node("Main/HUD/SelectionPanel/HealthLabel") as Control
+	var carry_label := get_node("Main/HUD/SelectionPanel/CarryLabel") as Control
+	if label == null or panel == null or sockets == null or carry == null \
+			or name_label == null or health_bar == null or health_label == null \
+			or carry_label == null:
 		return "%s: selection panel controls are missing" % where
 	var rect := label.get_global_rect()
 	# The authored card is 384x34 at (112, 64) with the carry bar at y=104 and
@@ -1346,87 +1407,85 @@ func _selection_label_fit_error(where: String) -> String:
 			where, shaped, rect.size, label.text]
 	if not panel.get_global_rect().grow(-8.0).encloses(rect):
 		return "%s: SelectionLabel %s leaves the padded selection panel" % [where, rect]
-	if sockets.visible and rect.intersects(sockets.get_global_rect()):
-		return "%s: SelectionLabel overlaps the visible queue row" % where
-	if carry.visible and rect.intersects(carry.get_global_rect()):
-		return "%s: SelectionLabel overlaps the visible carry bar" % where
+	# Every other visible row the selected-site panel draws must stay clear:
+	# the name/health rows above, the carry bar/label and the queue row.
+	for control in [name_label, health_bar, health_label, carry, carry_label, sockets]:
+		if control.visible and rect.intersects(control.get_global_rect()):
+			return "%s: SelectionLabel overlaps the visible %s" % [where, control.name]
 	return ""
 
-## One incomplete friendly site's rendered readout: the percent line from the
-## Rust progress and the literal three-field builder line built from the
-## Rust `builder_count` / `working_builder_count` /
-## `construction_remaining_seconds` and the catalogue cap — plus the shared
-## label geometry. "" only while the whole state holds.
+## The building snapshot the controller handed to the HUD on the last rendered
+## frame — the exact data behind SelectionLabel, not a newer live read.
+func _rendered_building_snapshot() -> Dictionary:
+	var main := get_node_or_null("Main")
+	return main.get("_selected_building_snap") if main != null else {}
+
+## One incomplete friendly site's rendered readout, checked against the exact
+## building snapshot the controller handed to the HUD on the frame that
+## rendered the label — never a newer live read. Pins the full two-line text,
+## the live/frozen ETA and the shared label geometry. "" only while the whole
+## state holds.
 func _construction_label_error(building_id: int, cap: int, seconds: int, where: String) -> String:
-	var snap: Dictionary = GrusBridge.building_snapshot(building_id)
+	var main := get_node_or_null("Main")
+	var label := get_node_or_null("Main/HUD/SelectionPanel/SelectionLabel") as Label
+	if main == null or label == null:
+		return "%s: selection surface is missing" % where
+	if int(main.get("_selected_building_snap_id")) != building_id:
+		return "%s: rendered snapshot is for %d, not %d" % [
+			where, int(main.get("_selected_building_snap_id")), building_id]
+	var snap: Dictionary = main.get("_selected_building_snap")
 	if snap.is_empty():
-		return "%s: no building snapshot for %d" % [where, building_id]
+		return "%s: rendered snapshot for %d is empty" % [where, building_id]
 	if bool(snap.get("complete", true)):
 		return "%s: site %d is already complete" % [where, building_id]
-	var label := get_node("Main/HUD/SelectionPanel/SelectionLabel") as Label
-	if label == null:
-		return "%s: SelectionLabel is missing" % where
-	var lines := label.text.split("\n")
-	if lines.size() != 2:
-		return "%s: incomplete-site label has %d lines, not 2: \"%s\"" % [
-			where, lines.size(), label.text]
 	var progress := float(snap.get("construction_progress", -1.0))
-	var shown_percent := lines[0].trim_prefix("Construction ").trim_suffix("%")
-	# A rendered frame may lag the 20 Hz tick by one frame's progress; the
-	# percent is pinned exactly by the waiting (0%) and frozen states, while
-	# this live tolerance only rejects a wrong formula or unit.
-	if not shown_percent.is_valid_int() \
-			or absi(int(shown_percent) - roundi(progress * 100.0)) > 10:
-		return "%s: percent line \"%s\" does not match snapshot progress %.3f" % [
-			where, lines[0], progress]
 	var assigned := int(snap.get("builder_count", -1))
 	var working := int(snap.get("working_builder_count", -1))
 	var remaining := int(snap.get("construction_remaining_seconds", -2))
-	var fields := lines[1].split(" · ")
-	if fields.size() != 3:
-		return "%s: builder line \"%s\" is not three fields" % [where, lines[1]]
-	if fields[0] != "Builders %d / %d" % [assigned, cap]:
-		return "%s: builder count \"%s\" is not Builders %d / %d" % [
-			where, fields[0], assigned, cap]
-	if fields[1] != "%d× speed" % working:
-		return "%s: speed \"%s\" is not the working count %d" % [where, fields[1], working]
+	if working > cap:
+		return "%s: rendered working builder count %d exceeds the cap %d" % [
+			where, working, cap]
+	var expected := "Construction %d%%\nBuilders %d / %d · %d× speed" % [
+		roundi(progress * 100.0), assigned, cap, working]
 	if working == 0:
-		var state := "Waiting for workers" if assigned == 0 else "Workers en route"
-		if fields[2] != state:
-			return "%s: \"%s\" is not \"%s\" for %d assigned / 0 working" % [
-				where, fields[2], state, assigned]
+		expected += " · Waiting for workers" if assigned == 0 else " · Workers en route"
 	elif remaining < 0:
-		if fields[2] != "—":
-			return "%s: frozen ETA \"%s\" is not the em dash" % [where, fields[2]]
+		if remaining != -1:
+			return "%s: frozen ETA is %d, not the -1 wire value" % [where, remaining]
+		expected += " · —"
 	else:
-		var shown_remaining := fields[2].trim_suffix(" s left")
-		if not fields[2].ends_with(" s left") or not shown_remaining.is_valid_int():
-			return "%s: ETA \"%s\" is not the countdown literal" % [where, fields[2]]
-		var progress_seconds := progress * float(seconds)
-		var expected := ceili(maxf(float(seconds) - progress_seconds, 0.0) / float(mini(working, cap)))
-		if absi(int(shown_remaining) - remaining) > 1 \
-				or absi(int(shown_remaining) - expected) > 1:
-			return "%s: ETA %s s is not the builder-seconds/working estimate %d (snapshot %d)" % [
-				where, shown_remaining, expected, remaining]
+		var remaining_seconds := maxf(float(seconds) - progress * float(seconds), 0.0)
+		var expected_eta := ceili(remaining_seconds / float(mini(working, cap)))
+		if remaining != expected_eta:
+			return "%s: snapshot ETA %d s is not ceil(%.2f builder-seconds / %d) = %d" % [
+				where, remaining, remaining_seconds, mini(working, cap), expected_eta]
+		expected += " · %d s left" % remaining
+	if label.text != expected:
+		return "%s: rendered label \"%s\" is not the exact snapshot line \"%s\"" % [
+			where, label.text, expected]
 	return _selection_label_fit_error(where)
 
 ## A completed friendly site restores the existing two-line panel — the
-## completion line and rally/blocked row — with no builder line left behind.
+## completion line and rally/blocked row — with no builder line left behind,
+## checked against the same snapshot the HUD rendered.
 func _completed_label_error(building_id: int, where: String) -> String:
-	var snap: Dictionary = GrusBridge.building_snapshot(building_id)
-	if not bool(snap.get("complete", false)):
-		return "%s: site %d is not complete" % [where, building_id]
+	var main := get_node_or_null("Main")
+	var label := get_node_or_null("Main/HUD/SelectionPanel/SelectionLabel") as Label
+	if main == null or label == null:
+		return "%s: selection surface is missing" % where
+	if int(main.get("_selected_building_snap_id")) != building_id:
+		return "%s: rendered snapshot is for %d, not %d" % [
+			where, int(main.get("_selected_building_snap_id")), building_id]
+	var snap: Dictionary = main.get("_selected_building_snap")
+	if snap.is_empty() or not bool(snap.get("complete", false)):
+		return "%s: rendered snapshot for %d is not a completed site" % [where, building_id]
 	if int(snap.get("builder_count", -1)) != 0 \
 			or int(snap.get("working_builder_count", -1)) != 0 \
 			or int(snap.get("construction_remaining_seconds", -1)) != 0:
 		return "%s: completed site still reports builders: %s" % [where, snap]
-	var label := get_node("Main/HUD/SelectionPanel/SelectionLabel") as Label
-	if label == null:
-		return "%s: SelectionLabel is missing" % where
-	if label.text != "Construction complete\nRally: none":
+	if label.text != "Construction complete\nRally: none" \
+			or label.text.contains("Builders"):
 		return "%s: completed label \"%s\" is not the restored panel" % [where, label.text]
-	if label.text.contains("Builders"):
-		return "%s: completed label still renders the builder line" % where
 	return _selection_label_fit_error(where)
 
 ## HPA-1348 construction journey: the single repeatable real-input
@@ -1549,11 +1608,12 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			return false, 12.0, "construction gatherers never carried a load"):
 		return false
 
-	# --- one paid site, four automatically dispatched builders ----------
+	# --- one green-ghost single-click placement with no selection ------
+	# This is the paid site: one armed click, no retry, the same green ghost
+	# the player sees, and four automatically dispatched gathering builders.
 	var scrap_before_site := int(GrusBridge.economy_snapshot().get("scrap", -1))
 	var bunkhouses_before := _placement_view_ids("Bunkhouse").size()
-	await _place_building(_unit_view(4), bunkhouse_button, BUNKHOUSE_ANCHOR, false)
-	var site_a := await _wait_building("Bunkhouse", 20.0)
+	var site_a := await _place_once(bunkhouse_button, BUNKHOUSE_ANCHOR, "Bunkhouse")
 	if site_a == null:
 		return false
 	var site_a_id := int(site_a.get_meta("building_id"))
@@ -1574,22 +1634,33 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			or int(fresh.get("construction_remaining_seconds", 0)) != -1:
 		_fail("fresh site did not report four en-route builders and a frozen ETA: %s" % [fresh])
 		return false
-	var carried := 0
+	var job_sources := {}
+	for job in gather_jobs:
+		job_sources[job[0]] = job[1]
+	var loaded_crew := {}
 	for worker_id in [1, 2, 3, 4]:
 		var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
 		if int(task.get("building", -1)) != site_a_id \
 				or str(task.get("task", "")) != "ToConstruction":
 			_fail("worker %d was not dispatched from gathering to the site: %s" % [worker_id, task])
 			return false
-		carried += int(task.get("carry_amount", 0))
-	if carried <= 0:
+		var carried := int(task.get("carry_amount", 0))
+		if carried > 0:
+			loaded_crew[worker_id] = {
+				"kind": str(task.get("carry_kind", "")),
+				"amount": carried,
+				"source": int(job_sources[worker_id]),
+			}
+	if loaded_crew.is_empty():
 		_fail("no dispatched builder preserved its carried load")
 		return false
 
 	# --- batch right-click appends without eviction or duplication ------
 	# The four are still walking, so both workers are clickable in open
-	# ground and the site already owns all four assignments: the resume
-	# must append/idle-no-op and never evict or duplicate a builder.
+	# ground and the site already owns all four assignments: the sim must
+	# accept the two-worker batch and never evict or duplicate a builder.
+	# The assertion follows the sim verdict, not the controller's optimistic
+	# "queued" status.
 	if not await _select_unit(1):
 		return false
 	var second_builder := _unit_view(2)
@@ -1597,23 +1668,33 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		_fail("batch resume target worker 2 is missing")
 		return false
 	await _shift_click_view(second_builder)
-	if _selected_ids().size() != 2:
-		_fail("shift-click did not build a two-worker batch: %s" % [_selected_ids()])
+	var batch_crew: Array = _selected_ids().duplicate()
+	if batch_crew != [1, 2]:
+		_fail("shift-click did not build the two-worker batch: %s" % [batch_crew])
 		return false
-	var resume_march := _slow_for_input()
+	var batch_revision := int(GrusBridge.command_feedback_revision())
 	SmokeHelpers.push_mouse_click(get_tree(),
 		_camera.unproject_position(site_a.global_position), MOUSE_BUTTON_RIGHT)
-	var resume_status := _controller_status_text()
-	_restore_march(resume_march)
-	if resume_status != "Construction resume queued":
-		_fail("batch right-click on the site did not queue the resume: \"%s\"" % resume_status)
+	if _controller_status_text() != "Construction resume queued":
+		_fail("batch right-click on the site did not queue the resume: \"%s\"" % _controller_status_text())
+		return false
+	if not await _wait_until(func(): return int(GrusBridge.command_feedback_revision()) > batch_revision,
+			10.0, "the two-worker batch resume produced no sim verdict",
+			func(): return "%s; feedback=%s" % [
+				_construction_tasks_details(batch_crew), GrusBridge.command_feedback()]):
+		return false
+	if GrusBridge.command_feedback() != "Command accepted for 2 unit(s)":
+		_fail("the two-worker batch resume verdict is not the accepted-two line: \"%s\"" % GrusBridge.command_feedback())
 		return false
 	if not await _wait_until(func():
 			var batch: Dictionary = GrusBridge.building_snapshot(site_a_id)
 			if int(batch.get("builder_count", -1)) != cap:
 				return false
 			for worker_id in [1, 2, 3, 4]:
-				if int(GrusBridge.unit_task_snapshot(worker_id).get("building", -1)) != site_a_id:
+				var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
+				if int(task.get("building", -1)) != site_a_id:
+					return false
+				if not ["ToConstruction", "Constructing"].has(str(task.get("task", ""))):
 					return false
 			return true, 5.0, "batch resume evicted, duplicated or dropped a builder",
 			func(): return "%s; %s" % [
@@ -1629,8 +1710,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		_fail("no explored valid Bunkhouse anchor for the waiting second site")
 		return false
 	var scrap_before_waiting := int(GrusBridge.economy_snapshot().get("scrap", -1))
-	await _place_building(_unit_view(4), bunkhouse_button, far_anchor, false)
-	var site_b := await _wait_building("Bunkhouse", 20.0)
+	var site_b := await _place_once(bunkhouse_button, far_anchor, "Bunkhouse")
 	if site_b == null:
 		return false
 	var site_b_id := int(site_b.get_meta("building_id"))
@@ -1645,7 +1725,10 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		return false
 	await _select_building(site_b)
 	if not await _wait_until(func():
+			var rendered := _rendered_building_snapshot()
 			return int(main.get("selected_building_id")) == site_b_id \
+				and int(rendered.get("builder_count", -1)) == 0 \
+				and int(rendered.get("working_builder_count", -1)) == 0 \
 				and _construction_label_error(site_b_id, cap, seconds, "waiting site").is_empty(),
 			5.0, "waiting site never rendered its exact builder line",
 			func(): return _construction_label_error(site_b_id, cap, seconds, "waiting site")):
@@ -1676,7 +1759,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			"the site could not be selected while its builders walked in"):
 		return false
 
-	# --- four working: distinct perimeter slots and the quarter ETA -----
+	# --- four working: distinct perimeter slots and the quarter rate ----
 	if not await _wait_until(func():
 			return int(GrusBridge.building_snapshot(site_a_id).get("working_builder_count", 0)) == cap,
 			15.0, "the four gatherers never all worked the site"):
@@ -1686,21 +1769,32 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		_fail(slots_error)
 		return false
 	var four_working: Dictionary = GrusBridge.building_snapshot(site_a_id)
+	var progress_seconds := float(four_working.get("construction_progress", -1.0)) * float(seconds)
+	var remaining_builder_seconds := maxf(float(seconds) - progress_seconds, 0.0)
+	var expected_quarter_seconds := remaining_builder_seconds / float(cap)
 	var eta := int(four_working.get("construction_remaining_seconds", -2))
-	if eta < 0 or eta > ceili(float(seconds) / float(cap)) + 1:
-		_fail("four builders report a %d s ETA, not the quarter build time: %s" % [eta, four_working])
+	var expected_eta := ceili(expected_quarter_seconds)
+	if remaining_builder_seconds <= 0.0:
+		_fail("four-working snapshot already shows the site finished: %s" % [four_working])
+		return false
+	if eta != expected_eta:
+		_fail("snapshot ETA %d s is not ceil(%.2f remaining builder-seconds / %d) = %d: %s" % [
+			eta, remaining_builder_seconds, cap, expected_eta, four_working])
 		return false
 	var quarter_elapsed := float(GrusBridge.wave_snapshot().get("elapsed_seconds", -1.0))
-	print("GRUS_ECONOMY_CONSTRUCTION_FOUR_WORKING progress=%.3f eta=%d elapsed=%.2f" % [
-		float(four_working.get("construction_progress", -1.0)), eta, quarter_elapsed])
+	print("GRUS_ECONOMY_CONSTRUCTION_FOUR_WORKING progress=%.3f remaining_builder_seconds=%.2f eta=%d elapsed=%.2f" % [
+		float(four_working.get("construction_progress", -1.0)), remaining_builder_seconds, eta,
+		quarter_elapsed])
 	if not await _wait_until(func():
-			return _construction_label_error(site_a_id, cap, seconds, "four-working site").is_empty() \
-				and label.text.split("\n")[1].contains(" s left"),
-			5.0, "four-working site never rendered its live speed/ETA line",
-			func(): return "%s; selected=%d phase=%s text=\"%s\"" % [
+			var rendered := _rendered_building_snapshot()
+			return int(main.get("selected_building_id")) == site_a_id \
+				and int(rendered.get("working_builder_count", 0)) == cap \
+				and int(rendered.get("construction_remaining_seconds", -1)) >= 0 \
+				and _construction_label_error(site_a_id, cap, seconds, "four-working site").is_empty(),
+			5.0, "four-working site never rendered its exact live speed/ETA line",
+			func(): return "%s; selected=%d text=\"%s\"" % [
 				_construction_label_error(site_a_id, cap, seconds, "four-working site"),
-				int(main.get("selected_building_id")),
-				str(GrusBridge.session_snapshot().get("phase", "?")), label.text]):
+				int(main.get("selected_building_id")), label.text]):
 		return false
 	# Opt-in rendered evidence for the visual comparison: the selected site
 	# with four working builders and its live speed/ETA line (Board C's
@@ -1727,9 +1821,11 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		_fail("paused site does not keep its working builders with a frozen ETA: %s" % [paused])
 		return false
 	if not await _wait_until(func():
-			return _construction_label_error(site_a_id, cap, seconds, "paused site").is_empty() \
-				and label.text.split("\n")[1].ends_with(" · —"),
-			5.0, "paused site never rendered the em-dash frozen ETA",
+			var rendered := _rendered_building_snapshot()
+			return int(rendered.get("working_builder_count", 0)) == cap \
+				and int(rendered.get("construction_remaining_seconds", 0)) == -1 \
+				and _construction_label_error(site_a_id, cap, seconds, "paused site").is_empty(),
+			5.0, "paused site never rendered the exact em-dash frozen ETA",
 			func(): return _construction_label_error(site_a_id, cap, seconds, "paused site")):
 		return false
 	await _click_button(get_node("Main/HUD/SessionPanel/ResumeButton") as Button)
@@ -1739,12 +1835,14 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	if not await _wait_until(func(): return _construction_progress(site_a_id) > frozen_progress, 10.0,
 			"construction progress never resumed"):
 		return false
-	# The live four-working line (speed and countdown) must render while the
-	# site stays selected after Resume.
+	# The live four-working line (speed and countdown) must render exactly
+	# while the site stays selected after Resume.
 	if not await _wait_until(func():
-			return _construction_label_error(site_a_id, cap, seconds, "four-working site").is_empty() \
-				and label.text.split("\n")[1].contains(" s left"),
-			5.0, "resumed four-working site never rendered its live speed/ETA line",
+			var rendered := _rendered_building_snapshot()
+			return int(rendered.get("working_builder_count", 0)) == cap \
+				and int(rendered.get("construction_remaining_seconds", -1)) >= 0 \
+				and _construction_label_error(site_a_id, cap, seconds, "four-working site").is_empty(),
+			5.0, "resumed four-working site never rendered its exact live speed/ETA line",
 			func(): return _construction_label_error(site_a_id, cap, seconds, "four-working site")):
 		return false
 
@@ -1756,17 +1854,23 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			return int(main.get("selected_building_id")) == site_b_id, 5.0,
 			"the waiting site could not be selected for the handoff readout"):
 		return false
-	if not await _wait_until(func():
-			return _building_complete_at(site_a_id) \
-				and int(GrusBridge.building_snapshot(site_b_id).get("builder_count", 0)) == cap,
-			20.0, "completed site's builders never handed off to the waiting site",
-			func(): return "A=%s B=%s" % [
-				GrusBridge.building_snapshot(site_a_id), GrusBridge.building_snapshot(site_b_id)]):
+	# Record the first A-complete observation independently of the handoff
+	# wait: the elapsed sim time since the four-working snapshot must match
+	# that snapshot's remaining builder-seconds / 4 in both directions.
+	if not await _wait_until(_building_complete_at.bind(site_a_id), 20.0,
+			"the four-builder site never completed",
+			func(): return "%s" % [GrusBridge.building_snapshot(site_a_id)]):
 		return false
 	var elapsed_delta := float(GrusBridge.wave_snapshot().get("elapsed_seconds", -1.0)) - quarter_elapsed
-	if elapsed_delta > float(ceili(float(seconds) / float(cap))) + 1.0:
-		_fail("four builders took %.1f simulated seconds to finish a %d s site, not the quarter build time" % [
-			elapsed_delta, seconds])
+	if absf(elapsed_delta - expected_quarter_seconds) > 0.5:
+		_fail("four builders finished %.2f simulated seconds after the four-working snapshot; remaining builder-seconds / %d is %.2f (eta %d)" % [
+			elapsed_delta, cap, expected_quarter_seconds, eta])
+		return false
+	if not await _wait_until(func():
+			return int(GrusBridge.building_snapshot(site_b_id).get("builder_count", 0)) == cap,
+			10.0, "completed site's builders never handed off to the waiting site",
+			func(): return "A=%s B=%s" % [
+				GrusBridge.building_snapshot(site_a_id), GrusBridge.building_snapshot(site_b_id)]):
 		return false
 	await get_tree().process_frame
 	var handoff: Dictionary = GrusBridge.building_snapshot(site_b_id)
@@ -1800,21 +1904,111 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 				_construction_label_error(site_b_id, cap, seconds, "handoff site")]):
 		return false
 
-	# --- builders return to the sources they left and bank their carry --
-	var banked_before := int(GrusBridge.economy_snapshot().get("food", 0)) \
-		+ int(GrusBridge.economy_snapshot().get("coal", 0))
+	# --- tracked carried load: exact ToDropoff, deposit and source return -
+	# Each builder that was pulled off gathering with a load must first walk
+	# that *same* load to a dropoff, bank exactly that many units of that
+	# resource, and then return to the source it left. No fresh gather can
+	# stand in for the preserved load.
+	#
+	# Observe every load concurrently: the released builders walk and unload
+	# together, so a per-worker sequential wait can miss a later worker's
+	# short dropoff window.
+	var dropoff_banked := {}
+	var observed_loads := {}
+	if not await _wait_until(func():
+			for worker_id in loaded_crew:
+				if observed_loads.has(worker_id):
+					continue
+				var load: Dictionary = loaded_crew[worker_id]
+				var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
+				if str(task.get("task", "")) == "ToDropoff" \
+						and str(task.get("carry_kind", "")) == str(load["kind"]) \
+						and int(task.get("carry_amount", -1)) == int(load["amount"]) \
+						and int(task.get("source", -1)) == int(load["source"]):
+					observed_loads[worker_id] = true
+					dropoff_banked[worker_id] = int(GrusBridge.economy_snapshot().get(
+						str(load["kind"]).to_snake_case(), -1))
+			return observed_loads.size() == loaded_crew.size(),
+			20.0, "not every preserved load reached the exact dropoff task",
+			func(): return _construction_tasks_details(gather_jobs)):
+		return false
+	for worker_id in loaded_crew:
+		var load: Dictionary = loaded_crew[worker_id]
+		var kind := str(load["kind"])
+		var amount := int(load["amount"])
+		var source := int(load["source"])
+		var banked_before := int(dropoff_banked.get(worker_id, -1))
+		if banked_before < 0:
+			_fail("no %s treasury read for worker %d's preserved load" % [kind, worker_id])
+			return false
+		# The exact ToDropoff state must end (the unload happens in one tick);
+		# the matching per-kind credit is the proof that load was banked.
+		if not await _wait_until(func():
+				var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
+				return not (str(task.get("task", "")) == "ToDropoff" \
+					and int(task.get("carry_amount", -1)) == amount \
+					and int(task.get("source", -1)) == source),
+				20.0, "worker %d never unloaded its preserved %d %s load" % [
+					worker_id, amount, kind],
+				func(): return "%d:%s" % [worker_id, GrusBridge.unit_task_snapshot(worker_id)]):
+			return false
+		var banked_after := int(GrusBridge.economy_snapshot().get(kind.to_snake_case(), -1))
+		if banked_after < banked_before + amount:
+			_fail("worker %d's %d %s carried load was not banked: %d -> %d" % [
+				worker_id, amount, kind, banked_before, banked_after])
+			return false
+		if not await _wait_until(func():
+				var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
+				return int(task.get("source", -1)) == source \
+					and ["ToSource", "Gathering"].has(str(task.get("task", ""))),
+				20.0, "worker %d never returned to source %d after its deposit" % [
+					worker_id, source],
+				func(): return "%d:%s" % [worker_id, GrusBridge.unit_task_snapshot(worker_id)]):
+			return false
 	if not await _wait_until(_construction_sources_ok.bind(gather_jobs), 20.0,
 			"released builders never returned to their original sources",
 			_construction_tasks_details.bind(gather_jobs)):
 		return false
-	if not await _wait_until(func():
-			return int(GrusBridge.economy_snapshot().get("food", 0)) \
-				+ int(GrusBridge.economy_snapshot().get("coal", 0)) > banked_before,
-			20.0, "returned builders never banked their carried load"):
+
+	# --- production Restart from a selected site clears every transient --
+	# Result-only visibility is covered by the lifecycle smoke; emitting the
+	# real button's signal still travels signal → _on_restart_pressed →
+	# _restart_match (the same path the player's click takes), never a
+	# test-only reset.
+	if int(main.get("selected_building_id")) != site_b_id:
+		_fail("Restart cleanup proof must start with the completed site selected")
 		return false
-	print("GRUS_ECONOMY_CONSTRUCTION_OK cap=%d seconds=%d scrap=%d eta=%d quarter_seconds=%.1f leg_elapsed=%.1f" % [
-		cap, seconds, scrap_cost, eta, elapsed_delta,
-		float(GrusBridge.wave_snapshot().get("elapsed_seconds", -1.0)) - quarter_elapsed])
+	var restart_button := get_node("Main/HUD/SessionPanel/RestartButton") as Button
+	restart_button.pressed.emit()
+	if not await _wait_until(func():
+			return _session_phase_is("Start") \
+				and int(main.get("selected_building_id")) <= 0 \
+				and _selected_ids().is_empty() \
+				and _rendered_building_snapshot().is_empty(),
+			5.0, "production Restart left a stale selection or rendered snapshot",
+			func(): return "phase=%s selected=%d units=%s snap_id=%d" % [
+				str(GrusBridge.session_snapshot().get("phase", "?")),
+				int(main.get("selected_building_id")), str(_selected_ids()),
+				int(main.get("_selected_building_snap_id"))]):
+		return false
+	if not await _wait_until(func(): return label.text == "Nothing selected", 5.0,
+			"production Restart left a stale readout before any deselection input: \"%s\"" % label.text):
+		return false
+	if not GrusBridge.building_snapshot(site_a_id).is_empty() \
+			or not GrusBridge.building_snapshot(site_b_id).is_empty():
+		_fail("production Restart kept the old construction-site snapshots")
+		return false
+	for worker_id in [1, 2, 3, 4]:
+		var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
+		if str(task.get("task", "")) != "Idle" or int(task.get("building", -1)) != -1:
+			_fail("production Restart left worker %d with a construction task: %s" % [
+				worker_id, task])
+			return false
+	if get_tree().get_nodes_in_group("building_views").size() != 1:
+		_fail("production Restart did not reseed exactly one building view")
+		return false
+	print("GRUS_ECONOMY_CONSTRUCTION_OK cap=%d seconds=%d scrap=%d eta=%d quarter_seconds=%.2f measured_seconds=%.2f" % [
+		cap, seconds, scrap_cost, eta, expected_quarter_seconds, elapsed_delta])
 	return true
 
 ## Every listed builder still reports a gather task on its authored source:
@@ -2709,11 +2903,11 @@ func _run() -> void:
 	if research_center == null or builder == null:
 		_fail("Research Center or builder worker missing after the guarded reset")
 		return
-	if not GrusBridge.start_match():
-		_fail("start_match rejected the construction journey leg")
-		return
-	if str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("construction journey leg did not reach Playing")
+	# START through the real button (not the bridge): the construction leg
+	# has to prove the production Start path, not just the bridge transition.
+	await _click_button(get_node("Main/HUD/SessionPanel/StartButton") as Button)
+	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
+			"the real Start click never reached Playing for the construction journey"):
 		return
 	# The construction journey stages only its timing: on a slow windowed
 	# renderer it runs at half speed so the Bunkhouse's build window outlasts
@@ -2730,22 +2924,12 @@ func _run() -> void:
 		_fail("could not restore the march speed after the construction journey")
 		return
 
-	# HPA-1348 restart: a real fixture reset discards the construction leg's
-	# sites, builders and selection before the HPA-181 heat leg reseeds.
-	if not GrusBridge.reset_fixture():
-		_fail("restart after the construction journey was rejected")
-		return
+	# The journey ended with the production Restart button: it already
+	# reseeded the fixture and cleared selection, so this only rebinds the
+	# fresh views and clicks the real Start button. No deselection input runs
+	# before the restart assertions above.
 	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
 			"economy fixture did not settle after the construction restart"):
-		return
-	for node in get_tree().get_nodes_in_group("building_views"):
-		if str(node.get_meta("building_kind", "")) != "ResearchCenter":
-			_fail("restart kept the construction journey's %s site" % str(node.get_meta("building_kind", "")))
-			return
-	if not await _clear_selection_for_placement():
-		return
-	if (get_node("Main/HUD/SelectionPanel/SelectionLabel") as Label).text != "Nothing selected":
-		_fail("restart left a stale selection readout")
 		return
 	_building_ids = {1: true}
 	research_center = _building_view(1)
@@ -2754,11 +2938,9 @@ func _run() -> void:
 	if research_center == null or builder == null:
 		_fail("Research Center or builder worker missing after the construction restart")
 		return
-	if not GrusBridge.start_match():
-		_fail("start_match rejected the second economy smoke leg")
-		return
-	if str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("second economy smoke leg did not reach Playing")
+	await _click_button(get_node("Main/HUD/SessionPanel/StartButton") as Button)
+	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
+			"the real Start click never reached Playing after the construction restart"):
 		return
 
 	# HPA-181 heat leg funding: the reset's 300 starting Scrap cannot cover
