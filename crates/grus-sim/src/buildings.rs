@@ -126,13 +126,29 @@ impl BuilderCensus {
         }
     }
 
+    pub(crate) fn assigned(&self, team: TeamId, building: BuildingId) -> usize {
+        self.assigned.get(&(team, building)).copied().unwrap_or(0)
+    }
+
     pub(crate) fn working(&self, team: TeamId, building: BuildingId) -> usize {
         self.working.get(&(team, building)).copied().unwrap_or(0)
     }
 
     pub(crate) fn has_room(&self, team: TeamId, building: BuildingId) -> bool {
-        self.assigned.get(&(team, building)).copied().unwrap_or(0) < MAX_BUILDERS_PER_SITE
+        self.assigned(team, building) < MAX_BUILDERS_PER_SITE
     }
+}
+
+/// Live builder census for one team's site: `(assigned, working)`, where
+/// assigned includes workers still walking to the site and working counts
+/// only arrived `Constructing` workers. Read by the bridge's HUD snapshot;
+/// no building stores a builder list.
+pub fn builder_counts(world: &mut World, team: TeamId, building: BuildingId) -> (usize, usize) {
+    let census = BuilderCensus::new(world);
+    (
+        census.assigned(team, building),
+        census.working(team, building),
+    )
 }
 
 /// A site already resolved against one team and confirmed owned and
