@@ -157,16 +157,22 @@ func _key_tap(keycode: int) -> void:
 	release.pressed = false
 	Input.parse_input_event(release)
 
+## Buffered-input speed. The construction journey halves it on slow
+## renderers so the site's build window outlasts the click machinery; every
+## other leg leaves it at 1x.
+var _input_speed := 1.0
+
 ## Buffered input awaits burn match time at the active march speed: under
 ## the windowed renderer every awaited frame advances ~4 simulated seconds
 ## at 20x, which is how the click-heavy legs overran the 300 s wave
 ## preparation while every scripted wait stayed green. Real clicks, taps
-## and tile presses therefore ride 1x (each awaited frame then advances
-## ~0.2 s) and restore the caller's march speed; long waits keep the march
-## unchanged. Returns the march speed the caller must hand back.
+## and tile presses therefore ride `_input_speed` (1x by default; each
+## awaited frame then advances ~0.2 s) and restore the caller's march
+## speed; long waits keep the march unchanged. Returns the march speed the
+## caller must hand back.
 func _slow_for_input() -> float:
 	var march := Engine.time_scale
-	if not is_equal_approx(march, 1.0) and not GrusBridge.set_sim_speed(1.0):
+	if not is_equal_approx(march, _input_speed) and not GrusBridge.set_sim_speed(_input_speed):
 		_fail("could not slow the sim for a buffered input await")
 	return march
 
@@ -178,7 +184,8 @@ func _restore_march(march: float) -> void:
 ## Waits whose condition is pushed by a rendered frame (view-state/model
 ## swaps, capture frames) must not poll at 20x under the windowed renderer:
 ## each awaited frame burns ~4 match-seconds there. The condition itself is
-## unchanged; only the march speed during the wait drops to 1x.
+## unchanged; only the march speed during the wait drops to the input speed
+## (1x outside the construction journey).
 func _wait_until_at_1x(condition: Callable, timeout_s: float, message: String,
 		details := Callable()) -> bool:
 	var march := _slow_for_input()
@@ -980,7 +987,8 @@ func _clear_selection_for_placement() -> bool:
 		_mouse_click(screen, MOUSE_BUTTON_LEFT)
 		await get_tree().process_frame
 		await get_tree().process_frame
-		if _selected_ids().is_empty():
+		if _selected_ids().is_empty() \
+				and int(main.get("selected_building_id")) <= 0:
 			return true
 	_fail("could not clear selection through a real click before placing")
 	return false
@@ -1261,6 +1269,591 @@ func _pause_freezes_worker_swings() -> bool:
 		return false
 	return await _wait_until(func(): return UnitView.actions_played > actions, 30.0,
 			"resumed Worker views never played a new swing")
+
+## A real shift-click adds one live unit to the current selection — the
+## controller's batch seam for the right-click resume path.
+func _shift_click_view(view: Node3D) -> void:
+	var march := _slow_for_input()
+	var position := _camera.unproject_position(view.global_position)
+	for pressed in [true, false]:
+		var event := InputEventMouseButton.new()
+		event.button_index = MOUSE_BUTTON_LEFT
+		event.position = position
+		event.pressed = pressed
+		event.shift_pressed = true
+		Input.parse_input_event(event)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_restore_march(march)
+
+## Moves the real pointer to a cell centre so the armed placement preview
+## samples the same read-only Rust `placement_preview` the click will use.
+func _hover_world(cell: Vector2i) -> void:
+	var march := _slow_for_input()
+	_mouse_motion(_camera.unproject_position(Vector3(cell.x + 0.25, 0.0, cell.y + 0.25)))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_restore_march(march)
+
+## The explored valid Bunkhouse anchor farthest from the first site. Only the
+## completion-handoff walk window depends on the choice: the anchor still
+## comes from the read-only Rust preview against the live Research Center.
+func _far_bunkhouse_anchor(research_center: Node3D, away_from: Vector2i) -> Vector2i:
+	var rc_anchor := SmokeHelpers.footprint_anchor(research_center)
+	var best := Vector2i(-1, -1)
+	var best_distance := -1
+	for offset in range(3, 10):
+		for direction in [Vector2i.RIGHT, Vector2i.LEFT, Vector2i.DOWN, Vector2i.UP]:
+			var candidate: Vector2i = rc_anchor + direction * offset
+			if not bool(GrusBridge.placement_preview("Bunkhouse", candidate.x, candidate.y).get("valid", false)):
+				continue
+			var distance := (candidate - away_from).length_squared()
+			if distance > best_distance:
+				best_distance = distance
+				best = candidate
+	return best
+
+## The shared SelectionLabel geometry contract: 384×34 px at font 13,
+## shaped text inside that rect on both axes, inside the padded selection
+## panel and clear of every other visible row. The same rect every building
+## state renders into — never resized per state.
+func _selection_label_fit_error(where: String) -> String:
+	var label := get_node("Main/HUD/SelectionPanel/SelectionLabel") as Label
+	var panel := get_node("Main/HUD/SelectionPanel") as Control
+	var sockets := get_node("Main/HUD/SelectionPanel/QueueSockets") as Control
+	var carry := get_node("Main/HUD/SelectionPanel/CarryBar") as Control
+	if label == null or panel == null or sockets == null or carry == null:
+		return "%s: selection panel controls are missing" % where
+	var rect := label.get_global_rect()
+	# The authored card is 384x34 at (112, 64) with the carry bar at y=104 and
+	# the queue row at y=126. A two-line Label's engine minimum may round its
+	# height up by a pixel; nothing may resize the width, move the rows or
+	# grow the card beyond that rounding.
+	if not is_equal_approx(rect.size.x, 384.0) \
+			or rect.size.y < 34.0 or rect.size.y > 36.0:
+		return "%s: SelectionLabel is %s, not the pinned 384x34" % [where, rect.size]
+	if not label.position.is_equal_approx(Vector2(112.0, 64.0)) \
+			or not carry.position.is_equal_approx(Vector2(112.0, 104.0)) \
+			or not sockets.position.is_equal_approx(Vector2(112.0, 126.0)):
+		return "%s: selection rows moved: label=%s carry=%s queue=%s" % [
+			where, label.position, carry.position, sockets.position]
+	if label.get_theme_font_size("font_size") != 13:
+		return "%s: SelectionLabel font is %d, not 13" % [
+			where, label.get_theme_font_size("font_size")]
+	var shaped := SmokeHelpers.shaped_text_size(label)
+	if shaped.x > rect.size.x + 0.5 or shaped.y > rect.size.y + 0.5:
+		return "%s: shaped text %s does not fit SelectionLabel %s: \"%s\"" % [
+			where, shaped, rect.size, label.text]
+	if not panel.get_global_rect().grow(-8.0).encloses(rect):
+		return "%s: SelectionLabel %s leaves the padded selection panel" % [where, rect]
+	if sockets.visible and rect.intersects(sockets.get_global_rect()):
+		return "%s: SelectionLabel overlaps the visible queue row" % where
+	if carry.visible and rect.intersects(carry.get_global_rect()):
+		return "%s: SelectionLabel overlaps the visible carry bar" % where
+	return ""
+
+## One incomplete friendly site's rendered readout: the percent line from the
+## Rust progress and the literal three-field builder line built from the
+## Rust `builder_count` / `working_builder_count` /
+## `construction_remaining_seconds` and the catalogue cap — plus the shared
+## label geometry. "" only while the whole state holds.
+func _construction_label_error(building_id: int, cap: int, seconds: int, where: String) -> String:
+	var snap: Dictionary = GrusBridge.building_snapshot(building_id)
+	if snap.is_empty():
+		return "%s: no building snapshot for %d" % [where, building_id]
+	if bool(snap.get("complete", true)):
+		return "%s: site %d is already complete" % [where, building_id]
+	var label := get_node("Main/HUD/SelectionPanel/SelectionLabel") as Label
+	if label == null:
+		return "%s: SelectionLabel is missing" % where
+	var lines := label.text.split("\n")
+	if lines.size() != 2:
+		return "%s: incomplete-site label has %d lines, not 2: \"%s\"" % [
+			where, lines.size(), label.text]
+	var progress := float(snap.get("construction_progress", -1.0))
+	var shown_percent := lines[0].trim_prefix("Construction ").trim_suffix("%")
+	# A rendered frame may lag the 20 Hz tick by one frame's progress; the
+	# percent is pinned exactly by the waiting (0%) and frozen states, while
+	# this live tolerance only rejects a wrong formula or unit.
+	if not shown_percent.is_valid_int() \
+			or absi(int(shown_percent) - roundi(progress * 100.0)) > 10:
+		return "%s: percent line \"%s\" does not match snapshot progress %.3f" % [
+			where, lines[0], progress]
+	var assigned := int(snap.get("builder_count", -1))
+	var working := int(snap.get("working_builder_count", -1))
+	var remaining := int(snap.get("construction_remaining_seconds", -2))
+	var fields := lines[1].split(" · ")
+	if fields.size() != 3:
+		return "%s: builder line \"%s\" is not three fields" % [where, lines[1]]
+	if fields[0] != "Builders %d / %d" % [assigned, cap]:
+		return "%s: builder count \"%s\" is not Builders %d / %d" % [
+			where, fields[0], assigned, cap]
+	if fields[1] != "%d× speed" % working:
+		return "%s: speed \"%s\" is not the working count %d" % [where, fields[1], working]
+	if working == 0:
+		var state := "Waiting for workers" if assigned == 0 else "Workers en route"
+		if fields[2] != state:
+			return "%s: \"%s\" is not \"%s\" for %d assigned / 0 working" % [
+				where, fields[2], state, assigned]
+	elif remaining < 0:
+		if fields[2] != "—":
+			return "%s: frozen ETA \"%s\" is not the em dash" % [where, fields[2]]
+	else:
+		var shown_remaining := fields[2].trim_suffix(" s left")
+		if not fields[2].ends_with(" s left") or not shown_remaining.is_valid_int():
+			return "%s: ETA \"%s\" is not the countdown literal" % [where, fields[2]]
+		var progress_seconds := progress * float(seconds)
+		var expected := ceili(maxf(float(seconds) - progress_seconds, 0.0) / float(mini(working, cap)))
+		if absi(int(shown_remaining) - remaining) > 1 \
+				or absi(int(shown_remaining) - expected) > 1:
+			return "%s: ETA %s s is not the builder-seconds/working estimate %d (snapshot %d)" % [
+				where, shown_remaining, expected, remaining]
+	return _selection_label_fit_error(where)
+
+## A completed friendly site restores the existing two-line panel — the
+## completion line and rally/blocked row — with no builder line left behind.
+func _completed_label_error(building_id: int, where: String) -> String:
+	var snap: Dictionary = GrusBridge.building_snapshot(building_id)
+	if not bool(snap.get("complete", false)):
+		return "%s: site %d is not complete" % [where, building_id]
+	if int(snap.get("builder_count", -1)) != 0 \
+			or int(snap.get("working_builder_count", -1)) != 0 \
+			or int(snap.get("construction_remaining_seconds", -1)) != 0:
+		return "%s: completed site still reports builders: %s" % [where, snap]
+	var label := get_node("Main/HUD/SelectionPanel/SelectionLabel") as Label
+	if label == null:
+		return "%s: SelectionLabel is missing" % where
+	if label.text != "Construction complete\nRally: none":
+		return "%s: completed label \"%s\" is not the restored panel" % [where, label.text]
+	if label.text.contains("Builders"):
+		return "%s: completed label still renders the builder line" % where
+	return _selection_label_fit_error(where)
+
+## HPA-1348 construction journey: the single repeatable real-input
+## construction acceptance leg. Nothing here writes gameplay directly —
+## every placement, cancellation, gather order, selection, pause, resume and
+## batch resume rides actual Godot input through the controller and bridge;
+## Rust snapshots only assert. The leg runs at 1x so the walking, en-route,
+## frozen and quarter-build windows stay observable (the caller restores its
+## march speed).
+func _run_construction_journey(research_center: Node3D) -> bool:
+	var main := get_node("Main") as Node3D
+	var label := get_node("Main/HUD/SelectionPanel/SelectionLabel") as Label
+	var bunkhouse_button := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
+	var preview_box := get_node("Main/PlacementPreview") as MeshInstance3D
+	var catalogue: Dictionary = GrusBridge.catalogue_snapshot()
+	var bunkhouse: Dictionary = catalogue.get("buildings", {}).get("Bunkhouse", {})
+	var cap := int(catalogue.get("max_builders_per_site", -1))
+	var seconds := int(bunkhouse.get("seconds", -1))
+	var scrap_cost := int(bunkhouse.get("scrap", -1))
+	if cap != 4 or seconds != 15 or scrap_cost != 50:
+		_fail("construction catalogue is not the 4-builder / 15 s / 50 Scrap Bunkhouse: cap=%d seconds=%d scrap=%d" % [
+			cap, seconds, scrap_cost])
+		return false
+
+	# --- no selection at all: no unit, no building ----------------------
+	if not await _clear_selection_for_placement():
+		return false
+	await get_tree().process_frame
+	if label.text != "Nothing selected":
+		_fail("cleared selection does not read Nothing selected: \"%s\"" % label.text)
+		return false
+
+	# --- green valid ghost (capture), then the red invalid probe --------
+	var buildings_before := get_tree().get_nodes_in_group("building_views").size()
+	var scrap_before := int(GrusBridge.economy_snapshot().get("scrap", -1))
+	await _click_button(bunkhouse_button)
+	if str(main.get("_placement_kind")) != "Bunkhouse":
+		_fail("Bunkhouse build tile did not arm placement with nothing selected")
+		return false
+	var valid_preview: Dictionary = GrusBridge.placement_preview(
+		"Bunkhouse", BUNKHOUSE_ANCHOR.x, BUNKHOUSE_ANCHOR.y)
+	if not bool(valid_preview.get("valid", false)):
+		_fail("the authored Bunkhouse anchor is not a valid explored footprint: %s" % [valid_preview])
+		return false
+	await _hover_world(BUNKHOUSE_ANCHOR)
+	var material := preview_box.material_override as StandardMaterial3D
+	if preview_box == null or not preview_box.visible or material == null \
+			or not (material.albedo_color.g > 0.7 and material.albedo_color.r < 0.5):
+		_fail("valid hover ghost is not the green placement ghost: %s" % [
+			material.albedo_color if material != null else null])
+		return false
+	# Opt-in rendered evidence for the visual comparison: the armed green
+	# ghost with no selection (Board B's state).
+	var armed_capture := await _capture_at_1x("economy-construction-armed")
+	if not armed_capture.is_empty():
+		_fail(armed_capture)
+		return false
+
+	# --- red invalid placement spends and places nothing ----------------
+	var occupied := SmokeHelpers.cell_of(research_center)
+	var occupied_preview: Dictionary = GrusBridge.placement_preview(
+		"Bunkhouse", occupied.x, occupied.y)
+	if bool(occupied_preview.get("valid", true)) \
+			or int(occupied_preview.get("reject_code", -1)) != REJECT_OCCUPIED:
+		_fail("occupied cell preview is not the Occupied reject: %s" % [occupied_preview])
+		return false
+	await _hover_world(occupied)
+	material = preview_box.material_override as StandardMaterial3D
+	if preview_box == null or material == null or not preview_box.visible:
+		_fail("occupied hover did not render the placement ghost")
+		return false
+	if not (material.albedo_color.r > 0.8 and material.albedo_color.g < 0.5):
+		_fail("occupied hover ghost is not red: %s" % material.albedo_color)
+		return false
+	await _click_world(Vector2(occupied.x, occupied.y), MOUSE_BUTTON_LEFT)
+	if not _controller_status_text().begins_with("Placement blocked"):
+		_fail("invalid placement click did not refuse before dispatch: \"%s\"" % _controller_status_text())
+		return false
+	if int(GrusBridge.economy_snapshot().get("scrap", -1)) != scrap_before \
+			or get_tree().get_nodes_in_group("building_views").size() != buildings_before:
+		_fail("invalid placement click spent or placed: %s" % [_gather_wait_details(-1.0)])
+		return false
+
+	# --- a right-click cancels the armed placement without placing ------
+	await _hover_world(BUNKHOUSE_ANCHOR)
+	var cancel_revision := int(GrusBridge.command_feedback_revision())
+	await _click_world(Vector2(BUNKHOUSE_ANCHOR.x, BUNKHOUSE_ANCHOR.y), MOUSE_BUTTON_RIGHT)
+	if str(main.get("_placement_kind")) != "" or preview_box.visible:
+		_fail("right-click did not cancel the armed placement")
+		return false
+	if int(GrusBridge.command_feedback_revision()) != cancel_revision \
+			or int(GrusBridge.economy_snapshot().get("scrap", -1)) != scrap_before \
+			or get_tree().get_nodes_in_group("building_views").size() != buildings_before:
+		_fail("right-click cancellation dispatched a command, spent or placed: %s" % [
+			_gather_wait_details(-1.0)])
+		return false
+
+	# --- four gathering workers with Food/Coal sources ------------------
+	# Scrap workers would move the stockpile during the paid-site windows;
+	# the two Scrap sources stay untouched so the one-charge deduction is
+	# exact. Every worker keeps a remembered resume source.
+	var gather_jobs := [[1, 1], [2, 2], [3, 6], [4, 1]]
+	for job in gather_jobs:
+		var worker := _unit_view(job[0])
+		var source := _resource_view(job[1])
+		if worker == null or source == null:
+			_fail("construction gather worker/source view missing for %s" % [job])
+			return false
+		await _click_view(worker, MOUSE_BUTTON_LEFT)
+		await _click_view(source, MOUSE_BUTTON_RIGHT)
+	if not await _wait_until(
+			_construction_sources_ok.bind(gather_jobs), 15.0,
+			"construction gatherers never took their authored sources",
+			_construction_tasks_details.bind(gather_jobs)):
+		return false
+	if not await _wait_until(func():
+			for job in gather_jobs:
+				if int(GrusBridge.unit_task_snapshot(job[0]).get("carry_amount", 0)) > 0:
+					return true
+			return false, 12.0, "construction gatherers never carried a load"):
+		return false
+
+	# --- one paid site, four automatically dispatched builders ----------
+	var scrap_before_site := int(GrusBridge.economy_snapshot().get("scrap", -1))
+	var bunkhouses_before := _placement_view_ids("Bunkhouse").size()
+	await _place_building(_unit_view(4), bunkhouse_button, BUNKHOUSE_ANCHOR, false)
+	var site_a := await _wait_building("Bunkhouse", 20.0)
+	if site_a == null:
+		return false
+	var site_a_id := int(site_a.get_meta("building_id"))
+	if _placement_view_ids("Bunkhouse").size() != bunkhouses_before + 1:
+		_fail("one armed click produced %d Bunkhouse sites, not one" % [
+			_placement_view_ids("Bunkhouse").size() - bunkhouses_before])
+		return false
+	var scrap_after_site := int(GrusBridge.economy_snapshot().get("scrap", -1))
+	if scrap_after_site != scrap_before_site - scrap_cost:
+		_fail("placement charged %d Scrap once, not exactly %d: %d -> %d" % [
+			scrap_before_site - scrap_after_site, scrap_cost, scrap_before_site, scrap_after_site])
+		return false
+	var fresh: Dictionary = GrusBridge.building_snapshot(site_a_id)
+	if int(fresh.get("builder_count", -1)) != cap:
+		_fail("placement did not assign all four gatherers: %s" % [fresh])
+		return false
+	if int(fresh.get("working_builder_count", -1)) != 0 \
+			or int(fresh.get("construction_remaining_seconds", 0)) != -1:
+		_fail("fresh site did not report four en-route builders and a frozen ETA: %s" % [fresh])
+		return false
+	var carried := 0
+	for worker_id in [1, 2, 3, 4]:
+		var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
+		if int(task.get("building", -1)) != site_a_id \
+				or str(task.get("task", "")) != "ToConstruction":
+			_fail("worker %d was not dispatched from gathering to the site: %s" % [worker_id, task])
+			return false
+		carried += int(task.get("carry_amount", 0))
+	if carried <= 0:
+		_fail("no dispatched builder preserved its carried load")
+		return false
+
+	# --- batch right-click appends without eviction or duplication ------
+	# The four are still walking, so both workers are clickable in open
+	# ground and the site already owns all four assignments: the resume
+	# must append/idle-no-op and never evict or duplicate a builder.
+	if not await _select_unit(1):
+		return false
+	var second_builder := _unit_view(2)
+	if second_builder == null:
+		_fail("batch resume target worker 2 is missing")
+		return false
+	await _shift_click_view(second_builder)
+	if _selected_ids().size() != 2:
+		_fail("shift-click did not build a two-worker batch: %s" % [_selected_ids()])
+		return false
+	var resume_march := _slow_for_input()
+	SmokeHelpers.push_mouse_click(get_tree(),
+		_camera.unproject_position(site_a.global_position), MOUSE_BUTTON_RIGHT)
+	var resume_status := _controller_status_text()
+	_restore_march(resume_march)
+	if resume_status != "Construction resume queued":
+		_fail("batch right-click on the site did not queue the resume: \"%s\"" % resume_status)
+		return false
+	if not await _wait_until(func():
+			var batch: Dictionary = GrusBridge.building_snapshot(site_a_id)
+			if int(batch.get("builder_count", -1)) != cap:
+				return false
+			for worker_id in [1, 2, 3, 4]:
+				if int(GrusBridge.unit_task_snapshot(worker_id).get("building", -1)) != site_a_id:
+					return false
+			return true, 5.0, "batch resume evicted, duplicated or dropped a builder",
+			func(): return "%s; %s" % [
+				GrusBridge.building_snapshot(site_a_id),
+				_construction_tasks_details(gather_jobs)]):
+		return false
+
+	# --- second incomplete site waits while all four are committed ------
+	# Placed while A's builders are still walking, so its zero staff is a
+	# real capacity wait, not a race with A's completion.
+	var far_anchor := _far_bunkhouse_anchor(research_center, BUNKHOUSE_ANCHOR)
+	if far_anchor.x < 0:
+		_fail("no explored valid Bunkhouse anchor for the waiting second site")
+		return false
+	var scrap_before_waiting := int(GrusBridge.economy_snapshot().get("scrap", -1))
+	await _place_building(_unit_view(4), bunkhouse_button, far_anchor, false)
+	var site_b := await _wait_building("Bunkhouse", 20.0)
+	if site_b == null:
+		return false
+	var site_b_id := int(site_b.get_meta("building_id"))
+	if int(GrusBridge.economy_snapshot().get("scrap", -1)) != scrap_before_waiting - scrap_cost:
+		_fail("second placement did not charge exactly %d Scrap once" % scrap_cost)
+		return false
+	var waiting: Dictionary = GrusBridge.building_snapshot(site_b_id)
+	if int(waiting.get("builder_count", -1)) != 0 \
+			or int(waiting.get("working_builder_count", -1)) != 0 \
+			or int(waiting.get("construction_remaining_seconds", 0)) != -1:
+		_fail("second site was not left waiting while all four workers were committed: %s" % [waiting])
+		return false
+	await _select_building(site_b)
+	if not await _wait_until(func():
+			return int(main.get("selected_building_id")) == site_b_id \
+				and _construction_label_error(site_b_id, cap, seconds, "waiting site").is_empty(),
+			5.0, "waiting site never rendered its exact builder line",
+			func(): return _construction_label_error(site_b_id, cap, seconds, "waiting site")):
+		return false
+	var waiting_literal := "Construction 0%%\nBuilders 0 / %d · 0× speed · Waiting for workers" % cap
+	if not await _wait_until(func(): return label.text == waiting_literal, 5.0,
+			"waiting site label is not the literal waiting line: \"%s\"" % label.text):
+		return false
+	# Enemy presentation gets no builder line: the shared panel renders the
+	# same incomplete-site data under Team 2 and keeps the old two-line
+	# readout (presentation-only probe; the next frame restores the live
+	# selection).
+	var hostile: Dictionary = waiting.duplicate()
+	hostile["team_id"] = 2
+	var no_units: Array[int] = []
+	get_node("Main/HUD").call("refresh_selection", no_units, site_b_id, hostile, {}, {}, -1.0, -1.0)
+	if label.text != "Construction 0%\nRally: none":
+		_fail("enemy incomplete site rendered a builder line: \"%s\"" % label.text)
+		return false
+	await get_tree().process_frame
+
+	# Re-select the site while its builders still walk in: the origin is
+	# clear and the paused/live readouts below then render without a click
+	# that the Paused card's Resume button would intercept.
+	await _select_building(site_a)
+	if not await _wait_until(func():
+			return int(main.get("selected_building_id")) == site_a_id, 5.0,
+			"the site could not be selected while its builders walked in"):
+		return false
+
+	# --- four working: distinct perimeter slots and the quarter ETA -----
+	if not await _wait_until(func():
+			return int(GrusBridge.building_snapshot(site_a_id).get("working_builder_count", 0)) == cap,
+			15.0, "the four gatherers never all worked the site"):
+		return false
+	var slots_error := _construction_slots_error(site_a_id, BUNKHOUSE_ANCHOR, 2, 2, [1, 2, 3, 4])
+	if not slots_error.is_empty():
+		_fail(slots_error)
+		return false
+	var four_working: Dictionary = GrusBridge.building_snapshot(site_a_id)
+	var eta := int(four_working.get("construction_remaining_seconds", -2))
+	if eta < 0 or eta > ceili(float(seconds) / float(cap)) + 1:
+		_fail("four builders report a %d s ETA, not the quarter build time: %s" % [eta, four_working])
+		return false
+	var quarter_elapsed := float(GrusBridge.wave_snapshot().get("elapsed_seconds", -1.0))
+	print("GRUS_ECONOMY_CONSTRUCTION_FOUR_WORKING progress=%.3f eta=%d elapsed=%.2f" % [
+		float(four_working.get("construction_progress", -1.0)), eta, quarter_elapsed])
+	if not await _wait_until(func():
+			return _construction_label_error(site_a_id, cap, seconds, "four-working site").is_empty() \
+				and label.text.split("\n")[1].contains(" s left"),
+			5.0, "four-working site never rendered its live speed/ETA line",
+			func(): return "%s; selected=%d phase=%s text=\"%s\"" % [
+				_construction_label_error(site_a_id, cap, seconds, "four-working site"),
+				int(main.get("selected_building_id")),
+				str(GrusBridge.session_snapshot().get("phase", "?")), label.text]):
+		return false
+	# Opt-in rendered evidence for the visual comparison: the selected site
+	# with four working builders and its live speed/ETA line (Board C's
+	# state, at the smoke's pinned viewport).
+	var working_capture := await _capture_at_1x("economy-construction-four-working")
+	if not working_capture.is_empty():
+		_fail(working_capture)
+		return false
+
+	# --- Paused freezes progress and reuses the em-dash ETA -------------
+	await _click_button(get_node("Main/HUD/PauseButton") as Button)
+	if not await _wait_until(_session_phase_is.bind("Paused"), 5.0,
+			"the real Pause click never reached Paused"):
+		return false
+	var frozen_progress := _construction_progress(site_a_id)
+	for _frame in 12:
+		await get_tree().process_frame
+	if not is_equal_approx(_construction_progress(site_a_id), frozen_progress):
+		_fail("construction progress advanced while Paused")
+		return false
+	var paused: Dictionary = GrusBridge.building_snapshot(site_a_id)
+	if int(paused.get("working_builder_count", 0)) != cap \
+			or int(paused.get("construction_remaining_seconds", 0)) != -1:
+		_fail("paused site does not keep its working builders with a frozen ETA: %s" % [paused])
+		return false
+	if not await _wait_until(func():
+			return _construction_label_error(site_a_id, cap, seconds, "paused site").is_empty() \
+				and label.text.split("\n")[1].ends_with(" · —"),
+			5.0, "paused site never rendered the em-dash frozen ETA",
+			func(): return _construction_label_error(site_a_id, cap, seconds, "paused site")):
+		return false
+	await _click_button(get_node("Main/HUD/SessionPanel/ResumeButton") as Button)
+	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
+			"the real Resume click never returned to Playing"):
+		return false
+	if not await _wait_until(func(): return _construction_progress(site_a_id) > frozen_progress, 10.0,
+			"construction progress never resumed"):
+		return false
+	# The live four-working line (speed and countdown) must render while the
+	# site stays selected after Resume.
+	if not await _wait_until(func():
+			return _construction_label_error(site_a_id, cap, seconds, "four-working site").is_empty() \
+				and label.text.split("\n")[1].contains(" s left"),
+			5.0, "resumed four-working site never rendered its live speed/ETA line",
+			func(): return _construction_label_error(site_a_id, cap, seconds, "four-working site")):
+		return false
+
+	# --- completion handoff: the four builders go to the waiting site --
+	# B is selected before A completes, so the handoff's en-route state
+	# renders without another click.
+	await _select_building(site_b)
+	if not await _wait_until(func():
+			return int(main.get("selected_building_id")) == site_b_id, 5.0,
+			"the waiting site could not be selected for the handoff readout"):
+		return false
+	if not await _wait_until(func():
+			return _building_complete_at(site_a_id) \
+				and int(GrusBridge.building_snapshot(site_b_id).get("builder_count", 0)) == cap,
+			20.0, "completed site's builders never handed off to the waiting site",
+			func(): return "A=%s B=%s" % [
+				GrusBridge.building_snapshot(site_a_id), GrusBridge.building_snapshot(site_b_id)]):
+		return false
+	var elapsed_delta := float(GrusBridge.wave_snapshot().get("elapsed_seconds", -1.0)) - quarter_elapsed
+	if elapsed_delta > float(ceili(float(seconds) / float(cap))) + 1.0:
+		_fail("four builders took %.1f simulated seconds to finish a %d s site, not the quarter build time" % [
+			elapsed_delta, seconds])
+		return false
+	await get_tree().process_frame
+	var handoff: Dictionary = GrusBridge.building_snapshot(site_b_id)
+	if int(handoff.get("working_builder_count", -1)) != 0:
+		_fail("handoff builders had arrived before the en-route read: %s" % [handoff])
+		return false
+	var en_route_literal := "Construction 0%%\nBuilders %d / %d · 0× speed · Workers en route" % [cap, cap]
+	if not await _wait_until(func():
+			return int(main.get("selected_building_id")) == site_b_id \
+				and label.text == en_route_literal \
+				and _construction_label_error(site_b_id, cap, seconds, "handoff site").is_empty(),
+			5.0, "handoff site never rendered the literal en-route line: \"%s\"" % label.text,
+			func(): return _construction_label_error(site_b_id, cap, seconds, "handoff site")):
+		return false
+
+	# --- completed panel restores the old two-line readout --------------
+	await _select_building(site_a)
+	if not await _wait_until(func():
+			return int(main.get("selected_building_id")) == site_a_id \
+				and _completed_label_error(site_a_id, "completed site").is_empty(),
+			10.0, "completed site never restored its two-line panel",
+			func(): return _completed_label_error(site_a_id, "completed site")):
+		return false
+
+	# --- handoff site works at the handoff speed and completes ----------
+	await _select_building(site_b)
+	if not await _wait_until(func(): return _completed_label_error(site_b_id, "handoff site").is_empty(), 25.0,
+			"handoff site never completed with its four builders",
+			func(): return "%s; %s" % [
+				GrusBridge.building_snapshot(site_b_id),
+				_construction_label_error(site_b_id, cap, seconds, "handoff site")]):
+		return false
+
+	# --- builders return to the sources they left and bank their carry --
+	var banked_before := int(GrusBridge.economy_snapshot().get("food", 0)) \
+		+ int(GrusBridge.economy_snapshot().get("coal", 0))
+	if not await _wait_until(_construction_sources_ok.bind(gather_jobs), 20.0,
+			"released builders never returned to their original sources",
+			_construction_tasks_details.bind(gather_jobs)):
+		return false
+	if not await _wait_until(func():
+			return int(GrusBridge.economy_snapshot().get("food", 0)) \
+				+ int(GrusBridge.economy_snapshot().get("coal", 0)) > banked_before,
+			20.0, "returned builders never banked their carried load"):
+		return false
+	print("GRUS_ECONOMY_CONSTRUCTION_OK cap=%d seconds=%d scrap=%d eta=%d quarter_seconds=%.1f leg_elapsed=%.1f" % [
+		cap, seconds, scrap_cost, eta, elapsed_delta,
+		float(GrusBridge.wave_snapshot().get("elapsed_seconds", -1.0)) - quarter_elapsed])
+	return true
+
+## Every listed builder still reports a gather task on its authored source:
+## the remembered resume target after the construction releases.
+func _construction_sources_ok(jobs: Array) -> bool:
+	for job in jobs:
+		var task: Dictionary = GrusBridge.unit_task_snapshot(job[0])
+		if int(task.get("source", -1)) != job[1] \
+				or not ["ToSource", "Gathering", "ToDropoff"].has(str(task.get("task", ""))):
+			return false
+	return true
+
+func _construction_tasks_details(jobs: Array) -> String:
+	var parts := PackedStringArray()
+	for job in jobs:
+		parts.append("%d:%s" % [job[0], GrusBridge.unit_task_snapshot(job[0])])
+	return "; ".join(parts)
+
+## Four arrived builders must stand on four distinct immediate-perimeter
+## cells of the site (the sim's slot reservations own the distinctness).
+func _construction_slots_error(site_id: int, anchor: Vector2i, width: int, height: int,
+		workers: Array) -> String:
+	var cells := {}
+	for worker_id in workers:
+		var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
+		if str(task.get("task", "")) != "Constructing" or int(task.get("building", -1)) != site_id:
+			return "worker %d is not constructing site %d: %s" % [worker_id, site_id, task]
+		var cell := Vector2i(int(task.get("pos_x", -999)), int(task.get("pos_y", -999)))
+		var interior := cell.x >= anchor.x and cell.x < anchor.x + width \
+			and cell.y >= anchor.y and cell.y < anchor.y + height
+		var in_ring := cell.x >= anchor.x - 1 and cell.x <= anchor.x + width \
+			and cell.y >= anchor.y - 1 and cell.y <= anchor.y + height
+		if interior or not in_ring:
+			return "worker %d stands off the site's perimeter: %s" % [worker_id, cell]
+		cells[cell] = true
+	if cells.size() != workers.size():
+		return "builders share %d slots for %d workers: %s" % [
+			cells.size(), workers.size(), str(cells.keys())]
+	return ""
 
 func _run() -> void:
 	_start_ms = Time.get_ticks_msec()
@@ -2115,6 +2708,51 @@ func _run() -> void:
 	builder = _unit_view(4)
 	if research_center == null or builder == null:
 		_fail("Research Center or builder worker missing after the guarded reset")
+		return
+	if not GrusBridge.start_match():
+		_fail("start_match rejected the construction journey leg")
+		return
+	if str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
+		_fail("construction journey leg did not reach Playing")
+		return
+	# The construction journey stages only its timing: on a slow windowed
+	# renderer it runs at half speed so the Bunkhouse's build window outlasts
+	# the click machinery; headless keeps 1x. Gameplay and every assertion
+	# are identical.
+	_input_speed = 1.0 if DisplayServer.get_name() == "headless" else 0.5
+	if not GrusBridge.set_sim_speed(_input_speed):
+		_fail("could not stage the construction journey speed")
+		return
+	if not await _run_construction_journey(research_center):
+		return
+	_input_speed = 1.0
+	if not GrusBridge.set_sim_speed(_march_speed()):
+		_fail("could not restore the march speed after the construction journey")
+		return
+
+	# HPA-1348 restart: a real fixture reset discards the construction leg's
+	# sites, builders and selection before the HPA-181 heat leg reseeds.
+	if not GrusBridge.reset_fixture():
+		_fail("restart after the construction journey was rejected")
+		return
+	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
+			"economy fixture did not settle after the construction restart"):
+		return
+	for node in get_tree().get_nodes_in_group("building_views"):
+		if str(node.get_meta("building_kind", "")) != "ResearchCenter":
+			_fail("restart kept the construction journey's %s site" % str(node.get_meta("building_kind", "")))
+			return
+	if not await _clear_selection_for_placement():
+		return
+	if (get_node("Main/HUD/SelectionPanel/SelectionLabel") as Label).text != "Nothing selected":
+		_fail("restart left a stale selection readout")
+		return
+	_building_ids = {1: true}
+	research_center = _building_view(1)
+	research_center_id = int(research_center.get_meta("building_id", -1))
+	builder = _unit_view(4)
+	if research_center == null or builder == null:
+		_fail("Research Center or builder worker missing after the construction restart")
 		return
 	if not GrusBridge.start_match():
 		_fail("start_match rejected the second economy smoke leg")
