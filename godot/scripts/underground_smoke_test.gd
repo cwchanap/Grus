@@ -1030,12 +1030,15 @@ func _run() -> void:
 	for index in 2:
 		var worker: Node3D = workers[index]
 		var id := int(worker.get_meta("unit_id"))
-		var anchor := SmokeHelpers.ring_anchor("Barracks", rc)
-		if not _check(anchor.x >= 0, "no live placement candidate for cold proof"):
-			return
 		await _click_view(worker, MOUSE_BUTTON_LEFT)
 		var before_barracks := _stock()
 		await _click(_main.get_node("HUD/CommandPanel/BuildGrid/BarracksButton"))
+		# Scan immediately before the click: automatic staffing may reserve a
+		# slot goal inside a candidate footprint at any fixed tick, so a scan
+		# taken before the intervening awaits can be stale by click time.
+		var anchor := SmokeHelpers.ring_anchor("Barracks", rc)
+		if not _check(anchor.x >= 0, "no live placement candidate for cold proof"):
+			return
 		SmokeHelpers.push_mouse_click(get_tree(), _main.camera.unproject_position(
 			Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25)), MOUSE_BUTTON_LEFT)
 		if not await _wait(func(): return get_tree().get_nodes_in_group("building_views").size() == index + 2,

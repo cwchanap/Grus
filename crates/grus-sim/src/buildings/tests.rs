@@ -3924,6 +3924,84 @@ fn resume_cannot_double_book_a_slot_another_worker_claims() {
     assert_eq!(world.get::<MoveOrder>(walker).unwrap().goal, claimed);
 }
 
+/// The bridge's HUD census is the same task-derived count the tick uses:
+/// assigned includes workers still walking to the site, working counts only
+/// arrived same-team workers, and foreign or other-site tasks never count.
+#[test]
+fn builder_counts_split_assigned_and_working_like_the_tick() {
+    let (mut world, map, worker) = setup_build_test();
+    let footprint = Footprint::new(GridPos::new(13, 10), 2, 2);
+    let perimeter = footprint.perimeter_cells();
+    let site = world
+        .spawn((
+            Building {
+                id: BuildingId(10),
+                team: TeamId(1),
+                kind: BuildingKind::Bunkhouse,
+                construction: ConstructionState {
+                    progress_seconds: 0.0,
+                    complete: false,
+                },
+            },
+            footprint,
+        ))
+        .id();
+    world
+        .get_resource_or_insert_with(BuildingIndex::default)
+        .insert(BuildingId(10), site);
+
+    world.entity_mut(worker).insert(WorkerTask::ToConstruction {
+        building: BuildingId(10),
+        slot: perimeter[0],
+        resume: None,
+    });
+    let arrived = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(1),
+        map.cell_center(perimeter[1]),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    world.entity_mut(arrived).insert((
+        Carry::Empty,
+        GatherProgress::default(),
+        WorkerTask::Constructing {
+            building: BuildingId(10),
+            resume: None,
+        },
+    ));
+    let foreign = spawn_unit(
+        &mut world,
+        UnitId(3),
+        TeamId(2),
+        map.cell_center(perimeter[2]),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    world.entity_mut(foreign).insert((
+        Carry::Empty,
+        GatherProgress::default(),
+        WorkerTask::Constructing {
+            building: BuildingId(10),
+            resume: None,
+        },
+    ));
+
+    assert_eq!(
+        builder_counts(&mut world, TeamId(1), BuildingId(10)),
+        (2, 1)
+    );
+    assert_eq!(
+        builder_counts(&mut world, TeamId(1), BuildingId(11)),
+        (0, 0)
+    );
+    assert_eq!(
+        builder_counts(&mut world, TeamId(2), BuildingId(10)),
+        (1, 1)
+    );
+}
+
 /// Review round 1, finding 3: the census counts only live same-team workers,
 /// so foreign tasks and task-only entities consume neither progress nor
 /// capacity.

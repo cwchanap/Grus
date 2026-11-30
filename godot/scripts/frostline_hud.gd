@@ -87,6 +87,9 @@ var _research_marker_entries: Array[Dictionary] = []
 var _unit_entries: Dictionary = {}
 var _building_entries: Dictionary = {}
 var _carry_limit := 0
+## Static catalogue builder cap beside the live `builder_count`; the HUD
+## only formats the Rust snapshot with it.
+var _max_builders_per_site := 0
 var _producer_kinds: Array[String] = []
 ## Five queue sockets plus one overflow chip, built once and reused; the
 ## live FIFO arrives through the selected building's read-only snapshot.
@@ -172,6 +175,7 @@ func _ready() -> void:
 	_building_entries = buildings
 	_unit_entries = units
 	_carry_limit = int(catalogue.get("carry_limit", 0))
+	_max_builders_per_site = int(catalogue.get("max_builders_per_site", 0))
 	_producer_kinds = HudHelpers.producer_kinds(units)
 	_build_common_tiles(buildings, units)
 	_build_order_tiles()
@@ -913,13 +917,19 @@ func refresh_selection(selected_ids: Array[int], selected_building_id: int, buil
 			lines.append("Construction complete")
 		else:
 			lines.append("Construction %d%%" % roundi(float(building.get("construction_progress", 0.0)) * 100.0))
-		var blocked := int(building.get("blocked_reason", 0))
-		if blocked != 0:
-			lines.append("Blocked (code %d)" % blocked)
-		if int(building.get("rally_x", -1)) >= 0:
-			lines.append("Rally: (%d, %d)" % [int(building.get("rally_x", -1)), int(building.get("rally_y", -1))])
+		if friendly and not complete:
+			# An incomplete site has no rally or queue: its second line is the
+			# live builder census (the only state worth showing) so the
+			# shared 384x34 label never grows a third line.
+			lines.append(_builders_line(building))
 		else:
-			lines.append("Rally: none")
+			var blocked := int(building.get("blocked_reason", 0))
+			if blocked != 0:
+				lines.append("Blocked (code %d)" % blocked)
+			if int(building.get("rally_x", -1)) >= 0:
+				lines.append("Rally: (%d, %d)" % [int(building.get("rally_x", -1)), int(building.get("rally_y", -1))])
+			else:
+				lines.append("Rally: none")
 		selection_label.text = "\n".join(lines)
 		if can_train and _producer_kinds.has(kind):
 			_render_queue(building)
@@ -934,6 +944,24 @@ func refresh_selection(selected_ids: Array[int], selected_building_id: int, buil
 	selection_name.text = ""
 	selection_label.text = "Nothing selected"
 	_set_train_producer("")
+
+## Friendly incomplete site's second line: assigned count, the effective
+## arrived-builder speed and its state, all straight from the Rust building
+## snapshot (`builder_count`, `working_builder_count`,
+## `construction_remaining_seconds`) plus the catalogue cap. This only picks
+## words and formats — no progress, cap or ETA math lives here.
+func _builders_line(building: Dictionary) -> String:
+	var assigned := int(building.get("builder_count", 0))
+	var working := int(building.get("working_builder_count", 0))
+	var text := "Builders %d / %d · %d× speed" % [assigned, _max_builders_per_site, working]
+	if working <= 0:
+		return text + (" · Waiting for workers" if assigned <= 0 else " · Workers en route")
+	# remaining is -1 while the phase is frozen: reuse the queue head's em
+	# dash, never a negative countdown.
+	var remaining := int(building.get("construction_remaining_seconds", -1))
+	if remaining < 0:
+		return text + " · —"
+	return text + " · %d s left" % remaining
 
 ## One live unit/building health readout: clampi(round(ratio * max), 0, max),
 ## hidden whenever there is no single live view or no catalogue maximum.

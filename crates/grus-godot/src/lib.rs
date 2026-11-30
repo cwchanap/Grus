@@ -7,8 +7,8 @@ use godot::prelude::*;
 use godot_bevy::BevyApp;
 use godot_bevy::prelude::*;
 use grus_sim::catalog::{
-    CombatSpec, Cost, ROOM_SLOTS_PER_LEVEL, ResourceKind, RoomKind, RoomSpec, building_spec,
-    excavation_cost_and_seconds, room_spec, unit_spec,
+    CombatSpec, Cost, MAX_BUILDERS_PER_SITE, ROOM_SLOTS_PER_LEVEL, ResourceKind, RoomKind,
+    RoomSpec, building_spec, excavation_cost_and_seconds, room_spec, unit_spec,
 };
 use grus_sim::{
     ANALYZE_COST, ANALYZE_RESEARCH_GAIN, BASE_GATHER_RATE, Building, BuildingId, BuildingIndex,
@@ -19,11 +19,11 @@ use grus_sim::{
     RUINS, RallyPoint, RejectReason, ResourceId, ResourceIndex, ResourceSource, SIM_STEP_SECONDS,
     SimPosition, TeamEconomy, TeamId, Underground, Unit, UnitCommand, UnitCommandKind, UnitId,
     UnitIndex, UnitKind, VisibilityMap, WAVE_INTERVAL_SECONDS, WAVE_PREPARATION_SECONDS, WaveState,
-    WorkerTask, active_phase, apply_player_command, benchmark_building_count, clear_match_world,
-    explored_by, extend_with_benchmark_workload, gameplay_active, idle_worker_ids, live_alien_ids,
-    population_cap, population_used, produces, refresh_visibility, research_points, research_rate,
-    resolve_target, seed_skirmish, set_paused, start_match, step_tick, surface_efficiency,
-    target_eligible, unlock_points, validate_placement, visible_to,
+    WorkerTask, active_phase, apply_player_command, benchmark_building_count, builder_counts,
+    clear_match_world, explored_by, extend_with_benchmark_workload, gameplay_active,
+    idle_worker_ids, live_alien_ids, population_cap, population_used, produces, refresh_visibility,
+    research_points, research_rate, resolve_target, seed_skirmish, set_paused, start_match,
+    step_tick, surface_efficiency, target_eligible, unlock_points, validate_placement, visible_to,
 };
 
 #[cfg(feature = "e2e")]
@@ -777,8 +777,12 @@ impl GrusBridgeNode {
     }
 
     /// One building's state by stable id: completion, construction and queue
-    /// progress (0..1), heat-scaled queue head remaining seconds
-    /// (`queue_remaining`; -1 when the head cannot advance — blocked
+    /// progress (0..1), live builder census (`builder_count` includes workers
+    /// still walking to the site; `working_builder_count` counts only arrived
+    /// workers, capped), the capped Rust-computed
+    /// `construction_remaining_seconds` (0 complete, -1 when no worker is
+    /// working or the phase is frozen), heat-scaled queue head remaining
+    /// seconds (`queue_remaining`; -1 when the head cannot advance — blocked
     /// population/spawn or a non-Playing phase — so no countdown renders),
     /// queue head label, the full ordered `training_queue`, blocked code
     /// (0 = none), and rally cell (-1/-1 when unset). A producer with no
@@ -787,8 +791,8 @@ impl GrusBridgeNode {
     /// leak health/queue/construction through stale ids.
     #[func]
     fn building_snapshot(&self, building_id: i32) -> VarDictionary {
-        with_app(|app| {
-            let world = app.world();
+        with_app_mut(|app| {
+            let world = app.world_mut();
             let mut dict = VarDictionary::new();
             let Ok(raw_id) = u32::try_from(building_id) else {
                 return dict;
@@ -805,22 +809,42 @@ impl GrusBridgeNode {
             let Some(building) = world.get::<Building>(entity) else {
                 return dict;
             };
+            let (id, team, kind, construction) = (
+                building.id,
+                building.team,
+                building.kind,
+                building.construction,
+            );
 
-            dict.set("id", i64::from(building.id.0));
-            dict.set("kind", &debug_variant(building.kind));
-            dict.set("team_id", i64::from(building.team.0));
-            dict.set("complete", building.construction.complete);
-            let spec = building_spec(building.kind);
-            let construction_progress = if building.construction.complete {
+            dict.set("id", i64::from(id.0));
+            dict.set("kind", &debug_variant(kind));
+            dict.set("team_id", i64::from(team.0));
+            dict.set("complete", construction.complete);
+            let spec = building_spec(kind);
+            let construction_progress = if construction.complete {
                 1.0
             } else if spec.build_seconds == 0 {
                 0.0
             } else {
-                building.construction.progress_seconds / spec.build_seconds as f32
+                construction.progress_seconds / spec.build_seconds as f32
             };
             dict.set(
                 "construction_progress",
                 f64::from(construction_progress.clamp(0.0, 1.0)),
+            );
+            let (builder_count, working_builders) = builder_counts(world, team, id);
+            let working_builders = working_builders.min(MAX_BUILDERS_PER_SITE);
+            dict.set("builder_count", builder_count as i64);
+            dict.set("working_builder_count", working_builders as i64);
+            dict.set(
+                "construction_remaining_seconds",
+                construction_remaining_seconds(
+                    spec.build_seconds,
+                    construction.progress_seconds,
+                    working_builders,
+                    construction.complete,
+                    gameplay_active(world),
+                ),
             );
 
             let queue = world.get::<ProductionQueue>(entity);
@@ -1032,6 +1056,8 @@ impl GrusBridgeNode {
     ///   catalogue table. The live depth/dig/slot state rides the separate
     ///   dynamic `underground_snapshot`.
     /// - "carry_limit": the Rust `CARRY_LIMIT` a worker Carry can reach.
+    /// - "max_builders_per_site": the catalogue builder cap the selection
+    ///   panel renders beside the live builder count.
     #[func]
     fn catalogue_snapshot(&self) -> VarDictionary {
         catalogue_snapshot_dict()
@@ -1159,6 +1185,7 @@ fn catalogue_snapshot_dict() -> VarDictionary {
     catalogue.set("research", &research.to_variant());
     catalogue.set("underground", &underground.to_variant());
     catalogue.set("carry_limit", i64::from(CARRY_LIMIT));
+    catalogue.set("max_builders_per_site", MAX_BUILDERS_PER_SITE as i64);
     catalogue
 }
 
@@ -1684,6 +1711,11 @@ fn with_app<T>(read: impl FnOnce(&App) -> T) -> Option<T> {
     let app_node = bevy_app_singleton()?;
     let app_node = app_node.bind();
     app_node.get_app().map(read)
+}
+
+fn with_app_mut<T>(write: impl FnOnce(&mut App) -> T) -> Option<T> {
+    let mut app_node = bevy_app_singleton()?;
+    app_node.bind_mut().get_app_mut().map(write)
 }
 
 fn setup_fixture(world: &mut World) {
@@ -2427,6 +2459,28 @@ fn queue_head_remaining_seconds(required: f32, progress: f32, efficiency: f32) -
     } else {
         (required - progress).max(0.0) / efficiency
     }
+}
+
+/// Ceil of the wall-clock seconds a site still needs at its capped arrived
+/// builder rate. `-1` while nothing arrived or the phase is frozen (the
+/// `queue_remaining` stalled convention), `0` once complete — the HUD never
+/// prints a negative ETA.
+fn construction_remaining_seconds(
+    build_seconds: u32,
+    progress_seconds: f32,
+    working: usize,
+    complete: bool,
+    playing: bool,
+) -> f64 {
+    if complete {
+        return 0.0;
+    }
+    let working = working.min(MAX_BUILDERS_PER_SITE);
+    if !playing || working == 0 {
+        return -1.0;
+    }
+    let remaining = (build_seconds as f32 - progress_seconds).max(0.0);
+    f64::from((remaining / working as f32).ceil())
 }
 
 fn queue_head_label(job: &ProductionJob) -> String {
@@ -3968,6 +4022,41 @@ mod tests {
         assert_eq!(queue_head_remaining_seconds(10.0, 0.0, 0.5), 20.0);
         assert_eq!(queue_head_remaining_seconds(10.0, 12.0, 0.5), 0.0);
         assert_eq!(queue_head_remaining_seconds(0.0, 0.0, 0.5), 0.0);
+    }
+
+    /// The construction ETA is ceil-ed wall-clock seconds at the capped
+    /// arrived-builder rate, never negative, 0 once complete and -1 while
+    /// no builder works or the phase is frozen.
+    #[test]
+    fn construction_remaining_seconds_ceils_caps_freeze_and_completes() {
+        assert_eq!(construction_remaining_seconds(15, 0.0, 4, false, true), 4.0);
+        assert_eq!(construction_remaining_seconds(15, 3.0, 4, false, true), 3.0);
+        assert_eq!(
+            construction_remaining_seconds(15, 0.0, 1, false, true),
+            15.0
+        );
+        assert_eq!(
+            construction_remaining_seconds(15, 10.0, 2, false, true),
+            3.0
+        );
+        assert_eq!(
+            construction_remaining_seconds(15, 0.0, 0, false, true),
+            -1.0
+        );
+        assert_eq!(
+            construction_remaining_seconds(15, 0.0, 4, false, false),
+            -1.0
+        );
+        assert_eq!(construction_remaining_seconds(15, 15.0, 4, true, true), 0.0);
+        assert_eq!(
+            construction_remaining_seconds(15, 15.0, 4, true, false),
+            0.0
+        );
+        assert_eq!(
+            construction_remaining_seconds(15, 14.9, 8, false, true),
+            1.0,
+            "the working count is capped at MAX_BUILDERS_PER_SITE"
+        );
     }
 
     #[test]
