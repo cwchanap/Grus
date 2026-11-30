@@ -1602,10 +1602,10 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			_construction_tasks_details.bind(gather_jobs)):
 		return false
 	if not await _wait_until(func():
-			for job in gather_jobs:
-				if int(GrusBridge.unit_task_snapshot(job[0]).get("carry_amount", 0)) > 0:
-					return true
-			return false, 12.0, "construction gatherers never carried a load"):
+			var task: Dictionary = GrusBridge.unit_task_snapshot(3)
+			return str(task.get("carry_kind", "")) == "Coal" \
+				and int(task.get("carry_amount", 0)) > 0,
+			12.0, "the sole Coal gatherer never staged a carried load"):
 		return false
 
 	# --- one green-ghost single-click placement with no selection ------
@@ -1637,22 +1637,31 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	var job_sources := {}
 	for job in gather_jobs:
 		job_sources[job[0]] = job[1]
-	var loaded_crew := {}
+	# The staged load is worker 3's: the leg's sole Coal gatherer (source 6),
+	# so no other worker can add Coal during the deposit proof.
+	var staged_worker := 3
+	var staged_source := int(job_sources[staged_worker])
+	var staged_load := {}
 	for worker_id in [1, 2, 3, 4]:
 		var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
 		if int(task.get("building", -1)) != site_a_id \
 				or str(task.get("task", "")) != "ToConstruction":
 			_fail("worker %d was not dispatched from gathering to the site: %s" % [worker_id, task])
 			return false
+		if worker_id != staged_worker:
+			continue
 		var carried := int(task.get("carry_amount", 0))
-		if carried > 0:
-			loaded_crew[worker_id] = {
-				"kind": str(task.get("carry_kind", "")),
-				"amount": carried,
-				"source": int(job_sources[worker_id]),
-			}
-	if loaded_crew.is_empty():
-		_fail("no dispatched builder preserved its carried load")
+		if carried <= 0 or str(task.get("carry_kind", "")) != "Coal" or staged_source != 6:
+			_fail("worker 3 did not take its staged Coal load into construction: %s" % [task])
+			return false
+		staged_load = {
+			"worker": staged_worker,
+			"kind": "Coal",
+			"amount": carried,
+			"source": staged_source,
+		}
+	if staged_load.is_empty():
+		_fail("worker 3 was not dispatched with its staged Coal load")
 		return false
 
 	# --- batch right-click appends without eviction or duplication ------
@@ -1785,6 +1794,21 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	print("GRUS_ECONOMY_CONSTRUCTION_FOUR_WORKING progress=%.3f remaining_builder_seconds=%.2f eta=%d elapsed=%.2f" % [
 		float(four_working.get("construction_progress", -1.0)), remaining_builder_seconds, eta,
 		quarter_elapsed])
+	# Continuous physics-frame completion observation from this baseline,
+	# across every later awaited input. The prediction is bracketed by the
+	# last incomplete and first complete sim-elapsed samples (one fixed tick
+	# of quantization plus the actual sampling gap), never a flat tolerance:
+	# a wrong rate finishes after the bracket end or before its start.
+	var completion_probe := {"last_incomplete": -1.0, "first_complete": -1.0}
+	var completion_observer := func():
+		if float(completion_probe["first_complete"]) >= 0.0:
+			return
+		var elapsed := float(GrusBridge.wave_snapshot().get("elapsed_seconds", -1.0))
+		if _building_complete_at(site_a_id):
+			completion_probe["first_complete"] = elapsed
+		else:
+			completion_probe["last_incomplete"] = elapsed
+	get_tree().physics_frame.connect(completion_observer)
 	if not await _wait_until(func():
 			var rendered := _rendered_building_snapshot()
 			return int(main.get("selected_building_id")) == site_a_id \
@@ -1854,17 +1878,36 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			return int(main.get("selected_building_id")) == site_b_id, 5.0,
 			"the waiting site could not be selected for the handoff readout"):
 		return false
-	# Record the first A-complete observation independently of the handoff
-	# wait: the elapsed sim time since the four-working snapshot must match
-	# that snapshot's remaining builder-seconds / 4 in both directions.
-	if not await _wait_until(_building_complete_at.bind(site_a_id), 20.0,
-			"the four-builder site never completed",
-			func(): return "%s" % [GrusBridge.building_snapshot(site_a_id)]):
+	# The completion observation started at the four-working baseline and ran
+	# continuously through every awaited input above (label, capture, pause,
+	# resume, selection). Its bracketing samples are independent of this wait.
+	if not await _wait_until(func(): return float(completion_probe["first_complete"]) >= 0.0, 20.0,
+			"the observed four-builder site never completed",
+			func(): return "probe=%s snap=%s" % [
+				str(completion_probe), str(GrusBridge.building_snapshot(site_a_id))]):
+		get_tree().physics_frame.disconnect(completion_observer)
 		return false
-	var elapsed_delta := float(GrusBridge.wave_snapshot().get("elapsed_seconds", -1.0)) - quarter_elapsed
-	if absf(elapsed_delta - expected_quarter_seconds) > 0.5:
-		_fail("four builders finished %.2f simulated seconds after the four-working snapshot; remaining builder-seconds / %d is %.2f (eta %d)" % [
-			elapsed_delta, cap, expected_quarter_seconds, eta])
+	get_tree().physics_frame.disconnect(completion_observer)
+	var last_incomplete := float(completion_probe["last_incomplete"])
+	var first_complete := float(completion_probe["first_complete"])
+	var sample_gap := first_complete - last_incomplete
+	if last_incomplete < 0.0 or first_complete < last_incomplete:
+		_fail("completion framing is malformed: last incomplete %.3f, first complete %.3f" % [
+			last_incomplete, first_complete])
+		return false
+	var predicted_completion := quarter_elapsed + expected_quarter_seconds
+	# One 20 Hz fixed tick of quantization; the observed bracket itself
+	# carries the actual sampling gap, so a 5×/3×/1× rate cannot hide.
+	var quantization := 0.05
+	if predicted_completion < last_incomplete - quantization - 0.001:
+		_fail("four builders ran slower than the prediction: predicted %.3f, last incomplete %.3f, first complete %.3f, sample gap %.3f (remaining builder-seconds %.2f / %d)" % [
+			predicted_completion, last_incomplete, first_complete, sample_gap,
+			remaining_builder_seconds, cap])
+		return false
+	if predicted_completion > first_complete + 0.001:
+		_fail("four builders ran faster than the prediction: predicted %.3f, last incomplete %.3f, first complete %.3f, sample gap %.3f (remaining builder-seconds %.2f / %d)" % [
+			predicted_completion, last_incomplete, first_complete, sample_gap,
+			remaining_builder_seconds, cap])
 		return false
 	if not await _wait_until(func():
 			return int(GrusBridge.building_snapshot(site_b_id).get("builder_count", 0)) == cap,
@@ -1872,6 +1915,52 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			func(): return "A=%s B=%s" % [
 				GrusBridge.building_snapshot(site_a_id), GrusBridge.building_snapshot(site_b_id)]):
 		return false
+	# Observe the uniquely identifiable staged load from before B completes:
+	# worker 3 is the leg's sole Coal gatherer, so the exact Coal credit is
+	# attributable to its preserved load. The first task after construction
+	# must be the ToDropoff carrying that same kind/amount/source.
+	var staged_handoff: Dictionary = GrusBridge.unit_task_snapshot(staged_worker)
+	if int(staged_handoff.get("carry_amount", -1)) != int(staged_load["amount"]) \
+			or str(staged_handoff.get("carry_kind", "")) != str(staged_load["kind"]):
+		_fail("worker 3 lost its staged Coal load on the completion handoff: %s" % [staged_handoff])
+		return false
+	var staged_probe := {
+		"release": {},
+		"coal_before": -1,
+		"unloaded": false,
+		"unloaded_task": "",
+		"coal_after": -1,
+		"returned": false,
+		"returned_task": "",
+	}
+	var staged_observer := func():
+		if bool(staged_probe["returned"]):
+			return
+		var task: Dictionary = GrusBridge.unit_task_snapshot(staged_worker)
+		var task_name := str(task.get("task", ""))
+		if staged_probe["release"].is_empty():
+			if task_name == "ToConstruction" or task_name == "Constructing":
+				return
+			staged_probe["release"] = task.duplicate()
+			return
+		if int(staged_probe["coal_before"]) < 0:
+			if task_name == "ToDropoff" \
+					and str(task.get("carry_kind", "")) == str(staged_load["kind"]) \
+					and int(task.get("carry_amount", -1)) == int(staged_load["amount"]) \
+					and int(task.get("source", -1)) == int(staged_load["source"]):
+				staged_probe["coal_before"] = int(GrusBridge.economy_snapshot().get("coal", -1))
+			return
+		if not bool(staged_probe["unloaded"]):
+			if int(task.get("carry_amount", -1)) == 0:
+				staged_probe["unloaded"] = true
+				staged_probe["unloaded_task"] = task_name
+				staged_probe["coal_after"] = int(GrusBridge.economy_snapshot().get("coal", -1))
+			return
+		if int(task.get("source", -1)) == int(staged_load["source"]) \
+				and ["ToSource", "Gathering"].has(task_name):
+			staged_probe["returned"] = true
+			staged_probe["returned_task"] = task_name
+	get_tree().physics_frame.connect(staged_observer)
 	await get_tree().process_frame
 	var handoff: Dictionary = GrusBridge.building_snapshot(site_b_id)
 	if int(handoff.get("working_builder_count", -1)) != 0:
@@ -1904,67 +1993,46 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 				_construction_label_error(site_b_id, cap, seconds, "handoff site")]):
 		return false
 
-	# --- tracked carried load: exact ToDropoff, deposit and source return -
-	# Each builder that was pulled off gathering with a load must first walk
-	# that *same* load to a dropoff, bank exactly that many units of that
-	# resource, and then return to the source it left. No fresh gather can
-	# stand in for the preserved load.
-	#
-	# Observe every load concurrently: the released builders walk and unload
-	# together, so a per-worker sequential wait can miss a later worker's
-	# short dropoff window.
-	var dropoff_banked := {}
-	var observed_loads := {}
+	# --- uniquely identifiable preserved load: release, credit, return ---
+	# The staged Coal load was observed from before B completed. Its first
+	# release task must be the ToDropoff carrying the same load from the same
+	# remembered source; the unload must bank exactly that many Coal before
+	# worker 3 can gather again, then it must return to source 6.
 	if not await _wait_until(func():
-			for worker_id in loaded_crew:
-				if observed_loads.has(worker_id):
-					continue
-				var load: Dictionary = loaded_crew[worker_id]
-				var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
-				if str(task.get("task", "")) == "ToDropoff" \
-						and str(task.get("carry_kind", "")) == str(load["kind"]) \
-						and int(task.get("carry_amount", -1)) == int(load["amount"]) \
-						and int(task.get("source", -1)) == int(load["source"]):
-					observed_loads[worker_id] = true
-					dropoff_banked[worker_id] = int(GrusBridge.economy_snapshot().get(
-						str(load["kind"]).to_snake_case(), -1))
-			return observed_loads.size() == loaded_crew.size(),
-			20.0, "not every preserved load reached the exact dropoff task",
-			func(): return _construction_tasks_details(gather_jobs)):
+			var release: Dictionary = staged_probe["release"]
+			if release.is_empty():
+				return false
+			if not _staged_release_error(staged_load, release).is_empty():
+				return true
+			return bool(staged_probe["returned"]),
+			25.0, "the staged Coal load never completed its release/dropoff/return journey",
+			func(): return "staged=%s probe=%s task=%s" % [
+				str(staged_load), str(staged_probe),
+				str(GrusBridge.unit_task_snapshot(staged_worker))]):
+		get_tree().physics_frame.disconnect(staged_observer)
 		return false
-	for worker_id in loaded_crew:
-		var load: Dictionary = loaded_crew[worker_id]
-		var kind := str(load["kind"])
-		var amount := int(load["amount"])
-		var source := int(load["source"])
-		var banked_before := int(dropoff_banked.get(worker_id, -1))
-		if banked_before < 0:
-			_fail("no %s treasury read for worker %d's preserved load" % [kind, worker_id])
-			return false
-		# The exact ToDropoff state must end (the unload happens in one tick);
-		# the matching per-kind credit is the proof that load was banked.
-		if not await _wait_until(func():
-				var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
-				return not (str(task.get("task", "")) == "ToDropoff" \
-					and int(task.get("carry_amount", -1)) == amount \
-					and int(task.get("source", -1)) == source),
-				20.0, "worker %d never unloaded its preserved %d %s load" % [
-					worker_id, amount, kind],
-				func(): return "%d:%s" % [worker_id, GrusBridge.unit_task_snapshot(worker_id)]):
-			return false
-		var banked_after := int(GrusBridge.economy_snapshot().get(kind.to_snake_case(), -1))
-		if banked_after < banked_before + amount:
-			_fail("worker %d's %d %s carried load was not banked: %d -> %d" % [
-				worker_id, amount, kind, banked_before, banked_after])
-			return false
-		if not await _wait_until(func():
-				var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
-				return int(task.get("source", -1)) == source \
-					and ["ToSource", "Gathering"].has(str(task.get("task", ""))),
-				20.0, "worker %d never returned to source %d after its deposit" % [
-					worker_id, source],
-				func(): return "%d:%s" % [worker_id, GrusBridge.unit_task_snapshot(worker_id)]):
-			return false
+	get_tree().physics_frame.disconnect(staged_observer)
+	var staged_error := _staged_release_error(staged_load, staged_probe["release"])
+	if not staged_error.is_empty():
+		_fail(staged_error)
+		return false
+	if int(staged_probe["coal_before"]) < 0 or not bool(staged_probe["unloaded"]):
+		_fail("the staged Coal load was never observed unloading: %s" % [staged_probe])
+		return false
+	if not ["ToSource", "Gathering"].has(str(staged_probe["unloaded_task"])):
+		_fail("the staged Coal unload left an unexpected %s task" % str(staged_probe["unloaded_task"]))
+		return false
+	if int(staged_probe["coal_after"]) != int(staged_probe["coal_before"]) + int(staged_load["amount"]):
+		_fail("staged Coal delivery credited %d Coal, not exactly %d (before %d, after %d)" % [
+			int(staged_probe["coal_after"]) - int(staged_probe["coal_before"]),
+			int(staged_load["amount"]), int(staged_probe["coal_before"]),
+			int(staged_probe["coal_after"])])
+		return false
+	if not bool(staged_probe["returned"]):
+		_fail("worker 3 never returned to source %d after its staged Coal deposit: %s" % [
+			int(staged_load["source"]), str(staged_probe)])
+		return false
+	# Every builder still returns to the source it left.
 	if not await _wait_until(_construction_sources_ok.bind(gather_jobs), 20.0,
 			"released builders never returned to their original sources",
 			_construction_tasks_details.bind(gather_jobs)):
@@ -2007,8 +2075,9 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	if get_tree().get_nodes_in_group("building_views").size() != 1:
 		_fail("production Restart did not reseed exactly one building view")
 		return false
-	print("GRUS_ECONOMY_CONSTRUCTION_OK cap=%d seconds=%d scrap=%d eta=%d quarter_seconds=%.2f measured_seconds=%.2f" % [
-		cap, seconds, scrap_cost, eta, expected_quarter_seconds, elapsed_delta])
+	print("GRUS_ECONOMY_CONSTRUCTION_OK cap=%d seconds=%d scrap=%d eta=%d quarter_seconds=%.2f predicted_completion=%.2f last_incomplete=%.2f first_complete=%.2f sample_gap=%.3f staged_coal=%d" % [
+		cap, seconds, scrap_cost, eta, expected_quarter_seconds, predicted_completion,
+		last_incomplete, first_complete, sample_gap, int(staged_load["amount"])])
 	return true
 
 ## Every listed builder still reports a gather task on its authored source:
@@ -2026,6 +2095,24 @@ func _construction_tasks_details(jobs: Array) -> String:
 	for job in jobs:
 		parts.append("%d:%s" % [job[0], GrusBridge.unit_task_snapshot(job[0])])
 	return "; ".join(parts)
+
+## The uniquely identifiable staged load's first release must be a ToDropoff
+## carrying exactly the kind, amount and remembered source it was pulled with.
+func _staged_release_error(staged: Dictionary, release: Dictionary) -> String:
+	if str(release.get("task", "")) != "ToDropoff":
+		return "the staged %s load's first release task is %s, not ToDropoff: %s" % [
+			str(staged["kind"]), str(release.get("task", "")), release]
+	if str(release.get("carry_kind", "")) != str(staged["kind"]):
+		return "the staged release carries %s, not %s: %s" % [
+			str(release.get("carry_kind", "")), str(staged["kind"]), release]
+	if int(release.get("carry_amount", -1)) != int(staged["amount"]):
+		return "the staged release carries %d, not the preserved %d %s: %s" % [
+			int(release.get("carry_amount", -1)), int(staged["amount"]),
+			str(staged["kind"]), release]
+	if int(release.get("source", -1)) != int(staged["source"]):
+		return "the staged release remembers source %d, not %d: %s" % [
+			int(release.get("source", -1)), int(staged["source"]), release]
+	return ""
 
 ## Four arrived builders must stand on four distinct immediate-perimeter
 ## cells of the site (the sim's slot reservations own the distinctness).
