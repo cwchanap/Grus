@@ -4053,9 +4053,9 @@ mod tests {
             0.0
         );
         assert_eq!(
-            construction_remaining_seconds(15, 14.9, 8, false, true),
-            1.0,
-            "the working count is capped at MAX_BUILDERS_PER_SITE"
+            construction_remaining_seconds(15, 0.0, 8, false, true),
+            4.0,
+            "the working count is capped at MAX_BUILDERS_PER_SITE: 15/8 would be 2"
         );
     }
 
