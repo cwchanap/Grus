@@ -453,6 +453,10 @@ pub(crate) fn apply_gather(
     // leak through a gather reject, the collision is resolved physically
     // instead.
     let mut used = seed_assignment_reservations(world, map, issuer, &[]);
+    // One batch memo: a source that is unreachable from the first worker is
+    // answered for every later worker in the same component without another
+    // flood.
+    let mut reachability = ReachabilityCache::default();
 
     for id in workers {
         let entity = match owned_unit_entity(world, id, issuer) {
@@ -499,7 +503,7 @@ pub(crate) fn apply_gather(
             let keys: HashSet<GridPos> = used.keys().copied().collect();
             let candidates =
                 approach_slots(map, footprint, &keys, footprint.perimeter_cells().len());
-            pick_reachable_slot(map, issuer, start, &candidates)
+            pick_reachable_slot_memoized(map, issuer, start, &candidates, &mut reachability)
                 .map(|(slot, route)| (WorkerTask::ToSource { source, slot }, slot, route))
         };
 
@@ -538,31 +542,124 @@ pub(crate) fn apply_gather(
 /// Picks the worker's slot: the first reachable walkable cell on the given
 /// candidates list, with its route waypoints. `Err(Crowded)` when no candidate
 /// slots exist at all, `Err(Unreachable)` when none of them is pathable.
+/// One-shot callers use this; batches that try several workers or sources pass
+/// a shared `ReachabilityCache` to `pick_reachable_slot_memoized`.
 pub(crate) fn pick_reachable_slot(
     map: &GridMap,
     team: TeamId,
     start: GridPos,
     candidates: &[GridPos],
 ) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
-    candidates
+    pick_reachable_slot_memoized(
+        map,
+        team,
+        start,
+        candidates,
+        &mut ReachabilityCache::default(),
+    )
+}
+
+/// A batch's negative reachability memo. Movement is 4-directional and
+/// undirected, so a reachability flood that exhausted its component without
+/// finding a candidate proves every later start inside that component cannot
+/// reach the same candidate set. Only failure is memoized: a candidate outside
+/// the cached component is skipped, while a reachable one still runs its own
+/// (short) route flood. The memo dies with the batch and is invalidated by
+/// team or map revision, so no persistent per-unit or per-tick cache appears.
+#[derive(Debug, Default)]
+pub(crate) struct ReachabilityCache {
+    team: Option<TeamId>,
+    revision: u64,
+    component: HashSet<GridPos>,
+}
+
+impl ReachabilityCache {
+    fn covers(&self, map: &GridMap, team: TeamId, start: GridPos) -> bool {
+        self.team == Some(team)
+            && self.revision == map.revision()
+            && self.component.contains(&start)
+    }
+
+    fn store(
+        &mut self,
+        map: &GridMap,
+        team: TeamId,
+        start: GridPos,
+        parents: &HashMap<GridPos, (GridPos, u32)>,
+    ) {
+        self.team = Some(team);
+        self.revision = map.revision();
+        self.component = parents.keys().copied().collect();
+        self.component.insert(start);
+    }
+}
+
+/// Picks the first reachable candidate in the caller's deterministic order
+/// with one reachability flood, and memoizes an exhausted component so later
+/// workers in the same component answer with no search at all. Same-team Gate
+/// passage and the candidate order are unchanged (the flood uses
+/// `is_traversable_for` and only decides, never reorders).
+pub(crate) fn pick_reachable_slot_memoized(
+    map: &GridMap,
+    team: TeamId,
+    start: GridPos,
+    candidates: &[GridPos],
+    memo: &mut ReachabilityCache,
+) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
+    if candidates.is_empty() {
+        return Err(RejectReason::Crowded);
+    }
+    if !map.is_traversable_for(team, start) {
+        return Err(RejectReason::Unreachable);
+    }
+    let waypoints = |path: Vec<GridPos>| -> Vec<Vec2> {
+        path.into_iter()
+            .skip(1)
+            .map(|cell| map.cell_center(cell))
+            .collect()
+    };
+    // A memoized component proves every candidate outside it unreachable, so
+    // only the candidates inside it (and the start itself) need a route. This
+    // preserves the caller's order: skipped candidates are known failures.
+    let reachable: Vec<GridPos> = if memo.covers(map, team, start) {
+        let candidates: Vec<GridPos> = candidates
+            .iter()
+            .copied()
+            .filter(|slot| *slot == start || memo.component.contains(slot))
+            .collect();
+        if candidates.is_empty() {
+            return Err(RejectReason::Unreachable);
+        }
+        candidates
+    } else {
+        candidates.to_vec()
+    };
+    // `start` is trivially reached; leaving it out of the stop set keeps the
+    // flood running until earlier candidates have been examined too.
+    let mut pending: HashSet<GridPos> = reachable
         .iter()
         .copied()
-        .find_map(|slot| {
-            map.find_path(team, start, slot).map(|path| {
-                (
-                    slot,
-                    path.into_iter()
-                        .skip(1)
-                        .map(|cell| map.cell_center(cell))
-                        .collect(),
-                )
-            })
+        .filter(|slot| *slot != start)
+        .collect();
+    let parents = if pending.is_empty() {
+        HashMap::new()
+    } else {
+        map.reachable_until(team, start, |cell| {
+            pending.remove(cell);
+            pending.is_empty()
         })
-        .ok_or(if candidates.is_empty() {
-            RejectReason::Crowded
-        } else {
-            RejectReason::Unreachable
-        })
+    };
+    let found = reachable.iter().copied().find_map(|slot| {
+        if !map.is_walkable(slot) || (slot != start && !parents.contains_key(&slot)) {
+            return None;
+        }
+        map.flood_path(start, &parents, slot)
+            .map(|path| (slot, waypoints(path)))
+    });
+    if found.is_none() && !pending.is_empty() {
+        memo.store(map, team, start, &parents);
+    }
+    found.ok_or(RejectReason::Unreachable)
 }
 
 /// Picks the nearest same-team Dropoff by straight-line distance to the
@@ -907,9 +1004,12 @@ fn pick_next_source(
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
     let keys: HashSet<GridPos> = used.keys().copied().collect();
+    let mut reachability = ReachabilityCache::default();
     for (_, source, footprint) in candidates {
         let slots = approach_slots(map, footprint, &keys, footprint.perimeter_cells().len());
-        let Ok((slot, route)) = pick_reachable_slot(map, team, start, &slots) else {
+        let Ok((slot, route)) =
+            pick_reachable_slot_memoized(map, team, start, &slots, &mut reachability)
+        else {
             continue;
         };
         return Some((source, slot, route));
