@@ -1917,15 +1917,28 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		return false
 	# Observe the uniquely identifiable staged load from before B completes:
 	# worker 3 is the leg's sole Coal gatherer, so the exact Coal credit is
-	# attributable to its preserved load. The first task after construction
-	# must be the ToDropoff carrying that same kind/amount/source.
+	# attributable to its preserved load. At setup the worker must be assigned
+	# to the still-incomplete handoff site; its first task after construction
+	# must be the ToDropoff carrying that same kind/amount/source, recorded in
+	# the same sample as B's completion and the Coal baseline.
 	var staged_handoff: Dictionary = GrusBridge.unit_task_snapshot(staged_worker)
+	var staged_handoff_task := str(staged_handoff.get("task", ""))
+	if int(staged_handoff.get("building", -1)) != site_b_id \
+			or not ["ToConstruction", "Constructing"].has(staged_handoff_task):
+		_fail("worker 3 is not assigned to the staged handoff site %d: %s" % [
+			site_b_id, staged_handoff])
+		return false
 	if int(staged_handoff.get("carry_amount", -1)) != int(staged_load["amount"]) \
 			or str(staged_handoff.get("carry_kind", "")) != str(staged_load["kind"]):
 		_fail("worker 3 lost its staged Coal load on the completion handoff: %s" % [staged_handoff])
 		return false
+	if bool(GrusBridge.building_snapshot(site_b_id).get("complete", true)):
+		_fail("the staged handoff site was already complete at probe setup: %s" % [
+			GrusBridge.building_snapshot(site_b_id)])
+		return false
 	var staged_probe := {
 		"release": {},
+		"release_site_complete": false,
 		"coal_before": -1,
 		"unloaded": false,
 		"unloaded_task": "",
@@ -1941,14 +1954,13 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		if staged_probe["release"].is_empty():
 			if task_name == "ToConstruction" or task_name == "Constructing":
 				return
+			# One sample carries all three facts: the first release task, the
+			# handoff site's completion at that release, and the Coal baseline
+			# before any possible unload.
 			staged_probe["release"] = task.duplicate()
-			return
-		if int(staged_probe["coal_before"]) < 0:
-			if task_name == "ToDropoff" \
-					and str(task.get("carry_kind", "")) == str(staged_load["kind"]) \
-					and int(task.get("carry_amount", -1)) == int(staged_load["amount"]) \
-					and int(task.get("source", -1)) == int(staged_load["source"]):
-				staged_probe["coal_before"] = int(GrusBridge.economy_snapshot().get("coal", -1))
+			staged_probe["release_site_complete"] = bool(
+				GrusBridge.building_snapshot(site_b_id).get("complete", false))
+			staged_probe["coal_before"] = int(GrusBridge.economy_snapshot().get("coal", -1))
 			return
 		if not bool(staged_probe["unloaded"]):
 			if int(task.get("carry_amount", -1)) == 0:
@@ -1995,14 +2007,16 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 
 	# --- uniquely identifiable preserved load: release, credit, return ---
 	# The staged Coal load was observed from before B completed. Its first
-	# release task must be the ToDropoff carrying the same load from the same
-	# remembered source; the unload must bank exactly that many Coal before
-	# worker 3 can gather again, then it must return to source 6.
+	# release must happen with the handoff site complete and be the ToDropoff
+	# carrying the same load from the same remembered source; the unload must
+	# bank exactly that many Coal before worker 3 can gather again, then it
+	# must return to source 6.
 	if not await _wait_until(func():
 			var release: Dictionary = staged_probe["release"]
 			if release.is_empty():
 				return false
-			if not _staged_release_error(staged_load, release).is_empty():
+			if not bool(staged_probe["release_site_complete"]) \
+					or not _staged_release_error(staged_load, release).is_empty():
 				return true
 			return bool(staged_probe["returned"]),
 			25.0, "the staged Coal load never completed its release/dropoff/return journey",
@@ -2012,6 +2026,9 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		get_tree().physics_frame.disconnect(staged_observer)
 		return false
 	get_tree().physics_frame.disconnect(staged_observer)
+	if not bool(staged_probe["release_site_complete"]):
+		_fail("worker 3 was released before its handoff site completed: %s" % [staged_probe])
+		return false
 	var staged_error := _staged_release_error(staged_load, staged_probe["release"])
 	if not staged_error.is_empty():
 		_fail(staged_error)
