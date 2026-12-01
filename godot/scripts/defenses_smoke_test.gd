@@ -56,6 +56,34 @@ func _run() -> void:
 	_ring_max = rc_anchor + Vector2i(int(research_center.scale.x) + 1, int(research_center.scale.z) + 1)
 	_gate_cell = Vector2i(
 		rc_anchor.x + floori(research_center.scale.x / 2.0), _ring_min.y)
+	# Reproduce a 20x interpolation cutting through a corner: the sim is
+	# outside, but the rendered view is inside.
+	var actual_min := _ring_min
+	var actual_max := _ring_max
+	var builder_snapshot: Dictionary = GrusBridge.unit_task_snapshot(int(builder.get_meta("unit_id", -1)))
+	if not builder_snapshot.has("pos_x") or not builder_snapshot.has("pos_y"):
+		_fail("builder snapshot did not expose its authoritative position")
+		return
+	var sim_x := floori(float(builder_snapshot.get("pos_x", 0.0)))
+	var sim_y := floori(float(builder_snapshot.get("pos_y", 0.0)))
+	_ring_min = Vector2i(sim_x - 7, sim_y - 1)
+	_ring_max = Vector2i(sim_x - 1, sim_y + 6)
+	var actual_view_position := builder.global_position
+	builder.global_position = Vector3(_ring_max.x - 0.5, 0.0, sim_y + 0.5)
+	var false_breach := _alien_inside_ring(builder)
+	_ring_min = Vector2i(sim_x - 2, sim_y - 2)
+	_ring_max = Vector2i(sim_x + 2, sim_y + 2)
+	builder.global_position = Vector3(sim_x + 3.0, 0.0, sim_y + 0.5)
+	var missed_breach := not _alien_inside_ring(builder)
+	builder.global_position = actual_view_position
+	_ring_min = actual_min
+	_ring_max = actual_max
+	if false_breach:
+		_fail("interpolated view inside the ring falsely reported an authoritative breach")
+		return
+	if missed_breach:
+		_fail("rendered view outside the ring hid an authoritative breach")
+		return
 	var ring_cells := _perimeter_cells()
 	var required_scrap := int(gate_spec.get("scrap", 0)) \
 		+ (ring_cells.size() - 1) * int(wall_spec.get("scrap", 0))
@@ -344,8 +372,12 @@ func _run() -> void:
 	# Gate; the fallback must carry their AttackMove to an approach slot.
 	var distant_hidden_alien := false
 	for alien in _alien_views():
-		if not alien.is_visible_in_tree() and alien.global_position.distance_to(gate_view.global_position) > 10.0:
-			distant_hidden_alien = true
+		if not alien.is_visible_in_tree():
+			if not GrusBridge.unit_position_snapshot(int(alien.get_meta("unit_id", -1))).is_empty():
+				_fail("position snapshot exposed a fog-hidden alien")
+				return
+			if alien.global_position.distance_to(gate_view.global_position) > 10.0:
+				distant_hidden_alien = true
 	if not distant_hidden_alien:
 		_fail("the North wave did not begin with a hidden alien more than ten cells from the Gate")
 		return
@@ -377,7 +409,7 @@ func _run() -> void:
 				_observe_turret(turret_id, crystals_before_wave)
 				return damaged
 			for alien in _alien_views():
-				if _inside_ring(alien.global_position):
+				if _alien_inside_ring(alien):
 					_fail("alien entered the ring before any defence was destroyed")
 					return false
 			_observe_turret(turret_id, crystals_before_wave)
@@ -386,6 +418,13 @@ func _run() -> void:
 		return
 	if not bool(breach_state["damaged"]):
 		_fail("the ring breach was never observed: damaged=%s" % [breach_state["damaged"]])
+		return
+	if not await _wait_until(func():
+			for alien in _alien_views():
+				var snapshot: Dictionary = GrusBridge.unit_position_snapshot(int(alien.get_meta("unit_id", -1)))
+				if snapshot.has("pos_x") and snapshot.has("pos_y"):
+					return true
+			return false, 10.0, "no visible alien exposed an authoritative position"):
 		return
 
 	if not await _wait_until(func():
@@ -736,9 +775,8 @@ func _wait_until_at_1x(condition: Callable, timeout_s: float, message: String) -
 	_restore_march(march)
 	return ok
 
-func _inside_ring(position: Vector3) -> bool:
-	return position.x >= _ring_min.x + 1 and position.x < _ring_max.x \
-		and position.z >= _ring_min.y + 1 and position.z < _ring_max.y
+func _alien_inside_ring(alien: Node3D) -> bool:
+	return _snapshot_inside_ring(GrusBridge.unit_position_snapshot(int(alien.get_meta("unit_id", -1))))
 
 func _turret_tracer_from(turret: Node3D) -> bool:
 	var expected_muzzle: Vector3 = _main.call("_attacker_muzzle_position", turret, "building")

@@ -987,6 +987,34 @@ impl GrusBridgeNode {
         .unwrap_or_default()
     }
 
+    /// Authoritative position of a visible unit; hidden or missing units
+    /// return an empty dictionary.
+    #[func]
+    fn unit_position_snapshot(&self, unit_id: i32) -> VarDictionary {
+        with_app(|app| {
+            let world = app.world();
+            let mut dict = VarDictionary::new();
+            let Ok(raw_id) = u32::try_from(unit_id) else {
+                return dict;
+            };
+            let Some(entity) = world
+                .get_resource::<UnitIndex>()
+                .and_then(|index| index.entity(UnitId(raw_id)))
+            else {
+                return dict;
+            };
+            if unit_hidden_from_local_player(world, entity) {
+                return dict;
+            }
+            if let Some(position) = world.get::<SimPosition>(entity) {
+                dict.set("pos_x", f64::from(position.current.x));
+                dict.set("pos_y", f64::from(position.current.y));
+            }
+            dict
+        })
+        .unwrap_or_default()
+    }
+
     /// Read-only placement validation through the authoritative
     /// `validate_placement`; mutates nothing. Reports the spec footprint plus
     /// validity and reject code (-1 = valid).
@@ -1655,7 +1683,7 @@ fn building_hidden_from_local_player(world: &World, entity: Entity) -> bool {
 
 /// A unit is fog-hidden from the local player when it is an enemy whose
 /// current cell is not Team-1 visible. Friendly units are always
-/// presentable — the `unit_task_snapshot` mirror of
+/// presentable — the unit snapshot mirror of
 /// `building_hidden_from_local_player`.
 fn unit_hidden_from_local_player(world: &World, entity: Entity) -> bool {
     let Some(unit) = world.get::<Unit>(entity) else {
