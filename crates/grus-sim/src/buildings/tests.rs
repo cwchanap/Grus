@@ -5510,8 +5510,8 @@ fn idle_sweep_retries_only_on_the_canonical_whole_second_crossing() {
     let after_first = map.path_call_count();
     assert_eq!(
         after_first - base,
-        1,
-        "exactly one reachability search at the first whole-second boundary"
+        2,
+        "one fast-path miss and one flood at the first whole-second boundary"
     );
     assert_eq!(
         world.get::<WorkerTask>(worker),
@@ -5530,7 +5530,7 @@ fn idle_sweep_retries_only_on_the_canonical_whole_second_crossing() {
     step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
     assert_eq!(
         map.path_call_count() - after_first,
-        1,
+        2,
         "the next boundary retries exactly once"
     );
 }
@@ -5992,8 +5992,9 @@ fn idle_sweep_sealed_site_costs_one_component_search_and_staffs_when_it_opens() 
     step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
     let first_sweep = map.path_call_count() - base;
     assert_eq!(
-        first_sweep, 1,
-        "one component flood answers every approach cell and every worker in the component"
+        first_sweep, 2,
+        "one fast-path miss plus one component flood for the whole sweep, \
+         not one search per approach cell"
     );
     assert_eq!(
         assigned_builders(&world, BuildingId(50)),
@@ -6012,8 +6013,8 @@ fn idle_sweep_sealed_site_costs_one_component_search_and_staffs_when_it_opens() 
     step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
     let second_sweep = map.path_call_count() - base - first_sweep;
     assert_eq!(
-        second_sweep, 1,
-        "a repeated sweep runs one component search, not one per approach cell"
+        second_sweep, 2,
+        "a repeated sweep stays bounded, not one search per approach cell"
     );
 
     for cell in sealed {
@@ -6024,6 +6025,123 @@ fn idle_sweep_sealed_site_costs_one_component_search_and_staffs_when_it_opens() 
         assigned_builders(&world, BuildingId(50)),
         vec![UnitId(1), UnitId(2), UnitId(3), UnitId(4)],
         "opening the pocket staffs the waiting site on the next boundary"
+    );
+}
+
+/// A reachable first-ranked approach cell keeps the plain A* fast path: an
+/// isolated lower-ranked perimeter corner must not make each worker exhaust the
+/// component before returning its successful assignment. The node count proves
+/// the isolated corner is never explored.
+#[test]
+fn staffing_keeps_the_first_reachable_slot_fast_when_a_later_slot_is_isolated() {
+    let (mut world, mut map, _worker) = setup_build_test();
+    let anchor = GridPos::new(13, 10);
+    let footprint = Footprint::new(anchor, 2, 2);
+    for (id, y) in [2u32, 3, 4].into_iter().zip([11.5, 12.5, 13.5]) {
+        spawn_test_worker(&mut world, id, Vec2::new(10.5, y), WorkerTask::Idle);
+    }
+    // The last-ranked walkable approach cell is (15,12). Isolate it while the
+    // first-ranked (12,9) and the other reachable slots stay open.
+    let isolated = GridPos::new(15, 12);
+    for (x, y) in [(14, 12), (16, 12), (15, 11), (15, 13)] {
+        map.set_blocked(GridPos::new(x, y), true);
+    }
+    assert!(map.is_walkable(isolated));
+    assert_eq!(
+        footprint.perimeter_cells().first().copied(),
+        Some(GridPos::new(12, 9)),
+        "the first-ranked candidate stays reachable"
+    );
+    assert_eq!(
+        footprint.perimeter_cells().last().copied(),
+        Some(isolated),
+        "the isolated corner is the last-ranked candidate"
+    );
+
+    let calls_before = map.path_call_count();
+    let nodes_before = map.path_node_count();
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            kind: BuildingKind::Bunkhouse,
+            anchor,
+        },
+    );
+    assert_eq!(result.reject, None, "placement rejected: {result:?}");
+    assert_eq!(
+        assigned_builders(&world, BuildingId(10)),
+        vec![UnitId(1), UnitId(2), UnitId(3), UnitId(4)],
+        "all four workers take reachable slots"
+    );
+    assert_eq!(
+        map.path_call_count() - calls_before,
+        4,
+        "one focused route search per worker"
+    );
+    let nodes = map.path_node_count() - nodes_before;
+    assert!(
+        nodes < 1000,
+        "the isolated corner must not force a component traversal: {nodes} nodes"
+    );
+}
+
+/// An exhausted fallback flood is memoized even when a later-ranked candidate
+/// is usable: the next worker in that component skips the candidates outside it
+/// and takes the fast path to a reachable one instead of flooding again.
+#[test]
+fn slot_picker_memoizes_an_exhausted_component_with_a_usable_later_candidate() {
+    let mut map = GridMap::new(16, 16);
+    // A sealed three-cell pocket keeps (10,10) and (11,10) walkable but
+    // unreachable; (3,3) is reachable from the start.
+    for y in 9..=11 {
+        for x in 9..=13 {
+            if x > 9 && x < 13 && y == 10 {
+                continue;
+            }
+            map.set_blocked(GridPos::new(x, y), true);
+        }
+    }
+    let candidates = [
+        GridPos::new(10, 10),
+        GridPos::new(11, 10),
+        GridPos::new(3, 3),
+    ];
+    assert!(candidates.iter().all(|cell| map.is_walkable(*cell)));
+    let mut memo = ReachabilityCache::default();
+
+    let calls_before = map.path_call_count();
+    let first =
+        pick_reachable_slot_memoized(&map, TeamId(1), GridPos::new(1, 1), &candidates, &mut memo);
+    assert_eq!(
+        first.map(|(slot, _)| slot),
+        Ok(GridPos::new(3, 3)),
+        "the first reachable candidate in rank order wins"
+    );
+    assert_eq!(
+        map.path_call_count() - calls_before,
+        2,
+        "one fast-path miss and one exhaustive fallback flood"
+    );
+
+    let calls_before = map.path_call_count();
+    let nodes_before = map.path_node_count();
+    let second =
+        pick_reachable_slot_memoized(&map, TeamId(1), GridPos::new(4, 4), &candidates, &mut memo);
+    assert_eq!(
+        second.map(|(slot, _)| slot),
+        Ok(GridPos::new(3, 3)),
+        "the memoized component keeps the ranked reachable candidate"
+    );
+    assert_eq!(
+        map.path_call_count() - calls_before,
+        1,
+        "the memoized worker takes the single fast path, not another flood"
+    );
+    assert!(
+        map.path_node_count() - nodes_before < 100,
+        "the memo hit routes directly to the usable candidate"
     );
 }
 

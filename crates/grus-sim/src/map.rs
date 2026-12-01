@@ -136,6 +136,12 @@ pub struct GridMap {
     /// non-test builds.
     #[cfg(test)]
     path_calls: std::sync::atomic::AtomicU64,
+    /// Test-only count of expanded search nodes across `find_path` and
+    /// `reachable_until`, used to prove a slot probe does not exhaust a
+    /// component while waiting for an isolated lower-ranked candidate. Absent
+    /// in non-test builds.
+    #[cfg(test)]
+    path_nodes: std::sync::atomic::AtomicU64,
 }
 
 impl Clone for GridMap {
@@ -149,6 +155,10 @@ impl Clone for GridMap {
             #[cfg(test)]
             path_calls: std::sync::atomic::AtomicU64::new(
                 self.path_calls.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            #[cfg(test)]
+            path_nodes: std::sync::atomic::AtomicU64::new(
+                self.path_nodes.load(std::sync::atomic::Ordering::Relaxed),
             ),
         }
     }
@@ -165,6 +175,8 @@ impl GridMap {
             revision: 0,
             #[cfg(test)]
             path_calls: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            path_nodes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -184,6 +196,13 @@ impl GridMap {
     #[cfg(test)]
     pub fn path_call_count(&self) -> u64 {
         self.path_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of search nodes expanded by `find_path`/`reachable_until` on
+    /// this map. Test-only.
+    #[cfg(test)]
+    pub fn path_node_count(&self) -> u64 {
+        self.path_nodes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn in_bounds(&self, pos: GridPos) -> bool {
@@ -260,6 +279,9 @@ impl GridMap {
         astar(
             &start,
             |pos| {
+                #[cfg(test)]
+                self.path_nodes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 [
                     GridPos::new(pos.x + 1, pos.y),
                     GridPos::new(pos.x - 1, pos.y),
@@ -300,6 +322,9 @@ impl GridMap {
         dijkstra_partial(
             &start,
             |pos| {
+                #[cfg(test)]
+                self.path_nodes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 [
                     GridPos::new(pos.x + 1, pos.y),
                     GridPos::new(pos.x - 1, pos.y),

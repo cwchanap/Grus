@@ -560,12 +560,13 @@ pub(crate) fn pick_reachable_slot(
 }
 
 /// A batch's negative reachability memo. Movement is 4-directional and
-/// undirected, so a reachability flood that exhausted its component without
-/// finding a candidate proves every later start inside that component cannot
-/// reach the same candidate set. Only failure is memoized: a candidate outside
-/// the cached component is skipped, while a reachable one still runs its own
-/// (short) route flood. The memo dies with the batch and is invalidated by
-/// team or map revision, so no persistent per-unit or per-tick cache appears.
+/// undirected, so a reachability flood that exhausted its component proves
+/// every later start inside that component is confined to the same cells: a
+/// candidate outside it is unreachable and can be skipped without a search.
+/// The full component is stored once a fallback flood exhausts, even when a
+/// later-ranked candidate in it was usable; a partial flood is never stored.
+/// The memo dies with the batch and is invalidated by team or map revision, so
+/// no persistent per-unit or per-tick cache appears.
 #[derive(Debug, Default)]
 pub(crate) struct ReachabilityCache {
     team: Option<TeamId>,
@@ -594,11 +595,15 @@ impl ReachabilityCache {
     }
 }
 
-/// Picks the first reachable candidate in the caller's deterministic order
-/// with one reachability flood, and memoizes an exhausted component so later
-/// workers in the same component answer with no search at all. Same-team Gate
-/// passage and the candidate order are unchanged (the flood uses
-/// `is_traversable_for` and only decides, never reorders).
+/// Picks the first reachable candidate in the caller's deterministic order.
+/// The common case — the first ranked candidate has a route — keeps a plain A*
+/// that stops at its goal, so an isolated lower-ranked slot can never stall a
+/// successful route. Only a failed first route runs one reachability flood for
+/// the remaining candidates; it stops at the first unresolved ranked candidate,
+/// and only a fully exhausted component is memoized, so a sealed site stays
+/// bounded across the workers of a batch. Same-team Gate passage and the
+/// candidate order are unchanged (the flood uses `is_traversable_for` and only
+/// decides, never reorders).
 pub(crate) fn pick_reachable_slot_memoized(
     map: &GridMap,
     team: TeamId,
@@ -634,31 +639,40 @@ pub(crate) fn pick_reachable_slot_memoized(
     } else {
         candidates.to_vec()
     };
-    // `start` is trivially reached; leaving it out of the stop set keeps the
-    // flood running until earlier candidates have been examined too.
-    let mut pending: HashSet<GridPos> = reachable
-        .iter()
-        .copied()
-        .filter(|slot| *slot != start)
-        .collect();
-    let parents = if pending.is_empty() {
-        HashMap::new()
-    } else {
-        map.reachable_until(team, start, |cell| {
-            pending.remove(cell);
-            pending.is_empty()
-        })
+
+    // Fast path: the first ranked candidate. A reachable nearest slot is the
+    // common case and must not pay for a lower-ranked disconnected corner.
+    let (first, rest) = reachable.split_first().expect("candidates are nonempty");
+    if map.is_walkable(*first)
+        && let Some(path) = map.find_path(team, start, *first)
+    {
+        return Ok((*first, waypoints(path)));
+    }
+    // The first candidate has no route (or is not a legal goal): one flood
+    // answers every remaining candidate. Stop at the first ranked legal one so
+    // an isolated lower-ranked cell cannot stall a usable earlier route; the
+    // flood only exhausts when that candidate is unreachable too.
+    let Some(target) = rest.iter().copied().find(|slot| map.is_walkable(*slot)) else {
+        return Err(RejectReason::Unreachable);
     };
-    let found = reachable.iter().copied().find_map(|slot| {
+    let parents = map.reachable_until(team, start, |cell| *cell == target);
+    if target == start || parents.contains_key(&target) {
+        let path = map
+            .flood_path(start, &parents, target)
+            .ok_or(RejectReason::Unreachable)?;
+        return Ok((target, waypoints(path)));
+    }
+    // Exhausted: every cell reachable from `start` is in `parents`, so the
+    // remaining candidates answer in rank order. The component is genuinely
+    // complete and safe to memoize even when a later-ranked candidate won.
+    let found = rest.iter().copied().find_map(|slot| {
         if !map.is_walkable(slot) || (slot != start && !parents.contains_key(&slot)) {
             return None;
         }
         map.flood_path(start, &parents, slot)
             .map(|path| (slot, waypoints(path)))
     });
-    if found.is_none() && !pending.is_empty() {
-        memo.store(map, team, start, &parents);
-    }
+    memo.store(map, team, start, &parents);
     found.ok_or(RejectReason::Unreachable)
 }
 
