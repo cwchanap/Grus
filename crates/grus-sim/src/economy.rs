@@ -542,21 +542,16 @@ pub(crate) fn apply_gather(
 /// Picks the worker's slot: the first reachable walkable cell on the given
 /// candidates list, with its route waypoints. `Err(Crowded)` when no candidate
 /// slots exist at all, `Err(Unreachable)` when none of them is pathable.
-/// One-shot callers use this; batches that try several workers or sources pass
-/// a shared `ReachabilityCache` to `pick_reachable_slot_memoized`.
+/// One-shot callers cannot reuse a batch memo, so a single legal goal that
+/// misses the fast path returns without the cache-fill flood; results and
+/// candidate order are identical to the memo-bearing helper.
 pub(crate) fn pick_reachable_slot(
     map: &GridMap,
     team: TeamId,
     start: GridPos,
     candidates: &[GridPos],
 ) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
-    pick_reachable_slot_memoized(
-        map,
-        team,
-        start,
-        candidates,
-        &mut ReachabilityCache::default(),
-    )
+    pick_reachable_slot_inner(map, team, start, candidates, None)
 }
 
 /// A batch's negative reachability memo. Movement is 4-directional and
@@ -595,22 +590,37 @@ impl ReachabilityCache {
     }
 }
 
-/// Picks the first reachable candidate in the caller's deterministic order.
-/// The common case — the first ranked candidate has a route — keeps a plain A*
-/// that stops at its goal, so an isolated lower-ranked slot can never stall a
-/// successful route. Only a failed first route runs one reachability flood for
-/// the remaining candidates; it stops at the first unresolved ranked candidate.
-/// A fully exhausted component is memoized — including when the only legal
-/// candidate was the fast-path miss — so every later worker in the same
-/// component of the batch answers without a search. Same-team Gate passage and
-/// the candidate order are unchanged (the flood uses `is_traversable_for` and
-/// only decides, never reorders).
+/// Picks the first reachable candidate in the caller's deterministic order
+/// with a batch memo. The common case — the first ranked candidate has a
+/// route — keeps a plain A* that stops at its goal, so an isolated
+/// lower-ranked slot can never stall a successful route. Only a failed first
+/// route runs one reachability flood for the remaining candidates; it stops at
+/// the first unresolved ranked candidate. A fully exhausted component is
+/// memoized — including when the only legal candidate was the fast-path
+/// miss — so every later worker in the same component of the batch answers
+/// without a search. Same-team Gate passage and the candidate order are
+/// unchanged (the flood uses `is_traversable_for` and only decides, never
+/// reorders).
 pub(crate) fn pick_reachable_slot_memoized(
     map: &GridMap,
     team: TeamId,
     start: GridPos,
     candidates: &[GridPos],
     memo: &mut ReachabilityCache,
+) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
+    pick_reachable_slot_inner(map, team, start, candidates, Some(memo))
+}
+
+/// The shared body. `memo` is `None` for one-shot callers that cannot reuse a
+/// cache: they skip only the exhausted-component store and, with it, a
+/// single-goal miss's extra flood. Selection, ordering and rejects are the
+/// same either way.
+fn pick_reachable_slot_inner(
+    map: &GridMap,
+    team: TeamId,
+    start: GridPos,
+    candidates: &[GridPos],
+    mut memo: Option<&mut ReachabilityCache>,
 ) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
     if candidates.is_empty() {
         return Err(RejectReason::Crowded);
@@ -627,12 +637,15 @@ pub(crate) fn pick_reachable_slot_memoized(
     // A memoized component proves every candidate outside it unreachable, so
     // only the candidates inside it (and the start itself) need a route. This
     // preserves the caller's order: skipped candidates are known failures.
-    let memoized = memo.covers(map, team, start);
+    let memoized = memo
+        .as_deref()
+        .is_some_and(|cache| cache.covers(map, team, start));
     let reachable: Vec<GridPos> = if memoized {
+        let cache = memo.as_deref().expect("memoized");
         let candidates: Vec<GridPos> = candidates
             .iter()
             .copied()
-            .filter(|slot| *slot == start || memo.component.contains(slot))
+            .filter(|slot| *slot == start || cache.component.contains(slot))
             .collect();
         if candidates.is_empty() {
             return Err(RejectReason::Unreachable);
@@ -655,12 +668,13 @@ pub(crate) fn pick_reachable_slot_memoized(
     // an isolated lower-ranked cell cannot stall a usable earlier route; the
     // flood only exhausts when that candidate is unreachable too.
     let Some(target) = rest.iter().copied().find(|slot| map.is_walkable(*slot)) else {
-        // No legal candidate remains after the fast-path miss. Exhaust and
-        // memoize the component anyway so the other workers of the batch do not
-        // each repeat the traversal; a memo hit already has the answer.
-        if !memoized {
+        // No legal candidate remains after the fast-path miss. A batch caller
+        // exhausts and memoizes the component so later workers do not repeat
+        // the traversal; a one-shot caller cannot reuse it and skips the
+        // flood.
+        if !memoized && let Some(cache) = memo.as_deref_mut() {
             let parents = map.reachable_until(team, start, |_| false);
-            memo.store(map, team, start, &parents);
+            cache.store(map, team, start, &parents);
         }
         return Err(RejectReason::Unreachable);
     };
@@ -681,7 +695,9 @@ pub(crate) fn pick_reachable_slot_memoized(
         map.flood_path(start, &parents, slot)
             .map(|path| (slot, waypoints(path)))
     });
-    memo.store(map, team, start, &parents);
+    if let Some(cache) = memo {
+        cache.store(map, team, start, &parents);
+    }
     found.ok_or(RejectReason::Unreachable)
 }
 
