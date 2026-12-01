@@ -1997,3 +1997,96 @@ fn automatic_return_ignores_hidden_foreign_occupancy() {
         "a hidden occupant never reserves the automatic return slot"
     );
 }
+
+/// A one-shot pick cannot reuse a memo, so a single unreachable goal costs only
+/// its targeted search. The memo-bearing batch pays one exhausted flood and
+/// answers later starts in the same component from it.
+#[test]
+fn one_shot_pick_skips_the_cache_fill_flood_for_a_single_unreachable_goal() {
+    let mut map = GridMap::new(16, 16);
+    // Seal the 3x3 ring around (10,10); it is the only candidate.
+    for y in 9..=11 {
+        for x in 9..=11 {
+            if x == 10 && y == 10 {
+                continue;
+            }
+            map.set_blocked(GridPos::new(x, y), true);
+        }
+    }
+    let goal = [GridPos::new(10, 10)];
+    assert!(map.is_walkable(goal[0]));
+
+    let calls = map.path_call_count();
+    let one_shot = pick_reachable_slot(&map, TeamId(1), GridPos::new(1, 1), &goal);
+    assert_eq!(one_shot, Err(RejectReason::Unreachable));
+    assert_eq!(
+        map.path_call_count() - calls,
+        1,
+        "a one-shot miss runs the targeted A* and no cache-fill flood"
+    );
+
+    let mut memo = ReachabilityCache::default();
+    let calls = map.path_call_count();
+    let batch = pick_reachable_slot_memoized(&map, TeamId(1), GridPos::new(1, 1), &goal, &mut memo);
+    assert_eq!(batch, Err(RejectReason::Unreachable));
+    assert_eq!(
+        map.path_call_count() - calls,
+        2,
+        "the batch miss fills the exhausted component"
+    );
+
+    let calls = map.path_call_count();
+    let later = pick_reachable_slot_memoized(&map, TeamId(1), GridPos::new(2, 2), &goal, &mut memo);
+    assert_eq!(later, Err(RejectReason::Unreachable));
+    assert_eq!(
+        map.path_call_count() - calls,
+        0,
+        "another start in the component answers from the memo"
+    );
+}
+
+/// The post-deposit and builder-return wrapper (`route_back_to_source`) pays
+/// one targeted search for a source whose only legal slot is unreachable; it
+/// does not fill a memo it cannot reuse.
+#[test]
+fn source_return_wrapper_skips_the_cache_fill_flood() {
+    let mut world = World::new();
+    let mut map = GridMap::new(24, 24);
+    test_economy(&mut world);
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        ResourceId(1),
+        ResourceKind::Food,
+        GridPos::new(10, 10),
+        400,
+    );
+    // Keep only the perimeter cell (11,10) walkable, then isolate it from the
+    // outside at (12,10).
+    for y in 9..=11 {
+        for x in 9..=11 {
+            let cell = GridPos::new(x, y);
+            if cell == GridPos::new(10, 10) || cell == GridPos::new(11, 10) {
+                continue;
+            }
+            map.set_blocked(cell, true);
+        }
+    }
+    map.set_blocked(GridPos::new(12, 10), true);
+    assert!(map.is_walkable(GridPos::new(11, 10)));
+    let worker = spawn_worker(&mut world, UnitId(1), map.cell_center(GridPos::new(2, 2)));
+
+    let calls = map.path_call_count();
+    let result = route_back_to_source(&world, &map, worker, ResourceId(1));
+    assert_eq!(result, Err(RejectReason::Unreachable));
+    assert_eq!(
+        map.path_call_count() - calls,
+        1,
+        "the return wrapper runs one targeted search, not the cache-fill flood"
+    );
+    assert_eq!(
+        world.get::<WorkerTask>(worker),
+        Some(&WorkerTask::Idle),
+        "routing mutates nothing; the caller keeps its cleanup policy"
+    );
+}
