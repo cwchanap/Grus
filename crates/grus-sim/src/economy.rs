@@ -599,11 +599,12 @@ impl ReachabilityCache {
 /// The common case — the first ranked candidate has a route — keeps a plain A*
 /// that stops at its goal, so an isolated lower-ranked slot can never stall a
 /// successful route. Only a failed first route runs one reachability flood for
-/// the remaining candidates; it stops at the first unresolved ranked candidate,
-/// and only a fully exhausted component is memoized, so a sealed site stays
-/// bounded across the workers of a batch. Same-team Gate passage and the
-/// candidate order are unchanged (the flood uses `is_traversable_for` and only
-/// decides, never reorders).
+/// the remaining candidates; it stops at the first unresolved ranked candidate.
+/// A fully exhausted component is memoized — including when the only legal
+/// candidate was the fast-path miss — so every later worker in the same
+/// component of the batch answers without a search. Same-team Gate passage and
+/// the candidate order are unchanged (the flood uses `is_traversable_for` and
+/// only decides, never reorders).
 pub(crate) fn pick_reachable_slot_memoized(
     map: &GridMap,
     team: TeamId,
@@ -626,7 +627,8 @@ pub(crate) fn pick_reachable_slot_memoized(
     // A memoized component proves every candidate outside it unreachable, so
     // only the candidates inside it (and the start itself) need a route. This
     // preserves the caller's order: skipped candidates are known failures.
-    let reachable: Vec<GridPos> = if memo.covers(map, team, start) {
+    let memoized = memo.covers(map, team, start);
+    let reachable: Vec<GridPos> = if memoized {
         let candidates: Vec<GridPos> = candidates
             .iter()
             .copied()
@@ -653,6 +655,13 @@ pub(crate) fn pick_reachable_slot_memoized(
     // an isolated lower-ranked cell cannot stall a usable earlier route; the
     // flood only exhausts when that candidate is unreachable too.
     let Some(target) = rest.iter().copied().find(|slot| map.is_walkable(*slot)) else {
+        // No legal candidate remains after the fast-path miss. Exhaust and
+        // memoize the component anyway so the other workers of the batch do not
+        // each repeat the traversal; a memo hit already has the answer.
+        if !memoized {
+            let parents = map.reachable_until(team, start, |_| false);
+            memo.store(map, team, start, &parents);
+        }
         return Err(RejectReason::Unreachable);
     };
     let parents = map.reachable_until(team, start, |cell| *cell == target);
