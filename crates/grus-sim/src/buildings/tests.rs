@@ -6028,6 +6028,92 @@ fn idle_sweep_sealed_site_costs_one_component_search_and_staffs_when_it_opens() 
     );
 }
 
+/// A site with one legal but isolated approach cell must bound work across the
+/// idle workers of a batch: the single fast-path miss is followed by one
+/// exhaustive flood that memoizes the component, so the other workers answer
+/// without a search. Opening the slot staffs on the next boundary.
+#[test]
+fn idle_sweep_one_slot_sealed_site_bounds_searches_and_staffs_when_it_opens() {
+    let (mut world, mut map, _worker) = setup_build_test();
+    let anchor = GridPos::new(30, 30);
+    spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(50),
+        BuildingKind::Wall,
+        anchor,
+    );
+    // Keep only the one approach cell (31,30) walkable, then isolate it from
+    // the outside at (32,30). Its other neighbours are the blocked footprint
+    // and blocked perimeter cells.
+    for y in anchor.y - 1..=anchor.y + 1 {
+        for x in anchor.x - 1..=anchor.x + 1 {
+            if (x == anchor.x && y == anchor.y) || (x == 31 && y == 30) {
+                continue;
+            }
+            map.set_blocked(GridPos::new(x, y), true);
+        }
+    }
+    let gate_cell = GridPos::new(32, 30);
+    map.set_blocked(gate_cell, true);
+    for (id, y) in [2u32, 3, 4].into_iter().zip([42.5, 43.5, 44.5]) {
+        spawn_test_worker(&mut world, id, Vec2::new(10.5, y), WorkerTask::Idle);
+    }
+    assert_eq!(
+        Footprint::new(anchor, 1, 1)
+            .perimeter_cells()
+            .iter()
+            .filter(|cell| map.is_walkable(**cell))
+            .count(),
+        1,
+        "exactly one legal approach cell"
+    );
+    assert!(map.is_walkable(GridPos::new(31, 30)));
+
+    let base = map.path_call_count();
+    let nodes_base = map.path_node_count();
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(
+        map.path_call_count() - base,
+        2,
+        "one fast-path miss plus one exhaustive flood for the whole sweep"
+    );
+    let nodes = map.path_node_count() - nodes_base;
+    assert!(
+        nodes < 10_000,
+        "four workers must not each traverse the component: {nodes} nodes"
+    );
+    assert_eq!(
+        assigned_builders(&world, BuildingId(50)),
+        Vec::<UnitId>::new(),
+        "an unreachable site keeps waiting"
+    );
+
+    for _ in 0..19 {
+        step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, false);
+    }
+    assert_eq!(
+        map.path_call_count(),
+        base + 2,
+        "no search between whole-second boundaries"
+    );
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(
+        map.path_call_count() - base,
+        4,
+        "the next boundary retries with the same bounded two searches"
+    );
+
+    map.set_blocked(gate_cell, false);
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    assert_eq!(
+        assigned_builders(&world, BuildingId(50)).len(),
+        1,
+        "opening the single slot staffs one worker on the next boundary"
+    );
+    assert!(map.is_walkable(GridPos::new(31, 30)));
+}
+
 /// A reachable first-ranked approach cell keeps the plain A* fast path: an
 /// isolated lower-ranked perimeter corner must not make each worker exhaust the
 /// component before returning its successful assignment. The node count proves
