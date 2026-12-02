@@ -1475,7 +1475,7 @@ func _construction_label_error(building_id: int, cap: int, seconds: int, where: 
 		expected += " · —"
 	else:
 		var remaining_seconds := maxf(float(seconds) - progress * float(seconds), 0.0)
-		var expected_eta := ceili(remaining_seconds / float(mini(working, cap)))
+		var expected_eta := _expected_construction_eta(remaining_seconds, working, cap)
 		if remaining != expected_eta:
 			return "%s: snapshot ETA %d s is not ceil(%.2f builder-seconds / %d) = %d" % [
 				where, remaining, remaining_seconds, mini(working, cap), expected_eta]
@@ -1484,6 +1484,12 @@ func _construction_label_error(building_id: int, cap: int, seconds: int, where: 
 		return "%s: rendered label \"%s\" is not the exact snapshot line \"%s\"" % [
 			where, label.text, expected]
 	return _selection_label_fit_error(where)
+
+## Matches Rust `construction_remaining_seconds`: subtracts 1e-4 before ceil so
+## f32 fixed-tick drift just above an exact integer boundary does not round up.
+func _expected_construction_eta(remaining_builder_seconds: float, working: int, cap: int) -> int:
+	var seconds_at_rate := remaining_builder_seconds / float(mini(working, cap))
+	return ceili(maxf(seconds_at_rate - 0.0001, 0.0))
 
 ## A completed friendly site restores the existing two-line panel — the
 ## completion line and rally/blocked row — with no builder line left behind,
@@ -1823,7 +1829,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	var remaining_builder_seconds := maxf(float(seconds) - progress_seconds, 0.0)
 	var expected_quarter_seconds := remaining_builder_seconds / float(cap)
 	var eta := int(four_working.get("construction_remaining_seconds", -2))
-	var expected_eta := ceili(expected_quarter_seconds)
+	var expected_eta := _expected_construction_eta(remaining_builder_seconds, cap, cap)
 	if remaining_builder_seconds <= 0.0:
 		_fail("four-working snapshot already shows the site finished: %s" % [four_working])
 		return false

@@ -24,9 +24,7 @@ use crate::movement::{MoveOrder, SimPosition, Unit};
 use crate::production::{ProductionQueue, is_producer};
 use crate::research::building_unlocked;
 use crate::session::gameplay_active;
-use crate::visibility::{
-    explored_by, move_goal_counts_as_occupancy, unit_counts_as_occupancy, visible_to,
-};
+use crate::visibility::{explored_by, visible_to};
 
 #[derive(Component, Debug)]
 pub struct Building {
@@ -535,23 +533,7 @@ pub fn validate_placement(
     // visible ground, where admitting it would map the unseen unit's
     // destination. Own units are always observable to their issuer, and
     // every own goal reserves — there is no prechosen exempt worker.
-    let mut unit_cells: HashSet<GridPos> = HashSet::new();
-    if let Some(index) = world.get_resource::<UnitIndex>() {
-        for (_, unit_entity) in index.iter() {
-            let unit_team = world.get::<Unit>(*unit_entity).map(|unit| unit.team);
-            if let Some(position) = world.get::<SimPosition>(*unit_entity) {
-                let cell = map.world_to_cell(position.current);
-                if unit_counts_as_occupancy(world, issuer, unit_team, cell) {
-                    unit_cells.insert(cell);
-                }
-            }
-            if let Some(order) = world.get::<MoveOrder>(*unit_entity)
-                && move_goal_counts_as_occupancy(issuer, unit_team)
-            {
-                unit_cells.insert(order.goal);
-            }
-        }
-    }
+    let unit_cells = seed_assignment_reservations(world, map, issuer, &[]);
     // Cells blocked by a *hidden* enemy building are treated as free: a
     // building is dynamic state the issuer cannot remember (no last-seen
     // ghosts), so an `Occupied` from its footprint would map it exactly —
@@ -580,7 +562,8 @@ pub fn validate_placement(
         }
     }
     if !footprint.cells().iter().all(|cell| {
-        (map.is_walkable(*cell) || hidden_enemy_cells.contains(cell)) && !unit_cells.contains(cell)
+        (map.is_walkable(*cell) || hidden_enemy_cells.contains(cell))
+            && !unit_cells.contains_key(cell)
     }) {
         return Err(RejectReason::Occupied);
     }
@@ -1022,9 +1005,6 @@ fn displace_footprint_occupants(
             position.current = center;
         }
         let task = world.get::<WorkerTask>(*entity).cloned();
-        let Some(team) = world.get::<Unit>(*entity).map(|unit| unit.team) else {
-            continue;
-        };
         if let Some(
             WorkerTask::ToConstruction {
                 building, resume, ..
@@ -1033,7 +1013,9 @@ fn displace_footprint_occupants(
         ) = task
         {
             cancel_unit_activity(world, *entity);
-            displaced.push((*entity, team, building, resume));
+            if let Some(team) = world.get::<Unit>(*entity).map(|unit| unit.team) {
+                displaced.push((*entity, team, building, resume));
+            }
         }
     }
     displaced
