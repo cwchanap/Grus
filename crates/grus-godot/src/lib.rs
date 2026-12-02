@@ -833,7 +833,8 @@ impl GrusBridgeNode {
                 "construction_progress",
                 f64::from(construction_progress.clamp(0.0, 1.0)),
             );
-            let (builder_count, working_builders) = snapshot_builder_counts(world, team, id);
+            let (builder_count, working_builders) =
+                snapshot_builder_counts(world, team, id, construction.complete);
             let working_builders = working_builders.min(MAX_BUILDERS_PER_SITE);
             dict.set("builder_count", builder_count as i64);
             dict.set("working_builder_count", working_builders as i64);
@@ -1736,8 +1737,9 @@ fn snapshot_builder_counts(
     world: &mut World,
     team: TeamId,
     building: BuildingId,
+    complete: bool,
 ) -> (usize, usize) {
-    if team != TeamId(1) {
+    if team != TeamId(1) || complete {
         return (0, 0);
     }
     builder_counts(world, team, building)
@@ -3174,11 +3176,16 @@ mod tests {
         ));
 
         assert_eq!(
-            snapshot_builder_counts(&mut world, TeamId(2), BuildingId(50)),
+            snapshot_builder_counts(&mut world, TeamId(2), BuildingId(50), false),
             (0, 0)
         );
         assert_eq!(
-            snapshot_builder_counts(&mut world, TeamId(1), BuildingId(10)),
+            snapshot_builder_counts(&mut world, TeamId(1), BuildingId(10), true),
+            (0, 0),
+            "completed buildings report zero builders without scanning worker tasks"
+        );
+        assert_eq!(
+            snapshot_builder_counts(&mut world, TeamId(1), BuildingId(10), false),
             (1, 1),
             "the local player's own census stays live"
         );
