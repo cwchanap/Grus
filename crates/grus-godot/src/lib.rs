@@ -777,9 +777,10 @@ impl GrusBridgeNode {
     }
 
     /// One building's state by stable id: completion, construction and queue
-    /// progress (0..1), live builder census (`builder_count` includes workers
-    /// still walking to the site; `working_builder_count` counts only arrived
-    /// workers, capped), the capped Rust-computed
+    /// progress (0..1), the local player's live builder census (`builder_count`
+    /// includes workers still walking to the site; `working_builder_count`
+    /// counts only arrived workers, capped; both are zero for enemy buildings),
+    /// the capped Rust-computed
     /// `construction_remaining_seconds` (0 complete, -1 when no worker is
     /// working or the phase is frozen), heat-scaled queue head remaining
     /// seconds (`queue_remaining`; -1 when the head cannot advance — blocked
@@ -832,7 +833,7 @@ impl GrusBridgeNode {
                 "construction_progress",
                 f64::from(construction_progress.clamp(0.0, 1.0)),
             );
-            let (builder_count, working_builders) = builder_counts(world, team, id);
+            let (builder_count, working_builders) = snapshot_builder_counts(world, team, id);
             let working_builders = working_builders.min(MAX_BUILDERS_PER_SITE);
             dict.set("builder_count", builder_count as i64);
             dict.set("working_builder_count", working_builders as i64);
@@ -1728,6 +1729,20 @@ fn combat_event_dict(event: CombatEvent) -> VarDictionary {
     dict
 }
 
+/// Builder census exposed through the local player's building snapshot. The
+/// sim-wide census is raw truth for simulation; presentation must not expose
+/// another team's worker movements through it.
+fn snapshot_builder_counts(
+    world: &mut World,
+    team: TeamId,
+    building: BuildingId,
+) -> (usize, usize) {
+    if team != TeamId(1) {
+        return (0, 0);
+    }
+    builder_counts(world, team, building)
+}
+
 fn combat_attacker_kind_and_id(attacker: CombatTarget) -> (&'static str, u32) {
     match attacker {
         CombatTarget::Unit(id) => ("unit", id.0),
@@ -2508,7 +2523,11 @@ fn construction_remaining_seconds(
         return -1.0;
     }
     let remaining = (build_seconds as f32 - progress_seconds).max(0.0);
-    f64::from((remaining / working as f32).ceil())
+    let seconds_at_rate = remaining / working as f32;
+    // Fixed-tick f32 accumulation can sit a few millionths above an exact
+    // integer boundary; 1e-4 stays far below the smallest possible nonzero
+    // construction-rate quantum (0.0125s at the four-builder cap).
+    f64::from((seconds_at_rate - 0.000_1).max(0.0).ceil())
 }
 
 fn queue_head_label(job: &ProductionJob) -> String {
@@ -3117,6 +3136,52 @@ mod tests {
                 "{phase:?}"
             );
         }
+    }
+
+    /// A visible enemy construction site may report its public construction
+    /// state, but its builder census belongs to Team 1 only: enemy workers
+    /// can walk through fog, so counting them here would leak their staffing
+    /// through an otherwise legitimate snapshot.
+    #[test]
+    fn enemy_snapshot_builder_census_is_suppressed() {
+        let mut world = World::new();
+        let enemy_worker = world
+            .spawn((
+                Unit {
+                    id: UnitId(50),
+                    team: TeamId(2),
+                    kind: UnitKind::Worker,
+                    speed: 6.0,
+                },
+                WorkerTask::Constructing {
+                    building: BuildingId(50),
+                    resume: None,
+                },
+            ))
+            .id();
+        assert!(world.get::<Unit>(enemy_worker).is_some());
+        world.spawn((
+            Unit {
+                id: UnitId(1),
+                team: TeamId(1),
+                kind: UnitKind::Worker,
+                speed: 6.0,
+            },
+            WorkerTask::Constructing {
+                building: BuildingId(10),
+                resume: None,
+            },
+        ));
+
+        assert_eq!(
+            snapshot_builder_counts(&mut world, TeamId(2), BuildingId(50)),
+            (0, 0)
+        );
+        assert_eq!(
+            snapshot_builder_counts(&mut world, TeamId(1), BuildingId(10)),
+            (1, 1),
+            "the local player's own census stays live"
+        );
     }
 
     /// The enemy branch of the building fog gate: with the Team-2 base gone,
@@ -4059,6 +4124,11 @@ mod tests {
     fn construction_remaining_seconds_ceils_caps_freeze_and_completes() {
         assert_eq!(construction_remaining_seconds(15, 0.0, 4, false, true), 4.0);
         assert_eq!(construction_remaining_seconds(15, 3.0, 4, false, true), 3.0);
+        assert_eq!(
+            construction_remaining_seconds(15, 2.9999983, 4, false, true),
+            3.0,
+            "fixed-tick accumulation error must not round an exact boundary up"
+        );
         assert_eq!(
             construction_remaining_seconds(15, 0.0, 1, false, true),
             15.0

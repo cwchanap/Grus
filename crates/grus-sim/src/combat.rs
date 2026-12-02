@@ -1058,13 +1058,14 @@ pub(crate) fn destroy_building(world: &mut World, map: &mut GridMap, entity: Ent
         index.remove(id);
     }
 
-    // Scan every live WorkerTask referencing the destroyed identity — not
-    // just active-builder bookkeeping. Collect first so the retasking
-    // mutations never fight the query borrow.
+    // Scan every live WorkerTask referencing the destroyed identity. Unitless
+    // test fixtures cannot join stable-ID reassignment or same-team routing,
+    // but their stale task is still cancelled rather than skipped.
     let mut construction_workers: Vec<(UnitId, Entity, TeamId, Option<ResourceId>)> = Vec::new();
     let mut dropoff_workers: Vec<(Entity, ResourceId)> = Vec::new();
+    let mut task_only_workers: Vec<Entity> = Vec::new();
     {
-        let mut query = world.query::<(Entity, &WorkerTask, &Unit)>();
+        let mut query = world.query::<(Entity, &WorkerTask, Option<&Unit>)>();
         for (worker, task, unit) in query.iter(world) {
             match task {
                 WorkerTask::ToConstruction {
@@ -1073,16 +1074,27 @@ pub(crate) fn destroy_building(world: &mut World, map: &mut GridMap, entity: Ent
                 | WorkerTask::Constructing { building, resume }
                     if Some(*building) == building_id =>
                 {
-                    construction_workers.push((unit.id, worker, unit.team, *resume));
+                    if let Some(unit) = unit {
+                        construction_workers.push((unit.id, worker, unit.team, *resume));
+                    } else {
+                        task_only_workers.push(worker);
+                    }
                 }
                 WorkerTask::ToDropoff {
                     dropoff, source, ..
                 } if Some(*dropoff) == building_id => {
-                    dropoff_workers.push((worker, *source));
+                    if unit.is_some() {
+                        dropoff_workers.push((worker, *source));
+                    } else {
+                        task_only_workers.push(worker);
+                    }
                 }
                 _ => {}
             }
         }
+    }
+    for worker in task_only_workers {
+        cancel_unit_activity(world, worker);
     }
     for (worker, source) in dropoff_workers {
         reroute_dropoff_worker(world, map, worker, source);
