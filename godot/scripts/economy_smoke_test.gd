@@ -1336,7 +1336,7 @@ func _far_bunkhouse_anchor(research_center: Node3D, away_from: Vector2i) -> Vect
 ## exactly one left click, and wait for this generation's accepted ticket plus
 ## exactly one new build view. No retry — a refused or mis-tinted first click
 ## fails here.
-func _place_once(button: Button, anchor: Vector2i, kind: String) -> Node3D:
+func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := Callable()) -> Node3D:
 	var main := get_node("Main") as Node3D
 	var preview_box := get_node("Main/PlacementPreview") as MeshInstance3D
 	if not await _clear_selection_for_placement():
@@ -1362,6 +1362,8 @@ func _place_once(button: Button, anchor: Vector2i, kind: String) -> Node3D:
 		return null
 	var generation := int(main.get("_placement_generation"))
 	var before := _placement_view_ids(kind)
+	if pre_commit.is_valid():
+		pre_commit.call()
 	await _click_world(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			var verdict: Dictionary = main.get("_last_placement_verdict")
@@ -1621,17 +1623,29 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		return false
 	if not await _wait_until(func():
 			var task: Dictionary = GrusBridge.unit_task_snapshot(3)
-			return str(task.get("carry_kind", "")) == "Coal" \
-				and int(task.get("carry_amount", 0)) > 0,
-			12.0, "the sole Coal gatherer never staged a carried load"):
+			var amount := int(task.get("carry_amount", 0))
+			return str(task.get("task", "")) == "Gathering" \
+				and str(task.get("carry_kind", "")) == "Coal" \
+				and amount > 0 and amount <= 2,
+			12.0, "the sole Coal gatherer never staged a fresh carried load"):
 		return false
+	# Worker 3 is the sole Coal gatherer. This baseline plus the pre-commit
+	# stockpile catches a deposit that lands before construction assignment;
+	# the pre-commit carry is the amount assignment must preserve.
+	var staged_coal_baseline := int(GrusBridge.economy_snapshot().get("coal", -1))
+	var staged_precommit := {}
+	var record_staged_precommit := func():
+		var task: Dictionary = GrusBridge.unit_task_snapshot(3)
+		staged_precommit["amount"] = int(task.get("carry_amount", 0))
+		staged_precommit["kind"] = str(task.get("carry_kind", ""))
+		staged_precommit["coal_stockpile"] = int(GrusBridge.economy_snapshot().get("coal", -1))
 
 	# --- one green-ghost single-click placement with no selection ------
 	# This is the paid site: one armed click, no retry, the same green ghost
 	# the player sees, and four automatically dispatched gathering builders.
 	var scrap_before_site := int(GrusBridge.economy_snapshot().get("scrap", -1))
 	var bunkhouses_before := _placement_view_ids("Bunkhouse").size()
-	var site_a := await _place_once(bunkhouse_button, BUNKHOUSE_ANCHOR, "Bunkhouse")
+	var site_a := await _place_once(bunkhouse_button, BUNKHOUSE_ANCHOR, "Bunkhouse", record_staged_precommit)
 	if site_a == null:
 		return false
 	var site_a_id := int(site_a.get_meta("building_id"))
@@ -1669,13 +1683,22 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		if worker_id != staged_worker:
 			continue
 		var carried := int(task.get("carry_amount", 0))
-		if carried <= 0 or str(task.get("carry_kind", "")) != "Coal" or staged_source != 6:
-			_fail("worker 3 did not take its staged Coal load into construction: %s" % [task])
+		var expected := int(staged_precommit.get("amount", -1))
+		if expected <= 0 or str(staged_precommit.get("kind", "")) != "Coal":
+			_fail("worker 3 carried no Coal immediately before placement: %s" % [staged_precommit])
+			return false
+		if int(staged_precommit.get("coal_stockpile", -1)) != staged_coal_baseline:
+			_fail("worker 3 deposited its staged Coal before construction assignment: baseline=%d precommit=%s" % [
+				staged_coal_baseline, staged_precommit])
+			return false
+		if carried != expected or str(task.get("carry_kind", "")) != "Coal" or staged_source != 6:
+			_fail("worker 3 did not preserve its pre-placement Coal load in construction: pre=%s task=%s" % [
+				staged_precommit, task])
 			return false
 		staged_load = {
 			"worker": staged_worker,
 			"kind": "Coal",
-			"amount": carried,
+			"amount": expected,
 			"source": staged_source,
 		}
 	if staged_load.is_empty():
@@ -1708,7 +1731,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	if not await _wait_until(func(): return int(GrusBridge.command_feedback_revision()) > batch_revision,
 			10.0, "the two-worker batch resume produced no sim verdict",
 			func(): return "%s; feedback=%s" % [
-				_construction_tasks_details(batch_crew), GrusBridge.command_feedback()]):
+				_construction_tasks_details(gather_jobs), GrusBridge.command_feedback()]):
 		return false
 	if GrusBridge.command_feedback() != "Command accepted for 2 unit(s)":
 		_fail("the two-worker batch resume verdict is not the accepted-two line: \"%s\"" % GrusBridge.command_feedback())

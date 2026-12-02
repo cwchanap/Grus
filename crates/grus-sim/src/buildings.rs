@@ -1213,16 +1213,37 @@ pub(crate) fn nearest_open_cell(
     excluded: &HashSet<GridPos>,
 ) -> Option<GridPos> {
     let limit = map.width().max(map.height());
+    let open = |x: i32, y: i32| {
+        let candidate = GridPos::new(x, y);
+        (map.in_bounds(candidate) && map.is_walkable(candidate) && !excluded.contains(&candidate))
+            .then_some(candidate)
+    };
     for radius in 0_i32..=limit {
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                if dx.abs() != radius && dy.abs() != radius {
-                    continue;
-                }
-                let candidate = GridPos::new(cell.x + dx, cell.y + dy);
-                if map.is_walkable(candidate) && !excluded.contains(&candidate) {
+        if radius == 0 {
+            if let Some(candidate) = open(cell.x, cell.y) {
+                return Some(candidate);
+            }
+            continue;
+        }
+        let min_x = cell.x - radius;
+        let max_x = cell.x + radius;
+        let min_y = cell.y - radius;
+        let max_y = cell.y + radius;
+        for x in min_x..=max_x {
+            if let Some(candidate) = open(x, min_y) {
+                return Some(candidate);
+            }
+        }
+        for y in (min_y + 1)..max_y {
+            for x in [min_x, max_x] {
+                if let Some(candidate) = open(x, y) {
                     return Some(candidate);
                 }
+            }
+        }
+        for x in min_x..=max_x {
+            if let Some(candidate) = open(x, max_y) {
+                return Some(candidate);
             }
         }
     }
