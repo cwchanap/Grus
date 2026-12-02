@@ -153,8 +153,9 @@ pub fn step_movement(world: &mut World, map: &GridMap, delta_seconds: f32) {
                             order = Some(forced_order);
                         } else if snapshot.active_worker_task {
                             // The worker's required route is impossible: idle
-                            // with typed feedback instead of waiting forever
-                            // on a map change that may never come.
+                            // instead of waiting forever on a map change that
+                            // may never come. Construction releases stay
+                            // silent; gather/dropoff tasks keep typed feedback.
                             order = None;
                             worker_route_failed = true;
                         } else if let Some(preserved) = order.as_mut() {
@@ -169,10 +170,10 @@ pub fn step_movement(world: &mut World, map: &GridMap, delta_seconds: f32) {
                 }
             } else {
                 // A newer map revision triggered a replan that found no route
-                // to the goal. Workers idle through the shared cleanup with
-                // typed feedback; every other unit preserves the order and
-                // records the failed revision so it waits for a later map
-                // change that may reopen a path instead of dropping an order
+                // to the goal. Workers idle through the shared cleanup (typed
+                // feedback except for construction); every other unit
+                // preserves the order and records the failed revision so it
+                // waits for a later map change that may reopen a path instead of dropping an order
                 // that is still wanted.
                 if snapshot.active_worker_task {
                     order = None;

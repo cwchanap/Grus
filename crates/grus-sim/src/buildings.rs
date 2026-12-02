@@ -15,8 +15,8 @@ use crate::commands::{
 };
 use crate::economy::{
     Dropoff, ReachabilityCache, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity,
-    idle_worker_on_route_failure, is_idle_worker, pick_reachable_slot_memoized, resume_source,
-    return_worker_to_source, seed_assignment_reservations, try_spend,
+    is_idle_worker, pick_reachable_slot_memoized, resume_source, return_worker_to_source,
+    seed_assignment_reservations, try_spend,
 };
 use crate::ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};
 use crate::map::{Footprint, GridMap, GridPos};
@@ -396,10 +396,10 @@ pub(crate) fn release_destroyed_builders(
 }
 
 /// Releases `ToConstruction` workers whose movement route failed, after every
-/// movement snapshot writeback finished. The failed route keeps its typed
-/// reject — it was a real, issued route, not a silent automatic candidate
-/// probe — and the just-failed site is skipped: the idle sweep retries it on a
-/// later whole second.
+/// movement snapshot writeback finished. Once accepted, construction staffing
+/// is system-owned, so the failure cancels silently without `LastRouteReject`
+/// feedback; the just-failed site is skipped and the idle sweep retries it on
+/// a later whole second.
 pub(crate) fn release_failed_construction_routes(
     world: &mut World,
     map: &GridMap,
@@ -421,7 +421,7 @@ pub(crate) fn release_failed_construction_routes(
         let Some(unit) = world.get::<Unit>(worker).copied() else {
             continue;
         };
-        idle_worker_on_route_failure(world, worker, RejectReason::Unreachable);
+        cancel_unit_activity(world, worker);
         affected.push((unit.id, worker, unit.team, resume, Some(building)));
     }
     release_construction_batch(world, map, affected);
@@ -478,9 +478,9 @@ fn release_construction_batch(
 /// disconnected or fully reserved perimeter still passes. The final floor is
 /// only a no-refund safeguard against a footprint no approach cell could
 /// ever serve: at least one immediate-perimeter cell must be in bounds and
-/// either known walkable or hidden behind an unobserved enemy building
-/// (treated as potential so the preview never maps it). No map clone, no A*,
-/// and no connectivity test.
+/// unexplored, known walkable, or hidden behind an unobserved enemy building
+/// (unknown and hidden cells stay potential so the preview never maps them).
+/// No map clone, no A*, and no connectivity test.
 pub fn validate_placement(
     world: &World,
     map: &GridMap,
@@ -597,12 +597,15 @@ pub fn validate_placement(
 
     // 6. at least one potential immediate-perimeter approach cell. Only
     // static knowledge decides this floor — never a worker, a unit's
-    // temporary claim or route connectivity. A hidden enemy building's
-    // perimeter cells stay potential so the preview cannot map it, and a
-    // hidden blocker never invalidates an otherwise usable site: the
-    // automatic staffing step can wait for a later opening.
+    // temporary claim or route connectivity. Unexplored ground and a hidden
+    // enemy building's perimeter cells stay potential so the preview cannot
+    // map them, and a hidden blocker never invalidates an otherwise usable
+    // site: the automatic staffing step can wait for a later opening.
     if !footprint.perimeter_cells().iter().any(|cell| {
-        map.in_bounds(*cell) && (map.is_walkable(*cell) || hidden_enemy_cells.contains(cell))
+        map.in_bounds(*cell)
+            && (!explored_by(world, issuer, *cell)
+                || map.is_walkable(*cell)
+                || hidden_enemy_cells.contains(cell))
     }) {
         return Err(RejectReason::Unreachable);
     }

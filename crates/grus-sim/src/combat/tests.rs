@@ -1075,6 +1075,59 @@ fn destroying_a_construction_site_cancels_every_tasking_worker() {
     }
 }
 
+/// Test fixtures may model task state without the full runtime Unit bundle.
+/// Destruction still owns every `WorkerTask` component: a unitless fixture
+/// cannot join stable-ID automatic reassignment, but its stale construction
+/// or drop-off reference must still be cancelled.
+#[test]
+fn destroying_a_building_cancels_task_only_fixture_entities() {
+    let mut world = World::new();
+    let mut map = open_map();
+    let site = spawn_building(
+        &mut world,
+        &mut map,
+        BuildingId(1),
+        TeamId(1),
+        BuildingKind::Barracks,
+        GridPos::new(12, 10),
+    );
+    world.entity_mut(site).insert(Dropoff { team: TeamId(1) });
+    let construction_fixture = world
+        .spawn((
+            WorkerTask::ToConstruction {
+                building: BuildingId(1),
+                slot: GridPos::new(11, 10),
+                resume: None,
+            },
+            MoveOrder {
+                waypoints: vec![map.cell_center(GridPos::new(11, 10))],
+                next: 0,
+                goal: GridPos::new(11, 10),
+                map_revision: map.revision(),
+                last_failed_replan: None,
+            },
+        ))
+        .id();
+    let dropoff_fixture = world
+        .spawn(WorkerTask::ToDropoff {
+            source: ResourceId(1),
+            dropoff: BuildingId(1),
+            slot: GridPos::new(11, 10),
+        })
+        .id();
+
+    destroy_building(&mut world, &mut map, site);
+
+    for fixture in [construction_fixture, dropoff_fixture] {
+        assert_eq!(
+            world.get::<WorkerTask>(fixture),
+            Some(&WorkerTask::Idle),
+            "a unitless fixture's stale task is still cleaned up"
+        );
+        assert!(world.get::<MoveOrder>(fixture).is_none());
+    }
+}
+
 #[test]
 fn destroying_a_producer_drops_its_queue_without_refund() {
     let mut world = World::new();
