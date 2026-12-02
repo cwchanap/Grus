@@ -18,6 +18,7 @@ const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
 const StoryIntro := preload("res://scripts/story_intro.gd")
 ## RejectReason discriminant values (declaration order in
 ## crates/grus-sim/src/commands.rs); the bridge reports "no rejection" as -1.
+const REJECT_UNREACHABLE := 3
 const REJECT_NOT_COMBATANT := 14
 
 class RetryBuildingView extends "res://scripts/building_view.gd":
@@ -5498,23 +5499,78 @@ func _run() -> void:
 		if int(GrusBridge.unit_task_snapshot(unit_id).get("building", -1)) == batch_target_id:
 			_fail("worker %d was already assigned to the batch-resume site" % unit_id)
 			return
+	# Select both workers through real input. The crew is far from the base,
+	# so first recenter on it through the same minimap path a player uses.
+	var first_batch_worker := _unit_view(batch_crew[0])
+	var second_batch_worker := _unit_view(batch_crew[1])
+	if first_batch_worker == null or second_batch_worker == null:
+		_fail("batch resume worker view missing: %s" % str(batch_crew))
+		return
+	SmokeHelpers.push_mouse_click(get_tree(),
+		_minimap_click_point(minimap, Vector2(first_batch_worker.global_position.x, first_batch_worker.global_position.z)),
+		MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_mouse_click(camera.unproject_position(first_batch_worker.global_position), MOUSE_BUTTON_LEFT)
+	if not await _wait_until(func():
+			return (main.selected_ids as Array) == [batch_crew[0]],
+			5.0, "real click did not select the first batch-resume worker"):
+		return
+	_mouse_click(camera.unproject_position(second_batch_worker.global_position), MOUSE_BUTTON_LEFT, true)
+	if not await _wait_until(func():
+			return (main.selected_ids as Array) == batch_crew,
+			5.0, "real Shift-click did not add the second batch-resume worker"):
+		return
+
+	# The idle sweep must not be able to satisfy the resume assertion. Give
+	# the selected crew a real gathering job first: the sweep is idle-only,
+	# while an explicit resume may pull gatherers. This is controlled staging;
+	# the resume itself remains the real right-click below.
+	var gather_source_id := -1
+	var gather_source_distance := INF
+	var crew_anchor := Vector2(first_batch_worker.global_position.x, first_batch_worker.global_position.z)
+	for node in get_tree().get_nodes_in_group("resource_views"):
+		var source := node as Node3D
+		if source == null or not source.is_visible_in_tree():
+			continue
+		var source_id := int(source.get_meta("resource_id", -1))
+		var distance := crew_anchor.distance_squared_to(Vector2(source.global_position.x, source.global_position.z))
+		if source_id > 0 and distance < gather_source_distance:
+			gather_source_id = source_id
+			gather_source_distance = distance
+	if gather_source_id < 0:
+		_fail("no visible resource exists for the batch-resume sweep guard")
+		return
+	var gather_revision := int(GrusBridge.command_feedback_revision())
+	if not GrusBridge.gather(PackedInt32Array(batch_crew), gather_source_id):
+		_fail("batch-resume sweep-guard gather was not queued")
+		return
+	if not await _wait_until(func():
+			return int(GrusBridge.command_feedback_revision()) > gather_revision,
+			10.0, "batch-resume sweep-guard gather produced no sim verdict"):
+		return
+	if GrusBridge.command_feedback() != "Command accepted for 2 unit(s)":
+		_fail("batch-resume sweep-guard gather was not accepted for both workers: %s" % GrusBridge.command_feedback())
+		return
+	for unit_id in batch_crew:
+		if int(GrusBridge.unit_task_snapshot(unit_id).get("source", -1)) != gather_source_id:
+			_fail("sweep-guard gather did not task worker %d with source %d: %s" % [
+				unit_id, gather_source_id, GrusBridge.unit_task_snapshot(unit_id)])
+			return
+
 	SmokeHelpers.push_mouse_click(get_tree(),
 		_minimap_click_point(minimap, Vector2(batch_target.global_position.x, batch_target.global_position.z)),
 		MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	main.selected_building_id = -1
-	main.selected_ids = batch_crew.duplicate()
-	main.call("_apply_selection")
-	await get_tree().process_frame
-	if (main.selected_ids as Array) != batch_crew:
-		_fail("batch resume staging did not select both workers: %s" % str(main.selected_ids))
-		return
 	var resume_revision := int(GrusBridge.command_feedback_revision())
 	_mouse_click(camera.unproject_position(batch_target.global_position), MOUSE_BUTTON_RIGHT)
 	if not await _wait_until(func():
 			return int(GrusBridge.command_feedback_revision()) > resume_revision,
 			10.0, "multi-worker right-click resume produced no sim verdict"):
+		return
+	if GrusBridge.command_feedback() != "Command accepted for 2 unit(s)":
+		_fail("multi-worker right-click resume was not accepted for both workers: %s" % GrusBridge.command_feedback())
 		return
 	if not await _wait_until(func():
 			return _assigned_to_site(batch_crew[0], batch_target_id) \
@@ -6261,7 +6317,6 @@ func _run() -> void:
 	var stage_cell := Vector2(float(gate_anchor.x) + 0.5, float(gate_anchor.y) + 2.5)
 	if not await _hop_worker(gate_worker, stage_cell, 1.0, "gate-stage"):
 		return
-	var corridor_revision := int(GrusBridge.command_feedback_revision())
 	# The Worker moves 6 cells/s (0.3 per 20 Hz tick): at windowed
 	# software-render frame rates the synced view advances further than the
 	# 0.3-cell entry window between two rendered samples, so the mid-corridor
@@ -6286,21 +6341,34 @@ func _run() -> void:
 	]:
 		crossing_goals.append(Vector2(cell.x + 0.5, cell.y + 0.5))
 	var assigned_goal := false
+	var last_verdict := ""
 	for candidate in crossing_goals:
+		var candidate_revision := int(GrusBridge.command_feedback_revision())
 		if not GrusBridge.move_units(PackedInt32Array([gate_worker_id]), candidate):
+			_fail("the gate crossing move to %s was not queued" % str(candidate))
+			return
+		if not await _wait_until(func():
+				return int(GrusBridge.command_feedback_revision()) > candidate_revision,
+				10.0, "the gate crossing move to %s produced no authoritative verdict" % str(candidate),
+				func(): return "feedback=%s code=%d" % [
+					GrusBridge.command_feedback(), int(GrusBridge.last_reject_code())]):
+			return
+		last_verdict = str(GrusBridge.command_feedback())
+		if int(GrusBridge.last_reject_code()) == REJECT_UNREACHABLE \
+				and last_verdict.begins_with("Destination unreachable"):
 			continue
-		if not await _wait_until(_accepted_since.bind(corridor_revision), 10.0,
-				"the gate crossing move was not accepted by the sim"):
+		if not last_verdict.begins_with("Command accepted"):
+			_fail("the gate crossing move to %s was rejected unexpectedly: %s (code %d)" % [
+				str(candidate), last_verdict, int(GrusBridge.last_reject_code())])
 			return
 		var goal_snapshot: Dictionary = GrusBridge.unit_task_snapshot(gate_worker_id)
 		if int(goal_snapshot.get("move_goal_x", -1)) == floori(candidate.x) \
 				and int(goal_snapshot.get("move_goal_y", -1)) == floori(candidate.y):
 			assigned_goal = true
 			break
-		corridor_revision = int(GrusBridge.command_feedback_revision())
 	if not assigned_goal:
-		_fail("no direct gate crossing goal was assignable; snapshot=%s" % [
-			str(GrusBridge.unit_task_snapshot(gate_worker_id))])
+		_fail("no direct gate crossing goal was assignable; last verdict=%s snapshot=%s" % [
+			last_verdict, str(GrusBridge.unit_task_snapshot(gate_worker_id))])
 		return
 	if not await _wait_until(func():
 			var view := _unit_view(gate_worker_id)
