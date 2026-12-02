@@ -36,7 +36,7 @@ impl SimPosition {
     }
 }
 
-#[derive(Clone, Component, Debug)]
+#[derive(Clone, Component, Debug, PartialEq)]
 pub struct MoveOrder {
     pub waypoints: Vec<Vec2>,
     pub next: usize,

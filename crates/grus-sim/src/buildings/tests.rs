@@ -20,7 +20,7 @@ use crate::tick::step_tick;
 use crate::visibility::{VisibilityMap, explored_by, refresh_visibility, visible_to};
 use crate::waves::WaveState;
 use bevy::math::Vec2;
-use bevy::prelude::{Add, On, ResMut};
+use bevy::prelude::{Add, Insert, On, ResMut};
 
 fn setup_build_test() -> (World, GridMap, Entity) {
     let mut world = World::new();
@@ -76,6 +76,27 @@ fn assigned_builders(world: &World, building: BuildingId) -> Vec<UnitId> {
 fn reveal(world: &mut World, map: &GridMap) {
     world.insert_resource(VisibilityMap::default());
     refresh_visibility(world, map);
+}
+
+#[test]
+fn nearest_open_cell_visits_each_ring_row_major() {
+    let map = GridMap::new(8, 8);
+    let center = GridPos::new(3, 3);
+    let mut excluded = std::collections::HashSet::from([center]);
+    for expected in [
+        GridPos::new(2, 2),
+        GridPos::new(3, 2),
+        GridPos::new(4, 2),
+        GridPos::new(2, 3),
+        GridPos::new(4, 3),
+        GridPos::new(2, 4),
+        GridPos::new(3, 4),
+        GridPos::new(4, 4),
+        GridPos::new(1, 1),
+    ] {
+        assert_eq!(nearest_open_cell(&map, center, &excluded), Some(expected));
+        excluded.insert(expected);
+    }
 }
 
 /// Placement preview (`validate_placement`, the same function the bridge's
@@ -1210,6 +1231,8 @@ fn resume_rejects_a_full_site_without_evicting_the_builder() {
         .entity_mut(second)
         .insert((Carry::Empty, GatherProgress::default(), WorkerTask::Idle));
 
+    let before_task = world.get::<WorkerTask>(worker).unwrap().clone();
+    let before_route = world.get::<MoveOrder>(worker).unwrap().clone();
     let result = apply_player_command(
         &mut world,
         &mut map,
@@ -1220,7 +1243,6 @@ fn resume_rejects_a_full_site_without_evicting_the_builder() {
         },
     );
 
-    let before = world.get::<WorkerTask>(worker).unwrap().clone();
     assert_eq!(
         result.rejected_units,
         vec![(UnitId(2), RejectReason::Crowded)],
@@ -1229,10 +1251,14 @@ fn resume_rejects_a_full_site_without_evicting_the_builder() {
     assert_eq!(result.reject, None, "the target itself was valid");
     assert_eq!(
         world.get::<WorkerTask>(worker),
-        Some(&before),
-        "the existing builder keeps its task and route"
+        Some(&before_task),
+        "the existing builder keeps its task"
     );
-    assert!(world.get::<MoveOrder>(worker).is_some());
+    assert_eq!(
+        world.get::<MoveOrder>(worker),
+        Some(&before_route),
+        "the existing builder keeps its route"
+    );
     assert_eq!(world.get::<WorkerTask>(second), Some(&WorkerTask::Idle));
     assert!(world.get::<MoveOrder>(second).is_none());
 }
@@ -2196,6 +2222,10 @@ fn construction_assignment_remembers_and_preserves_the_gathering_source() {
 #[test]
 fn completed_depot_gains_dropoff_exactly_once() {
     let (mut world, mut map, worker) = setup_build_test();
+    world.insert_resource(GrantLog::default());
+    world.add_observer(|insert: On<Insert, Dropoff>, mut log: ResMut<GrantLog>| {
+        log.0.push(insert.entity);
+    });
 
     let result = apply_player_command(
         &mut world,
@@ -2245,6 +2275,16 @@ fn completed_depot_gains_dropoff_exactly_once() {
     assert_eq!(
         world.get::<Dropoff>(building_entity),
         Some(&Dropoff { team: TeamId(1) })
+    );
+    assert_eq!(
+        world
+            .resource::<GrantLog>()
+            .0
+            .iter()
+            .filter(|entity| **entity == building_entity)
+            .count(),
+        1,
+        "completion inserted/replaced the Depot Dropoff more than once"
     );
     assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
 }
