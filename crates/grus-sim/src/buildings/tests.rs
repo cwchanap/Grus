@@ -8,7 +8,7 @@ use crate::commands::{
 };
 use crate::economy::{
     Carry, GatherProgress, LastRouteReject, ResourceIndex, ResourceSource, ResourceStockpile,
-    TeamEconomy,
+    TeamEconomy, spawn_resource_source,
 };
 use crate::fixture::clear_match_world;
 use crate::heat::HeatState;
@@ -3006,6 +3006,49 @@ fn hidden_blocker_on_the_only_perimeter_cell_keeps_preview_valid_and_waits() {
     assert!(world.get::<MoveOrder>(worker).is_none());
 }
 
+/// An unexplored perimeter cell is unknown ground, not a known blocker: when
+/// the only potential approach cell hides a resource node, the preview must
+/// give the player the benefit of the doubt instead of flipping to
+/// `Unreachable` and revealing that something blocks the cell.
+#[test]
+fn unexplored_resource_on_the_only_perimeter_cell_keeps_preview_valid() {
+    let (mut world, mut map, worker) = setup_build_test();
+    let anchor = GridPos::new(20, 20);
+    let footprint = Footprint::new(anchor, 2, 2);
+    let hidden_resource = GridPos::new(22, 21);
+
+    // From (12,20) every Bunkhouse cell is inside the ten-cell reveal circle,
+    // while the southeast perimeter cell is just outside it.
+    world
+        .entity_mut(worker)
+        .insert(SimPosition::new(Vec2::new(12.5, 20.5)));
+    reveal(&mut world, &map);
+    for cell in footprint.cells() {
+        assert!(explored_by(&world, TeamId(1), cell));
+    }
+    assert!(!explored_by(&world, TeamId(1), hidden_resource));
+
+    for cell in footprint.perimeter_cells() {
+        if cell != hidden_resource {
+            map.set_blocked(cell, true);
+        }
+    }
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        ResourceId(90),
+        ResourceKind::Scrap,
+        hidden_resource,
+        40,
+    );
+
+    assert_eq!(
+        validate_placement(&world, &map, TeamId(1), BuildingKind::Bunkhouse, anchor),
+        Ok(footprint),
+        "unexplored ground must stay potential whether it is empty or hides a resource"
+    );
+}
+
 /// Current vision keeps the honest rejection: a *visible* enemy building
 /// footprint still surfaces `Occupied` — the seam only hides what the
 /// issuer genuinely cannot see.
@@ -5317,7 +5360,8 @@ fn destruction_releases_builders_to_site_source_and_idle_in_unit_id_order() {
 /// movement snapshot writebacks: releasing inside the loop would let this
 /// worker's own writeback remove the replacement `MoveOrder`. The just-failed
 /// site is skipped, so an equally reachable alternate site wins even though
-/// the failed site is nearer.
+/// the failed site is nearer. Because the construction dispatch was
+/// automatic, the failure stays out of player command feedback.
 #[test]
 fn failed_construction_route_releases_after_writeback_to_the_next_site() {
     let (mut world, mut map, builder) = setup_build_test();
@@ -5351,10 +5395,12 @@ fn failed_construction_route_releases_after_writeback_to_the_next_site() {
         .get::<MoveOrder>(builder)
         .expect("the replacement route must survive this worker's snapshot writeback");
     assert_eq!(order.goal, new_slot);
-    assert_eq!(
-        world.resource::<LastRouteReject>().0.get(&TeamId(1)),
-        Some(&RejectReason::Unreachable),
-        "a real issued route keeps its typed reject"
+    assert!(
+        world
+            .get_resource::<LastRouteReject>()
+            .and_then(|rejects| rejects.0.get(&TeamId(1)))
+            .is_none(),
+        "an automatically assigned construction route fails silently"
     );
 }
 

@@ -270,8 +270,8 @@ pub(crate) fn cancel_unit_activity(world: &mut World, entity: Entity) {
 pub struct LastRouteReject(pub HashMap<TeamId, RejectReason>);
 
 /// Terminal cleanup when a worker's required route becomes impossible: the
-/// full `cancel_unit_activity` semantics (active-builder cleared, progress
-/// reset, order and combat intent dropped, `Idle`) plus the
+/// full `cancel_unit_activity` semantics (progress reset, order and combat
+/// intent dropped, `Idle`) plus the
 /// typed reject recorded for bridge feedback. `Carry` is never touched.
 pub(crate) fn idle_worker_on_route_failure(
     world: &mut World,
