@@ -784,10 +784,31 @@ func _run() -> void:
 	await _key(KEY_TAB)
 	if not _check(not _panel.visible, "Tab after focused click did not close panel"):
 		return
+	# HPA-1349: a real category click leaves a submenu open while the focused
+	# drawer is reopened. The first Esc must close only the drawer and leave
+	# that submenu/Playing state alone; the next Esc closes the submenu, and
+	# only the Esc after that pauses.
+	var defense_button := _main.get_node("HUD/CommandPanel/RootRow/DefenseButton") as Button
+	if not _check(GrusBridge.set_sim_speed(1.0), "could not slow the menu input leg"):
+		return
+	await _click(defense_button)
+	if not _check(str(_main.get("_menu")) == "defense" \
+			and (_main.get_node("HUD/CommandPanel/BackButton") as Button).is_visible_in_tree(),
+			"real Defense category click did not open the submenu"):
+		return
 	await _key(KEY_TAB)
 	await _key(KEY_ESCAPE)
-	if not _check(not _panel.visible and str(GrusBridge.session_snapshot().phase) == "Playing",
-			"Esc while panel open leaked through to pause"):
+	if not _check(not _panel.visible \
+			and str(GrusBridge.session_snapshot().phase) == "Playing" \
+			and str(_main.get("_menu")) == "defense",
+			"Esc while panel open closed more than the drawer"):
+		return
+	await _key(KEY_ESCAPE)
+	if not _check(str(_main.get("_menu")) == "root" \
+			and str(GrusBridge.session_snapshot().phase) == "Playing",
+			"second Esc did not close only the Defense submenu"):
+		return
+	if not _check(GrusBridge.set_sim_speed(20.0), "could not restore the underground 20x clock"):
 		return
 
 	# Closed-panel Esc pauses. Inspection remains available but cannot mutate.
@@ -1032,7 +1053,17 @@ func _run() -> void:
 		var id := int(worker.get_meta("unit_id"))
 		await _click_view(worker, MOUSE_BUTTON_LEFT)
 		var before_barracks := _stock()
-		await _click(_main.get_node("HUD/CommandPanel/BuildGrid/BarracksButton"))
+		var barracks_tile := _main.get_node("HUD/CommandPanel/BuildGrid/BarracksButton") as Button
+		if not _check(GrusBridge.set_sim_speed(1.0), "could not slow the Barracks menu input"):
+			return
+		var barracks_menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), barracks_tile)
+		if not _check(barracks_menu_error.is_empty() \
+				and str(_main.get("_menu")) == "city",
+				"Barracks tile navigation did not open City: %s" % barracks_menu_error):
+			return
+		await _click(barracks_tile)
+		if not _check(GrusBridge.set_sim_speed(20.0), "could not restore the underground 20x clock"):
+			return
 		# Scan immediately before the click: automatic staffing may reserve a
 		# slot goal inside a candidate footprint at any fixed tick, so a scan
 		# taken before the intervening awaits can be stale by click time.
@@ -1398,13 +1429,17 @@ func _run() -> void:
 			"deeper-row probe did not build a fourth row"):
 		return
 	if not _check(not scroll.get_global_rect().encloses(deeper_row.get_global_rect()) \
-			and deeper_row.get_global_rect().intersects(command_rect),
-			"fourth row does not sit clipped across the command-card strip: row=%s viewport=%s card=%s" % [
+			and deeper_row.get_global_rect().position.y >= scroll.get_global_rect().end.y \
+			and not command_rect.intersects(deeper_row.get_global_rect()),
+			"fourth row is not clipped below the drawer viewport or reaches the command card: row=%s viewport=%s card=%s" % [
 				deeper_row.get_global_rect(), scroll.get_global_rect(), command_rect]):
 		return
-	# Real command click on the strip the unclipped fourth row would cover:
-	# arm Move, then press Cancel's covered top edge. A row Button stealing
-	# that press leaves `_armed_order` set.
+	# The fourth row now overflows below the drawer viewport and the shorter
+	# command card starts beneath that strip, so clipping — not overlap — is
+	# the contract. A real command click on the card must still land.
+	# Real command click on the card while the drawer still holds a clipped
+	# fourth row: arm Move, then press Cancel's top edge. A stray row Button
+	# stealing that press leaves `_armed_order` set.
 	var probe_worker: Node3D = get_tree().get_nodes_in_group("unit_views")[0]
 	await _click_view(probe_worker, MOUSE_BUTTON_LEFT)
 	var probe_move := _main.get_node("HUD/CommandPanel/OrderGrid/MoveButton") as Button

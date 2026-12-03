@@ -172,8 +172,9 @@ func _run() -> void:
 	await _click_cell(_gate_cell + Vector2i(0, -3), MOUSE_BUTTON_RIGHT)
 	if str(_main._placement_kind) != "" \
 			or int(GrusBridge.command_feedback_revision()) != placement_revision \
-			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("right-click while placing Gate did not cancel cleanly without a command or pause")
+			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing" \
+			or str(_main._menu) != "defense":
+		_fail("right-click while placing Gate did not cancel cleanly without a command, pause or closed submenu")
 		return
 
 	if not await _arm_build("Wall"):
@@ -196,8 +197,9 @@ func _run() -> void:
 	await _key_tap(KEY_ESCAPE)
 	_restore_march(esc_march)
 	if str(_main._placement_kind) != "" \
-			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("Esc did not cancel Wall placement while keeping the match Playing")
+			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing" \
+			or str(_main._menu) != "defense":
+		_fail("Esc did not cancel Wall placement while keeping the match Playing and Defense open")
 		return
 
 	var gate_id := _building_ids_of_kind("Gate")[0]
@@ -728,6 +730,11 @@ func _arm_build(kind: String) -> bool:
 	var button_name := "GunTurretButton" if kind == "GunTurret" else "%sButton" % kind
 	var button := _main.get_node("HUD/CommandPanel/BuildGrid/%s" % button_name) as Button
 	var march := _slow_for_input()
+	var menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), button)
+	if not menu_error.is_empty():
+		_restore_march(march)
+		_fail(menu_error)
+		return false
 	await _mouse_click(button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	_restore_march(march)
 	if str(_main._placement_kind) != kind:

@@ -273,6 +273,46 @@ func _click_button(button: Button) -> void:
 	await get_tree().process_frame
 	_restore_march(march)
 
+## Real category navigation before arming a build tile. When the tile is
+## already visible in the open submenu this proves the helper clicked nothing:
+## no category/Back round trip, no placement-generation bump, no feedback.
+func _show_build_tile(button: Button) -> bool:
+	var main := get_node("Main") as Node3D
+	var menu_before := str(main.get("_menu"))
+	var generation_before := int(main.get("_placement_generation"))
+	var revision_before := int(GrusBridge.command_feedback_revision())
+	var already_visible := button.is_visible_in_tree()
+	var march := _slow_for_input()
+	var menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), button)
+	_restore_march(march)
+	if not menu_error.is_empty():
+		_fail(menu_error)
+		return false
+	if int(GrusBridge.command_feedback_revision()) != revision_before:
+		_fail("opening the %s build submenu dispatched a command" % button.name)
+		return false
+	if already_visible \
+			and (str(main.get("_menu")) != menu_before \
+				or int(main.get("_placement_generation")) != generation_before):
+		_fail("an already-visible %s tile was navigated away from and back" % button.name)
+		return false
+	return true
+
+## No selection, an incomplete/hostile site or a non-producer hides the whole
+## training row: the root and every tile are not visible in tree, and no tile
+## keeps a local visible flag behind a hidden ancestor.
+func _training_row_hidden_error(where: String) -> String:
+	var grid := get_node_or_null("Main/HUD/CommandPanel/RootRow/TrainGrid") as Container
+	if grid == null:
+		return "%s: training row is missing" % where
+	if grid.is_visible_in_tree() or grid.visible:
+		return "%s: training row is visible" % where
+	for child in grid.get_children():
+		var button := child as Button
+		if button != null and (button.visible or button.is_visible_in_tree()):
+			return "%s: %s is visible" % [where, button.name]
+	return ""
+
 ## Polls a condition every physics frame until it holds or the frame budget
 ## (timeout_s of physics ticks) is exhausted; fails the smoke on timeout.
 ## `details` is called only on timeout so the log carries live diagnostics.
@@ -1031,6 +1071,8 @@ func _place_building(builder: Node3D, button: Button, anchor: Vector2i, select_b
 	var kind := str(button.get_meta("kind", ""))
 	var builder_id := int(builder.get_meta("unit_id", -1))
 	var stay_armed := kind == "Wall" or kind == "Gate"
+	if not await _show_build_tile(button):
+		return
 	if not select_builder:
 		# Placement is worker-independent: clear every selection through a
 		# real click on open staging ground and prove the armed click still
@@ -1097,6 +1139,9 @@ func _place_building(builder: Node3D, button: Button, anchor: Vector2i, select_b
 		_restore_march(watch_march)
 		match _placement_watch_action(last_watch):
 			"settle":
+				if not stay_armed and (not button.is_visible_in_tree() \
+						or str(get_node("Main").get("_menu")) == "root" or preview.visible):
+					_fail("normal %s placement did not clear only its targeting" % kind)
 				return
 			"retry":
 				continue
@@ -1341,6 +1386,8 @@ func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := C
 	var preview_box := get_node("Main/PlacementPreview") as MeshInstance3D
 	if not await _clear_selection_for_placement():
 		return null
+	if not await _show_build_tile(button):
+		return null
 	await _click_button(button)
 	if str(main.get("_placement_kind")) != kind:
 		_fail("%s build tile did not arm placement with nothing selected" % kind)
@@ -1372,13 +1419,17 @@ func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := C
 				and bool(verdict.get("accepted", false)) \
 				and _placement_view_ids(kind).size() == before.size() + 1 \
 				and not _placement_request_pending(generation, kind) \
-				and str(main.get("_placement_kind")) == "",
+				and str(main.get("_placement_kind")) == "" \
+				and not preview_box.visible,
 			10.0, "one armed click did not produce one accepted %s site" % kind,
 			func():
 				return "generation=%d pending=%s verdict=%s views=%s status=%s" % [
 					generation, str(main.get("_pending_placement_requests")),
 					str(main.get("_last_placement_verdict")), str(_placement_view_ids(kind)),
 					_controller_status_text()]):
+		return null
+	if not button.is_visible_in_tree() or str(main.get("_menu")) == "root":
+		_fail("accepted %s placement closed its build submenu" % kind)
 		return null
 	for node in get_tree().get_nodes_in_group("building_views"):
 		if str(node.get_meta("building_kind", "")) == kind \
@@ -1543,10 +1594,16 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	if label.text != "Nothing selected":
 		_fail("cleared selection does not read Nothing selected: \"%s\"" % label.text)
 		return false
+	var no_selection_train_error := _training_row_hidden_error("no selection")
+	if not no_selection_train_error.is_empty():
+		_fail(no_selection_train_error)
+		return false
 
 	# --- green valid ghost (capture), then the red invalid probe --------
 	var buildings_before := get_tree().get_nodes_in_group("building_views").size()
 	var scrap_before := int(GrusBridge.economy_snapshot().get("scrap", -1))
+	if not await _show_build_tile(bunkhouse_button):
+		return false
 	await _click_button(bunkhouse_button)
 	if str(main.get("_placement_kind")) != "Bunkhouse":
 		_fail("Bunkhouse build tile did not arm placement with nothing selected")
@@ -1601,6 +1658,9 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	await _click_world(Vector2(BUNKHOUSE_ANCHOR.x, BUNKHOUSE_ANCHOR.y), MOUSE_BUTTON_RIGHT)
 	if str(main.get("_placement_kind")) != "" or preview_box.visible:
 		_fail("right-click did not cancel the armed placement")
+		return false
+	if str(main.get("_menu")) == "root" or not bunkhouse_button.is_visible_in_tree():
+		_fail("right-click cancellation closed the open build submenu")
 		return false
 	if int(GrusBridge.command_feedback_revision()) != cancel_revision \
 			or int(GrusBridge.economy_snapshot().get("scrap", -1)) != scrap_before \
@@ -1925,6 +1985,10 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			return int(main.get("selected_building_id")) == site_b_id, 5.0,
 			"the waiting site could not be selected for the handoff readout"):
 		return false
+	var incomplete_train_error := _training_row_hidden_error("incomplete Bunkhouse")
+	if not incomplete_train_error.is_empty():
+		_fail(incomplete_train_error)
+		return false
 	# The completion observation started at the four-working baseline and ran
 	# continuously through every awaited input above (label, capture, pause,
 	# resume, selection). Its bracketing samples are independent of this wait.
@@ -2041,6 +2105,10 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 				and _completed_label_error(site_a_id, "completed site").is_empty(),
 			10.0, "completed site never restored its two-line panel",
 			func(): return _completed_label_error(site_a_id, "completed site")):
+		return false
+	var non_producer_train_error := _training_row_hidden_error("completed Bunkhouse")
+	if not non_producer_train_error.is_empty():
+		_fail(non_producer_train_error)
 		return false
 
 	# --- handoff site works at the handoff speed and completes ----------
@@ -2876,25 +2944,52 @@ func _run() -> void:
 		return
 	await _select_building(research_center)
 	# HPA-698 contextual train filtering: the Research Center is the Worker
-	# producer, so only its catalogue-matching tile is visible.
-	var train_grid := get_node("Main/HUD/CommandPanel/TrainGrid") as Container
-	var worker_button := get_node("Main/HUD/CommandPanel/TrainGrid/WorkerButton") as Button
-	var filter_guard_button := get_node("Main/HUD/CommandPanel/TrainGrid/GuardButton") as Button
-	var filter_rifleman_button := get_node("Main/HUD/CommandPanel/TrainGrid/RiflemanButton") as Button
+	# producer, so only its catalogue-matching tile is visible. HPA-1349: the
+	# City submenu is still open from the last placement; selecting the
+	# producer keeps it open, and the hidden RootRow suppresses the training
+	# row until a real Back click.
+	var menu_main := get_node("Main") as Node3D
+	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Container
+	var train_grid := get_node("Main/HUD/CommandPanel/RootRow/TrainGrid") as Container
+	var worker_button := get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/WorkerButton") as Button
+	var filter_guard_button := get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/GuardButton") as Button
+	var filter_rifleman_button := get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/RiflemanButton") as Button
+	if str(menu_main.get("_menu")) != "city":
+		_fail("selecting the Research Center dismissed the open City submenu")
+		return
 	if not await _wait_until(func():
 			return train_grid.visible and worker_button.visible \
-				and not filter_guard_button.visible and not filter_rifleman_button.visible,
-			5.0, "Research Center selection did not filter train tiles to Worker",
+				and not filter_guard_button.visible and not filter_rifleman_button.visible \
+				and not train_grid.is_visible_in_tree() \
+				and not worker_button.is_visible_in_tree() \
+				and not filter_guard_button.is_visible_in_tree() \
+				and not filter_rifleman_button.is_visible_in_tree(),
+			5.0, "Research Center selection did not filter train tiles to Worker behind the City submenu",
 			func():
-				var main := get_node("Main")
 				var rc_screen := _camera.unproject_position(research_center.global_position)
-				var hit: Dictionary = main.call("_building_hit_at", rc_screen, 1)
-				var status := main.get_node_or_null("HUD/CommandStatus") as Label
-				return "selected=%s building_id=%s placement=%s armed=%s camera=%.1f rc_screen=%s hit=%s status=%s" % [
-					str(_selected_ids()), str(main.get("selected_building_id")),
-					str(main.get("_placement_kind")), str(main.get("_armed_order")),
+				var hit: Dictionary = menu_main.call("_building_hit_at", rc_screen, 1)
+				var status := menu_main.get_node_or_null("HUD/CommandStatus") as Label
+				return "menu=%s selected=%s building_id=%s placement=%s armed=%s camera=%.1f rc_screen=%s hit=%s status=%s" % [
+					str(menu_main.get("_menu")), str(_selected_ids()), str(menu_main.get("selected_building_id")),
+					str(menu_main.get("_placement_kind")), str(menu_main.get("_armed_order")),
 					_camera.size, str(rc_screen), str(hit),
 					status.text if status != null else "?"]):
+		return
+	SmokeHelpers.push_mouse_click(get_tree(),
+		(get_node("Main/HUD/CommandPanel/BackButton") as Button).get_global_rect().get_center(),
+		MOUSE_BUTTON_LEFT)
+	if not await _wait_until(func():
+			return str(menu_main.get("_menu")) == "root" and root_row.is_visible_in_tree() \
+				and train_grid.is_visible_in_tree() and worker_button.is_visible_in_tree() \
+				and not filter_guard_button.is_visible_in_tree() \
+				and not filter_rifleman_button.is_visible_in_tree() \
+				and str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
+			5.0, "Back did not expose the Worker training row at the root",
+			func(): return "menu=%s root=%s train=%s worker=%s guard=%s rifleman=%s" % [
+				str(menu_main.get("_menu")), str(root_row.is_visible_in_tree()),
+				str(train_grid.is_visible_in_tree()), str(worker_button.is_visible_in_tree()),
+				str(filter_guard_button.is_visible_in_tree()),
+				str(filter_rifleman_button.is_visible_in_tree())]):
 		return
 	await _click_world(Vector2(RALLY_CELL), MOUSE_BUTTON_RIGHT)
 	if not await _wait_until(_rally_stored.bind(research_center_id), 10.0,
@@ -3145,6 +3240,10 @@ func _run() -> void:
 	_key_tap(KEY_ESCAPE)
 	await get_tree().process_frame
 	_restore_march(wall_esc_march)
+	if str(get_node("Main").get("_menu")) != "defense" \
+			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
+		_fail("Wall Esc closed Defense or paused the match")
+		return
 	if not await _wait_until(_building_complete_at.bind(heat_wall_id), 15.0, "heat-leg Wall never completed"):
 		return
 
@@ -3161,6 +3260,10 @@ func _run() -> void:
 	_key_tap(KEY_ESCAPE)
 	await get_tree().process_frame
 	_restore_march(gate_esc_march)
+	if str(get_node("Main").get("_menu")) != "defense" \
+			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
+		_fail("Gate Esc closed Defense or paused the match")
+		return
 	if not await _wait_until(_building_complete_at.bind(heat_gate_id), 15.0, "heat-leg Gate never completed"):
 		return
 
@@ -3319,12 +3422,59 @@ func _run() -> void:
 			return
 
 	await _select_building(barracks)
-	if not await _wait_until(func(): return filter_guard_button.visible and filter_rifleman_button.visible,
-			5.0, "Barracks selection did not show its Guard/Rifleman production row"):
+	var barracks_main := get_node("Main") as Node3D
+	if str(barracks_main.get("_menu")) != "city":
+		_fail("selecting the Barracks dismissed the open City submenu")
+		return
+	if not await _wait_until(func():
+			return not worker_button.visible and filter_guard_button.visible \
+				and filter_rifleman_button.visible \
+				and not train_grid.is_visible_in_tree() \
+				and not worker_button.is_visible_in_tree() \
+				and not filter_guard_button.is_visible_in_tree() \
+				and not filter_rifleman_button.is_visible_in_tree(),
+			5.0, "Barracks selection did not filter train tiles to Guard/Rifleman behind the City submenu",
+			func(): return "menu=%s train=%s worker=%s guard=%s rifleman=%s" % [
+				str(barracks_main.get("_menu")), str(train_grid.is_visible_in_tree()),
+				str(worker_button.is_visible_in_tree()), str(filter_guard_button.is_visible_in_tree()),
+				str(filter_rifleman_button.is_visible_in_tree())]):
+		return
+	SmokeHelpers.push_mouse_click(get_tree(),
+		(get_node("Main/HUD/CommandPanel/BackButton") as Button).get_global_rect().get_center(),
+		MOUSE_BUTTON_LEFT)
+	if not await _wait_until(func():
+			return str(barracks_main.get("_menu")) == "root" and root_row.is_visible_in_tree() \
+				and train_grid.is_visible_in_tree() \
+				and not worker_button.is_visible_in_tree() \
+				and filter_guard_button.is_visible_in_tree() \
+				and filter_rifleman_button.is_visible_in_tree() \
+				and str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
+			5.0, "Back did not expose the Guard/Rifleman training row at the root",
+			func(): return "menu=%s root=%s train=%s worker=%s guard=%s rifleman=%s" % [
+				str(barracks_main.get("_menu")), str(root_row.is_visible_in_tree()),
+				str(train_grid.is_visible_in_tree()), str(worker_button.is_visible_in_tree()),
+				str(filter_guard_button.is_visible_in_tree()),
+				str(filter_rifleman_button.is_visible_in_tree())]):
+		return
+	# Hostile producer: the same completed Barracks snapshot under Team 2 must
+	# hide the row (presentation-only probe; the next live frame restores the
+	# selected producer). The row is visible here, so the check is not vacuous.
+	var no_units: Array[int] = []
+	var hostile_barracks: Dictionary = GrusBridge.building_snapshot(barracks_id).duplicate()
+	hostile_barracks["team_id"] = 2
+	get_node("Main/HUD").call("refresh_selection", no_units, barracks_id,
+		hostile_barracks, {}, {}, -1.0, -1.0)
+	var hostile_train_error := _training_row_hidden_error("hostile Barracks")
+	if not hostile_train_error.is_empty():
+		_fail(hostile_train_error)
+		return
+	if not await _wait_until(func():
+			return filter_guard_button.is_visible_in_tree() \
+				and filter_rifleman_button.is_visible_in_tree(),
+			5.0, "the live training row did not return after the hostile Barracks probe"):
 		return
 	# HPA-698 modal Rally: the tile arms rally, the next real right-click
 	# dispatches set_rally and consumes the order once.
-	var barracks_main := get_node("Main") as Node3D
 	var barracks_status := barracks_main.get_node("HUD/CommandStatus") as Label
 	var rally_tile := barracks_main.get_node("HUD/CommandPanel/OrderGrid/RallyButton") as Button
 	await _click_button(rally_tile)
@@ -3346,8 +3496,8 @@ func _run() -> void:
 		return
 	var food_before := int(GrusBridge.economy_snapshot().get("food", -1))
 	var scrap_before := int(GrusBridge.economy_snapshot().get("scrap", -1))
-	await _click_button(get_node("Main/HUD/CommandPanel/TrainGrid/GuardButton") as Button)
-	await _click_button(get_node("Main/HUD/CommandPanel/TrainGrid/RiflemanButton") as Button)
+	await _click_button(get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/GuardButton") as Button)
+	await _click_button(get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/RiflemanButton") as Button)
 	if not await _wait_until(func(): return _queue_label(barracks_id) == "Guard", 10.0,
 			"Guard never entered the Barracks queue"):
 		return
@@ -3377,8 +3527,9 @@ func _run() -> void:
 	# The Barracks is a Guard/Rifleman producer: the Worker tile is hidden and
 	# the two FIFO jobs fill the first two of the five fixed sockets.
 	if not await _wait_until(func():
-			return worker_button.visible == false and filter_guard_button.visible \
-				and filter_rifleman_button.visible,
+			return not worker_button.is_visible_in_tree() \
+				and filter_guard_button.is_visible_in_tree() \
+				and filter_rifleman_button.is_visible_in_tree(),
 			5.0, "Barracks selection did not filter train tiles to Guard/Rifleman"):
 		return
 	if not await _wait_until(func():
@@ -3555,10 +3706,10 @@ func _run() -> void:
 			str(main.get("selected_ids")),
 			_camera.unproject_position(selected_unit.global_position) if selected_unit != null else "missing"])
 		return
-	if not await _wait_until(func(): return filter_guard_button.visible,
+	if not await _wait_until(func(): return filter_guard_button.is_visible_in_tree(),
 			5.0, "reselecting the Barracks did not restore its Guard tile"):
 		return
-	var guard_button := get_node("Main/HUD/CommandPanel/TrainGrid/GuardButton") as Button
+	var guard_button := get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/GuardButton") as Button
 	var insufficient := false
 	# The bound comes from live Food: each accepted click charges
 	# guard_food, so food/guard_food + 1 clicks always reach the reject.
