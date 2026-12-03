@@ -49,6 +49,56 @@ static func push_mouse_click(tree: SceneTree, position: Vector2, button: int) ->
 	release.pressed = false
 	tree.root.push_input(release)
 
+## The command panel that owns a real build tile (BuildGrid -> CommandPanel).
+static func build_menu_panel(tile: Button) -> Control:
+	var node: Node = tile
+	while node != null and not node.has_node("BackButton"):
+		node = node.get_parent()
+	return node as Control
+
+## Real GUI navigation to the authored submenu that owns `tile`: click Back
+## when another submenu is open, then the tile's scene-category button. It
+## never clicks the tile itself. Returns "" once the tile is visible and laid
+## out, else an explicit error.
+static func open_build_menu(tree: SceneTree, tile: Button) -> String:
+	var category := str(tile.get_meta("category", ""))
+	if category != "city" and category != "defense":
+		return "%s has no city/defense scene category" % tile.name
+	var panel := build_menu_panel(tile)
+	if panel == null:
+		return "%s has no command panel" % tile.name
+	var back := panel.get_node_or_null("BackButton") as Button
+	var category_button := panel.get_node_or_null(
+		"RootRow/%sButton" % category.capitalize()) as Button
+	if back == null or category_button == null:
+		return "build category navigation controls are missing"
+	if back.is_visible_in_tree():
+		push_mouse_click(tree, back.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+		for _frame in 30:
+			await tree.process_frame
+			if not back.is_visible_in_tree():
+				break
+		if back.is_visible_in_tree():
+			return "Back did not return the build menu to root"
+	if not tile.is_visible_in_tree():
+		if not category_button.is_visible_in_tree():
+			return "%s category button is hidden at root" % category
+		push_mouse_click(tree, category_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+		for _frame in 30:
+			await tree.process_frame
+			if tile.is_visible_in_tree():
+				break
+	if not tile.is_visible_in_tree():
+		return "%s never became visible in its %s submenu" % [tile.name, category]
+	for _frame in 30:
+		var minimum := tile.get_combined_minimum_size()
+		if tile.size.x > 0.0 and tile.size.y > 0.0 \
+				and absf(tile.size.x - minimum.x) < 0.5 and absf(tile.size.y - minimum.y) < 0.5:
+			return ""
+		await tree.process_frame
+	return "%s was never laid out in its %s submenu: %s" % [tile.name, category, tile.size]
+
+
 ## The research label renders "Research P/T · N% · ETA M:SS" from the live
 ## snapshot's ceil-ed eta_seconds (frostline_hud.refresh_research_controls).
 ## Parse that countdown back to whole seconds so smokes compare the displayed

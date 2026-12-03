@@ -35,8 +35,11 @@ const PAINTED_MUZZLE_UV := {
 @onready var analyze_button: Button = $HUD/ResearchPanel/AnalyzeButton
 @onready var idle_button: Button = $HUD/EconomyPanel/IdleButton
 @onready var _build_grid: Container = $HUD/CommandPanel/BuildGrid
-@onready var _train_grid: Container = $HUD/CommandPanel/TrainGrid
+@onready var _train_grid: Container = $HUD/CommandPanel/RootRow/TrainGrid
 @onready var _order_grid: Container = $HUD/CommandPanel/OrderGrid
+@onready var _back_button: Button = $HUD/CommandPanel/BackButton
+@onready var _city_button: Button = $HUD/CommandPanel/RootRow/CityButton
+@onready var _defense_button: Button = $HUD/CommandPanel/RootRow/DefenseButton
 @onready var _preview_box: MeshInstance3D = $PlacementPreview
 @onready var _fx: Node3D = $CombatFx
 @onready var start_button: Button = $HUD/SessionPanel/StartButton
@@ -98,6 +101,9 @@ var _views_indexed := false
 ## "rally". Build placement stays a separate `_placement_kind` because it has
 ## its own preview/queued-placement lifecycle.
 var _armed_order := ""
+## The one build menu state: "root" shows City/Defense plus eligible training;
+## "city"/"defense" show Back and that category's authored tiles.
+var _menu := "root"
 ## Producer building kinds come from the Rust catalogue via
 ## catalogue_snapshot — GDScript hardcodes no gameplay data.
 var _producer_kinds: Array[String] = []
@@ -150,6 +156,10 @@ func _ready() -> void:
 	for button in _order_grid.get_children():
 		if button is Button:
 			button.pressed.connect(_on_order_pressed.bind(str(button.get_meta("order", ""))))
+	_city_button.pressed.connect(_on_category_pressed.bind("city"))
+	_defense_button.pressed.connect(_on_category_pressed.bind("defense"))
+	_back_button.pressed.connect(_on_back_pressed)
+	_hud.render_build_menu(_menu)
 	analyze_button.pressed.connect(_on_analyze_pressed)
 	idle_button.pressed.connect(_on_idle_pressed)
 	start_button.pressed.connect(_on_start_pressed)
@@ -274,6 +284,12 @@ func _refresh_session() -> void:
 		_armed_order = ""
 	var winner_team := int(snap.get("winner_team", -1))
 	if _session_phase != previous_phase:
+		# A bridge-originated Start/Result edge hides the build panel and any
+		# armed category: clear placement (ghost and generation) and land on the
+		# root row without grabbing focus. Paused keeps the menu and targeting.
+		if _session_phase == "Start" or _session_phase == "Result":
+			_cancel_placement()
+			_set_menu("root", false)
 		_fx.set_wind_phase(_wind_phase())
 	if _session_phase != previous_phase or winner_team != _session_winner:
 		_session_winner = winner_team
@@ -510,6 +526,8 @@ func _handle_key(event: InputEventKey) -> void:
 		elif _armed_order != "":
 			_armed_order = ""
 			command_status.text = "Order canceled"
+		elif _session_phase == "Playing" and _menu != "root":
+			_set_menu("root")
 		elif _session_phase == "Playing":
 			GrusBridge.set_paused(true)
 		elif _session_phase == "Paused":
@@ -1253,6 +1271,7 @@ func _restart_match() -> void:
 	_last_placement_refusal = {}
 	_last_placement_verdict = {}
 	_cancel_placement()
+	_set_menu("root", false)
 	_fx.clear_all()
 	_hud.clear_minimap_pings()
 
@@ -1363,6 +1382,39 @@ func _selected_producer_kind() -> String:
 			or not bool(_selected_building_snap.get("complete", false)):
 		return ""
 	return str(_selected_building_snap.get("kind", ""))
+
+## The one build-navigation transition. Actual navigation moves focus (Back on
+## entry, the originating category on exit); lifecycle resets call it with
+## move_focus false so a hidden or quitting panel never grabs focus.
+func _set_menu(menu: String, move_focus := true) -> void:
+	var previous := _menu
+	_menu = menu
+	_hud.render_build_menu(menu)
+	if not move_focus:
+		return
+	if menu == "root":
+		if previous == "city" and _city_button.is_visible_in_tree():
+			_city_button.grab_focus()
+		elif previous == "defense" and _defense_button.is_visible_in_tree():
+			_defense_button.grab_focus()
+	elif _back_button.is_visible_in_tree():
+		_back_button.grab_focus()
+
+## Category and Back are UI-only: same session gate as camera scrolling (never
+## during Start/Result/shutdown), no command dispatch and no selection change.
+func _on_category_pressed(menu: String) -> void:
+	if _shutting_down or (_session_phase != "Playing" and _session_phase != "Paused"):
+		return
+	if _menu != menu:
+		_set_menu(menu)
+
+func _on_back_pressed() -> void:
+	if _shutting_down or (_session_phase != "Playing" and _session_phase != "Paused"):
+		return
+	# Back drops any active placement (ghost + stale request generation) but
+	# leaves a visible armed order alone, then returns to the category row.
+	_cancel_placement()
+	_set_menu("root")
 
 func _on_build_pressed(kind: String) -> void:
 	if not _playing():

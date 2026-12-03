@@ -265,6 +265,10 @@ func _defense_placement_anchor(
 
 func _arm_defense(main: Node3D, button: Button, kind: String) -> bool:
 	var revision := int(GrusBridge.command_feedback_revision())
+	var menu_error = await SmokeHelpers.open_build_menu(get_tree(), button)
+	if not menu_error.is_empty():
+		_fail(menu_error)
+		return false
 	SmokeHelpers.push_mouse_click(get_tree(), button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -341,7 +345,7 @@ func _assert_action_icon_paths(main: Node3D) -> bool:
 	var catalogue: Dictionary = GrusBridge.catalogue_snapshot()
 	for spec in [
 		["HUD/CommandPanel/BuildGrid", "buildings", 9, "Build"],
-		["HUD/CommandPanel/TrainGrid", "units", 3, "Train"],
+		["HUD/CommandPanel/RootRow/TrainGrid", "units", 3, "Train"],
 	]:
 		var grid := main.get_node_or_null(spec[0]) as Container
 		if grid == null:
@@ -368,13 +372,15 @@ func _assert_action_icon_paths(main: Node3D) -> bool:
 					button.name, spec[3], kind, button.tooltip_text, button.accessibility_name])
 				return false
 			# HPA-698 readability: the painted icon and its cost must fill the
-			# tile, not sit tiny inside an oversized rim.
+			# tile, not sit tiny inside an oversized rim. The settled visible
+			# tile geometry is asserted by _assert_command_menu_layout; hidden
+			# grid rows have no live size.
 			var cost_label := button.get_node_or_null("Cost") as RichTextLabel
-			if button.size.y < 70.0 or button.get_theme_constant("icon_max_width") < 40 \
+			if button.get_theme_constant("icon_max_width") < 40 \
 					or cost_label == null \
 					or cost_label.get_theme_font_size("normal_font_size") < 13:
-				_fail("%s action tile does not fill its icon/cost slot: size=%s icon_width=%d cost_font=%d" % [
-					button.name, button.size, button.get_theme_constant("icon_max_width"),
+				_fail("%s action tile does not fill its icon/cost slot: icon_width=%d cost_font=%d" % [
+					button.name, button.get_theme_constant("icon_max_width"),
 					cost_label.get_theme_font_size("normal_font_size") if cost_label != null else -1])
 				return false
 			# The tooltip is the catalogue stat surface: price, time, max HP
@@ -433,6 +439,268 @@ func _opaque_mean_color(texture: Texture2D) -> Color:
 	if count == 0:
 		return Color.BLACK
 	return Color(sample.r / count, sample.g / count, sample.b / count, 1.0)
+
+## One live command tile's quiet-plate treatment (HPA-698/HPA-1349): the tile
+## opts into a command variation, keeps its catalogue price on a readable band,
+## and the painted icon keeps a real contrast step over the quiet field.
+func _command_tile_treatment_error(button: Button, normal_fill: Color) -> String:
+	if button.theme_type_variation != &"CommandTile" \
+			and button.theme_type_variation != &"UnaffordableTile":
+		return "%s paints the shared %s variation; the command grids must opt into the quiet plates" % [
+			button.name, button.theme_type_variation]
+	var cost := button.get_node_or_null("Cost") as RichTextLabel
+	if cost == null:
+		return "%s lost its catalogue price label" % button.name
+	var price_ratio := SmokeHelpers.contrast_ratio(
+		cost.get_theme_color("default_color"), normal_fill)
+	if price_ratio < 7.0:
+		return "%s price contrast on the quiet plate is %.2f:1" % [button.name, price_ratio]
+	var price_band_error := SmokeHelpers.command_price_error(button, button.name)
+	if not price_band_error.is_empty():
+		return price_band_error
+	# 2.5:1 over the mean glyph colour is a floor for a metric that averages
+	# dark outlines into the icon body; the bright core is far above it.
+	var icon_ratio := SmokeHelpers.contrast_ratio(_opaque_mean_color(button.icon), normal_fill)
+	if icon_ratio < 2.5:
+		return "%s icon art contrast on the quiet plate is %.2f:1" % [button.name, icon_ratio]
+	return ""
+
+## HPA-1349: the authored root/category geometry. Structural memberships,
+## scene categories, the 512 px lower row and every tile's settled price band
+## are measured after presenting each real HBox row. Presentation staging only
+## for geometry; the Playing journey drives real category/Back clicks.
+func _assert_command_menu_layout(main: Node3D) -> bool:
+	# Let the controller's first session refresh settle the Start transition
+	# before staging presentation-only geometry, so its lifecycle reset cannot
+	# race the staged category row.
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var hud := main.get_node("HUD")
+	var panel := hud.get_node_or_null("CommandPanel") as Panel
+	var selection := hud.get_node_or_null("SelectionPanel") as Panel
+	var heading := hud.get_node_or_null("CommandPanel/BuildHeading") as Label
+	var root_row := hud.get_node_or_null("CommandPanel/RootRow") as HBoxContainer
+	var grid := hud.get_node_or_null("CommandPanel/BuildGrid") as HBoxContainer
+	var back := hud.get_node_or_null("CommandPanel/BackButton") as Button
+	var city := hud.get_node_or_null("CommandPanel/RootRow/CityButton") as Button
+	var defense := hud.get_node_or_null("CommandPanel/RootRow/DefenseButton") as Button
+	var train_grid := hud.get_node_or_null("CommandPanel/RootRow/TrainGrid") as GridContainer
+	if panel == null or selection == null or heading == null or root_row == null \
+			or grid == null or back == null or city == null or defense == null \
+			or train_grid == null:
+		_fail("build menu nodes are missing or BuildGrid is not an HBoxContainer")
+		return false
+	var menu_theme := load(str(ProjectSettings.get_setting("gui/theme/custom", ""))) as Theme
+	var menu_plate := menu_theme.get_stylebox("normal", "CommandTile") as StyleBoxFlat if menu_theme != null else null
+	if menu_plate == null:
+		_fail("command menu geometry has no quiet CommandTile plate")
+		return false
+	var normal_fill := menu_plate.bg_color
+	var panel_rect := panel.get_global_rect()
+	if not is_equal_approx(panel_rect.position.y, selection.get_global_rect().position.y) \
+			or not is_equal_approx(panel_rect.size.y, 200.0) \
+			or not is_equal_approx(panel_rect.size.x, 536.0):
+		_fail("command panel is not the 200 px selection-aligned card: %s" % panel_rect)
+		return false
+	var order_grid := hud.get_node_or_null("CommandPanel/OrderGrid") as Control
+	var drawer := hud.get_node_or_null("UndergroundPanel") as Control
+	var minimap_frame := hud.get_node_or_null("MinimapFrame") as Control
+	if order_grid == null or drawer == null or minimap_frame == null:
+		_fail("command panel neighbours are missing for the layout check")
+		return false
+	for lower_row in [grid, root_row, back]:
+		var row_rect: Rect2 = lower_row.get_global_rect()
+		if row_rect.intersects(order_grid.get_global_rect()) \
+				or row_rect.intersects(selection.get_global_rect()) \
+				or row_rect.intersects(drawer.get_global_rect()) \
+				or row_rect.intersects(minimap_frame.get_global_rect()):
+			_fail("%s overlaps the order row, selection card, drawer or minimap" % lower_row.name)
+			return false
+	for button in [city, defense, back]:
+		if button.theme_type_variation != &"CommandTile" \
+				or button.get_node_or_null("Cost") != null:
+			_fail("%s is not a plain CommandTile navigation control" % button.name)
+			return false
+	if city.size.x < 159.5 or defense.size.x < 159.5 \
+			or not is_equal_approx(city.size.y, 72.0) \
+			or not is_equal_approx(defense.size.y, 72.0) \
+			or not is_equal_approx(root_row.size.x, 510.0) \
+			or not is_equal_approx(root_row.size.y, 72.0):
+		_fail("root row is not two 160 px categories in a 510 px row: city=%s defense=%s row=%s" % [
+			city.size, defense.size, root_row.size])
+		return false
+	if city.icon == null or defense.icon == null:
+		_fail("City/Defense lost their existing building icons")
+		return false
+	var back_font := back.get_theme_font("font")
+	var back_text_width := back_font.get_string_size(back.text, HORIZONTAL_ALIGNMENT_LEFT, -1,
+		back.get_theme_font_size("font_size")).x
+	if back_text_width > back.size.x - 8.0:
+		_fail("Back label %.1f px does not fit its 44 px content box" % back_text_width)
+		return false
+	if city.accessibility_name.is_empty() or defense.accessibility_name.is_empty() \
+			or back.accessibility_name.is_empty() or back.text.strip_edges().is_empty():
+		_fail("build navigation controls lost their labels or accessible names")
+		return false
+	if grid.get_child_count() != 9:
+		_fail("BuildGrid no longer holds the nine authored tiles: %d" % grid.get_child_count())
+		return false
+	var city_kinds: Array[String] = ["Bunkhouse", "Depot", "Barracks", "CoalFurnace"]
+	var defense_kinds: Array[String] = ["Wall", "Gate", "GunTurret", "FlameTower", "CrystalLance"]
+	var seen_city: Array[String] = []
+	var seen_defense: Array[String] = []
+	for node in grid.get_children():
+		var button := node as Button
+		if button == null:
+			_fail("BuildGrid contains a non-Button child %s" % node.name)
+			return false
+		var kind := str(button.get_meta("kind", ""))
+		match str(button.get_meta("category", "")):
+			"city":
+				seen_city.append(kind)
+			"defense":
+				seen_defense.append(kind)
+			_:
+				_fail("%s has no scene category" % button.name)
+				return false
+	if seen_city != city_kinds or seen_defense != defense_kinds:
+		_fail("BuildGrid scene categories are not the authored memberships: city=%s defense=%s" % [
+			seen_city, seen_defense])
+		return false
+	# Root: the category row is the only lower row; all nine tiles are hidden.
+	if not root_row.is_visible_in_tree() or grid.is_visible_in_tree() \
+			or back.is_visible_in_tree() or heading.text != "BUILD":
+		_fail("root build row is not the default state: heading=%s root=%s grid=%s back=%s" % [
+			heading.text, root_row.is_visible_in_tree(), grid.is_visible_in_tree(),
+			back.is_visible_in_tree()])
+		return false
+	for node in grid.get_children():
+		if (node as Button).is_visible_in_tree():
+			_fail("%s is visible at root" % node.name)
+			return false
+	# The shared lower region: Back 52 + 6 gap + 454 grid = 512.
+	if not is_equal_approx(back.get_global_rect().size.x, 52.0) \
+			or not is_equal_approx(back.get_global_rect().size.y, 72.0) \
+			or not is_equal_approx(grid.get_global_rect().size.x, 454.0) \
+			or not is_equal_approx(grid.get_global_rect().size.y, 72.0) \
+			or not is_equal_approx(back.get_global_rect().end.x + 6.0,
+				grid.get_global_rect().position.x) \
+			or not is_equal_approx(back.get_global_rect().position.y,
+				grid.get_global_rect().position.y) \
+			or not is_equal_approx(back.get_global_rect().position.x,
+				panel_rect.position.x + 12.0) \
+			or not is_equal_approx(grid.get_global_rect().end.x,
+				panel_rect.end.x - 12.0) \
+			or not is_equal_approx(root_row.get_global_rect().position.y,
+				grid.get_global_rect().position.y):
+		_fail("build lower rows do not share the 512 px region: back=%s grid=%s root=%s panel=%s" % [
+			back.get_global_rect(), grid.get_global_rect(), root_row.get_global_rect(), panel_rect])
+		return false
+	# Present each category' settled HBox row and measure the real tiles.
+	for menu in ["city", "defense"]:
+		hud.call("render_build_menu", menu)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if not back.is_visible_in_tree() or root_row.is_visible_in_tree() \
+				or not grid.is_visible_in_tree() \
+				or heading.text != "BUILD / %s" % menu.to_upper():
+			_fail("%s submenu did not present Back, the grid and its heading: back=%s root=%s grid=%s heading=%s" % [
+				menu, back.is_visible_in_tree(), root_row.is_visible_in_tree(),
+				grid.is_visible_in_tree(), heading.text])
+			return false
+		var expected: Array[String] = city_kinds if menu == "city" else defense_kinds
+		var visible: Array[Button] = []
+		for node in grid.get_children():
+			var button := node as Button
+			if button != null and button.is_visible_in_tree():
+				visible.append(button)
+		if visible.size() != expected.size():
+			_fail("%s submenu shows %d tiles; expected %d" % [
+				menu, visible.size(), expected.size()])
+			return false
+		var previous_end := -INF
+		for index in visible.size():
+			var button := visible[index]
+			var kind := str(button.get_meta("kind", ""))
+			if kind != expected[index]:
+				_fail("%s submenu order is %s; expected %s" % [menu, kind, expected[index]])
+				return false
+			if not is_equal_approx(button.size.x, 86.0) \
+					or not is_equal_approx(button.size.y, 72.0):
+				_fail("%s %s tile is %s; expected 86x72" % [menu, kind, button.size])
+				return false
+			var rect := button.get_global_rect()
+			if not panel_rect.encloses(rect) or not grid.get_global_rect().encloses(rect):
+				_fail("%s %s tile leaves the lower row: %s" % [menu, kind, rect])
+				return false
+			# The 2 px external focus ring must never touch a neighbour: a 6 px
+			# HBox gap leaves it two clear pixels on each side.
+			if previous_end > -INF and rect.position.x - previous_end < 6.0 - 0.01:
+				_fail("%s %s tile leaves no clear focus gap: %.2f" % [
+					menu, kind, rect.position.x - previous_end])
+				return false
+			previous_end = rect.end.x
+			var tile_treatment := _command_tile_treatment_error(button, normal_fill)
+			if not tile_treatment.is_empty():
+				_fail(tile_treatment)
+				return false
+		# Bars of five defensive tiles exactly fill the grid; the four-city row
+		# leaves reserved space but never escapes it.
+		if previous_end > grid.get_global_rect().end.x + 0.5:
+			_fail("%s row escapes the %s grid" % [menu, grid.get_global_rect()])
+			return false
+	# Training tiles are staged in the root row only for geometry; Main's
+	# per-frame refresh is paused so the producer state stays as staged.
+	var process_was := main.is_processing()
+	main.set_process(false)
+	hud.call("render_build_menu", "root")
+	var training_previous_end := -INF
+	for producer in [["ResearchCenter", ["Worker"]], ["Barracks", ["Guard", "Rifleman"]]]:
+		hud.call("_set_train_producer", producer[0])
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var expected: Array = producer[1]
+		var visible: Array[Button] = []
+		for node in train_grid.get_children():
+			var button := node as Button
+			if button != null and button.is_visible_in_tree():
+				visible.append(button)
+		if visible.size() != expected.size():
+			_fail("%s training row shows %d tiles; expected %d" % [
+				producer[0], visible.size(), expected.size()])
+			main.set_process(process_was)
+			return false
+		training_previous_end = -INF
+		for index in visible.size():
+			var button := visible[index]
+			if str(button.get_meta("kind", "")) != str(expected[index]):
+				_fail("%s training order is %s; expected %s" % [
+					producer[0], button.get_meta("kind"), expected[index]])
+				main.set_process(process_was)
+				return false
+			if not is_equal_approx(button.size.x, 86.0) \
+					or not is_equal_approx(button.size.y, 72.0):
+				_fail("%s training tile is %s; expected 86x72" % [button.name, button.size])
+				main.set_process(process_was)
+				return false
+			var rect := button.get_global_rect()
+			if training_previous_end > -INF \
+					and rect.position.x - training_previous_end < 6.0 - 0.01:
+				_fail("%s training tile leaves no clear focus gap" % button.name)
+				main.set_process(process_was)
+				return false
+			training_previous_end = rect.end.x
+			var train_treatment := _command_tile_treatment_error(button, normal_fill)
+			if not train_treatment.is_empty():
+				_fail(train_treatment)
+				main.set_process(process_was)
+				return false
+	main.set_process(process_was)
+	hud.call("_set_train_producer", "")
+	hud.call("render_build_menu", "root")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	return true
 
 ## HPA-698 command-tile clarity: the nine build and three train plates paint
 ## one quiet flat frame, while each exceptional state keeps the shipped painted
@@ -542,47 +810,32 @@ func _assert_command_tile_treatment() -> bool:
 				_fail("command %s plate content margin %s differs from the painted tile %s" % [
 					state, plate.get_content_margin(side), shared_tile.get_content_margin(side)])
 				return false
-	# Live tiles: the grids opt into the quiet treatment (never the shared or
-	# any other variation), prices stay readable on it, and the icon art keeps
-	# a real contrast step over the quiet field.
+	# Live tiles: the authored submenus opt into the quiet treatment (never the
+	# shared or any other variation), prices stay readable on it, and the icon
+	# art keeps a real contrast step over the quiet field. HBox only lays out
+	# visible children, so each category is presented for its settled row.
 	var margin_plate: StyleBox = theme.get_stylebox("normal", "UnaffordableTile")
 	for side in [SIDE_LEFT, SIDE_TOP, SIDE_RIGHT, SIDE_BOTTOM]:
 		if margin_plate.get_content_margin(side) != shared_tile.get_content_margin(side):
 			_fail("unaffordable plate content margin moved the price/icon box")
 			return false
-	for grid_path in ["HUD/CommandPanel/BuildGrid", "HUD/CommandPanel/TrainGrid"]:
-		var grid := get_node_or_null("Main/%s" % grid_path) as Container
-		if grid == null:
-			_fail("command grid is missing: %s" % grid_path)
-			return false
-		for node in grid.get_children():
-			if not node is Button:
-				continue
+	var hud_nodes := get_node("Main/HUD")
+	for menu in ["city", "defense"]:
+		hud_nodes.call("render_build_menu", menu)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var visible_build: Array[Button] = []
+		for node in (hud_nodes.get_node("CommandPanel/BuildGrid") as Container).get_children():
 			var button := node as Button
-			if button.theme_type_variation != &"CommandTile" \
-					and button.theme_type_variation != &"UnaffordableTile":
-				_fail("%s paints the shared %s variation; the command grids must opt into the quiet plates" % [
-					button.name, button.theme_type_variation])
-				return false
-			var cost := button.get_node_or_null("Cost") as RichTextLabel
-			if cost == null:
-				_fail("%s lost its catalogue price label" % button.name)
-				return false
-			var price_ratio := SmokeHelpers.contrast_ratio(
-				cost.get_theme_color("default_color"), normal_fill)
-			if price_ratio < 7.0:
-				_fail("%s price contrast on the quiet plate is %.2f:1" % [button.name, price_ratio])
-				return false
-			var price_band_error := SmokeHelpers.command_price_error(button, button.name)
-			if not price_band_error.is_empty():
-				_fail(price_band_error)
-				return false
-			# 2.5:1 over the mean glyph colour is a floor for a metric that
-			# averages dark outlines into the icon body; the bright core is
-			# far above it.
-			var icon_ratio := SmokeHelpers.contrast_ratio(_opaque_mean_color(button.icon), normal_fill)
-			if icon_ratio < 2.5:
-				_fail("%s icon art contrast on the quiet plate is %.2f:1" % [button.name, icon_ratio])
+			if button != null and button.is_visible_in_tree():
+				visible_build.append(button)
+		if visible_build.is_empty():
+			_fail("%s build submenu presents no tiles" % menu)
+			return false
+		for button in visible_build:
+			var tile_error := _command_tile_treatment_error(button, normal_fill)
+			if not tile_error.is_empty():
+				_fail(tile_error)
 				return false
 	# Live exceptional states at the opening stockpile: FlameTower is a true
 	# lock (affordable, research-locked), CrystalLance is unaffordable and
@@ -614,6 +867,36 @@ func _assert_command_tile_treatment() -> bool:
 	if not lance_price.is_empty():
 		_fail(lance_price)
 		return false
+	# Training tiles are staged in the root row for their settled price/state
+	# measurement; Main's per-frame producer refresh is paused for the probe.
+	var main_node := get_node("Main") as Node3D
+	var process_was := main_node.is_processing()
+	main_node.set_process(false)
+	hud_nodes.call("render_build_menu", "root")
+	for producer in ["ResearchCenter", "Barracks"]:
+		hud_nodes.call("_set_train_producer", producer)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var visible_train: Array[Button] = []
+		for node in (hud_nodes.get_node("CommandPanel/RootRow/TrainGrid") as Container).get_children():
+			var button := node as Button
+			if button != null and button.is_visible_in_tree():
+				visible_train.append(button)
+		if visible_train.is_empty():
+			_fail("%s producer presents no training tiles" % producer)
+			main_node.set_process(process_was)
+			return false
+		for button in visible_train:
+			var train_tile_error := _command_tile_treatment_error(button, normal_fill)
+			if not train_tile_error.is_empty():
+				_fail(train_tile_error)
+				main_node.set_process(process_was)
+				return false
+	main_node.set_process(process_was)
+	hud_nodes.call("_set_train_producer", "")
+	hud_nodes.call("render_build_menu", "root")
+	await get_tree().process_frame
+	await get_tree().process_frame
 	# The price check must tie each amount to its own resource icon, not to
 	# any digit run in the label: the synthetic cases below feed the real
 	# cost_markup output through the validator, and the live-tile probe moves
@@ -2401,6 +2684,8 @@ func _run() -> void:
 		return
 	if not _assert_action_icon_paths(get_node("Main") as Node3D):
 		return
+	if not await _assert_command_menu_layout(get_node("Main") as Node3D):
+		return
 	if not await _assert_command_tile_treatment():
 		return
 	if not _assert_command_status_above_selection():
@@ -2958,6 +3243,55 @@ func _run() -> void:
 			probe_error = probe_geometry
 			break
 		if bool(probe.get("capture", false)):
+			# HPA-1349: the existing research staging has just unlocked the
+			# advanced towers in the HUD, so real category/tile clicks must
+			# reach them through Defense. The staged points are presentation
+			# only; the click route is the real GUI signal path.
+			var probe_defense := get_node("Main/HUD/CommandPanel/RootRow/DefenseButton") as Button
+			var probe_back := get_node("Main/HUD/CommandPanel/BackButton") as Button
+			var probe_flame := get_node("Main/HUD/CommandPanel/BuildGrid/FlameTowerButton") as Button
+			var probe_lance := get_node("Main/HUD/CommandPanel/BuildGrid/CrystalLanceButton") as Button
+			var probe_cancel := get_node("Main/HUD/CommandPanel/OrderGrid/CancelButton") as Button
+			var unlocked_menu_error = await SmokeHelpers.open_build_menu(get_tree(), probe_lance)
+			if not unlocked_menu_error.is_empty():
+				probe_error = unlocked_menu_error
+				break
+			if probe_flame.disabled or probe_lance.disabled:
+				probe_error = "the staged research points did not unlock the advanced tower tiles"
+				break
+			var unlocked_revision := int(GrusBridge.command_feedback_revision())
+			SmokeHelpers.push_mouse_click(get_tree(),
+				probe_lance.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+			await get_tree().process_frame
+			await get_tree().process_frame
+			if str(research_main.get("_placement_kind")) != "CrystalLance" \
+					or int(GrusBridge.command_feedback_revision()) != unlocked_revision:
+				probe_error = "the unlocked CrystalLance tile did not arm placement"
+				break
+			SmokeHelpers.push_mouse_click(get_tree(),
+				probe_flame.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+			await get_tree().process_frame
+			await get_tree().process_frame
+			if str(research_main.get("_placement_kind")) != "FlameTower" \
+					or int(GrusBridge.command_feedback_revision()) != unlocked_revision:
+				probe_error = "the unlocked FlameTower tile did not replace placement"
+				break
+			SmokeHelpers.push_mouse_click(get_tree(),
+				probe_cancel.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+			await get_tree().process_frame
+			await get_tree().process_frame
+			if str(research_main.get("_placement_kind")) != "" \
+					or str(research_main.get("_menu")) != "defense" \
+					or not probe_back.is_visible_in_tree():
+				probe_error = "Cancel did not clear placement while keeping Defense open"
+				break
+			SmokeHelpers.push_mouse_click(get_tree(),
+				probe_back.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+			await get_tree().process_frame
+			await get_tree().process_frame
+			if str(research_main.get("_menu")) != "root":
+				probe_error = "Back did not return to the root build row after the unlocked-tower probe"
+				break
 			# Keep the capture's build-grid research locks on the live opening
 			# state while only the research card carries the probe points; no
 			# gameplay command or resource changes, and Main restores the whole
@@ -4416,17 +4750,147 @@ func _run() -> void:
 			5.0, "Worker 2 did not reselect before the placement/order crossover probes"):
 		return
 
-	# HPA-698 build tiles mirror the controller-owned placement kind, not
-	# transient focus: the armed tile stays lit through focus and selection
-	# changes, moves to a newly armed kind, and clears on Cancel without a
-	# command.
+	# HPA-1349 build menu: root shows City/Defense only, a real category click
+	# opens that authored submenu with Back focused, and a hidden tile can
+	# neither take the click nor take keyboard focus. Navigation issues no
+	# command and changes no selection.
 	var crossover_main := get_node("Main") as Node3D
 	var bunkhouse_tile := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
 	var wall_tile := get_node("Main/HUD/CommandPanel/BuildGrid/WallButton") as Button
+	var coal_furnace_tile := get_node("Main/HUD/CommandPanel/BuildGrid/CoalFurnaceButton") as Button
+	var depot_tile := get_node("Main/HUD/CommandPanel/BuildGrid/DepotButton") as Button
+	var flame_tile := get_node("Main/HUD/CommandPanel/BuildGrid/FlameTowerButton") as Button
+	var lance_tile := get_node("Main/HUD/CommandPanel/BuildGrid/CrystalLanceButton") as Button
+	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Container
+	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Container
+	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
+	var city_button := get_node("Main/HUD/CommandPanel/RootRow/CityButton") as Button
+	var defense_button := get_node("Main/HUD/CommandPanel/RootRow/DefenseButton") as Button
+	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
+	if str(crossover_main.get("_menu")) != "root" \
+			or not city_button.is_visible_in_tree() or not defense_button.is_visible_in_tree() \
+			or not root_row.is_visible_in_tree() or build_grid.is_visible_in_tree() \
+			or back_button.is_visible_in_tree() or heading.text != "BUILD":
+		_fail("build menu does not open on the root City/Defense row")
+		return
+	for node in build_grid.get_children():
+		if (node as Button).is_visible_in_tree():
+			_fail("root build menu still shows the %s tile" % node.name)
+			return
+	var menu_revision := int(GrusBridge.command_feedback_revision())
+	var menu_selection := (crossover_main.get("selected_ids") as Array).duplicate()
+	# A click at a hidden tile's last laid-out rect must reach no build control:
+	# the point sits over the root row's blank lower region.
+	SmokeHelpers.push_mouse_click(get_tree(), coal_furnace_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_placement_kind")) != "" \
+			or str(crossover_main.get("_menu")) != "root" \
+			or int(GrusBridge.command_feedback_revision()) != menu_revision \
+			or not _ring(unit_two).visible:
+		_fail("a hidden build tile intercepted the root-row click")
+		return
+	# The visible root row is the only row keyboard focus can walk into.
+	city_button.grab_focus()
+	await get_tree().process_frame
+	_key_tap(KEY_RIGHT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if get_viewport().gui_get_focus_owner() != defense_button:
+		_fail("root keyboard focus did not move from City to Defense")
+		return
+	_key_tap(KEY_RIGHT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var root_focus: Control = get_viewport().gui_get_focus_owner()
+	for node in build_grid.get_children():
+		if root_focus == node:
+			_fail("a hidden %s build tile took keyboard focus at root" % node.name)
+			return
+	# City opens through a real click: Back first, only the four city tiles.
+	SmokeHelpers.push_mouse_click(get_tree(), city_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_menu")) != "city" or back_button.is_visible_in_tree() == false \
+			or root_row.is_visible_in_tree() or not build_grid.is_visible_in_tree() \
+			or heading.text != "BUILD / CITY" \
+			or get_viewport().gui_get_focus_owner() != back_button:
+		_fail("City did not open its submenu with Back focused: menu=%s heading=%s focus=%s" % [
+			crossover_main.get("_menu"), heading.text, get_viewport().gui_get_focus_owner()])
+		return
+	var visible_city: Array[String] = []
+	for node in build_grid.get_children():
+		if (node as Button).is_visible_in_tree():
+			visible_city.append(str(node.get_meta("kind", "")))
+	if visible_city != ["Bunkhouse", "Depot", "Barracks", "CoalFurnace"]:
+		_fail("City submenu shows %s" % [visible_city])
+		return
+	if int(GrusBridge.command_feedback_revision()) != menu_revision \
+			or (crossover_main.get("selected_ids") as Array) != menu_selection:
+		_fail("opening City dispatched a command or changed the selection")
+		return
+	# Back returns to root and restores the originating category's focus.
+	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_menu")) != "root" or back_button.is_visible_in_tree() \
+			or not root_row.is_visible_in_tree() or build_grid.is_visible_in_tree() \
+			or heading.text != "BUILD" \
+			or get_viewport().gui_get_focus_owner() != city_button \
+			or int(GrusBridge.command_feedback_revision()) != menu_revision \
+			or (crossover_main.get("selected_ids") as Array) != menu_selection:
+		_fail("Back did not restore root and the originating City focus")
+		return
+	# Defense opens with Back first and its five authored tiles in order.
+	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_menu")) != "defense" or not back_button.is_visible_in_tree() \
+			or root_row.is_visible_in_tree() or not build_grid.is_visible_in_tree() \
+			or heading.text != "BUILD / DEFENSE" \
+			or get_viewport().gui_get_focus_owner() != back_button:
+		_fail("Defense did not open its submenu with Back focused")
+		return
+	var visible_defense: Array[String] = []
+	for node in build_grid.get_children():
+		if (node as Button).is_visible_in_tree():
+			visible_defense.append(str(node.get_meta("kind", "")))
+	if visible_defense != ["Wall", "Gate", "GunTurret", "FlameTower", "CrystalLance"]:
+		_fail("Defense submenu shows %s" % [visible_defense])
+		return
+	# Locked towers are visible and painted locked, but a real click on each
+	# must dispatch nothing and leave the selection and feedback revision alone.
+	if not flame_tile.disabled or not lance_tile.disabled:
+		_fail("advanced towers are not the live locks at the opening stockpile")
+		return
+	var locked_revision := int(GrusBridge.command_feedback_revision())
+	SmokeHelpers.push_mouse_click(get_tree(), flame_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	SmokeHelpers.push_mouse_click(get_tree(), lance_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_placement_kind")) != "" \
+			or int(GrusBridge.command_feedback_revision()) != locked_revision \
+			or (crossover_main.get("selected_ids") as Array) != menu_selection \
+			or not _ring(unit_two).visible or str(crossover_main.get("_menu")) != "defense":
+		_fail("locked build tile dispatched a command, armed placement, changed selection or closed its submenu")
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_menu")) != "root" \
+			or get_viewport().gui_get_focus_owner() != defense_button:
+		_fail("Back from Defense did not restore root and the Defense focus")
+		return
+	# Return to City as needed before the armed-tile probes.
+	var city_menu_error = await SmokeHelpers.open_build_menu(get_tree(), bunkhouse_tile)
+	if not city_menu_error.is_empty():
+		_fail(city_menu_error)
+		return
 	# HPA-698 command-tile states through the real control tree: the idle
 	# field is the quiet plate, a true lock keeps the painted locked frame,
 	# and a real click on that lock must not arm or dispatch anything.
-	var flame_tile := get_node("Main/HUD/CommandPanel/BuildGrid/FlameTowerButton") as Button
 	var locked_card := flame_tile.get_theme_stylebox("disabled") as StyleBoxTexture
 	if bunkhouse_tile.disabled or bunkhouse_tile.theme_type_variation != &"CommandTile" \
 			or not flame_tile.disabled or locked_card == null or locked_card.texture == null \
@@ -4446,7 +4910,6 @@ func _run() -> void:
 	# Pointer-hover evidence on the quiet plate: real motion over the still
 	# affordable Depot tile, captured after the frame settles.
 	if SmokeHelpers.capture_enabled():
-		var depot_tile := get_node("Main/HUD/CommandPanel/BuildGrid/DepotButton") as Button
 		var hover_motion := InputEventMouseMotion.new()
 		hover_motion.position = depot_tile.get_global_rect().get_center()
 		get_tree().root.push_input(hover_motion)
@@ -4455,15 +4918,6 @@ func _run() -> void:
 	var hover_tile_capture := await SmokeHelpers.capture_frame(get_tree(), "command-tiles-hover")
 	if not hover_tile_capture.is_empty():
 		_fail(hover_tile_capture)
-		return
-	var locked_revision := int(GrusBridge.command_feedback_revision())
-	SmokeHelpers.push_mouse_click(get_tree(), flame_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_placement_kind")) != "" \
-			or int(GrusBridge.command_feedback_revision()) != locked_revision \
-			or not _ring(unit_two).visible:
-		_fail("locked build tile dispatched a command, armed placement or dropped the selection")
 		return
 	if not await _arm_defense(crossover_main, bunkhouse_tile, "Bunkhouse"):
 		return
@@ -4475,28 +4929,28 @@ func _run() -> void:
 		return
 	# Focus must read as its own bright ring outside the plate — never as the
 	# armed cyan frame or the quiet hover edge — while the Bunkhouse stays the
-	# one armed tile. HPA-698 fix round: Wall's focus is reached with real
-	# keyboard navigation, not grab_focus. Return focus to the armed Bunkhouse
-	# (the real click's focus was moved by the placement check above), then
-	# walk the build grid with real KEY_RIGHT events.
+	# one armed tile. HPA-698 fix round: the focused tile is reached with real
+	# keyboard navigation within City, not grab_focus. Nonadjacent Depot is
+	# the unfocused comparison so the four-pixel outside band cannot sample a
+	# neighbouring focus ring (Barracks sits between Depot and CoalFurnace).
 	bunkhouse_tile.grab_focus()
 	await get_tree().process_frame
 	var focus_owner: Control = get_viewport().gui_get_focus_owner()
 	for _step in 4:
-		if focus_owner == wall_tile:
+		if focus_owner == coal_furnace_tile:
 			break
 		_key_tap(KEY_RIGHT)
 		await get_tree().process_frame
 		focus_owner = get_viewport().gui_get_focus_owner()
-	var focus_ring := wall_tile.get_theme_stylebox("focus") as StyleBoxFlat
-	if focus_owner != wall_tile \
+	var focus_ring := coal_furnace_tile.get_theme_stylebox("focus") as StyleBoxFlat
+	if focus_owner != coal_furnace_tile \
 			or focus_ring == null or focus_ring.draw_center \
 			or focus_ring.border_width_left < 2 \
 			or focus_ring.get_expand_margin(SIDE_LEFT) < 2.0 \
 			or SmokeHelpers.linear_luminance(focus_ring.border_color) < 0.8 \
-			or not bunkhouse_tile.button_pressed or wall_tile.button_pressed \
+			or not bunkhouse_tile.button_pressed or coal_furnace_tile.button_pressed \
 			or str(crossover_main.get("_placement_kind")) != "Bunkhouse":
-		_fail("real keyboard navigation did not reach Wall with a bright ring while Bunkhouse stayed armed: owner=%s ring=%s placement=%s" % [
+		_fail("real keyboard navigation did not reach CoalFurnace with a bright ring while Bunkhouse stayed armed: owner=%s ring=%s placement=%s" % [
 			focus_owner, focus_ring, str(crossover_main.get("_placement_kind"))])
 		return
 	# HPA-698 readability follow-up: the price band stays legible in the armed
@@ -4505,18 +4959,16 @@ func _run() -> void:
 	if not armed_price.is_empty():
 		_fail(armed_price)
 		return
-	var focused_price := SmokeHelpers.command_price_error(wall_tile, "focused Wall")
+	var focused_price := SmokeHelpers.command_price_error(coal_furnace_tile, "focused CoalFurnace")
 	if not focused_price.is_empty():
 		_fail(focused_price)
 		return
 	# HPA-698 fix round: where a real renderer exists, prove the configured
-	# focus ring is actually painted outside the Wall plate while an unfocused
-	# tile's same outside band stays dark. Headless has no viewport pixels; the
-	# windowed run prints the counts. The focused tile's price band was checked
-	# above, so the ring and the price are evidence of the same state.
-	var depot_compare := get_node("Main/HUD/CommandPanel/BuildGrid/DepotButton") as Button
-	var rendered_focus := await _rendered_focus_error(wall_tile, depot_compare,
-		"keyboard-focused Wall")
+	# focus ring is actually painted outside the focused plate while an
+	# unfocused, nonadjacent tile's same outside band stays dark. Headless has
+	# no viewport pixels; the windowed run prints the counts.
+	var rendered_focus := await _rendered_focus_error(coal_furnace_tile, depot_tile,
+		"keyboard-focused CoalFurnace")
 	if not rendered_focus.is_empty():
 		_fail(rendered_focus)
 		return
@@ -4546,10 +4998,29 @@ func _run() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	if str(crossover_main.get("_placement_kind")) != "Bunkhouse" \
-			or not bunkhouse_tile.button_pressed or not _ring(unit_one).visible:
+			or not bunkhouse_tile.button_pressed or not _ring(unit_one).visible \
+			or str(crossover_main.get("_menu")) != "city":
 		_fail("real selection transition cleared the armed build tile or its placement")
 		return
+	# Back while placement is armed cancels it (ghost and generation bump),
+	# restores the City focus and issues no command; the Wall tile is then
+	# reached through a real Defense click.
 	var tile_transition_revision := int(GrusBridge.command_feedback_revision())
+	var generation_before_back := int(crossover_main.get("_placement_generation"))
+	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_placement_kind")) != "" \
+			or int(crossover_main.get("_placement_generation")) <= generation_before_back \
+			or (crossover_main.get("_preview_box") as Node3D).visible \
+			or str(crossover_main.get("_menu")) != "root" \
+			or get_viewport().gui_get_focus_owner() != city_button \
+			or int(GrusBridge.command_feedback_revision()) != tile_transition_revision:
+		_fail("Back while armed did not clear placement, restore root focus or leave feedback alone")
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
 	SmokeHelpers.push_mouse_click(get_tree(), wall_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -4563,8 +5034,10 @@ func _run() -> void:
 	await get_tree().process_frame
 	if str(crossover_main.get("_placement_kind")) != "" or wall_tile.button_pressed \
 			or bunkhouse_tile.button_pressed or command_status.text != "Placement canceled" \
-			or int(GrusBridge.command_feedback_revision()) != tile_transition_revision:
-		_fail("Cancel left an armed build tile lit or dispatched a command")
+			or int(GrusBridge.command_feedback_revision()) != tile_transition_revision \
+			or str(crossover_main.get("_menu")) != "defense" \
+			or not back_button.is_visible_in_tree():
+		_fail("Cancel left an armed build tile lit, dispatched a command or closed the submenu")
 		return
 
 	# HPA-698 targeting modes are mutually exclusive. A build tile and an
@@ -4573,6 +5046,10 @@ func _run() -> void:
 	# execute the modal order rather than merely canceling placement.
 	if not _ring(unit_two).visible:
 		_fail("Worker 2 is not selected before the placement/order crossover probes")
+		return
+	var crossover_menu_error = await SmokeHelpers.open_build_menu(get_tree(), bunkhouse_tile)
+	if not crossover_menu_error.is_empty():
+		_fail(crossover_menu_error)
 		return
 	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
@@ -4961,9 +5438,11 @@ func _run() -> void:
 			_fail("%s build button does not display its catalogue cost/time: %s" % [listed_kind, catalogue_button.tooltip_text])
 			return
 
-	# Queue an ordinary building, then choose another build mode before the
-	# authoritative result arrives. The older acceptance must not replace the
-	# player's newer mode or its status text.
+	# Queue an ordinary building, then choose another City build mode before
+	# the authoritative result arrives. The older acceptance must not replace
+	# the player's newer mode or its status text. Both tiles are in City, so no
+	# hidden cross-category click and no frame yield between the world click
+	# and the replacement tile click.
 	var bunkhouse_button := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
 	if not await _arm_defense(main, bunkhouse_button, "Bunkhouse"):
 		return
@@ -4978,19 +5457,19 @@ func _run() -> void:
 	if str(main.get("_placement_kind")) != "Bunkhouse":
 		_fail("ordinary placement cancelled before its authoritative response")
 		return
-	var wall_button := get_node("Main/HUD/CommandPanel/BuildGrid/WallButton") as Button
-	SmokeHelpers.push_mouse_click(get_tree(), wall_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	var wall_selection_status := command_status.text
-	if str(main.get("_placement_kind")) != "Wall" or not wall_selection_status.begins_with("Placing Wall"):
-		_fail("the newer Wall selection did not replace the pending Bunkhouse placement")
+	var depot_button := get_node("Main/HUD/CommandPanel/BuildGrid/DepotButton") as Button
+	SmokeHelpers.push_mouse_click(get_tree(), depot_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	var depot_selection_status := command_status.text
+	if str(main.get("_placement_kind")) != "Depot" or not depot_selection_status.begins_with("Placing Depot"):
+		_fail("the newer Depot selection did not replace the pending Bunkhouse placement")
 		return
 	if not await _wait_until(
 			func(): return get_tree().get_nodes_in_group("building_views").size() == buildings_before_stale + 1 \
 				and main.get("_pending_placement_requests").is_empty(),
 			10.0, "queued Bunkhouse was not authoritatively accepted"):
 		return
-	if str(main.get("_placement_kind")) != "Wall" or command_status.text != wall_selection_status:
-		_fail("the old Bunkhouse acceptance overrode the newer Wall selection")
+	if str(main.get("_placement_kind")) != "Depot" or command_status.text != depot_selection_status:
+		_fail("the old Bunkhouse acceptance overrode the newer Depot selection")
 		return
 
 	# With no later selection, an ordinary placement remains armed while
@@ -5013,6 +5492,74 @@ func _run() -> void:
 				and main.get("_pending_placement_requests").is_empty() \
 				and str(main.get("_placement_kind")) == "",
 			10.0, "ordinary Bunkhouse placement did not cancel after authoritative acceptance"):
+		return
+
+	# Back while an authoritative placement result is still pending: Back must
+	# bump the request generation and clear the ghost at once, the old
+	# acceptance must not rearm or overwrite the newer Wall mode reached
+	# through real category/tile clicks, and the accepted site must persist.
+	# A Wall keeps the pending site cheap so the later one-turret stock probe
+	# still starts with the stock it expects.
+	if not await _arm_defense(main, wall_tile, "Wall"):
+		return
+	var pending_anchor := _defense_placement_anchor(1, "Wall")
+	if pending_anchor.x < 0:
+		_fail("could not find a valid Wall anchor for the Back-pending probe")
+		return
+	var pending_screen := camera.unproject_position(
+		Vector3(pending_anchor.x + 0.25, 0.0, pending_anchor.y + 0.25))
+	var pending_hover := InputEventMouseMotion.new()
+	pending_hover.position = pending_screen
+	get_tree().root.push_input(pending_hover)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if not (main.get("_preview_box") as Node3D).visible:
+		_fail("placement ghost was not visible before the Back-pending probe")
+		return
+	var buildings_before_pending := get_tree().get_nodes_in_group("building_views").size()
+	var pending_generation := int(main.get("_placement_generation"))
+	SmokeHelpers.push_mouse_click(get_tree(), pending_screen, MOUSE_BUTTON_LEFT)
+	if (main.get("_pending_placement_requests") as Array).is_empty() \
+			or str(main.get("_placement_kind")) != "Wall":
+		_fail("Back-pending probe did not queue a Wall placement")
+		return
+	var back_revision := int(GrusBridge.command_feedback_revision())
+	# No frame yield between the queued world click and the newer Wall mode:
+	# the authoritative result is still pending when Wall arms.
+	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	if str(main.get("_placement_kind")) != "" \
+			or int(main.get("_placement_generation")) <= pending_generation \
+			or (main.get("_preview_box") as Node3D).visible:
+		_fail("Back did not immediately bump the generation and clear the ghost")
+		return
+	if str(main.get("_menu")) != "root" or get_viewport().gui_get_focus_owner() != defense_button:
+		_fail("Back from the pending placement did not restore root and Defense focus")
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	SmokeHelpers.push_mouse_click(get_tree(), wall_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	if str(main.get("_placement_kind")) != "Wall" \
+			or (main.get("_pending_placement_requests") as Array).is_empty() \
+			or int(GrusBridge.command_feedback_revision()) != back_revision:
+		_fail("the newer Wall mode did not take over while the old placement result was pending: menu=%s placement=%s pending=%d revision=%d->%d" % [
+			main.get("_menu"), main.get("_placement_kind"),
+			(main.get("_pending_placement_requests") as Array).size(),
+			back_revision, int(GrusBridge.command_feedback_revision())])
+		return
+	var wall_status := command_status.text
+	if not wall_status.begins_with("Placing Wall") \
+			or str(main.get("_menu")) != "defense" or not back_button.is_visible_in_tree():
+		_fail("Back-pending navigation did not land on Defense with Wall armed: %s" % wall_status)
+		return
+	if not await _wait_until(
+			func(): return get_tree().get_nodes_in_group("building_views").size() == buildings_before_pending + 1 \
+				and main.get("_pending_placement_requests").is_empty(),
+			10.0, "the old Wall placement was not authoritatively accepted"):
+		return
+	if str(main.get("_placement_kind")) != "Wall" or not wall_tile.button_pressed \
+			or command_status.text != wall_status or str(main.get("_menu")) != "defense" \
+			or get_tree().get_nodes_in_group("building_views").size() != buildings_before_pending + 1:
+		_fail("the old Wall acceptance rearmed, overwrote Wall or dropped the accepted site: placement=%s status=%s" % [
+			main.get("_placement_kind"), command_status.text])
 		return
 
 	for defense_kind in ["Wall", "Gate"]:
@@ -5040,8 +5587,10 @@ func _run() -> void:
 				await get_tree().physics_frame
 			if str(main.get("_placement_kind")) != "" \
 					or int(GrusBridge.command_feedback_revision()) != revision_before_right_click \
-					or command_status.text != status_before_right_click:
-				_fail("right-click while placing did not cancel without a contextual command")
+					or command_status.text != status_before_right_click \
+					or str(main.get("_menu")) != "defense" \
+					or not back_button.is_visible_in_tree():
+				_fail("right-click while placing did not cancel without a contextual command or closed the submenu")
 				return
 
 	# HPA-291/HPA-697: an unfinished building renders the shared painted
@@ -5123,24 +5672,108 @@ func _run() -> void:
 	var phase_before_escape := str(GrusBridge.session_snapshot().get("phase", ""))
 	var status_before_escape := command_status.text
 	var revision_before_escape := int(GrusBridge.command_feedback_revision())
+	if str(main.get("_placement_kind")) != "GunTurret" \
+			or str(main.get("_menu")) != "defense" or not back_button.is_visible_in_tree():
+		_fail("Esc chain does not start in Defense with GunTurret armed")
+		return
+	gun_turret_button.grab_focus()
+	await get_tree().process_frame
 	_key_tap(KEY_ESCAPE)
 	# The Esc key flushes with the next process frame, so wait on the
 	# placement mode clearing rather than a fixed physics-frame count that
 	# slow windowed rendering can burn before the flush.
 	if not await _wait_until(func():
 			return str(main.get("_placement_kind")) == "",
-			10.0, "Esc did not cancel Gate placement"):
+			10.0, "Esc did not cancel GunTurret placement"):
 		return
 	for _frame in range(3):
 		await get_tree().physics_frame
 	if str(main.get("_placement_kind")) != "" \
 			or phase_before_escape != "Playing" \
 			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing" \
+			or str(main.get("_menu")) != "defense" or not back_button.is_visible_in_tree() \
 			or not (get_node("Main/HUD/PauseButton") as Button).visible \
 			or (get_node("Main/HUD/SessionPanel") as Control).visible \
 			or int(GrusBridge.command_feedback_revision()) != revision_before_escape \
 			or command_status.text != status_before_escape:
-		_fail("Esc did not cancel Gate placement before pausing or dispatching a command")
+		_fail("Esc did not clear placement while keeping the Defense submenu and Playing phase")
+		return
+	# A held-key echo must not peel a second layer.
+	var echo := InputEventKey.new()
+	echo.keycode = KEY_ESCAPE
+	echo.pressed = true
+	echo.echo = true
+	Input.parse_input_event(echo)
+	for _frame in range(4):
+		await get_tree().physics_frame
+	if str(main.get("_menu")) != "defense" \
+			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing" \
+			or str(main.get("_placement_kind")) != "" or str(main.get("_armed_order")) != "":
+		_fail("Esc echo peeled an extra layer of the cancel/submenu/pause chain")
+		return
+	# The next press independently clears an armed order and keeps the menu.
+	SmokeHelpers.push_mouse_click(get_tree(), move_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	if str(main.get("_armed_order")) != "move" or str(main.get("_menu")) != "defense":
+		_fail("Move order did not arm inside the open Defense submenu")
+		return
+	# Back is UI-only: it returns to root and leaves the visible armed order
+	# alone; re-entering Defense preserves it until Esc consumes it.
+	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_menu")) != "root" or str(main.get("_armed_order")) != "move" \
+			or str(main.get("_placement_kind")) != "" \
+			or get_viewport().gui_get_focus_owner() != defense_button:
+		_fail("Back cleared the armed order instead of only leaving the submenu")
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_menu")) != "defense" or str(main.get("_armed_order")) != "move" \
+			or get_viewport().gui_get_focus_owner() != back_button:
+		_fail("re-entering Defense lost the still-armed order or Back focus")
+		return
+	_key_tap(KEY_ESCAPE)
+	if not await _wait_until(func(): return str(main.get("_armed_order")) == "",
+			10.0, "Esc did not clear the armed order"):
+		return
+	for _frame in range(3):
+		await get_tree().physics_frame
+	if str(main.get("_placement_kind")) != "" or str(main.get("_menu")) != "defense" \
+			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
+		_fail("disarming the order also closed the submenu or paused")
+		return
+	# The next press closes the submenu back to root; one more pauses; the
+	# Paused Esc resumes through the existing cancel/resume branch.
+	_key_tap(KEY_ESCAPE)
+	if not await _wait_until(func(): return str(main.get("_menu")) == "root",
+			10.0, "Esc did not close the Defense submenu"):
+		return
+	for _frame in range(3):
+		await get_tree().physics_frame
+	if str(GrusBridge.session_snapshot().get("phase", "")) != "Playing" \
+			or not root_row.is_visible_in_tree() or build_grid.is_visible_in_tree() \
+			or back_button.is_visible_in_tree() \
+			or get_viewport().gui_get_focus_owner() != defense_button:
+		_fail("closing the submenu did not restore root, Playing and the Defense focus")
+		return
+	_key_tap(KEY_ESCAPE)
+	if not await _wait_until(func():
+			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
+			10.0, "Esc did not pause after the submenu closed"):
+		return
+	if str(main.get("_menu")) != "root" or not root_row.is_visible_in_tree():
+		_fail("Paused did not preserve the root build menu")
+		return
+	_key_tap(KEY_ESCAPE)
+	if not await _wait_until(func():
+			return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
+			10.0, "Paused Esc did not resume"):
+		return
+	if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
+			or str(main.get("_armed_order")) != "":
+		_fail("resume did not preserve the root menu and clear targeting")
 		return
 
 	# Static research catalogue: the panel's own target, the serialized
@@ -5164,12 +5797,48 @@ func _run() -> void:
 		_fail("Analyze button does not render the catalogue cost/gain: %s" % [analyze_button.text])
 		return
 
-	# The two advanced towers fill the last cells of the 5x2 BuildGrid and
-	# bind their catalogue unlock thresholds; every other kind binds zero.
-	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as GridContainer
-	if build_grid.columns != 5 or build_grid.get_child_count() != 9:
-		_fail("BuildGrid is not the 5x2 layout with the two advanced towers: cols=%d children=%d" % [build_grid.columns, build_grid.get_child_count()])
+	# BuildGrid is one HBox; scene metadata owns the exact City/Defense
+	# memberships and order, and root hides the whole grid. The two advanced
+	# towers keep their catalogue unlock thresholds; every other kind binds
+	# zero.
+	var hbox_build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as HBoxContainer
+	if hbox_build_grid == null or hbox_build_grid.get_child_count() != 9:
+		_fail("BuildGrid is not the nine-tile HBox")
 		return
+	var city_members: Array[String] = []
+	var defense_members: Array[String] = []
+	for node in hbox_build_grid.get_children():
+		var member_button := node as Button
+		if member_button == null:
+			_fail("BuildGrid contains a non-Button child %s" % node.name)
+			return
+		var member := str(member_button.get_meta("kind", ""))
+		match str(member_button.get_meta("category", "")):
+			"city":
+				city_members.append(member)
+			"defense":
+				defense_members.append(member)
+			_:
+				_fail("%s has no city/defense scene category" % member_button.name)
+				return
+	if city_members != ["Bunkhouse", "Depot", "Barracks", "CoalFurnace"] \
+			or defense_members != ["Wall", "Gate", "GunTurret", "FlameTower", "CrystalLance"]:
+		_fail("BuildGrid categories are not the authored memberships: city=%s defense=%s" % [
+			city_members, defense_members])
+		return
+	var menu_root := get_node("Main/HUD/CommandPanel/RootRow") as Container
+	var menu_back := get_node("Main/HUD/CommandPanel/BackButton") as Button
+	if str(main.get("_menu")) != "root" or not menu_root.is_visible_in_tree() \
+			or hbox_build_grid.is_visible_in_tree() or menu_back.is_visible_in_tree() \
+			or not hbox_build_grid.get_global_rect().size.is_equal_approx(Vector2(454.0, 72.0)) \
+			or not is_equal_approx(hbox_build_grid.get_global_rect().position.y,
+				menu_back.get_global_rect().position.y):
+		_fail("root build menu is not the hidden 454 px grid beside Back")
+		return
+	for node in hbox_build_grid.get_children():
+		if (node as Button).is_visible_in_tree():
+			_fail("%s is visible on the root build row" % node.name)
+			return
 	for tower_kind in ["FlameTower", "CrystalLance"]:
 		var tower_button := get_node("Main/HUD/CommandPanel/BuildGrid/%sButton" % tower_kind) as Button
 		var tower_entry: Dictionary = building_catalogue.get(tower_kind, {})
@@ -5215,7 +5884,7 @@ func _run() -> void:
 		return
 	# Lock presentation is a per-frame rule: every build button is disabled
 	# exactly while the live points fall short of its catalogue threshold.
-	for grid_button in build_grid.get_children():
+	for grid_button in hbox_build_grid.get_children():
 		var required := float(grid_button.get_meta("unlock_points", 0))
 		var want_disabled := required > 0.0 and live_points < required
 		if grid_button.disabled != want_disabled:
