@@ -312,37 +312,61 @@ func _backing_pixel_size() -> Vector2i:
 ## window size moves between frames; content_scale_size and the one logical
 ## 1280x720 layout never change, and every real input stays at the baseline.
 ## The bounded waits are on the backing-pixel size, and capture_frame itself
-## proves the saved image's exact dimensions. Returns "" on success.
+## proves the saved image's exact dimensions. After each capture returns, the
+## requested backing size, the logical viewport and the board predicate are
+## checked again before the next resize, so a frame saved for a different
+## size/state can never count as this checkpoint. Returns "" on success.
 func _capture_board_pair(file_name: String, state_error: Callable) -> String:
 	var window := get_window()
-	var logical := Vector2(TEST_VIEWPORT_SIZE)
-	if window.content_scale_size != TEST_VIEWPORT_SIZE:
+	var baseline := TEST_VIEWPORT_SIZE
+	var hd := Vector2i(1920, 1080)
+	var logical := Vector2(baseline)
+	# capture_frame compares the image against the backing size at its own
+	# check instant, not the size named by the file; this recheck closes the
+	# window between that check and the next resize.
+	var verify_capture := func(requested: Vector2i) -> String:
+		if _backing_pixel_size() != requested:
+			return "capture %s saved for %s backing pixels, not the requested %s" % [
+				file_name, _backing_pixel_size(), requested]
+		if window.content_scale_size != baseline:
+			return "capture %s content scale changed to %s" % [file_name, window.content_scale_size]
+		if get_viewport().get_visible_rect().size != logical:
+			return "capture %s logical viewport changed to %s" % [
+				file_name, get_viewport().get_visible_rect().size]
+		return str(state_error.call())
+	if window.content_scale_size != baseline:
 		return "capture content scale is %s, not the 1280x720 baseline" % window.content_scale_size
-	if _backing_pixel_size() != TEST_VIEWPORT_SIZE:
+	if _backing_pixel_size() != baseline:
 		return "baseline renders %s backing pixels, not 1280x720" % _backing_pixel_size()
 	var error := str(state_error.call())
 	if error.is_empty():
-		error = await SmokeHelpers.capture_frame(get_tree(), "%s-1280x720" % file_name)
+		error = await SmokeHelpers.capture_frame(get_tree(),
+			"%s-%dx%d" % [file_name, baseline.x, baseline.y])
 	if not error.is_empty():
 		return error
-	window.size = Vector2i(1920, 1080)
-	if not await _wait_until(func(): return _backing_pixel_size() == Vector2i(1920, 1080),
+	error = str(verify_capture.call(baseline))
+	if not error.is_empty():
+		return error
+	window.size = hd
+	if not await _wait_until(func(): return _backing_pixel_size() == hd,
 			5.0, "window resize to 1920x1080 did not render 1920x1080 backing pixels"):
 		return "window resize to 1920x1080 did not settle"
 	if get_viewport().get_visible_rect().size != logical:
 		return "logical viewport changed to %s with the 1920x1080 window" % get_viewport().get_visible_rect().size
 	error = str(state_error.call())
 	if error.is_empty():
-		error = await SmokeHelpers.capture_frame(get_tree(), "%s-1920x1080" % file_name)
+		error = await SmokeHelpers.capture_frame(get_tree(),
+			"%s-%dx%d" % [file_name, hd.x, hd.y])
 	if not error.is_empty():
 		return error
-	window.size = TEST_VIEWPORT_SIZE
-	if not await _wait_until(func(): return _backing_pixel_size() == TEST_VIEWPORT_SIZE,
+	error = str(verify_capture.call(hd))
+	if not error.is_empty():
+		return error
+	window.size = baseline
+	if not await _wait_until(func(): return _backing_pixel_size() == baseline,
 			5.0, "window restore to 1280x720 did not render 1280x720 backing pixels"):
 		return "window restore to 1280x720 did not settle"
-	if get_viewport().get_visible_rect().size != logical:
-		return "logical viewport changed to %s after the 1280x720 restore" % get_viewport().get_visible_rect().size
-	return str(state_error.call())
+	return str(verify_capture.call(baseline))
 
 ## HPA-1349 §4 board checkpoints: A is the real post-Start root row with
 ## nothing selected; B is the real Defense submenu with GunTurret armed and
