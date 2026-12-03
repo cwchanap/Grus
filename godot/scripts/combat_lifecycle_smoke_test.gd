@@ -906,14 +906,29 @@ func _run() -> void:
 	# Guards, so the subsequent real right-click is an accepted command and is
 	# awaited authoritatively below.
 	var bunkhouse_tile := _button("HUD/CommandPanel/BuildGrid/BunkhouseButton")
+	# Navigate the real City submenu on the 1x clock so its category click
+	# cannot burn the last prep seconds at 5x before the wave launches.
+	if not GrusBridge.set_sim_speed(1.0):
+		_fail("failed to slow the sim for the build-menu navigation")
+		return
+	var bunkhouse_menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), bunkhouse_tile)
+	if not bunkhouse_menu_error.is_empty():
+		_fail(bunkhouse_menu_error)
+		return
 	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
+	if not GrusBridge.set_sim_speed(5.0):
+		_fail("failed to restore the combat march after the build-menu navigation")
+		return
 	if str(_main._placement_kind) != "Bunkhouse" or str(_main._armed_order) != "":
 		_fail("build tile did not arm placement before the Guard attack-move crossover")
 		return
 	await _key_tap(KEY_A)
 	if str(_main._placement_kind) != "" or str(_main._armed_order) != "attack_move":
 		_fail("controller A-key did not leave placement before arming Guard attack-move")
+		return
+	if str(_main.get("_menu")) != "city" or not bunkhouse_tile.is_visible_in_tree():
+		_fail("A-key placement cancel closed the City submenu")
 		return
 	var defender_screen: Vector2 = _main.camera.unproject_position(Vector3(defender_target.x, 0.0, defender_target.y))
 	# The "queued" text is a synchronous transient written inside the input
@@ -1077,6 +1092,10 @@ func _run() -> void:
 	if not await _wait_until(func(): return str(_main._armed_order) == "", 5.0,
 			"Paused phase did not clear the armed order"):
 		return
+	if str(_main.get("_menu")) != "city" \
+			or not _button("HUD/CommandPanel/BuildGrid/BunkhouseButton").is_visible_in_tree():
+		_fail("Pause dismissed the open City submenu")
+		return
 	if not await _wait_until(
 			func(): return _session_panel().visible \
 					and _button("HUD/SessionPanel/ResumeButton").visible \
@@ -1175,13 +1194,30 @@ func _run() -> void:
 	if not await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing", 5.0,
 			"real Enter on focused Resume never resumed to Playing"):
 		return
-	# Re-enter Pause so the original real mouse Resume click remains covered:
-	# the open drawer closes on the first Esc, the second pauses, then Tab
-	# reopens the inspection drawer for the unchanged survive-Resume check.
+	if str(_main.get("_menu")) != "city" \
+			or not _button("HUD/CommandPanel/BuildGrid/BunkhouseButton").is_visible_in_tree():
+		_fail("Resume dismissed the open City submenu")
+		return
+	# Re-enter Pause so the original real mouse Resume click remains covered.
+	# The open drawer closes on the first Esc while the City submenu stays
+	# open; the second Esc closes City; the third pauses. Then Tab reopens the
+	# inspection drawer for the unchanged survive-Resume check.
 	await _key_tap(KEY_ESCAPE)
+	if not await _wait_until(func():
+			return not ug_drawer.visible \
+				and str(_main.get("_menu")) == "city" \
+				and str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
+			5.0, "first Esc did not close only the inspection drawer"):
+		return
+	await _key_tap(KEY_ESCAPE)
+	if not await _wait_until(func():
+			return str(_main.get("_menu")) == "root" \
+				and str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
+			5.0, "second Esc did not close only the City submenu"):
+		return
 	await _key_tap(KEY_ESCAPE)
 	if not await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused", 5.0,
-			"second real Pause leg never reached Paused"):
+			"third real Esc never reached Paused"):
 		return
 	await _key_tap(KEY_TAB)
 	if not await _wait_until(func():
@@ -1222,8 +1258,50 @@ func _run() -> void:
 		_fail("Research Center chip is not a damaged-health readout: '%s' %s" % [
 			rc_alert_label.text, rc_health_bar.value])
 		return
+	# HPA-1349: the terminal Result transition must also clear an armed build
+	# mode and its ghost. Arm Bunkhouse in City and hover a valid cell through
+	# real input while the Research Center is still alive. The arm leg rides
+	# 1x so the dying core cannot flip the phase between the clicks.
+	if not GrusBridge.set_sim_speed(1.0):
+		_fail("failed to slow the sim for the armed-Result probe")
+		return
+	var arm_menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), bunkhouse_tile)
+	if not arm_menu_error.is_empty():
+		_fail(arm_menu_error)
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	var ghost_anchor := SmokeHelpers.ring_anchor("Bunkhouse", _building_view(1))
+	if ghost_anchor.x < 0:
+		_fail("no valid Bunkhouse cell for the armed-Result probe")
+		return
+	var ghost_hover := InputEventMouseMotion.new()
+	ghost_hover.position = _main.camera.unproject_position(
+		Vector3(ghost_anchor.x + 0.25, 0.0, ghost_anchor.y + 0.25))
+	get_tree().root.push_input(ghost_hover)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var armed_ghost := _main.get_node("PlacementPreview") as MeshInstance3D
+	if str(_main.get("_placement_kind")) != "Bunkhouse" \
+			or str(_main.get("_menu")) != "city" \
+			or not bunkhouse_tile.is_visible_in_tree() \
+			or armed_ghost == null or not armed_ghost.visible:
+		_fail("could not arm and hover a Bunkhouse placement before the terminal defeat: placement=%s menu=%s ghost=%s" % [
+			str(_main.get("_placement_kind")), str(_main.get("_menu")),
+			str(armed_ghost != null and armed_ghost.visible)])
+		return
+	if not GrusBridge.set_sim_speed(5.0):
+		_fail("failed to restore the combat march after the armed-Result probe")
+		return
 	if not await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Result", 45.0,
 			"surviving aliens never destroyed the sole Research Center"):
+		return
+	if not await _wait_until(func():
+			return str(_main.get("_menu")) == "root" \
+				and str(_main.get("_placement_kind")) == "" \
+				and not armed_ghost.visible \
+				and not (_main.get_node("HUD/CommandPanel") as Control).visible,
+			5.0, "Result did not reset the build menu and clear the armed placement/ghost"):
 		return
 	# The controller hides the chip in _process, which can lag the physics-frame
 	# poll that saw the phase flip, so wait for it like the drawer below.
@@ -1553,6 +1631,12 @@ func _run() -> void:
 		if not (_main.get_node(path) as CanvasItem).visible:
 			_fail("restart did not restore in-match HUD %s" % path)
 			return
+	if str(_main.get("_menu")) != "root" \
+			or not (_main.get_node("HUD/CommandPanel/RootRow") as Control).is_visible_in_tree() \
+			or (_main.get_node("HUD/CommandPanel/BuildGrid") as Control).is_visible_in_tree() \
+			or (_main.get_node("HUD/CommandPanel/BackButton") as Control).is_visible_in_tree():
+		_fail("restart did not restore the root build menu")
+		return
 	if _button("HUD/SessionPanel/RestartButton").visible:
 		_fail("restart left the Result bar actions visible during Start")
 		return
