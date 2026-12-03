@@ -757,46 +757,55 @@ offset_bottom = 162.0
 theme_override_constants/separation = 6
 
 [node name="BunkhouseButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "Bunkhouse"
 metadata/category = "city"
 
 [node name="DepotButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "Depot"
 metadata/category = "city"
 
 [node name="BarracksButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "Barracks"
 metadata/category = "city"
 
 [node name="WallButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "Wall"
 metadata/category = "defense"
 
 [node name="GateButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "Gate"
 metadata/category = "defense"
 
 [node name="GunTurretButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "GunTurret"
 metadata/category = "defense"
 
 [node name="CoalFurnaceButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "CoalFurnace"
 metadata/category = "city"
 
 [node name="FlameTowerButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "FlameTower"
 metadata/category = "defense"
 
 [node name="CrystalLanceButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "CrystalLance"
 metadata/category = "defense"

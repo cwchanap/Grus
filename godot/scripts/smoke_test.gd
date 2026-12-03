@@ -300,6 +300,140 @@ func _place_defense_at(main: Node3D, camera: Camera3D, kind: String, anchor: Vec
 		return false
 	return true
 
+## The backing-pixel size capture_frame validates against: the logical
+## visible rect times the root stretch transform. A same-aspect window resize
+## leaves get_visible_rect().size unchanged, so the visible rect alone never
+## proves the resize landed.
+func _backing_pixel_size() -> Vector2i:
+	return Vector2i((get_tree().root.get_visible_rect().size \
+			* get_tree().root.get_stretch_transform().get_scale()).round())
+
+## HPA-1349 §4: one board state at both ticket-required resolutions. Only the
+## window size moves between frames; content_scale_size and the one logical
+## 1280x720 layout never change, and every real input stays at the baseline.
+## The bounded waits are on the backing-pixel size, and capture_frame itself
+## proves the saved image's exact dimensions. Returns "" on success.
+func _capture_board_pair(file_name: String, state_error: Callable) -> String:
+	var window := get_window()
+	var logical := Vector2(TEST_VIEWPORT_SIZE)
+	if window.content_scale_size != TEST_VIEWPORT_SIZE:
+		return "capture content scale is %s, not the 1280x720 baseline" % window.content_scale_size
+	if _backing_pixel_size() != TEST_VIEWPORT_SIZE:
+		return "baseline renders %s backing pixels, not 1280x720" % _backing_pixel_size()
+	var error := str(state_error.call())
+	if error.is_empty():
+		error = await SmokeHelpers.capture_frame(get_tree(), "%s-1280x720" % file_name)
+	if not error.is_empty():
+		return error
+	window.size = Vector2i(1920, 1080)
+	if not await _wait_until(func(): return _backing_pixel_size() == Vector2i(1920, 1080),
+			5.0, "window resize to 1920x1080 did not render 1920x1080 backing pixels"):
+		return "window resize to 1920x1080 did not settle"
+	if get_viewport().get_visible_rect().size != logical:
+		return "logical viewport changed to %s with the 1920x1080 window" % get_viewport().get_visible_rect().size
+	error = str(state_error.call())
+	if error.is_empty():
+		error = await SmokeHelpers.capture_frame(get_tree(), "%s-1920x1080" % file_name)
+	if not error.is_empty():
+		return error
+	window.size = TEST_VIEWPORT_SIZE
+	if not await _wait_until(func(): return _backing_pixel_size() == TEST_VIEWPORT_SIZE,
+			5.0, "window restore to 1280x720 did not render 1280x720 backing pixels"):
+		return "window restore to 1280x720 did not settle"
+	if get_viewport().get_visible_rect().size != logical:
+		return "logical viewport changed to %s after the 1280x720 restore" % get_viewport().get_visible_rect().size
+	return str(state_error.call())
+
+## HPA-1349 §4 board checkpoints: A is the real post-Start root row with
+## nothing selected; B is the real Defense submenu with GunTurret armed and
+## the settled green ghost at a valid explored cell, captured before any
+## world click or spend. All setup input runs at the 1280x720 baseline, and
+## the journey resumes from root with no selection.
+func _capture_board_states(camera: Camera3D) -> bool:
+	var main := get_node("Main") as Node3D
+	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
+	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Control
+	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
+	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
+	var defense_button := get_node("Main/HUD/CommandPanel/RootRow/DefenseButton") as Button
+	var gun_turret_button := get_node("Main/HUD/CommandPanel/BuildGrid/GunTurretButton") as Button
+	var preview_box := main.get("_preview_box") as MeshInstance3D
+	var board_root_state := func() -> String:
+		if str(main.get("_menu")) != "root" or not (main.get("selected_ids") as Array).is_empty() \
+				or str(main.get("_placement_kind")) != "" or preview_box.visible \
+				or heading.text != "BUILD" or not root_row.is_visible_in_tree() \
+				or back_button.is_visible_in_tree() or build_grid.is_visible_in_tree():
+			return "board A is not the root/no-selection state: menu=%s selection=%s placement=%s heading=%s" % [
+				main.get("_menu"), main.get("selected_ids"), main.get("_placement_kind"), heading.text]
+		return ""
+	var board_root_error := str(board_root_state.call())
+	if board_root_error.is_empty():
+		board_root_error = await _capture_board_pair("hpa-1349-board-a-root", board_root_state)
+	if not board_root_error.is_empty():
+		_fail(board_root_error)
+		return false
+	print("HPA1349_BOARD_A menu=root selection=none captures=1280x720,1920x1080")
+
+	var arm_revision := int(GrusBridge.command_feedback_revision())
+	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_menu")) != "defense" or not gun_turret_button.is_visible_in_tree():
+		_fail("board B: the real Defense category click did not open its submenu")
+		return false
+	SmokeHelpers.push_mouse_click(get_tree(), gun_turret_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_placement_kind")) != "GunTurret" or not gun_turret_button.button_pressed \
+			or int(GrusBridge.command_feedback_revision()) != arm_revision:
+		_fail("board B: the real GunTurret click did not arm placement without a command")
+		return false
+	var anchor := _defense_placement_anchor(1, "GunTurret")
+	if anchor.x < 0:
+		_fail("board B: no valid explored GunTurret cell projects outside the HUD")
+		return false
+	var hover := InputEventMouseMotion.new()
+	hover.position = camera.unproject_position(Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25))
+	get_tree().root.push_input(hover)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var board_armed_state := func() -> String:
+		var material := preview_box.material_override as StandardMaterial3D
+		if str(main.get("_menu")) != "defense" or str(main.get("_placement_kind")) != "GunTurret" \
+				or not gun_turret_button.button_pressed or heading.text != "BUILD / DEFENSE" \
+				or not preview_box.visible or material == null \
+				or not (material.albedo_color.g > 0.7 and material.albedo_color.r < 0.5):
+			return "board B lost the armed green-ghost state: menu=%s placement=%s heading=%s ghost=%s" % [
+				main.get("_menu"), main.get("_placement_kind"), heading.text,
+				material.albedo_color if material != null else null]
+		return ""
+	var board_armed_error := str(board_armed_state.call())
+	if board_armed_error.is_empty():
+		board_armed_error = await _capture_board_pair("hpa-1349-board-b-defense-armed", board_armed_state)
+	if not board_armed_error.is_empty():
+		_fail(board_armed_error)
+		return false
+	var ghost_material := preview_box.material_override as StandardMaterial3D
+	print("HPA1349_BOARD_B menu=defense placement=GunTurret anchor=%s screen=%s ghost=%s captures=1280x720,1920x1080" % [
+		anchor, hover.position, ghost_material.albedo_color if ghost_material != null else null])
+	# Cancel/return without a world click or spend, so the existing journey
+	# resumes from the same root/no-selection state it expects.
+	SmokeHelpers.push_mouse_click(get_tree(), hover.position, MOUSE_BUTTON_RIGHT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_placement_kind")) != "" or preview_box.visible \
+			or str(main.get("_menu")) != "defense":
+		_fail("board B right-click did not clear placement while keeping Defense open")
+		return false
+	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_menu")) != "root" or not (main.get("selected_ids") as Array).is_empty() \
+			or back_button.is_visible_in_tree():
+		_fail("board B Back did not restore the root/no-selection state")
+		return false
+	return true
+
 func _move_scout(unit_id: int, target: Vector2, what: String) -> bool:
 	var revision_before := int(GrusBridge.command_feedback_revision())
 	if not GrusBridge.move_units(PackedInt32Array([unit_id]), target):
@@ -3075,6 +3209,13 @@ func _run() -> void:
 				return "logical=%s interpolated=%s projection=%s expected=%s" % [
 					camera.global_transform, camera.get_global_transform_interpolated(),
 					camera.unproject_position(edge_probe_point), edge_probe_screen]):
+		return
+
+	# HPA-1349 §4 visual gate: the real post-Start root row and the real
+	# Defense/GunTurret armed green ghost, each at 1280x720 and 1920x1080 on
+	# the one logical layout. Opt-in, capture-only: without GRUS_CAPTURE_DIR
+	# neither the window resize nor the extra input runs.
+	if SmokeHelpers.capture_enabled() and not await _capture_board_states(camera):
 		return
 
 	var command_status := get_node("Main/HUD/CommandStatus") as Label
