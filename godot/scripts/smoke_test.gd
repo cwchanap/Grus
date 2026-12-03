@@ -4547,13 +4547,33 @@ func _run() -> void:
 		_fail("right-click input did not move unit 1 through ECS")
 		return
 
+	# Shift-add must target a physically pickable unit: under slow windowed
+	# pacing another worker can stop on top of unit_two's feet, and the
+	# frontmost silhouette correctly wins that pick. Choose a friendly unit
+	# whose own projected point the real pick path resolves to itself, then
+	# assert that unit's ring through the additive/clear/recall journey.
+	var shift_target: Node3D = null
+	var shift_point := Vector2.ZERO
+	for candidate in [unit_two, unit_three, _unit_view(4)]:
+		if candidate == null:
+			continue
+		var candidate_point := camera.unproject_position(candidate.global_position)
+		var candidate_building: Dictionary = controller.call("_building_hit_at", candidate_point, 0)
+		var candidate_pick: Dictionary = controller.call("_unit_pick_view", candidate_point, 1, candidate_building)
+		if (candidate_pick.get("view") as Node3D) == candidate:
+			shift_target = candidate
+			shift_point = candidate_point
+			break
+	if shift_target == null:
+		_fail("no physically pickable friendly unit is available for the Shift-click probe")
+		return
 	_modifier_event(KEY_SHIFT, true)
 	await get_tree().process_frame
-	_mouse_click(camera.unproject_position(unit_two.global_position), MOUSE_BUTTON_LEFT, true)
+	_mouse_click(shift_point, MOUSE_BUTTON_LEFT, true)
 	await get_tree().process_frame
 	_modifier_event(KEY_SHIFT, false)
 	await get_tree().process_frame
-	if not _ring(unit_one).visible or not _ring(unit_two).visible:
+	if not _ring(unit_one).visible or not _ring(shift_target).visible:
 		_fail("Shift-click did not add a second friendly unit after camera pan/zoom")
 		return
 	await get_tree().process_frame
@@ -4571,12 +4591,12 @@ func _run() -> void:
 	await get_tree().process_frame
 	_mouse_click(clear_screen, MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
-	if _ring(unit_one).visible or _ring(unit_two).visible:
+	if _ring(unit_one).visible or _ring(shift_target).visible:
 		_fail("clicking outside friendly units did not clear selection")
 		return
 	_key_tap(KEY_1)
 	await get_tree().process_frame
-	if not _ring(unit_one).visible or not _ring(unit_two).visible:
+	if not _ring(unit_one).visible or not _ring(shift_target).visible:
 		_fail("control-group recall did not restore selected stable IDs after camera pan/zoom")
 		return
 
@@ -4592,26 +4612,55 @@ func _run() -> void:
 		_fail("box selection did not include projected friendly units after camera pan/zoom")
 		return
 
-	_mouse_click(camera.unproject_position(unit_two.global_position), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
+	# Narrow the box selection to one physically pickable worker. Another
+	# worker can stand in front of unit_two's feet under slow windowed pacing,
+	# and the frontmost silhouette correctly wins that pick; use the unit the
+	# real pick path names instead of asserting an occluded one. Wait for the
+	# buffered selection click to land before issuing the move.
+	var stop_unit: Node3D = null
+	var stop_click := Vector2.ZERO
+	for candidate in [unit_two, unit_three]:
+		var candidate_point := camera.unproject_position(candidate.global_position)
+		var candidate_building: Dictionary = controller.call("_building_hit_at", candidate_point, 0)
+		var candidate_pick: Dictionary = controller.call("_unit_pick_view", candidate_point, 1, candidate_building)
+		if (candidate_pick.get("view") as Node3D) == candidate:
+			stop_unit = candidate
+			stop_click = candidate_point
+			break
+	if stop_unit == null:
+		_fail("no physically pickable worker is available for the stop probe")
+		return
+	var stop_worker_id := int(stop_unit.get_meta("unit_id", -1))
+	_mouse_click(stop_click, MOUSE_BUTTON_LEFT)
+	if not await _wait_until(func():
+			return (controller.selected_ids as Array) == [stop_worker_id],
+			5.0, "the stop probe's worker click did not select worker %d" % stop_worker_id,
+			func():
+				return "selection=%s click=%s" % [
+					str(controller.selected_ids), str(stop_click)]):
+		return
 	var stop_target := Vector3(40.5, 0.0, 44.5)
 	var stop_cell := Vector2i(floori(stop_target.x), floori(stop_target.z))
-	var stop_worker_id := int(unit_two.get_meta("unit_id", -1))
 	var setup_move_revision := int(GrusBridge.command_feedback_revision())
 	_mouse_click(camera.unproject_position(stop_target), MOUSE_BUTTON_RIGHT)
-	var stop_start := unit_two.global_position
-	for _frame in range(8):
-		await get_tree().physics_frame
-	# S must interrupt a live march: a click that never issued the move
-	# leaves the worker parked and the settle check below passes on a no-op
-	# key, and a worker that already reached the target passes on a finished
-	# march — both read as a working stop. Require the order demonstrably in
-	# flight (moved, still short of the goal) before the key goes down.
-	if unit_two.global_position.distance_to(stop_start) < 0.2 \
-			or unit_two.global_position.distance_to(stop_target) < 2.0:
-		_fail("the stop probe had no live march for S to interrupt (moved=%.2f left=%.2f)" % [
-			unit_two.global_position.distance_to(stop_start),
-			unit_two.global_position.distance_to(stop_target)])
+	var stop_start := stop_unit.global_position
+	# A buffered parse_input_event click is delivered on the next rendered
+	# frame; at low windowed frame rates that can be many physics ticks after
+	# this call. Wait for the sim's own accepted verdict for the clicked cell
+	# before judging the march, so undelivered input is never read as a dead
+	# click. The bound is a failure timeout, not a gameplay deadline.
+	if not await _wait_until(func():
+			var pending: Dictionary = GrusBridge.unit_task_snapshot(stop_worker_id)
+			return _accepted_since(setup_move_revision) \
+				and int(pending.get("move_goal_x", -1)) == stop_cell.x \
+				and int(pending.get("move_goal_y", -1)) == stop_cell.y,
+			10.0, "the stop probe's setup move was never accepted for the clicked cell",
+			func():
+				return "revision=%d/%d feedback=%s reject=%d selection=%s task=%s click=%s" % [
+					int(GrusBridge.command_feedback_revision()), setup_move_revision,
+					GrusBridge.command_feedback(), int(GrusBridge.last_reject_code()),
+					str(controller.selected_ids), str(GrusBridge.unit_task_snapshot(stop_worker_id)),
+					str(camera.unproject_position(stop_target))]):
 		return
 	# A reserved click cell gets a neighbouring destination slot, so reaching
 	# the assigned goal short of the clicked point would still read as a
@@ -4623,15 +4672,22 @@ func _run() -> void:
 		_fail("the stop probe's accepted move goal is not the clicked cell: %s vs %s" % [
 			str(stop_task), str(stop_cell)])
 		return
-	if _unit_idle(unit_two):
+	if _unit_idle(stop_unit):
 		_fail("the stop probe worker was idle before S — no live order to interrupt")
+		return
+	# S must interrupt a live march: a click that never issued the move
+	# leaves the worker parked and the settle check below passes on a no-op
+	# key, and a worker that already reached the target passes on a finished
+	# march — both read as a working stop. Wait for the first visible step
+	# while still short of the goal instead of a fixed dispatch window.
+	if not await _wait_until(func():
+			return stop_unit.global_position.distance_to(stop_start) >= 0.2 \
+				and stop_unit.global_position.distance_to(stop_target) >= 2.0,
+			5.0, "the stop probe's accepted move never entered a live march"):
 		return
 	# Queued is not accepted, and the Stop accept below is attributable only
 	# once the Move's own verdict has settled: the pre-press baseline must
 	# sit past every earlier command's feedback.
-	if not await _wait_until(_accepted_since.bind(setup_move_revision), 10.0,
-			"the stop probe's setup move was never accepted by the sim"):
-		return
 	var stop_feedback := int(GrusBridge.command_feedback_revision())
 	# A live march only proves S had something to interrupt; the label
 	# verdict is the one signal a dead key cannot fake — a no-op press
@@ -4662,7 +4718,7 @@ func _run() -> void:
 	# true and the goal gone once S lands. Arrival also clears both, but the
 	# pre-key goal pin plus the outside-cell verdict below reject a worker
 	# that got there on its own.
-	if not await _wait_until(_unit_idle.bind(unit_two), 5.0,
+	if not await _wait_until(_unit_idle.bind(stop_unit), 5.0,
 			"Stop left the worker busy — the move order survived S"):
 		return
 	var stopped_snapshot: Dictionary = GrusBridge.unit_task_snapshot(stop_worker_id)
@@ -4811,8 +4867,32 @@ func _run() -> void:
 	if not await _wait_until(_unit_idle.bind(unit_two), 30.0,
 			"unit 2 never settled after the armed-order probes"):
 		return
-	_mouse_click(camera.unproject_position(unit_two.global_position), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
+	# Select a physically pickable idle worker for the Stop tile probe; an
+	# occluding worker can front unit_two's feet under slow pacing.
+	var tile_unit: Node3D = null
+	var tile_click := Vector2.ZERO
+	for candidate in [unit_two, unit_three, _unit_view(4)]:
+		if candidate == null or not _unit_idle(candidate):
+			continue
+		var candidate_point := camera.unproject_position(candidate.global_position)
+		var candidate_building: Dictionary = controller.call("_building_hit_at", candidate_point, 0)
+		var candidate_pick: Dictionary = controller.call("_unit_pick_view", candidate_point, 1, candidate_building)
+		if (candidate_pick.get("view") as Node3D) == candidate:
+			tile_unit = candidate
+			tile_click = candidate_point
+			break
+	if tile_unit == null:
+		_fail("no physically pickable idle worker is available for the Stop tile probe")
+		return
+	var tile_worker_id := int(tile_unit.get_meta("unit_id", -1))
+	_mouse_click(tile_click, MOUSE_BUTTON_LEFT)
+	if not await _wait_until(func():
+			return (controller.selected_ids as Array) == [tile_worker_id],
+			5.0, "the Stop tile probe's worker click did not select worker %d" % tile_worker_id,
+			func():
+				return "selection=%s click=%s" % [
+					str(controller.selected_ids), str(tile_click)]):
+		return
 	SmokeHelpers.push_mouse_click(get_tree(), move_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 	var cancel_revision := int(GrusBridge.command_feedback_revision())
@@ -4851,7 +4931,7 @@ func _run() -> void:
 	if not await _wait_until(_accepted_since.bind(tile_move_revision), 10.0,
 			"the Stop tile probe's setup move was never accepted by the sim"):
 		return
-	var tile_task: Dictionary = GrusBridge.unit_task_snapshot(stop_worker_id)
+	var tile_task: Dictionary = GrusBridge.unit_task_snapshot(tile_worker_id)
 	# Still ≥2.0 short of the goal pins the march mid-flight: the dispatch
 	# window below carries the worker well under a cell further, so a real
 	# interrupt cannot reach the assigned cell — any in-cell finish is an
@@ -4862,14 +4942,14 @@ func _run() -> void:
 		float(tile_task.get("pos_x", 0.0)), float(tile_task.get("pos_y", 0.0)))
 	if int(tile_task.get("move_goal_x", -1)) != tile_move_cell.x \
 			or int(tile_task.get("move_goal_y", -1)) != tile_move_cell.y \
-			or _unit_idle(unit_two) \
+			or _unit_idle(tile_unit) \
 			or tile_task_pos.distance_to(Vector2(tile_move_target.x, tile_move_target.z)) < 2.0:
 		_fail("the Stop tile probe has no live march to interrupt: %s" % str(tile_task))
 		return
 	# The verdict is pinned to the stop dispatch itself: the settled feedback
-	# must be an acceptance (not just any later revision bump) and unit two
-	# must settle idle — ordinary arrival at an old goal must never read as
-	# this probe's pass.
+	# must be an acceptance (not just any later revision bump) and the tile
+	# worker must settle idle — ordinary arrival at an old goal must never
+	# read as this probe's pass.
 	var stop_revision := int(GrusBridge.command_feedback_revision())
 	SmokeHelpers.push_mouse_click(get_tree(), order_buttons["StopButton"].get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	if str(command_status.text) != "Stop command queued" \
@@ -4881,8 +4961,8 @@ func _run() -> void:
 				and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
 			5.0, "Stop command never settled an accepted authoritative verdict"):
 		return
-	if not await _wait_until(_unit_idle.bind(unit_two), 5.0,
-			"unit 2 never settled after the Stop dispatch"):
+	if not await _wait_until(_unit_idle.bind(tile_unit), 5.0,
+			"the Stop tile worker never settled after the Stop dispatch"):
 		return
 	# Cleared means cleared: no leftover goal, and no arrival either. Every
 	# arrival path ends inside the assigned goal cell — normal pathing
@@ -4893,7 +4973,7 @@ func _run() -> void:
 	# the view: _unit_idle settles on the sim snapshot while the hand-rolled
 	# interpolation can lag it, and a stationary render only proves the view
 	# stopped moving — never that the position it renders is current.
-	var tile_stop_snapshot: Dictionary = GrusBridge.unit_task_snapshot(stop_worker_id)
+	var tile_stop_snapshot: Dictionary = GrusBridge.unit_task_snapshot(tile_worker_id)
 	if int(tile_stop_snapshot.get("move_goal_x", -1)) != -1:
 		_fail("the Stop tile left a move goal on the worker")
 		return
@@ -5223,8 +5303,8 @@ func _run() -> void:
 	# armed order may not coexist, in either entry order, and keyboard A must
 	# leave placement before arming Attack-move. The next right-click must
 	# execute the modal order rather than merely canceling placement.
-	if not _ring(unit_two).visible:
-		_fail("Worker 2 is not selected before the placement/order crossover probes")
+	if not _ring(shift_target).visible:
+		_fail("the selected second worker is not selected before the placement/order crossover probes")
 		return
 	var crossover_menu_error = await SmokeHelpers.open_build_menu(get_tree(), bunkhouse_tile)
 	if not crossover_menu_error.is_empty():
@@ -5313,7 +5393,7 @@ func _run() -> void:
 	var feedback_before_ui := int(GrusBridge.command_feedback_revision())
 	_mouse_click(top_bar.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
-	if not _ring(unit_two).visible or int(GrusBridge.command_feedback_revision()) != feedback_before_ui:
+	if not _ring(shift_target).visible or int(GrusBridge.command_feedback_revision()) != feedback_before_ui:
 		_fail("top-bar click leaked into world controls")
 		return
 
@@ -5326,7 +5406,7 @@ func _run() -> void:
 		return
 	_mouse_click(research_panel_leak.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
-	if not _ring(unit_two).visible or int(GrusBridge.command_feedback_revision()) != feedback_before_ui:
+	if not _ring(shift_target).visible or int(GrusBridge.command_feedback_revision()) != feedback_before_ui:
 		_fail("research panel click leaked into world controls")
 		return
 
@@ -6146,7 +6226,15 @@ func _run() -> void:
 		_fail("worker clear-out move was not queued")
 		return
 	if not await _wait_until(_accepted_since.bind(clear_revision), 10.0,
-			"worker clear-out move was not accepted by the sim"):
+			"worker clear-out move was not accepted by the sim",
+			func():
+				var task_report := PackedStringArray()
+				for id in clear_ids:
+					task_report.append("%d:%s" % [id, str(GrusBridge.unit_task_snapshot(id))])
+				return "feedback=%s reject=%d revision=%d/%d speed=%s tasks=%s" % [
+					GrusBridge.command_feedback(), int(GrusBridge.last_reject_code()),
+					int(GrusBridge.command_feedback_revision()), clear_revision,
+					str(Engine.time_scale), " | ".join(task_report)]):
 		return
 	var rc_screen := camera.unproject_position(rc_view.global_position)
 	if not Rect2(Vector2.ZERO, viewport_size).has_point(rc_screen):
@@ -6302,13 +6390,14 @@ func _run() -> void:
 		_fail("selection-free affordable Analyze was not accepted: %s" % GrusBridge.command_feedback())
 		return
 
-	# Required real-input batch resume. The Analyze leg settled every live
-	# worker far from the base, so none is auto-staffed and two can join a
-	# known incomplete site with room (four-builder cap, so at most two
-	# assigned). Prefer an unstaffed Bunkhouse, which also becomes the roof
-	# candidate; fall back to the pre-spend GunTurret, then any incomplete
-	# friendly site. Right-click through the controller and prove each worker's
-	# own sim task names that site.
+	# Required real-input batch resume. Auto-staffing can already own some of
+	# a site's builder slots under slow windowed pacing, so choose a site with
+	# room for two more workers and a crew that is not already assigned to it;
+	# the resume itself remains the real right-click below.
+	var builder_cap := int(GrusBridge.catalogue_snapshot().get("max_builders_per_site", 0))
+	if builder_cap < 2:
+		_fail("catalogue exposes no builder cap for a two-worker resume")
+		return
 	var batch_target: Node3D = null
 	for node in get_tree().get_nodes_in_group("building_views"):
 		var view := node as Node3D
@@ -6316,7 +6405,7 @@ func _run() -> void:
 			continue
 		var id := int(view.get_meta("building_id", -1))
 		if not bool(GrusBridge.building_snapshot(id).get("complete", false)) \
-				and _assigned_builder_count(id) <= 2:
+				and _assigned_builder_count(id) + 2 <= builder_cap:
 			batch_target = view
 			break
 	if batch_target == null:
@@ -6326,7 +6415,7 @@ func _run() -> void:
 				continue
 			var id := int(view.get_meta("building_id", -1))
 			if not bool(GrusBridge.building_snapshot(id).get("complete", false)) \
-					and _assigned_builder_count(id) <= 2:
+					and _assigned_builder_count(id) + 2 <= builder_cap:
 				batch_target = view
 				break
 	if batch_target == null:
@@ -6336,7 +6425,7 @@ func _run() -> void:
 				continue
 			var id := int(view.get_meta("building_id", -1))
 			if not bool(GrusBridge.building_snapshot(id).get("complete", false)) \
-					and _assigned_builder_count(id) <= 2:
+					and _assigned_builder_count(id) + 2 <= builder_cap:
 				batch_target = view
 				break
 	if batch_target == null:
@@ -6348,13 +6437,20 @@ func _run() -> void:
 		var view := node as Node3D
 		var id := int(view.get_meta("unit_id", -1)) if view != null else -1
 		if id > 0 and int(view.get_meta("team_id", -1)) == 1 \
-				and str(view.get_meta("unit_kind", "")) == "Worker":
+				and str(view.get_meta("unit_kind", "")) == "Worker" \
+				and int(GrusBridge.unit_task_snapshot(id).get("building", -1)) != batch_target_id:
 			batch_workers.append(id)
 	batch_workers.sort()
 	if batch_workers.size() < 2:
-		_fail("batch resume needs two live Worker views, found %s" % str(batch_workers))
+		_fail("batch resume needs two live Worker views not already assigned to site %d, found %s" % [
+			batch_target_id, str(batch_workers)])
 		return
 	var batch_crew: Array[int] = [batch_workers[0], batch_workers[1]]
+	var assigned_before := _assigned_builder_count(batch_target_id)
+	if assigned_before + batch_crew.size() > builder_cap:
+		_fail("batch-resume site %d has %d free builder slot(s) for %d workers" % [
+			batch_target_id, builder_cap - assigned_before, batch_crew.size()])
+		return
 	for unit_id in batch_crew:
 		if int(GrusBridge.unit_task_snapshot(unit_id).get("building", -1)) == batch_target_id:
 			_fail("worker %d was already assigned to the batch-resume site" % unit_id)
@@ -6362,8 +6458,7 @@ func _run() -> void:
 	# Select both workers through real input. The crew is far from the base,
 	# so first recenter on it through the same minimap path a player uses.
 	var first_batch_worker := _unit_view(batch_crew[0])
-	var second_batch_worker := _unit_view(batch_crew[1])
-	if first_batch_worker == null or second_batch_worker == null:
+	if first_batch_worker == null:
 		_fail("batch resume worker view missing: %s" % str(batch_crew))
 		return
 	SmokeHelpers.push_mouse_click(get_tree(),
@@ -6374,9 +6469,57 @@ func _run() -> void:
 	_mouse_click(camera.unproject_position(first_batch_worker.global_position), MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			return (main.selected_ids as Array) == [batch_crew[0]],
-			5.0, "real click did not select the first batch-resume worker"):
+			5.0, "real click did not select the first batch-resume worker",
+			func():
+				var click_point: Vector2 = camera.unproject_position(first_batch_worker.global_position)
+				var batch_hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+				var pick: Dictionary = controller.call("_unit_pick_view", click_point, 1,
+					controller.call("_building_hit_at", click_point, 0))
+				return "selection=%s crew=%s click=%s in_vp=%s hud=%s pick=%s camera=%s" % [
+					str(main.selected_ids), str(batch_crew), str(click_point),
+					Rect2(Vector2.ZERO, viewport_size).has_point(click_point),
+					batch_hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(click_point)),
+					str(pick.get("view")), str(camera.position)]):
 		return
-	_mouse_click(camera.unproject_position(second_batch_worker.global_position), MOUSE_BUTTON_LEFT, true)
+	# The additive click must name a physically pickable worker: another unit
+	# can occlude the sorted second id, and the frontmost silhouette correctly
+	# wins. Recenter the camera on each candidate through the same real
+	# minimap path so its own point is in the clear viewport centre, then
+	# accept it only when the real pick path resolves that point to itself.
+	var second_batch_worker: Node3D = null
+	var second_batch_point := Vector2.ZERO
+	var batch_pick_report := PackedStringArray()
+	for unit_id in batch_workers:
+		if unit_id == batch_crew[0]:
+			continue
+		var candidate := _unit_view(unit_id)
+		if candidate == null:
+			continue
+		SmokeHelpers.push_mouse_click(get_tree(),
+			_minimap_click_point(minimap, Vector2(candidate.global_position.x, candidate.global_position.z)),
+			MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var candidate_point := camera.unproject_position(candidate.global_position)
+		var candidate_building: Dictionary = controller.call("_building_hit_at", candidate_point, 0)
+		var candidate_pick: Dictionary = controller.call("_unit_pick_view", candidate_point, 1, candidate_building)
+		var candidate_hud := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+		var in_viewport := Rect2(Vector2.ZERO, viewport_size).has_point(candidate_point)
+		var under_hud := candidate_hud.any(func(rect: Rect2) -> bool: return rect.has_point(candidate_point))
+		batch_pick_report.append("id=%d point=%s pick=%s in_vp=%s hud=%s" % [
+			unit_id, str(candidate_point), str(candidate_pick.get("view")),
+			in_viewport, under_hud])
+		if (candidate_pick.get("view") as Node3D) != candidate or not in_viewport or under_hud:
+			continue
+		second_batch_worker = candidate
+		second_batch_point = candidate_point
+		batch_crew[1] = unit_id
+		break
+	if second_batch_worker == null:
+		_fail("no physically pickable second batch-resume worker is available: %s" % [
+			"; ".join(batch_pick_report)])
+		return
+	_mouse_click(second_batch_point, MOUSE_BUTTON_LEFT, true)
 	if not await _wait_until(func():
 			return (main.selected_ids as Array) == batch_crew,
 			5.0, "real Shift-click did not add the second batch-resume worker"):
@@ -7206,8 +7349,9 @@ func _run() -> void:
 	# The Worker moves 6 cells/s (0.3 per 20 Hz tick): at windowed
 	# software-render frame rates the synced view advances further than the
 	# 0.3-cell entry window between two rendered samples, so the mid-corridor
-	# transit is only catchable at a reduced sim rate. Headless sampling is
-	# unaffected either way; the march speed itself never changes.
+	# transit is only catchable at a reduced sim rate. The corridor sample
+	# below reads the authoritative sim position each physics tick, never the
+	# interpolated view; the march speed itself never changes.
 	if not GrusBridge.set_sim_speed(0.25):
 		_fail("could not slow the sim for the gate corridor crossing")
 		return
@@ -7237,13 +7381,16 @@ func _run() -> void:
 			crossing_verdict, str(goal_snapshot)])
 		return
 	if not await _wait_until(func():
-			var view := _unit_view(gate_worker_id)
-			return view != null and Vector2(view.global_position.x, view.global_position.z).distance_to(gate_center) <= 0.15,
+			var snap: Dictionary = GrusBridge.unit_task_snapshot(gate_worker_id)
+			var sim_pos := Vector2(float(snap.get("pos_x", 0.0)), float(snap.get("pos_y", 0.0)))
+			return sim_pos.distance_to(Vector2(gate_center.x, gate_center.y)) <= 0.15,
 			10.0, "the crossing worker never entered the Gate corridor",
 			func():
 				var view := _unit_view(gate_worker_id)
-				return "id=%d task=%s pos=%s gate=%s anchor=%s" % [
-					gate_worker_id, str(GrusBridge.unit_task_snapshot(gate_worker_id)),
+				var snap: Dictionary = GrusBridge.unit_task_snapshot(gate_worker_id)
+				return "id=%d task=%s sim=(%s,%s) view=%s gate=%s anchor=%s" % [
+					gate_worker_id, str(snap),
+					str(snap.get("pos_x", 0.0)), str(snap.get("pos_y", 0.0)),
 					str(Vector2(view.global_position.x, view.global_position.z)) if view != null else "gone",
 					str(gate_center), str(gate_anchor)]):
 		return
