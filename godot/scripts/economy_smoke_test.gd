@@ -3456,11 +3456,36 @@ func _run() -> void:
 				str(filter_guard_button.is_visible_in_tree()),
 				str(filter_rifleman_button.is_visible_in_tree())]):
 		return
-	# Hostile producer: the same completed Barracks snapshot under Team 2 must
-	# hide the row (presentation-only probe; the next live frame restores the
-	# selected producer). The row is visible here, so the check is not vacuous.
+	# Incomplete producer: the same completed Barracks snapshot marked
+	# incomplete must hide Guard/Rifleman from an already visible row, so
+	# removing the HUD's `complete` gate would fail here (a Bunkhouse has no
+	# matching training tiles and could not catch that). Presentation-only and
+	# synchronous — the live snapshot is restored immediately, so no gameplay
+	# frame or accelerated leg is perturbed.
 	var no_units: Array[int] = []
-	var hostile_barracks: Dictionary = GrusBridge.building_snapshot(barracks_id).duplicate()
+	var live_barracks: Dictionary = GrusBridge.building_snapshot(barracks_id).duplicate()
+	var incomplete_barracks: Dictionary = live_barracks.duplicate()
+	incomplete_barracks["complete"] = false
+	if not bool(live_barracks.get("complete", false)) \
+			or bool(incomplete_barracks.get("complete", true)):
+		_fail("incomplete-Barracks probe did not start from a completed producer copy: %s / %s" % [
+			live_barracks, incomplete_barracks])
+		return
+	get_node("Main/HUD").call("refresh_selection", no_units, barracks_id,
+		incomplete_barracks, {}, {}, -1.0, -1.0)
+	var incomplete_train_error := _training_row_hidden_error("incomplete Barracks")
+	if not incomplete_train_error.is_empty():
+		_fail(incomplete_train_error)
+		return
+	get_node("Main/HUD").call("refresh_selection", no_units, barracks_id,
+		live_barracks, {}, {}, -1.0, -1.0)
+	if not (filter_guard_button.is_visible_in_tree() \
+			and filter_rifleman_button.is_visible_in_tree()):
+		_fail("the live training row did not return after the incomplete Barracks probe")
+		return
+	# Hostile producer: the same completed Barracks snapshot under Team 2 must
+	# hide the row. The row is visible here, so the check is not vacuous.
+	var hostile_barracks: Dictionary = live_barracks.duplicate()
 	hostile_barracks["team_id"] = 2
 	get_node("Main/HUD").call("refresh_selection", no_units, barracks_id,
 		hostile_barracks, {}, {}, -1.0, -1.0)
@@ -3468,10 +3493,11 @@ func _run() -> void:
 	if not hostile_train_error.is_empty():
 		_fail(hostile_train_error)
 		return
-	if not await _wait_until(func():
-			return filter_guard_button.is_visible_in_tree() \
-				and filter_rifleman_button.is_visible_in_tree(),
-			5.0, "the live training row did not return after the hostile Barracks probe"):
+	get_node("Main/HUD").call("refresh_selection", no_units, barracks_id,
+		live_barracks, {}, {}, -1.0, -1.0)
+	if not (filter_guard_button.is_visible_in_tree() \
+			and filter_rifleman_button.is_visible_in_tree()):
+		_fail("the live training row did not return after the hostile Barracks probe")
 		return
 	# HPA-698 modal Rally: the tile arms rally, the next real right-click
 	# dispatches set_rally and consumes the order once.
