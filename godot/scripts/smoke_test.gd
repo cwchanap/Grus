@@ -191,6 +191,18 @@ func _assigned_to_site(unit_id: int, building_id: int) -> bool:
 	return int(snapshot.get("building", -1)) == building_id \
 		and (task == "ToConstruction" or task == "Constructing")
 
+## The shared acceptance text cannot name its command, so the resume verdict
+## counts only when the fresh acceptance and both per-worker site tasks appear
+## together; either half alone can come from the staging gather or the sweep.
+func _batch_resume_verdict_matches(revision: int, crew: Array[int], site: int) -> bool:
+	if int(GrusBridge.command_feedback_revision()) <= revision \
+			or str(GrusBridge.command_feedback()) != "Command accepted for %d unit(s)" % crew.size():
+		return false
+	for unit_id in crew:
+		if not _assigned_to_site(unit_id, site):
+			return false
+	return true
+
 ## The first completed building view of `kind`, or null while it is still a
 ## construction site.
 func _completed_building(kind: String) -> Node3D:
@@ -5557,6 +5569,12 @@ func _run() -> void:
 			_fail("sweep-guard gather did not task worker %d with source %d: %s" % [
 				unit_id, gather_source_id, GrusBridge.unit_task_snapshot(unit_id)])
 			return
+	# Negative control: the unrelated Gather already produced the same fresh
+	# "accepted for 2" feedback a successful resume will produce. It must not
+	# satisfy the resume verdict without both construction assignments.
+	if _batch_resume_verdict_matches(gather_revision, batch_crew, batch_target_id):
+		_fail("the unrelated accepted gather satisfied the batch-resume verdict")
+		return
 
 	SmokeHelpers.push_mouse_click(get_tree(),
 		_minimap_click_point(minimap, Vector2(batch_target.global_position.x, batch_target.global_position.z)),
@@ -5564,18 +5582,15 @@ func _run() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	var resume_revision := int(GrusBridge.command_feedback_revision())
-	_mouse_click(camera.unproject_position(batch_target.global_position), MOUSE_BUTTON_RIGHT)
-	if not await _wait_until(func():
-			return int(GrusBridge.command_feedback_revision()) > resume_revision,
-			10.0, "multi-worker right-click resume produced no sim verdict"):
+	command_status.text = "<no command issued>"
+	SmokeHelpers.push_mouse_click(get_tree(),
+		camera.unproject_position(batch_target.global_position), MOUSE_BUTTON_RIGHT)
+	if command_status.text != "Construction resume queued":
+		_fail("multi-worker right-click did not queue the construction resume: %s" % command_status.text)
 		return
-	if GrusBridge.command_feedback() != "Command accepted for 2 unit(s)":
-		_fail("multi-worker right-click resume was not accepted for both workers: %s" % GrusBridge.command_feedback())
-		return
-	if not await _wait_until(func():
-			return _assigned_to_site(batch_crew[0], batch_target_id) \
-				and _assigned_to_site(batch_crew[1], batch_target_id),
-			10.0, "right-click resume did not assign both staged workers to the site",
+	if not await _wait_until(
+			_batch_resume_verdict_matches.bind(resume_revision, batch_crew, batch_target_id),
+			10.0, "right-click resume did not assign both staged workers at its accepted verdict",
 			func():
 				return "workers=%s site=%d feedback=%s tasks=%s/%s" % [
 					str(batch_crew), batch_target_id, GrusBridge.command_feedback(),
@@ -6308,14 +6323,37 @@ func _run() -> void:
 				and SmokeHelpers.building_model_error(gate_view, "Gate", true).is_empty(),
 			30.0, "the corridor-click Gate never completed with its styled model"):
 		return
-	var gate_worker := overlap_workers[2]
+	var crossing_cell := Vector2i(gate_anchor.x, gate_anchor.y - 1)
+	var crossing_goal := Vector2(crossing_cell.x + 0.5, crossing_cell.y + 0.5)
+	# A released builder can idle on the direct north cell. Use that worker
+	# for the crossing when present: staging it south clears the blocking cell
+	# instead of accepting a lateral route that never enters the Gate.
+	var gate_worker: Node3D = overlap_workers[2]
+	for node in get_tree().get_nodes_in_group("unit_views"):
+		var view := node as Node3D
+		if view == null or int(view.get_meta("team_id", -1)) != 1 \
+				or str(view.get_meta("unit_kind", "")) != "Worker":
+			continue
+		var id := int(view.get_meta("unit_id", -1))
+		var snapshot: Dictionary = GrusBridge.unit_task_snapshot(id)
+		if floori(float(snapshot.get("pos_x", 0.0))) == crossing_cell.x \
+				and floori(float(snapshot.get("pos_y", 0.0))) == crossing_cell.y:
+			gate_worker = view
+			break
 	# A Gate cell rejects move goals (the sim only clears it as a waypoint),
 	# so stage the worker south of the Gate, march it THROUGH the corridor
 	# and stop it inside — then click its own projection like a crossing
 	# Worker's click.
 	var gate_center := Vector2(gate_view.global_position.x, gate_view.global_position.z)
 	var stage_cell := Vector2(float(gate_anchor.x) + 0.5, float(gate_anchor.y) + 2.5)
+	var gate_worker_id := int(gate_worker.get_meta("unit_id", -1))
 	if not await _hop_worker(gate_worker, stage_cell, 1.0, "gate-stage"):
+		return
+	var staged_snapshot: Dictionary = GrusBridge.unit_task_snapshot(gate_worker_id)
+	if floori(float(staged_snapshot.get("pos_x", 0.0))) != gate_anchor.x \
+			or floori(float(staged_snapshot.get("pos_y", 0.0))) != gate_anchor.y + 2:
+		_fail("the gate-stage worker did not settle due south of the Gate: target=%s snapshot=%s" % [
+			str(stage_cell), str(staged_snapshot)])
 		return
 	# The Worker moves 6 cells/s (0.3 per 20 Hz tick): at windowed
 	# software-render frame rates the synced view advances further than the
@@ -6325,50 +6363,30 @@ func _run() -> void:
 	if not GrusBridge.set_sim_speed(0.25):
 		_fail("could not slow the sim for the gate corridor crossing")
 		return
-	var gate_worker_id := int(gate_worker.get_meta("unit_id", -1))
-	# A released builder can idle on the direct outside cell, in which case
-	# the sim assigns a neighbour and the route never enters the corridor.
-	# Try the north neighbours until the sim assigns the requested goal
-	# itself — that exact-goal acceptance is what proves the direct route.
-	var crossing_goals: Array[Vector2] = []
-	for cell in [
-		Vector2i(gate_anchor.x, gate_anchor.y - 1),
-		Vector2i(gate_anchor.x - 1, gate_anchor.y - 1),
-		Vector2i(gate_anchor.x + 1, gate_anchor.y - 1),
-		Vector2i(gate_anchor.x, gate_anchor.y - 2),
-		Vector2i(gate_anchor.x - 1, gate_anchor.y - 2),
-		Vector2i(gate_anchor.x + 1, gate_anchor.y - 2),
-	]:
-		crossing_goals.append(Vector2(cell.x + 0.5, cell.y + 0.5))
-	var assigned_goal := false
-	var last_verdict := ""
-	for candidate in crossing_goals:
-		var candidate_revision := int(GrusBridge.command_feedback_revision())
-		if not GrusBridge.move_units(PackedInt32Array([gate_worker_id]), candidate):
-			_fail("the gate crossing move to %s was not queued" % str(candidate))
-			return
-		if not await _wait_until(func():
-				return int(GrusBridge.command_feedback_revision()) > candidate_revision,
-				10.0, "the gate crossing move to %s produced no authoritative verdict" % str(candidate),
-				func(): return "feedback=%s code=%d" % [
-					GrusBridge.command_feedback(), int(GrusBridge.last_reject_code())]):
-			return
-		last_verdict = str(GrusBridge.command_feedback())
-		if int(GrusBridge.last_reject_code()) == REJECT_UNREACHABLE \
-				and last_verdict.begins_with("Destination unreachable"):
-			continue
-		if not last_verdict.begins_with("Command accepted"):
-			_fail("the gate crossing move to %s was rejected unexpectedly: %s (code %d)" % [
-				str(candidate), last_verdict, int(GrusBridge.last_reject_code())])
-			return
-		var goal_snapshot: Dictionary = GrusBridge.unit_task_snapshot(gate_worker_id)
-		if int(goal_snapshot.get("move_goal_x", -1)) == floori(candidate.x) \
-				and int(goal_snapshot.get("move_goal_y", -1)) == floori(candidate.y):
-			assigned_goal = true
-			break
-	if not assigned_goal:
-		_fail("no direct gate crossing goal was assignable; last verdict=%s snapshot=%s" % [
-			last_verdict, str(GrusBridge.unit_task_snapshot(gate_worker_id))])
+	# Only the direct north cell proves the corridor route: the staged start
+	# is due south, so its shortest path must pass through the Gate. Lateral
+	# goals can go around it, and an occupied direct cell lets the sim
+	# substitute a neighbour, so both cases must fail loudly here.
+	var crossing_revision := int(GrusBridge.command_feedback_revision())
+	if not GrusBridge.move_units(PackedInt32Array([gate_worker_id]), crossing_goal):
+		_fail("the direct gate crossing move to %s was not queued" % str(crossing_goal))
+		return
+	if not await _wait_until(func():
+			return int(GrusBridge.command_feedback_revision()) > crossing_revision,
+			10.0, "the direct gate crossing move produced no authoritative verdict",
+			func(): return "feedback=%s code=%d" % [
+				GrusBridge.command_feedback(), int(GrusBridge.last_reject_code())]):
+		return
+	var crossing_verdict := str(GrusBridge.command_feedback())
+	if not crossing_verdict.begins_with("Command accepted"):
+		_fail("the direct gate crossing move was rejected: %s (code %d)" % [
+			crossing_verdict, int(GrusBridge.last_reject_code())])
+		return
+	var goal_snapshot: Dictionary = GrusBridge.unit_task_snapshot(gate_worker_id)
+	if int(goal_snapshot.get("move_goal_x", -1)) != crossing_cell.x \
+			or int(goal_snapshot.get("move_goal_y", -1)) != crossing_cell.y:
+		_fail("the direct gate crossing cell was not assignable; a neighbour cannot prove the corridor route: verdict=%s snapshot=%s" % [
+			crossing_verdict, str(goal_snapshot)])
 		return
 	if not await _wait_until(func():
 			var view := _unit_view(gate_worker_id)
