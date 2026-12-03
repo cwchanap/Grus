@@ -289,10 +289,12 @@ func _refresh_session() -> void:
 		# root row without grabbing focus. Paused keeps the menu and targeting.
 		if _session_phase == "Start" or _session_phase == "Result":
 			_cancel_placement()
-			# A bridge reset/defeat clears the world-side result map, so no
-			# in-flight placement ticket can ever resolve; drop it with the
-			# match instead of polling a dead request id forever.
-			_pending_placement_requests.clear()
+			# Only a reset reseeds the world and clears the bridge result map.
+			# Result leaves queued/ticket results intact so the existing poll
+			# can drain their SessionLocked verdicts and suppress the stale
+			# shared-feedback echo.
+			if _session_phase == "Start":
+				_pending_placement_requests.clear()
 			_set_menu("root", false)
 		_fx.set_wind_phase(_wind_phase())
 	if _session_phase != previous_phase or winner_team != _session_winner:

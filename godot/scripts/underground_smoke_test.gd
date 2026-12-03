@@ -960,6 +960,40 @@ func _run() -> void:
 			return
 	if not _check(_slot(1, 0).disabled, "unarmed empty slot must be disabled"):
 		return
+	# Focused drawer Esc (HPA-1349 finding 2): start from a real drawer Button
+	# holding focus with Defense open, so the first Esc must still close only
+	# the drawer. Shelter is enabled at L1 and toggles the armed kind without
+	# spending; it is discharged again after the probe.
+	if not _check(GrusBridge.set_sim_speed(1.0), "could not slow the focused drawer Esc leg"):
+		return
+	await _click(_main.get_node("HUD/CommandPanel/RootRow/DefenseButton"))
+	if not _check(str(_main.get("_menu")) == "defense", "Defense did not open for the focused drawer Esc probe"):
+		return
+	await _click(_kind("Shelter"))
+	if not _check(_kind("Shelter").button_pressed \
+			and get_viewport().gui_get_focus_owner() == _kind("Shelter"),
+			"focused drawer Esc probe did not start on a focused, armed Shelter tile"):
+		return
+	await _key(KEY_ESCAPE)
+	if not _check(not _panel.visible \
+			and str(_main.get("_menu")) == "defense" \
+			and str(GrusBridge.session_snapshot().phase) == "Playing",
+			"focused drawer Esc closed more than the drawer"):
+		return
+	await _key(KEY_ESCAPE)
+	if not _check(str(_main.get("_menu")) == "root" \
+			and str(GrusBridge.session_snapshot().phase) == "Playing",
+			"second focused Esc did not close only the Defense submenu"):
+		return
+	await _key(KEY_TAB)
+	if not _check(_panel.visible, "Tab did not reopen the drawer after the focused Esc probe"):
+		return
+	await _click(_kind("Shelter"))
+	if not _check(not _kind("Shelter").button_pressed,
+			"Shelter stayed armed after the focused drawer Esc probe"):
+		return
+	if not _check(GrusBridge.set_sim_speed(20.0), "could not restore the underground 20x clock"):
+		return
 	if not await _dig(2):
 		return
 	# Once the final dig's Coal is banked, move that worker to Scrap:

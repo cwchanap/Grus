@@ -1303,6 +1303,43 @@ func _run() -> void:
 				and not (_main.get_node("HUD/CommandPanel") as Control).visible,
 			5.0, "Result did not reset the build menu and clear the armed placement/ghost"):
 		return
+	# HPA-1349: Result must drain result-path tickets, not clear them. Queue a
+	# real bridge request and install its controller ticket, then re-run the
+	# cached Playing -> Result phase edge: the ticket must survive the edge so
+	# the next fixed tick's SessionLocked verdict is consumed by the existing
+	# poll (a Start reset is the only edge that clears the array). The request/
+	# ticket pair is bridge/controller bookkeeping; no gameplay command is
+	# accepted at Result.
+	var race_id: int = int(GrusBridge.next_placement_request_id())
+	var race_generation := int(_main.get("_placement_generation"))
+	if not GrusBridge.place_building_request("Bunkhouse", ghost_anchor.x, ghost_anchor.y, race_id):
+		_fail("bridge rejected the Result-lifecycle placement ticket probe")
+		return
+	var race_pending: Array = _main.get("_pending_placement_requests")
+	race_pending.append({"id": race_id, "generation": race_generation, "kind": "Bunkhouse"})
+	_main.set("_session_phase", "Playing")
+	_main.call("_refresh_session")
+	if race_pending.size() != 1:
+		_fail("Result edge cleared an in-flight placement ticket instead of leaving it for the poll")
+		return
+	if str(_main.get("_session_phase")) != "Result":
+		_fail("Result-lifecycle probe did not refresh the cached phase back to Result")
+		return
+	if not await _wait_until(func():
+			return (_main.get("_pending_placement_requests") as Array).is_empty() \
+				and int((_main.get("_last_placement_verdict") as Dictionary).get("id", -1)) == race_id,
+			5.0, "Result did not drain the in-flight placement ticket's SessionLocked verdict"):
+		return
+	var race_verdict: Dictionary = _main.get("_last_placement_verdict")
+	if int(race_verdict.get("generation", -1)) != race_generation \
+			or str(race_verdict.get("kind", "")) != "Bunkhouse" \
+			or bool(race_verdict.get("accepted", true)) \
+			or str(race_verdict.get("feedback", "")) != "Command rejected (SessionLocked)":
+		_fail("drained Result placement verdict is not this ticket's SessionLocked reject: %s" % [race_verdict])
+		return
+	if str(_main.command_status.text) == "Command rejected (SessionLocked)":
+		_fail("drained Result placement verdict echoed its stale shared feedback")
+		return
 	# The controller hides the chip in _process, which can lag the physics-frame
 	# poll that saw the phase flip, so wait for it like the drawer below.
 	if not await _wait_until(func(): return not rc_alert.visible, 5.0,
