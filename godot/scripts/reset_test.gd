@@ -23,6 +23,13 @@ func _building_view(id: int) -> Node3D:
 			return node as Node3D
 	return null
 
+## The controller mints one ticket per dispatched placement click and keeps it
+## until the bridge returns that request's result. The armed-reset probe needs
+## exactly the Bunkhouse ticket it just queued.
+func _pending_ticket_probe(main: Node3D) -> bool:
+	var requests: Array = main.get("_pending_placement_requests")
+	return requests.size() == 1 and str(requests[0].get("kind", "")) == "Bunkhouse"
+
 ## Normal gameplay must actually carry visibility state: a revision >= 1
 ## (initial refresh ran), a 128x96 packed payload, the own Research Center
 ## cell (stable BuildingId 1) Visible and the far bulk of the map still
@@ -107,6 +114,11 @@ func _assert_runtime_visibility(where: String) -> bool:
 	return true
 
 func _run() -> void:
+	# The reset journey now drives real build-menu clicks, so it needs the
+	# same 1280x720 logical viewport every other real-input smoke uses.
+	get_window().content_scale_size = Vector2i(1280, 720)
+	get_window().size = Vector2i(1280, 720)
+	await get_tree().process_frame
 	var units: Array[Node] = []
 	var buildings: Array[Node] = []
 	var resources: Array[Node] = []
@@ -142,6 +154,58 @@ func _run() -> void:
 	var wave_error := SmokeHelpers.no_launched_wave_error("reset smoke before reset")
 	if not wave_error.is_empty():
 		_fail(wave_error)
+		return
+	# HPA-1349: a bridge-originated Start followed by a bridge reset from an
+	# armed placement must clear the placement/ghost and land the build menu on
+	# root — not only the controller's own Restart path.
+	if not GrusBridge.start_match():
+		_fail("bridge Start before the armed-reset probe was rejected")
+		return
+	var main := get_node("Main") as Node3D
+	var playing := false
+	for _frame in range(120):
+		await get_tree().process_frame
+		if str(GrusBridge.session_snapshot().get("phase", "")) == "Playing" \
+				and str(main.get("_session_phase")) == "Playing":
+			playing = true
+			break
+	if not playing:
+		_fail("bridge Start never reached Playing for the armed-reset probe")
+		return
+	var bunkhouse := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
+	var menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), bunkhouse)
+	if not menu_error.is_empty():
+		_fail(menu_error)
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	var anchor := SmokeHelpers.ring_anchor("Bunkhouse", _building_view(1))
+	if anchor.x < 0:
+		_fail("no valid Bunkhouse cell for the armed-reset probe")
+		return
+	var camera := get_node("Main/Camera3D") as Camera3D
+	var hover := InputEventMouseMotion.new()
+	hover.position = camera.unproject_position(Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25))
+	get_tree().root.push_input(hover)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var preview := get_node("Main/PlacementPreview") as MeshInstance3D
+	var armed_generation := int(main.get("_placement_generation"))
+	if str(main.get("_placement_kind")) != "Bunkhouse" \
+			or str(main.get("_menu")) != "city" \
+			or preview == null or not preview.visible:
+		_fail("could not arm a Bunkhouse placement for the bridge reset: placement=%s menu=%s ghost=%s" % [
+			str(main.get("_placement_kind")), str(main.get("_menu")),
+			str(preview != null and preview.visible)])
+		return
+	# Queue the placement and reset before the next fixed step applies it: the
+	# bridge reset must also drop the in-flight request ticket, not just the
+	# ghost and menu. No frame may run between these two calls.
+	SmokeHelpers.push_mouse_click(get_tree(),
+		camera.unproject_position(Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25)),
+		MOUSE_BUTTON_LEFT)
+	if not _pending_ticket_probe(main):
+		_fail("the armed-reset probe did not queue a placement request ticket")
 		return
 	if not GrusBridge.reset_fixture():
 		_fail("fixture reset bridge rejected reset")
@@ -184,6 +248,25 @@ func _run() -> void:
 		return
 	if resources.size() != 18 or resource_ids.size() != 18:
 		_fail("fixture reset expected 18 unique resource views: nodes=%d unique_ids=%d" % [resources.size(), resource_ids.size()])
+		return
+	for _frame in range(60):
+		if str(main.get("_menu")) == "root" \
+				and str(main.get("_placement_kind")) == "" \
+				and not preview.visible:
+			break
+		await get_tree().process_frame
+	if str(main.get("_menu")) != "root" \
+			or str(main.get("_placement_kind")) != "" \
+			or preview.visible \
+			or int(main.get("_placement_generation")) <= armed_generation \
+			or not (main.get("_pending_placement_requests") as Array).is_empty() \
+			or (get_node("Main/HUD/CommandPanel/BuildGrid") as Control).is_visible_in_tree() \
+			or (get_node("Main/HUD/CommandPanel/BackButton") as Control).is_visible_in_tree() \
+			or not (get_node("Main/HUD/CommandPanel/RootRow") as Control).is_visible_in_tree():
+		_fail("bridge reset did not clear the armed placement/ghost and restore the root build menu: menu=%s placement=%s ghost=%s generation=%d->%d pending=%s" % [
+			str(main.get("_menu")), str(main.get("_placement_kind")), str(preview.visible),
+			armed_generation, int(main.get("_placement_generation")),
+			str(main.get("_pending_placement_requests"))])
 		return
 	for id in range(1, 5):
 		if not unique_ids.has(id):
