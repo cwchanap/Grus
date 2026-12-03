@@ -4921,6 +4921,20 @@ func _run() -> void:
 		return
 	if not await _arm_defense(crossover_main, bunkhouse_tile, "Bunkhouse"):
 		return
+	# A navigation request for another already-visible City tile must be a
+	# no-op: no Back round trip, no canceled targeting and no focus change.
+	var armed_generation := int(crossover_main.get("_placement_generation"))
+	var armed_focus := get_viewport().gui_get_focus_owner()
+	var same_menu_error = await SmokeHelpers.open_build_menu(get_tree(), depot_tile)
+	if not same_menu_error.is_empty():
+		_fail(same_menu_error)
+		return
+	if str(crossover_main.get("_placement_kind")) != "Bunkhouse" \
+			or int(crossover_main.get("_placement_generation")) != armed_generation \
+			or str(crossover_main.get("_menu")) != "city" \
+			or get_viewport().gui_get_focus_owner() != armed_focus:
+		_fail("a visible same-category navigation request cancelled armed City targeting, changed generation or moved focus")
+		return
 	move_button.grab_focus()
 	await get_tree().process_frame
 	await get_tree().process_frame
