@@ -69,7 +69,12 @@ const HudHelpers := preload("res://scripts/hud_helpers.gd")
 @onready var underground_button: Button = $UndergroundButton
 @onready var pause_button: Button = $PauseButton
 @onready var _build_grid: Container = $CommandPanel/BuildGrid
-@onready var _train_grid: Container = $CommandPanel/TrainGrid
+@onready var _build_heading: Label = $CommandPanel/BuildHeading
+@onready var _back_button: Button = $CommandPanel/BackButton
+@onready var _root_row: Container = $CommandPanel/RootRow
+@onready var _city_button: Button = $CommandPanel/RootRow/CityButton
+@onready var _defense_button: Button = $CommandPanel/RootRow/DefenseButton
+@onready var _train_grid: Container = $CommandPanel/RootRow/TrainGrid
 @onready var _order_grid: Container = $CommandPanel/OrderGrid
 @onready var minimap_frame: Panel = $MinimapFrame
 @onready var _minimap: Control = $Minimap
@@ -178,6 +183,10 @@ func _ready() -> void:
 	_max_builders_per_site = int(catalogue.get("max_builders_per_site", 0))
 	_producer_kinds = HudHelpers.producer_kinds(units)
 	_build_common_tiles(buildings, units)
+	_city_button.icon = HudHelpers.icon_for_kind("buildings", "ResearchCenter")
+	_defense_button.icon = HudHelpers.icon_for_kind("buildings", "GunTurret")
+	for button in [_city_button, _defense_button]:
+		button.add_theme_constant_override("icon_max_width", 32)
 	_build_order_tiles()
 	_build_queue_sockets()
 	wave_clock.texture = HudHelpers.icon_for_kind("status", "WaveCountdown")
@@ -334,6 +343,20 @@ func refresh_build_placement(placement_kind: String) -> void:
 	for button in _build_grid.get_children():
 		if button is Button:
 			button.set_pressed_no_signal(str(button.get_meta("kind", "")) == placement_kind)
+
+## The controller's one menu state ("root", "city", "defense") drives the
+## heading and which authored lower row is shown. Hidden HBox children take no
+## space, and the catalogue loops keep refreshing every tile's state. Training
+## stays owned by _set_train_producer: its hidden ancestor row suppresses it
+## while a submenu is open without touching the producer state.
+func render_build_menu(menu: String) -> void:
+	_build_heading.text = "BUILD" if menu == "root" else "BUILD / %s" % menu.to_upper()
+	_root_row.visible = menu == "root"
+	_build_grid.visible = menu != "root"
+	_back_button.visible = menu != "root"
+	for button in _build_grid.get_children():
+		if button is Button:
+			button.visible = menu != "root" and str(button.get_meta("category", "")) == menu
 
 func _build_common_tiles(buildings: Dictionary, units: Dictionary) -> void:
 	for button in _build_grid.get_children():
