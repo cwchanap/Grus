@@ -72,7 +72,7 @@ static func open_build_menu(tree: SceneTree, tile: Button) -> String:
 		"RootRow/%sButton" % category.capitalize()) as Button
 	if back == null or category_button == null:
 		return "build category navigation controls are missing"
-	if back.is_visible_in_tree():
+	if not tile.is_visible_in_tree() and back.is_visible_in_tree():
 		push_mouse_click(tree, back.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 		for _frame in 30:
 			await tree.process_frame
