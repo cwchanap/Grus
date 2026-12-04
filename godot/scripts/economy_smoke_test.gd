@@ -3241,8 +3241,9 @@ func _run() -> void:
 	await get_tree().process_frame
 	_restore_march(wall_esc_march)
 	if str(get_node("Main").get("_menu")) != "defense" \
+			or str(get_node("Main").get("_placement_kind")) != "" \
 			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("Wall Esc closed Defense or paused the match")
+		_fail("Wall Esc left placement/Defense open or paused the match")
 		return
 	if not await _wait_until(_building_complete_at.bind(heat_wall_id), 15.0, "heat-leg Wall never completed"):
 		return
@@ -3261,8 +3262,9 @@ func _run() -> void:
 	await get_tree().process_frame
 	_restore_march(gate_esc_march)
 	if str(get_node("Main").get("_menu")) != "defense" \
+			or str(get_node("Main").get("_placement_kind")) != "" \
 			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("Gate Esc closed Defense or paused the match")
+		_fail("Gate Esc left placement/Defense open or paused the match")
 		return
 	if not await _wait_until(_building_complete_at.bind(heat_gate_id), 15.0, "heat-leg Gate never completed"):
 		return
