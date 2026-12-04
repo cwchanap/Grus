@@ -169,6 +169,17 @@ func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 	return {"view": null, "point": Vector2.ZERO, "unit_id": -1,
 		"report": "; ".join(report)}
 
+## A Shift-click result is a set, not click order: the controller rebuilds
+## selected_ids in live-view order, so a correct [second, first] click can
+## come back [first, second]. Require exactly two distinct selected ids, both
+## crew members and nothing else.
+func _selected_crew_matches(selected_ids: Array, crew: Array[int]) -> bool:
+	if crew.size() != 2 or crew[0] == crew[1] or selected_ids.size() != 2:
+		return false
+	if selected_ids[0] == selected_ids[1]:
+		return false
+	return selected_ids.has(crew[0]) and selected_ids.has(crew[1])
+
 func _art_bounds(root: Node3D) -> AABB:
 	var bounds := AABB()
 	var first := true
@@ -6551,12 +6562,28 @@ func _run() -> void:
 	batch_crew[1] = int(second_pick.get("unit_id"))
 	_push_sync_mouse_click(second_batch_point, MOUSE_BUTTON_LEFT, true)
 	if not await _wait_until(func():
-			return (main.selected_ids as Array) == batch_crew,
+			return _selected_crew_matches(main.selected_ids, batch_crew),
 			5.0, "real Shift-click did not add the second batch-resume worker",
 			func():
 				return "selection=%s crew=%s click=%s" % [
 					str(main.selected_ids), str(batch_crew), str(second_batch_point)]):
 		return
+	# Regression: the controller rebuilds selected_ids in live-view order, so
+	# clicking [second, first] can return [first, second]. Pin the set
+	# predicate for a reversed correct pair and reject wrong sets even when
+	# this run's own click order happens to match batch_crew.
+	var reversed_crew: Array[int] = [batch_crew[1], batch_crew[0]]
+	if not _selected_crew_matches(reversed_crew, batch_crew):
+		_fail("the batch crew selection assertion rejected a reversed correct pair")
+		return
+	for wrong_selection in [
+			[batch_crew[0]],
+			[batch_crew[0], batch_crew[1], batch_crew[0] + 100],
+			[batch_crew[0], batch_crew[0]]]:
+		if _selected_crew_matches(wrong_selection, batch_crew):
+			_fail("the batch crew selection assertion accepted a wrong selection: %s" % [
+				str(wrong_selection)])
+			return
 
 	# The idle sweep must not be able to satisfy the resume assertion. Give
 	# the selected crew a real gathering job first: the sweep is idle-only,
