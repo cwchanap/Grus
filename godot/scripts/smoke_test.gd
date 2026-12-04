@@ -325,6 +325,26 @@ func _staged_goals_suitable(goals: Dictionary, target: Vector2,
 			return false
 	return true
 
+## Authoritative arrival for one staged worker: the sim position is inside
+## the assigned goal cell and the staging MoveOrder is no longer active. A
+## worker en route to the final waypoint can be one cell short of the goal
+## (an adjacent cell centre is exactly 1.0 away), and the same staging goal
+## still being active means it has not arrived. After the final waypoint the
+## order is removed in that tick; construction staffing may install a
+## different goal in the same tick, which is still arrival. Non-worker units
+## have no task snapshot, so only the cell is observable there.
+func _staged_arrived(position: Dictionary, task: Dictionary, goal: Vector2i) -> bool:
+	if position.is_empty() or goal.x < 0 or goal.y < 0:
+		return false
+	var here := Vector2i(
+		floori(float(position.get("pos_x", 0.0))),
+		floori(float(position.get("pos_y", 0.0))))
+	if here != goal:
+		return false
+	var active_goal := Vector2i(
+		int(task.get("move_goal_x", -1)), int(task.get("move_goal_y", -1)))
+	return active_goal != goal
+
 ## How many live workers currently hold a construction task for this site.
 ## Unity with `_assigned_to_site`, for choosing a site with free capacity.
 func _assigned_builder_count(building_id: int) -> int:
@@ -6566,24 +6586,41 @@ func _run() -> void:
 		_fail("the staging retry did not reject the blocked first destination: %s" % [
 			" | ".join(staged_candidates)])
 		return
-	# Authoritative arrival at the assigned goal cells, not just a rendered
-	# position within five cells of the click.
+	# Authoritative arrival pins: an adjacent cell centre (exactly 1.0 from
+	# the goal centre) is not arrival, the same staging goal still active is
+	# not arrival, and a same-tick staffing order to a different goal after
+	# the worker is in the goal cell is arrival.
+	var arrival_position := {
+		"pos_x": float(target_cell.x) + 0.5, "pos_y": float(target_cell.y) + 0.5}
+	var adjacent_position := {
+		"pos_x": float(target_cell.x) - 0.5, "pos_y": float(target_cell.y) + 0.5}
+	if _staged_arrived(adjacent_position,
+			{"move_goal_x": -1, "move_goal_y": -1}, target_cell) \
+			or _staged_arrived(arrival_position,
+				{"move_goal_x": target_cell.x, "move_goal_y": target_cell.y}, target_cell) \
+			or not _staged_arrived(arrival_position,
+				{"move_goal_x": target_cell.x - 3, "move_goal_y": target_cell.y}, target_cell) \
+			or not _staged_arrived(arrival_position,
+				{"move_goal_x": -1, "move_goal_y": -1}, target_cell):
+		_fail("authoritative arrival accepts an adjacent cell or the active staging order, or rejects a same-tick staffing order")
+		return
+	# Authoritative arrival at the assigned goal cells with the staging order
+	# complete; a same-tick staffing goal to another cell is still arrival.
 	if not await _wait_until(func():
 			for id in staged_ids:
-				var position: Dictionary = GrusBridge.unit_position_snapshot(id)
-				var goal: Vector2i = accepted_goals[id]
-				if position.is_empty() or Vector2(
-						float(position.get("pos_x", 0.0)),
-						float(position.get("pos_y", 0.0))).distance_to(
-							Vector2(float(goal.x) + 0.5, float(goal.y) + 0.5)) > 1.0:
+				if not _staged_arrived(
+						GrusBridge.unit_position_snapshot(id),
+						GrusBridge.unit_task_snapshot(id),
+						accepted_goals[id]):
 					return false
 			return true,
-			20.0, "staged workers never reached their assigned goals",
+			20.0, "staged workers never reached their assigned goal cells with the staging order complete",
 			func():
 				var states := PackedStringArray()
 				for id in staged_ids:
-					states.append("%d:%s goal=%s" % [id,
+					states.append("%d:pos=%s task=%s goal=%s" % [id,
 						str(GrusBridge.unit_position_snapshot(id)),
+						str(GrusBridge.unit_task_snapshot(id)),
 						str(accepted_goals[id])])
 				return " | ".join(states)):
 		return
