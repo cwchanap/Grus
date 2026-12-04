@@ -255,6 +255,7 @@ func _run() -> void:
 				and not preview.visible:
 			break
 		await get_tree().process_frame
+	var focus_owner := get_viewport().gui_get_focus_owner()
 	if str(main.get("_menu")) != "root" \
 			or str(main.get("_placement_kind")) != "" \
 			or preview.visible \
@@ -262,11 +263,13 @@ func _run() -> void:
 			or not (main.get("_pending_placement_requests") as Array).is_empty() \
 			or (get_node("Main/HUD/CommandPanel/BuildGrid") as Control).is_visible_in_tree() \
 			or (get_node("Main/HUD/CommandPanel/BackButton") as Control).is_visible_in_tree() \
-			or not (get_node("Main/HUD/CommandPanel/RootRow") as Control).is_visible_in_tree():
-		_fail("bridge reset did not clear the armed placement/ghost and restore the root build menu: menu=%s placement=%s ghost=%s generation=%d->%d pending=%s" % [
+			or not (get_node("Main/HUD/CommandPanel/RootRow") as Control).is_visible_in_tree() \
+			or focus_owner == get_node("Main/HUD/CommandPanel/RootRow/CityButton") \
+			or focus_owner == get_node("Main/HUD/CommandPanel/RootRow/DefenseButton"):
+		_fail("bridge reset did not clear the armed placement/ghost and restore the unfocused root build menu: menu=%s placement=%s ghost=%s generation=%d->%d pending=%s focus=%s" % [
 			str(main.get("_menu")), str(main.get("_placement_kind")), str(preview.visible),
 			armed_generation, int(main.get("_placement_generation")),
-			str(main.get("_pending_placement_requests"))])
+			str(main.get("_pending_placement_requests")), str(focus_owner)])
 		return
 	for id in range(1, 5):
 		if not unique_ids.has(id):
