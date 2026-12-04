@@ -64,6 +64,24 @@ func _mouse_click(position: Vector2, button: int, shift_pressed := false) -> voi
 	release.shift_pressed = shift_pressed
 	Input.parse_input_event(release)
 
+## A synchronous Window->Viewport click: buffered parse_input_event can lag a
+## moving worker's feet by one rendered frame during batch crew staging. The
+## caller still asserts the resulting selection.
+func _push_sync_mouse_click(position: Vector2, button: int, shift_pressed := false) -> void:
+	var press := InputEventMouseButton.new()
+	press.button_index = button
+	press.position = position
+	press.pressed = true
+	press.shift_pressed = shift_pressed
+	get_tree().root.push_input(press)
+
+	var release := InputEventMouseButton.new()
+	release.button_index = button
+	release.position = position
+	release.pressed = false
+	release.shift_pressed = shift_pressed
+	get_tree().root.push_input(release)
+
 func _mouse_drag(start: Vector2, finish: Vector2, button: int) -> void:
 	var press := InputEventMouseButton.new()
 	press.button_index = button
@@ -113,6 +131,43 @@ func _ring(unit: Node3D) -> MeshInstance3D:
 ## clicking the visible map would.
 func _minimap_click_point(minimap: Control, cell: Vector2) -> Vector2:
 	return minimap.get_global_rect().position + cell * (minimap.size / Vector2(128.0, 96.0))
+
+## A batch-resume crew click must name a physically pickable worker: recenter
+## the minimap on each candidate through the same real path a player uses,
+## then accept it only when its projected point is in the viewport, outside
+## the HUD and the real pick path resolves it to itself. Does not change the
+## selection. Returns {"view", "point", "unit_id", "report"}; view is null
+## when no candidate qualifies.
+func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
+		minimap: Control, candidate_ids: Array[int], skip_id: int) -> Dictionary:
+	var report := PackedStringArray()
+	for unit_id in candidate_ids:
+		if unit_id == skip_id:
+			continue
+		var candidate := _unit_view(unit_id)
+		if candidate == null:
+			continue
+		SmokeHelpers.push_mouse_click(get_tree(),
+			_minimap_click_point(minimap,
+				Vector2(candidate.global_position.x, candidate.global_position.z)),
+			MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var point := camera.unproject_position(candidate.global_position)
+		var building_hit: Dictionary = controller.call("_building_hit_at", point, 0)
+		var pick: Dictionary = controller.call("_unit_pick_view", point, 1, building_hit)
+		var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+		var in_viewport := Rect2(Vector2.ZERO,
+			get_viewport().get_visible_rect().size).has_point(point)
+		var under_hud := hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(point))
+		report.append("id=%d point=%s pick=%s in_vp=%s hud=%s" % [
+			unit_id, str(point), str(pick.get("view")), in_viewport, under_hud])
+		if (pick.get("view") as Node3D) != candidate or not in_viewport or under_hud:
+			continue
+		return {"view": candidate, "point": point, "unit_id": unit_id,
+			"report": "; ".join(report)}
+	return {"view": null, "point": Vector2.ZERO, "unit_id": -1,
+		"report": "; ".join(report)}
 
 func _art_bounds(root: Node3D) -> AABB:
 	var bounds := AABB()
@@ -6455,18 +6510,23 @@ func _run() -> void:
 		if int(GrusBridge.unit_task_snapshot(unit_id).get("building", -1)) == batch_target_id:
 			_fail("worker %d was already assigned to the batch-resume site" % unit_id)
 			return
-	# Select both workers through real input. The crew is far from the base,
-	# so first recenter on it through the same minimap path a player uses.
-	var first_batch_worker := _unit_view(batch_crew[0])
-	if first_batch_worker == null:
-		_fail("batch resume worker view missing: %s" % str(batch_crew))
+	# Select both workers through real input. Both crew positions get the
+	# same preflight: recenter on each candidate through the real minimap
+	# path and accept only a worker whose own projected point the real pick
+	# path resolves to itself. The staging clicks use the synchronous
+	# Window->Viewport push path so a buffered click cannot lag a moving
+	# worker's feet by a rendered frame; the single-select and additive-select
+	# waits below still assert the actual clicks.
+	var first_pick: Dictionary = await _pick_verified_batch_worker(
+		camera, controller, minimap, batch_workers, -1)
+	if (first_pick.get("view") as Node3D) == null:
+		_fail("no physically pickable first batch-resume worker is available: %s" % [
+			str(first_pick.get("report"))])
 		return
-	SmokeHelpers.push_mouse_click(get_tree(),
-		_minimap_click_point(minimap, Vector2(first_batch_worker.global_position.x, first_batch_worker.global_position.z)),
-		MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	_mouse_click(camera.unproject_position(first_batch_worker.global_position), MOUSE_BUTTON_LEFT)
+	var first_batch_worker := first_pick.get("view") as Node3D
+	var first_batch_point: Vector2 = first_pick.get("point")
+	batch_crew[0] = int(first_pick.get("unit_id"))
+	_push_sync_mouse_click(first_batch_point, MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			return (main.selected_ids as Array) == [batch_crew[0]],
 			5.0, "real click did not select the first batch-resume worker",
@@ -6481,48 +6541,21 @@ func _run() -> void:
 					batch_hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(click_point)),
 					str(pick.get("view")), str(camera.position)]):
 		return
-	# The additive click must name a physically pickable worker: another unit
-	# can occlude the sorted second id, and the frontmost silhouette correctly
-	# wins. Recenter the camera on each candidate through the same real
-	# minimap path so its own point is in the clear viewport centre, then
-	# accept it only when the real pick path resolves that point to itself.
-	var second_batch_worker: Node3D = null
-	var second_batch_point := Vector2.ZERO
-	var batch_pick_report := PackedStringArray()
-	for unit_id in batch_workers:
-		if unit_id == batch_crew[0]:
-			continue
-		var candidate := _unit_view(unit_id)
-		if candidate == null:
-			continue
-		SmokeHelpers.push_mouse_click(get_tree(),
-			_minimap_click_point(minimap, Vector2(candidate.global_position.x, candidate.global_position.z)),
-			MOUSE_BUTTON_LEFT)
-		await get_tree().process_frame
-		await get_tree().process_frame
-		var candidate_point := camera.unproject_position(candidate.global_position)
-		var candidate_building: Dictionary = controller.call("_building_hit_at", candidate_point, 0)
-		var candidate_pick: Dictionary = controller.call("_unit_pick_view", candidate_point, 1, candidate_building)
-		var candidate_hud := SmokeHelpers.hud_rects(get_node("Main/HUD"))
-		var in_viewport := Rect2(Vector2.ZERO, viewport_size).has_point(candidate_point)
-		var under_hud := candidate_hud.any(func(rect: Rect2) -> bool: return rect.has_point(candidate_point))
-		batch_pick_report.append("id=%d point=%s pick=%s in_vp=%s hud=%s" % [
-			unit_id, str(candidate_point), str(candidate_pick.get("view")),
-			in_viewport, under_hud])
-		if (candidate_pick.get("view") as Node3D) != candidate or not in_viewport or under_hud:
-			continue
-		second_batch_worker = candidate
-		second_batch_point = candidate_point
-		batch_crew[1] = unit_id
-		break
-	if second_batch_worker == null:
+	var second_pick: Dictionary = await _pick_verified_batch_worker(
+		camera, controller, minimap, batch_workers, batch_crew[0])
+	if (second_pick.get("view") as Node3D) == null:
 		_fail("no physically pickable second batch-resume worker is available: %s" % [
-			"; ".join(batch_pick_report)])
+			str(second_pick.get("report"))])
 		return
-	_mouse_click(second_batch_point, MOUSE_BUTTON_LEFT, true)
+	var second_batch_point: Vector2 = second_pick.get("point")
+	batch_crew[1] = int(second_pick.get("unit_id"))
+	_push_sync_mouse_click(second_batch_point, MOUSE_BUTTON_LEFT, true)
 	if not await _wait_until(func():
 			return (main.selected_ids as Array) == batch_crew,
-			5.0, "real Shift-click did not add the second batch-resume worker"):
+			5.0, "real Shift-click did not add the second batch-resume worker",
+			func():
+				return "selection=%s crew=%s click=%s" % [
+					str(main.selected_ids), str(batch_crew), str(second_batch_point)]):
 		return
 
 	# The idle sweep must not be able to satisfy the resume assertion. Give
@@ -6572,6 +6605,23 @@ func _run() -> void:
 		MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 	await get_tree().process_frame
+	# Staging takes several frame waits; the idle sweep may have filled a slot
+	# or completed the site. Re-prove the exact resume preconditions
+	# immediately before the real right-click so a stale target can never be
+	# reported as an exact two-worker resume.
+	var resume_snapshot: Dictionary = GrusBridge.building_snapshot(batch_target_id)
+	var resume_free_slots := builder_cap - _assigned_builder_count(batch_target_id)
+	if resume_snapshot.is_empty() \
+			or bool(resume_snapshot.get("complete", true)) \
+			or resume_free_slots < batch_crew.size():
+		_fail("batch-resume site %d changed before the resume click: complete=%s free_slots=%d crew=%s" % [
+			batch_target_id, str(resume_snapshot.get("complete", true)),
+			resume_free_slots, str(batch_crew)])
+		return
+	for unit_id in batch_crew:
+		if int(GrusBridge.unit_task_snapshot(unit_id).get("building", -1)) == batch_target_id:
+			_fail("worker %d was already assigned to the batch-resume site before the click" % unit_id)
+			return
 	var resume_revision := int(GrusBridge.command_feedback_revision())
 	command_status.text = "<no command issued>"
 	SmokeHelpers.push_mouse_click(get_tree(),
