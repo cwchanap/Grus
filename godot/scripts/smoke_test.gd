@@ -450,11 +450,13 @@ func _capture_board_states(camera: Camera3D) -> bool:
 	var preview_box := main.get("_preview_box") as MeshInstance3D
 	var board_root_state := func() -> String:
 		if str(main.get("_menu")) != "root" or not (main.get("selected_ids") as Array).is_empty() \
+				or int(main.get("selected_building_id")) != -1 \
 				or str(main.get("_placement_kind")) != "" or preview_box.visible \
 				or heading.text != "BUILD" or not root_row.is_visible_in_tree() \
 				or back_button.is_visible_in_tree() or build_grid.is_visible_in_tree():
-			return "board A is not the root/no-selection state: menu=%s selection=%s placement=%s heading=%s" % [
-				main.get("_menu"), main.get("selected_ids"), main.get("_placement_kind"), heading.text]
+			return "board A is not the root/no-selection state: menu=%s units=%s building=%s placement=%s heading=%s" % [
+				main.get("_menu"), main.get("selected_ids"), main.get("selected_building_id"),
+				main.get("_placement_kind"), heading.text]
 		return ""
 	var board_root_error := str(board_root_state.call())
 	if board_root_error.is_empty():
@@ -490,12 +492,15 @@ func _capture_board_states(camera: Camera3D) -> bool:
 	var board_armed_state := func() -> String:
 		var material := preview_box.material_override as StandardMaterial3D
 		if str(main.get("_menu")) != "defense" or str(main.get("_placement_kind")) != "GunTurret" \
-				or not gun_turret_button.button_pressed or heading.text != "BUILD / DEFENSE" \
+				or not gun_turret_button.button_pressed \
+				or not gun_turret_button.is_visible_in_tree() or not back_button.is_visible_in_tree() \
+				or heading.text != "BUILD / DEFENSE" \
 				or not preview_box.visible or material == null \
 				or not (material.albedo_color.g > 0.7 and material.albedo_color.r < 0.5):
-			return "board B lost the armed green-ghost state: menu=%s placement=%s heading=%s ghost=%s" % [
-				main.get("_menu"), main.get("_placement_kind"), heading.text,
-				material.albedo_color if material != null else null]
+			return "board B lost the armed green-ghost state: menu=%s placement=%s tile=%s back=%s heading=%s ghost=%s" % [
+				main.get("_menu"), main.get("_placement_kind"),
+				gun_turret_button.is_visible_in_tree(), back_button.is_visible_in_tree(),
+				heading.text, material.albedo_color if material != null else null]
 		return ""
 	var board_armed_error := str(board_armed_state.call())
 	if board_armed_error.is_empty():
@@ -512,15 +517,25 @@ func _capture_board_states(camera: Camera3D) -> bool:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	if str(main.get("_placement_kind")) != "" or preview_box.visible \
-			or str(main.get("_menu")) != "defense":
-		_fail("board B right-click did not clear placement while keeping Defense open")
+			or str(main.get("_menu")) != "defense" \
+			or int(GrusBridge.command_feedback_revision()) != arm_revision:
+		_fail("board B right-click did not clear placement while keeping Defense open or leaked a command")
 		return false
+	# The original revision must survive the whole return to root, checked only
+	# after a sim tick has had the chance to apply any command the real board
+	# clicks accidentally queued.
+	var board_tick := int(GrusBridge.sim_tick())
 	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	if str(main.get("_menu")) != "root" or not (main.get("selected_ids") as Array).is_empty() \
-			or back_button.is_visible_in_tree():
-		_fail("board B Back did not restore the root/no-selection state")
+	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) > board_tick,
+			5.0, "board B Back never reached a command-processing sim tick"):
+		return false
+	var root_after_back := str(board_root_state.call())
+	if not root_after_back.is_empty() \
+			or int(GrusBridge.command_feedback_revision()) != arm_revision:
+		_fail("board B Back did not restore the root/no-selection state without a command: %s revision=%d/%d" % [
+			root_after_back, int(GrusBridge.command_feedback_revision()), arm_revision])
 		return false
 	return true
 
@@ -1091,6 +1106,35 @@ func _assert_command_tile_treatment() -> bool:
 	if not lance_price.is_empty():
 		_fail(lance_price)
 		return false
+	# The tampered price probe runs on this settled visible Defense row: a
+	# hidden tile can fail its rect checks for the wrong reason and still look
+	# like a detected icon mismatch. The clean price checks above prove the
+	# visible geometry, so the tampered verdict must name the moved resource.
+	if not flame.is_visible_in_tree() or not (flame.get_node("Cost") as RichTextLabel).is_visible_in_tree():
+		_fail("the tampered FlameTower price probe is not on the visible Defense row")
+		return false
+	var probe_cost: Dictionary = flame.get_meta("cost")
+	var probe_label := flame.get_node("Cost") as RichTextLabel
+	var tampered := probe_cost.duplicate()
+	var moved_resource := ""
+	for resource in ["food", "scrap", "coal", "crystals"]:
+		var moved := int(tampered.get(resource, 0))
+		if moved > 0:
+			moved_resource = resource
+			tampered.erase(resource)
+			for other in ["food", "scrap", "coal", "crystals"]:
+				if int(probe_cost.get(other, 0)) <= 0:
+					tampered[other] = moved
+					break
+			break
+	var original_text := probe_label.text
+	probe_label.text = "[center]%s[/center]" % HudHelpers.cost_markup(tampered)
+	var tampered_error := SmokeHelpers.command_price_error(flame, "misiconned FlameTower")
+	probe_label.text = original_text
+	if moved_resource.is_empty() or not tampered_error.contains(moved_resource) \
+			or not (tampered_error.contains("icon") or tampered_error.contains("charges")):
+		_fail("price validation accepts an amount shown under the wrong resource icon: %s" % tampered_error)
+		return false
 	# Training tiles are staged in the root row for their settled price/state
 	# measurement; Main's per-frame producer refresh is paused for the probe.
 	var main_node := get_node("Main") as Node3D
@@ -1122,10 +1166,11 @@ func _assert_command_tile_treatment() -> bool:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	# The price check must tie each amount to its own resource icon, not to
-	# any digit run in the label: the synthetic cases below feed the real
-	# cost_markup output through the validator, and the live-tile probe moves
-	# one charged amount onto an icon the catalogue does not charge — the
-	# parsed token set never changes, so only pair validation catches it.
+	# any digit run in the label: these synthetic cases feed the real
+	# cost_markup output through the validator, and the visible tampered probe
+	# above moved one charged amount onto an icon the catalogue does not
+	# charge — the parsed token set never changes, so only pair validation
+	# catches it.
 	var even_cost := {"food": 50, "scrap": 50}
 	if not SmokeHelpers.price_markup_error(
 			HudHelpers.cost_markup(even_cost), even_cost, "synthetic pair").is_empty():
@@ -1140,25 +1185,6 @@ func _assert_command_tile_treatment() -> bool:
 	if SmokeHelpers.price_markup_error(
 			HudHelpers.cost_markup({"food": 30, "scrap": 50}), split_cost, "synthetic swap").is_empty():
 		_fail("price validation misses amounts swapped between icons")
-		return false
-	var probe_cost: Dictionary = flame.get_meta("cost")
-	var probe_label := flame.get_node("Cost") as RichTextLabel
-	var tampered := probe_cost.duplicate()
-	for resource in ["food", "scrap", "coal", "crystals"]:
-		var moved := int(tampered.get(resource, 0))
-		if moved > 0:
-			tampered.erase(resource)
-			for other in ["food", "scrap", "coal", "crystals"]:
-				if int(probe_cost.get(other, 0)) <= 0:
-					tampered[other] = moved
-					break
-			break
-	var original_text := probe_label.text
-	probe_label.text = "[center]%s[/center]" % HudHelpers.cost_markup(tampered)
-	var tampered_error := SmokeHelpers.command_price_error(flame, "misiconned FlameTower")
-	probe_label.text = original_text
-	if tampered_error.is_empty():
-		_fail("price validation accepts an amount shown under the wrong resource icon")
 		return false
 	return true
 
@@ -4709,7 +4735,9 @@ func _run() -> void:
 	var stop_cell := Vector2i(floori(stop_target.x), floori(stop_target.z))
 	var setup_move_revision := int(GrusBridge.command_feedback_revision())
 	_mouse_click(camera.unproject_position(stop_target), MOUSE_BUTTON_RIGHT)
-	var stop_start := stop_unit.global_position
+	var stop_start_task: Dictionary = GrusBridge.unit_task_snapshot(stop_worker_id)
+	var stop_authoritative_start := Vector2(
+		float(stop_start_task.get("pos_x", 0.0)), float(stop_start_task.get("pos_y", 0.0)))
 	# A buffered parse_input_event click is delivered on the next rendered
 	# frame; at low windowed frame rates that can be many physics ticks after
 	# this call. Wait for the sim's own accepted verdict for the clicked cell
@@ -4744,12 +4772,20 @@ func _run() -> void:
 	# S must interrupt a live march: a click that never issued the move
 	# leaves the worker parked and the settle check below passes on a no-op
 	# key, and a worker that already reached the target passes on a finished
-	# march — both read as a working stop. Wait for the first visible step
-	# while still short of the goal instead of a fixed dispatch window.
+	# march — both read as a working stop. Wait for the first authoritative
+	# step while the exact accepted goal is still live; a lagging interpolated
+	# view can look short of the goal after Rust already arrived.
 	if not await _wait_until(func():
-			return stop_unit.global_position.distance_to(stop_start) >= 0.2 \
-				and stop_unit.global_position.distance_to(stop_target) >= 2.0,
-			5.0, "the stop probe's accepted move never entered a live march"):
+			var live_march: Dictionary = GrusBridge.unit_task_snapshot(stop_worker_id)
+			var live_position := Vector2(
+				float(live_march.get("pos_x", 0.0)), float(live_march.get("pos_y", 0.0)))
+			return int(live_march.get("move_goal_x", -1)) == stop_cell.x \
+				and int(live_march.get("move_goal_y", -1)) == stop_cell.y \
+				and live_position.distance_to(stop_authoritative_start) >= 0.2 \
+				and live_position.distance_to(Vector2(stop_target.x, stop_target.z)) >= 2.0,
+			5.0, "the stop probe's accepted move never entered a live march",
+			func():
+				return "task=%s" % str(GrusBridge.unit_task_snapshot(stop_worker_id))):
 		return
 	# Queued is not accepted, and the Stop accept below is attributable only
 	# once the Move's own verdict has settled: the pre-press baseline must
@@ -5340,8 +5376,9 @@ func _run() -> void:
 			or (crossover_main.get("_preview_box") as Node3D).visible \
 			or str(crossover_main.get("_menu")) != "root" \
 			or get_viewport().gui_get_focus_owner() != city_button \
-			or int(GrusBridge.command_feedback_revision()) != tile_transition_revision:
-		_fail("Back while armed did not clear placement, restore root focus or leave feedback alone")
+			or int(GrusBridge.command_feedback_revision()) != tile_transition_revision \
+			or command_status.text != "Placement mode cleared":
+		_fail("Back while armed did not clear placement, replace its hint, restore root focus or leave feedback alone: %s" % command_status.text)
 		return
 	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
@@ -6049,8 +6086,9 @@ func _run() -> void:
 	await get_tree().process_frame
 	if str(main.get("_menu")) != "root" or str(main.get("_armed_order")) != "move" \
 			or str(main.get("_placement_kind")) != "" \
-			or get_viewport().gui_get_focus_owner() != defense_button:
-		_fail("Back cleared the armed order instead of only leaving the submenu")
+			or get_viewport().gui_get_focus_owner() != defense_button \
+			or command_status.text != "Move: right-click a ground target":
+		_fail("Back cleared the armed order, changed its hint, or only left the submenu: %s" % command_status.text)
 		return
 	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
@@ -6270,58 +6308,84 @@ func _run() -> void:
 	if int(GrusBridge.command_feedback_revision()) != feedback_before_minimap:
 		_fail("minimap recenter for the Analyze leg leaked a command")
 		return
-	# Then march every surviving Team-1 unit onto a proven-walkable spot far
-	# from the Research Center — wave casualties have no view to clear —
-	# and wait for sim acceptance plus actual arrival. A settled unit
-	# cannot drift back into the building's 20px pick radius between the
-	# wait and the click.
-	var clear_ids := PackedInt32Array()
-	for unit_node in get_tree().get_nodes_in_group("unit_views"):
-		var unit_view := unit_node as Node3D
-		if unit_view != null and int(unit_view.get_meta("team_id", -1)) == 1:
-			clear_ids.append(int(unit_view.get_meta("unit_id")))
-	if clear_ids.is_empty():
-		_fail("no live Team-1 units remain to clear the Research Center pick radius")
-		return
-	var clear_target := Vector2(36.5, 44.5)
-	if not GrusBridge.set_sim_speed(4.0):
-		_fail("could not accelerate the worker clear-out for the Analyze leg")
-		return
-	var clear_revision := int(GrusBridge.command_feedback_revision())
-	if not GrusBridge.move_units(clear_ids, clear_target):
-		_fail("worker clear-out move was not queued")
-		return
-	if not await _wait_until(_accepted_since.bind(clear_revision), 10.0,
-			"worker clear-out move was not accepted by the sim",
-			func():
-				var task_report := PackedStringArray()
-				for id in clear_ids:
-					task_report.append("%d:%s" % [id, str(GrusBridge.unit_task_snapshot(id))])
-				return "feedback=%s reject=%d revision=%d/%d speed=%s tasks=%s" % [
-					GrusBridge.command_feedback(), int(GrusBridge.last_reject_code()),
-					int(GrusBridge.command_feedback_revision()), clear_revision,
-					str(Engine.time_scale), " | ".join(task_report)]):
-		return
+	# The core pick needs a clear screen neighborhood: wave casualties have no
+	# view to clear, so every surviving Team-1 unit counts. Check the live
+	# clearance first — this journey raises sites beside the live workers, and
+	# the old fixed staging destination can be covered by one of them, which
+	# used to abort this leg before the real Analyze click. Only an unclear
+	# group marches, to a staging point derived from the live units.
 	var rc_screen := camera.unproject_position(rc_view.global_position)
 	if not Rect2(Vector2.ZERO, viewport_size).has_point(rc_screen):
 		_fail("Research Center does not project inside the viewport after the minimap recenter: %s" % rc_screen)
 		return
-	if not await _wait_until(func():
-			for moved_node in get_tree().get_nodes_in_group("unit_views"):
-				var moved_unit := moved_node as Node3D
-				if moved_unit == null or int(moved_unit.get_meta("team_id", -1)) != 1:
-					continue
-				if moved_unit.global_position.distance_to(
-						Vector3(clear_target.x, 0.0, clear_target.y)) > 5.0:
-					return false
-				if camera.unproject_position(moved_unit.global_position).distance_to(rc_screen) <= 40.0:
-					return false
-			return true,
-			20.0, "live workers never arrived clear of the Research Center"):
+	var clear_ids := PackedInt32Array()
+	var live_units: Array[Node3D] = []
+	for unit_node in get_tree().get_nodes_in_group("unit_views"):
+		var unit_view := unit_node as Node3D
+		if unit_view != null and int(unit_view.get_meta("team_id", -1)) == 1:
+			live_units.append(unit_view)
+			clear_ids.append(int(unit_view.get_meta("unit_id")))
+	if live_units.is_empty():
+		_fail("no live Team-1 units remain to clear the Research Center pick radius")
 		return
-	if not GrusBridge.set_sim_speed(1.0):
-		_fail("could not restore sim speed after the clear-out")
-		return
+	var clear_of_core := func() -> bool:
+		for unit_node in get_tree().get_nodes_in_group("unit_views"):
+			var unit_view := unit_node as Node3D
+			if unit_view == null or int(unit_view.get_meta("team_id", -1)) != 1:
+				continue
+			if camera.unproject_position(unit_view.global_position).distance_to(rc_screen) <= 40.0:
+				return false
+		return true
+	var already_clear: bool = clear_of_core.call()
+	var clear_target := Vector2.INF
+	if not already_clear:
+		# The clearest live unit stands on proven-walkable ground; if every
+		# unit is still inside the pick radius, stage west of the live core.
+		var best_clear := 40.0
+		for unit_view in live_units:
+			var screen_distance := camera.unproject_position(
+				unit_view.global_position).distance_to(rc_screen)
+			if screen_distance > best_clear:
+				best_clear = screen_distance
+				clear_target = Vector2(unit_view.global_position.x, unit_view.global_position.z)
+		if clear_target == Vector2.INF:
+			clear_target = Vector2(rc_view.global_position.x - 12.0, rc_view.global_position.z)
+		if not GrusBridge.set_sim_speed(4.0):
+			_fail("could not accelerate the worker clear-out for the Analyze leg")
+			return
+		var clear_revision := int(GrusBridge.command_feedback_revision())
+		if not GrusBridge.move_units(clear_ids, clear_target):
+			_fail("worker clear-out move was not queued")
+			return
+		if not await _wait_until(_accepted_since.bind(clear_revision), 10.0,
+				"worker clear-out move was not accepted by the sim",
+				func():
+					var task_report := PackedStringArray()
+					for id in clear_ids:
+						task_report.append("%d:%s" % [id, str(GrusBridge.unit_task_snapshot(id))])
+					return "feedback=%s reject=%d revision=%d/%d speed=%s tasks=%s" % [
+						GrusBridge.command_feedback(), int(GrusBridge.last_reject_code()),
+						int(GrusBridge.command_feedback_revision()), clear_revision,
+						str(Engine.time_scale), " | ".join(task_report)]):
+			return
+		if not await _wait_until(func():
+				if not clear_of_core.call():
+					return false
+				for moved_node in get_tree().get_nodes_in_group("unit_views"):
+					var moved_unit := moved_node as Node3D
+					if moved_unit == null or int(moved_unit.get_meta("team_id", -1)) != 1:
+						continue
+					if moved_unit.global_position.distance_to(
+							Vector3(clear_target.x, 0.0, clear_target.y)) > 5.0:
+						return false
+				return true,
+				20.0, "live workers never arrived clear of the Research Center"):
+			return
+		if not GrusBridge.set_sim_speed(1.0):
+			_fail("could not restore sim speed after the clear-out")
+			return
+	print("SMOKE_ANALYZE_CLEAR units=%d already_clear=%s target=%s" % [
+		clear_ids.size(), str(already_clear), str(clear_target)])
 	# parse_input_event clicks are buffered across iterations — poll the
 	# selection outcome rather than guessing a fixed frame count.
 	_mouse_click(rc_screen, MOUSE_BUTTON_LEFT)

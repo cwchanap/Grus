@@ -1419,7 +1419,12 @@ func _on_back_pressed() -> void:
 		return
 	# Back drops any active placement (ghost + stale request generation) but
 	# leaves a visible armed order alone, then returns to the category row.
+	# The modal placement hint would otherwise keep asking for a click that now
+	# only selects; a submitted site is untouched and keeps its own verdict.
+	var was_placing := _placement_kind != ""
 	_cancel_placement()
+	if was_placing:
+		command_status.text = "Placement mode cleared"
 	_set_menu("root")
 
 func _on_build_pressed(kind: String) -> void:
