@@ -132,6 +132,25 @@ func _ring(unit: Node3D) -> MeshInstance3D:
 func _minimap_click_point(minimap: Control, cell: Vector2) -> Vector2:
 	return minimap.get_global_rect().position + cell * (minimap.size / Vector2(128.0, 96.0))
 
+## A worker click point is physically usable only when it is inside the
+## viewport, outside every HUD mouse-stop surface, and the controller's real
+## pick path resolves that exact pixel back to the same view.
+func _unit_pick_preflight(camera: Camera3D, controller: Node, candidate: Node3D) -> Dictionary:
+	var point := camera.unproject_position(candidate.global_position)
+	var building_hit: Dictionary = controller.call("_building_hit_at", point, 0)
+	var pick: Dictionary = controller.call("_unit_pick_view", point, 1, building_hit)
+	var in_viewport := Rect2(Vector2.ZERO,
+		get_viewport().get_visible_rect().size).has_point(point)
+	var under_hud := SmokeHelpers.hud_rects(get_node("Main/HUD")).any(
+		func(rect: Rect2) -> bool: return rect.has_point(point))
+	return {
+		"point": point,
+		"pick": pick,
+		"in_viewport": in_viewport,
+		"under_hud": under_hud,
+		"pickable": (pick.get("view") as Node3D) == candidate and in_viewport and not under_hud,
+	}
+
 ## A batch-resume crew click must name a physically pickable worker: recenter
 ## the minimap on each candidate through the same real path a player uses,
 ## then accept it only when its projected point is in the viewport, outside
@@ -153,16 +172,14 @@ func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 			MOUSE_BUTTON_LEFT)
 		await get_tree().process_frame
 		await get_tree().process_frame
-		var point := camera.unproject_position(candidate.global_position)
-		var building_hit: Dictionary = controller.call("_building_hit_at", point, 0)
-		var pick: Dictionary = controller.call("_unit_pick_view", point, 1, building_hit)
-		var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
-		var in_viewport := Rect2(Vector2.ZERO,
-			get_viewport().get_visible_rect().size).has_point(point)
-		var under_hud := hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(point))
+		var preflight := _unit_pick_preflight(camera, controller, candidate)
+		var point: Vector2 = preflight.get("point")
+		var pick: Dictionary = preflight.get("pick")
+		var in_viewport := bool(preflight.get("in_viewport", false))
+		var under_hud := bool(preflight.get("under_hud", true))
 		report.append("id=%d point=%s pick=%s in_vp=%s hud=%s" % [
 			unit_id, str(point), str(pick.get("view")), in_viewport, under_hud])
-		if (pick.get("view") as Node3D) != candidate or not in_viewport or under_hud:
+		if not bool(preflight.get("pickable", false)):
 			continue
 		return {"view": candidate, "point": point, "unit_id": unit_id,
 			"report": "; ".join(report)}
@@ -355,6 +372,25 @@ func _assigned_builder_count(building_id: int) -> int:
 				and int(GrusBridge.unit_task_snapshot(int(view.get_meta("unit_id", -1))).get("building", -1)) == building_id:
 			count += 1
 	return count
+
+## First incomplete Team-1 site with room for this crew, preferring the
+## journey's Bunkhouse and GunTurret sites just as the original census did.
+func _batch_resume_site(builder_cap: int, crew_size: int) -> Node3D:
+	for preferred_kind in ["Bunkhouse", "GunTurret", ""]:
+		for node in get_tree().get_nodes_in_group("building_views"):
+			var view := node as Node3D
+			if view == null:
+				continue
+			if preferred_kind != "" \
+					and str(view.get_meta("building_kind", "")) != preferred_kind:
+				continue
+			if preferred_kind == "" and int(view.get_meta("team_id", -1)) != 1:
+				continue
+			var id := int(view.get_meta("building_id", -1))
+			if not bool(GrusBridge.building_snapshot(id).get("complete", false)) \
+					and _assigned_builder_count(id) + crew_size <= builder_cap:
+				return view
+	return null
 
 ## A worker holds a construction task naming exactly this site — the batch
 ## resume's per-unit proof, stronger than a generic feedback count.
@@ -4760,19 +4796,17 @@ func _run() -> void:
 	for candidate in [unit_two, unit_three, _unit_view(4)]:
 		if candidate == null:
 			continue
-		var candidate_point := camera.unproject_position(candidate.global_position)
-		var candidate_building: Dictionary = controller.call("_building_hit_at", candidate_point, 0)
-		var candidate_pick: Dictionary = controller.call("_unit_pick_view", candidate_point, 1, candidate_building)
-		if (candidate_pick.get("view") as Node3D) == candidate:
+		var preflight := _unit_pick_preflight(camera, controller, candidate)
+		if bool(preflight.get("pickable", false)):
 			shift_target = candidate
-			shift_point = candidate_point
+			shift_point = preflight.get("point")
 			break
 	if shift_target == null:
-		_fail("no physically pickable friendly unit is available for the Shift-click probe")
+		_fail("no HUD-clear physically pickable friendly unit is available for the Shift-click probe")
 		return
 	_modifier_event(KEY_SHIFT, true)
 	await get_tree().process_frame
-	_mouse_click(shift_point, MOUSE_BUTTON_LEFT, true)
+	_push_sync_mouse_click(shift_point, MOUSE_BUTTON_LEFT, true)
 	await get_tree().process_frame
 	_modifier_event(KEY_SHIFT, false)
 	await get_tree().process_frame
@@ -4818,23 +4852,21 @@ func _run() -> void:
 	# Narrow the box selection to one physically pickable worker. Another
 	# worker can stand in front of unit_two's feet under slow windowed pacing,
 	# and the frontmost silhouette correctly wins that pick; use the unit the
-	# real pick path names instead of asserting an occluded one. Wait for the
-	# buffered selection click to land before issuing the move.
+	# real pick path names instead of asserting an occluded one. Project and
+	# dispatch in one frame, then wait on the actual selection outcome.
 	var stop_unit: Node3D = null
 	var stop_click := Vector2.ZERO
 	for candidate in [unit_two, unit_three]:
-		var candidate_point := camera.unproject_position(candidate.global_position)
-		var candidate_building: Dictionary = controller.call("_building_hit_at", candidate_point, 0)
-		var candidate_pick: Dictionary = controller.call("_unit_pick_view", candidate_point, 1, candidate_building)
-		if (candidate_pick.get("view") as Node3D) == candidate:
+		var preflight := _unit_pick_preflight(camera, controller, candidate)
+		if bool(preflight.get("pickable", false)):
 			stop_unit = candidate
-			stop_click = candidate_point
+			stop_click = preflight.get("point")
 			break
 	if stop_unit == null:
-		_fail("no physically pickable worker is available for the stop probe")
+		_fail("no HUD-clear physically pickable worker is available for the stop probe")
 		return
 	var stop_worker_id := int(stop_unit.get_meta("unit_id", -1))
-	_mouse_click(stop_click, MOUSE_BUTTON_LEFT)
+	_push_sync_mouse_click(stop_click, MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			return (controller.selected_ids as Array) == [stop_worker_id],
 			5.0, "the stop probe's worker click did not select worker %d" % stop_worker_id,
@@ -5087,18 +5119,16 @@ func _run() -> void:
 	for candidate in [unit_two, unit_three, _unit_view(4)]:
 		if candidate == null or not _unit_idle(candidate):
 			continue
-		var candidate_point := camera.unproject_position(candidate.global_position)
-		var candidate_building: Dictionary = controller.call("_building_hit_at", candidate_point, 0)
-		var candidate_pick: Dictionary = controller.call("_unit_pick_view", candidate_point, 1, candidate_building)
-		if (candidate_pick.get("view") as Node3D) == candidate:
+		var preflight := _unit_pick_preflight(camera, controller, candidate)
+		if bool(preflight.get("pickable", false)):
 			tile_unit = candidate
-			tile_click = candidate_point
+			tile_click = preflight.get("point")
 			break
 	if tile_unit == null:
-		_fail("no physically pickable idle worker is available for the Stop tile probe")
+		_fail("no HUD-clear physically pickable idle worker is available for the Stop tile probe")
 		return
 	var tile_worker_id := int(tile_unit.get_meta("unit_id", -1))
-	_mouse_click(tile_click, MOUSE_BUTTON_LEFT)
+	_push_sync_mouse_click(tile_click, MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			return (controller.selected_ids as Array) == [tile_worker_id],
 			5.0, "the Stop tile probe's worker click did not select worker %d" % tile_worker_id,
@@ -6551,7 +6581,9 @@ func _run() -> void:
 		staged_candidates.append("%s: %s" % [candidate, verdict])
 		var accepted := verdict == "Command accepted for %d unit(s)" % staged_ids.size()
 		if attempt_index == 0:
-			first_attempt_rejected = not accepted
+			first_attempt_rejected = verdict.begins_with("Command rejected") \
+				or verdict == "Destination unreachable for %d unit(s)" % staged_ids.size() \
+				or verdict.begins_with("Command: 0 accepted,")
 		if not accepted:
 			continue
 		# A full acceptance is not enough: validate the actual assigned
@@ -6606,14 +6638,17 @@ func _run() -> void:
 		return
 	# Authoritative arrival at the assigned goal cells with the staging order
 	# complete; a same-tick staffing goal to another cell is still arrival.
+	# Record each observed arrival: the staffing sweep may walk an early
+	# finisher off its goal before a later worker reaches its own.
+	var arrived_ids := {}
 	if not await _wait_until(func():
 			for id in staged_ids:
-				if not _staged_arrived(
+				if not arrived_ids.has(id) and _staged_arrived(
 						GrusBridge.unit_position_snapshot(id),
 						GrusBridge.unit_task_snapshot(id),
 						accepted_goals[id]):
-					return false
-			return true,
+					arrived_ids[id] = true
+			return arrived_ids.size() == staged_ids.size(),
 			20.0, "staged workers never reached their assigned goal cells with the staging order complete",
 			func():
 				var states := PackedStringArray()
@@ -6789,36 +6824,7 @@ func _run() -> void:
 	if builder_cap < 2:
 		_fail("catalogue exposes no builder cap for a two-worker resume")
 		return
-	var batch_target: Node3D = null
-	for node in get_tree().get_nodes_in_group("building_views"):
-		var view := node as Node3D
-		if view == null or str(view.get_meta("building_kind", "")) != "Bunkhouse":
-			continue
-		var id := int(view.get_meta("building_id", -1))
-		if not bool(GrusBridge.building_snapshot(id).get("complete", false)) \
-				and _assigned_builder_count(id) + 2 <= builder_cap:
-			batch_target = view
-			break
-	if batch_target == null:
-		for node in get_tree().get_nodes_in_group("building_views"):
-			var view := node as Node3D
-			if view == null or str(view.get_meta("building_kind", "")) != "GunTurret":
-				continue
-			var id := int(view.get_meta("building_id", -1))
-			if not bool(GrusBridge.building_snapshot(id).get("complete", false)) \
-					and _assigned_builder_count(id) + 2 <= builder_cap:
-				batch_target = view
-				break
-	if batch_target == null:
-		for node in get_tree().get_nodes_in_group("building_views"):
-			var view := node as Node3D
-			if view == null or int(view.get_meta("team_id", -1)) != 1:
-				continue
-			var id := int(view.get_meta("building_id", -1))
-			if not bool(GrusBridge.building_snapshot(id).get("complete", false)) \
-					and _assigned_builder_count(id) + 2 <= builder_cap:
-				batch_target = view
-				break
+	var batch_target: Node3D = _batch_resume_site(builder_cap, 2)
 	if batch_target == null:
 		_fail("no incomplete site with room for two workers exists for the batch resume")
 		return
@@ -6945,35 +6951,49 @@ func _run() -> void:
 			_fail("sweep-guard gather did not task worker %d with source %d: %s" % [
 				unit_id, gather_source_id, GrusBridge.unit_task_snapshot(unit_id)])
 			return
-	# Negative control: the unrelated Gather already produced the same fresh
-	# "accepted for 2" feedback a successful resume will produce. It must not
-	# satisfy the resume verdict without both construction assignments.
-	if _batch_resume_verdict_matches(gather_revision, batch_crew, batch_target_id):
-		_fail("the unrelated accepted gather satisfied the batch-resume verdict")
-		return
-
-	SmokeHelpers.push_mouse_click(get_tree(),
-		_minimap_click_point(minimap, Vector2(batch_target.global_position.x, batch_target.global_position.z)),
-		MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
 	# Staging takes several frame waits; the idle sweep may have filled a slot
-	# or completed the site. Re-prove the exact resume preconditions
-	# immediately before the real right-click so a stale target can never be
-	# reported as an exact two-worker resume.
-	var resume_snapshot: Dictionary = GrusBridge.building_snapshot(batch_target_id)
-	var resume_free_slots := builder_cap - _assigned_builder_count(batch_target_id)
-	if resume_snapshot.is_empty() \
-			or bool(resume_snapshot.get("complete", true)) \
-			or resume_free_slots < batch_crew.size():
-		_fail("batch-resume site %d changed before the resume click: complete=%s free_slots=%d crew=%s" % [
-			batch_target_id, str(resume_snapshot.get("complete", true)),
-			resume_free_slots, str(batch_crew)])
+	# or completed the census site. Recenter on a qualifying target through the
+	# real minimap path, then re-prove it immediately before the right-click.
+	# A stale target falls back to another qualifying site instead of ending
+	# the journey before the resume input it is meant to exercise.
+	var resume_snapshot := {}
+	var resume_free_slots := 0
+	var resume_attempts := PackedStringArray()
+	var resume_target_ready := false
+	while not resume_target_ready:
+		batch_target = _batch_resume_site(builder_cap, batch_crew.size())
+		if batch_target == null:
+			break
+		batch_target_id = int(batch_target.get_meta("building_id"))
+		SmokeHelpers.push_mouse_click(get_tree(),
+			_minimap_click_point(minimap, Vector2(batch_target.global_position.x, batch_target.global_position.z)),
+			MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		resume_snapshot = GrusBridge.building_snapshot(batch_target_id)
+		resume_free_slots = builder_cap - _assigned_builder_count(batch_target_id)
+		if not resume_snapshot.is_empty() \
+				and not bool(resume_snapshot.get("complete", true)) \
+				and resume_free_slots >= batch_crew.size():
+			resume_target_ready = true
+		else:
+			resume_attempts.append("%d:complete=%s free=%d" % [
+				batch_target_id, str(resume_snapshot.get("complete", true)), resume_free_slots])
+	if not resume_target_ready:
+		_fail("no incomplete site with room for %d workers remained available immediately before the resume click: %s" % [
+			batch_crew.size(), " | ".join(resume_attempts)])
 		return
 	for unit_id in batch_crew:
 		if int(GrusBridge.unit_task_snapshot(unit_id).get("building", -1)) == batch_target_id:
 			_fail("worker %d was already assigned to the batch-resume site before the click" % unit_id)
 			return
+	# Negative control: the unrelated Gather already produced the same fresh
+	# "accepted for 2" feedback a successful resume will produce. It must not
+	# satisfy the final target's resume verdict without both construction
+	# assignments.
+	if _batch_resume_verdict_matches(gather_revision, batch_crew, batch_target_id):
+		_fail("the unrelated accepted gather satisfied the batch-resume verdict")
+		return
 	var resume_revision := int(GrusBridge.command_feedback_revision())
 	command_status.text = "<no command issued>"
 	SmokeHelpers.push_mouse_click(get_tree(),
