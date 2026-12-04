@@ -238,6 +238,49 @@ func _accepted_since(revision: int) -> bool:
 	return int(GrusBridge.command_feedback_revision()) > revision \
 		and str(GrusBridge.command_feedback()).begins_with("Command accepted")
 
+## HPA-1349 Analyze staging destinations, derived only from live state: a
+## compass ring around the live core. A candidate qualifies only when every
+## cell the four-unit formation can occupy still projects outside the pick
+## radius, so neither a worker barely past 40 px nor the formation slots
+## beside it can define the destination. Walkability, terrain Gate cells and
+## live occupancy remain the sim Move verdict's call; the leg accepts only a
+## full-acceptance verdict.
+func _analyze_staging_candidates(camera: Camera3D, rc_screen: Vector2,
+		rc_view: Node3D) -> Array[Vector2i]:
+	var rc_cell := Vector2i(
+		floori(rc_view.global_position.x), floori(rc_view.global_position.z))
+	# Four units fill the target and at most ring 1 while the ground is open;
+	# ring 2-3 only appear when that ring is blocked. Check the whole 7x7
+	# neighborhood and keep a half-cell separation margin over the 40 px
+	# pick radius.
+	var formation_clear := func(cell: Vector2i) -> bool:
+		for dy in range(-3, 4):
+			for dx in range(-3, 4):
+				var point := camera.unproject_position(Vector3(
+					float(cell.x + dx) + 0.5, 0.0, float(cell.y + dy) + 0.5))
+				if point.distance_to(rc_screen) <= 40.0 + 10.0:
+					return false
+		return true
+	var candidates: Array[Vector2i] = []
+	var seen := {}
+	var add_candidate := func(cell: Vector2i) -> void:
+		if seen.has(cell) or not formation_clear.call(cell):
+			return
+		seen[cell] = true
+		candidates.append(cell)
+	# Ring fallback, starting from the west edge so a stage heads for the
+	# authored construction flank instead of back over the core. Radii cover
+	# the widest zoom this journey uses.
+	for radius in range(4, 15):
+		for y in range(-radius, radius + 1):
+			for x in range(-radius, radius + 1):
+				if maxi(absi(x), absi(y)) != radius:
+					continue
+				add_candidate.call(rc_cell + Vector2i(x, y))
+		if candidates.size() >= 12:
+			break
+	return candidates
+
 ## How many live workers currently hold a construction task for this site.
 ## Unity with `_assigned_to_site`, for choosing a site with free capacity.
 func _assigned_builder_count(building_id: int) -> int:
@@ -1109,7 +1152,9 @@ func _assert_command_tile_treatment() -> bool:
 	# The tampered price probe runs on this settled visible Defense row: a
 	# hidden tile can fail its rect checks for the wrong reason and still look
 	# like a detected icon mismatch. The clean price checks above prove the
-	# visible geometry, so the tampered verdict must name the moved resource.
+	# visible geometry, so the tampered verdict must be exactly the
+	# missing-resource diagnostic for the moved resource — an "iconned" prefix
+	# or a wrong-amount verdict cannot satisfy it.
 	if not flame.is_visible_in_tree() or not (flame.get_node("Cost") as RichTextLabel).is_visible_in_tree():
 		_fail("the tampered FlameTower price probe is not on the visible Defense row")
 		return false
@@ -1129,11 +1174,13 @@ func _assert_command_tile_treatment() -> bool:
 			break
 	var original_text := probe_label.text
 	probe_label.text = "[center]%s[/center]" % HudHelpers.cost_markup(tampered)
-	var tampered_error := SmokeHelpers.command_price_error(flame, "misiconned FlameTower")
+	var probe_where := "misiconned FlameTower"
+	var tampered_error := SmokeHelpers.command_price_error(flame, probe_where)
 	probe_label.text = original_text
-	if moved_resource.is_empty() or not tampered_error.contains(moved_resource) \
-			or not (tampered_error.contains("icon") or tampered_error.contains("charges")):
-		_fail("price validation accepts an amount shown under the wrong resource icon: %s" % tampered_error)
+	var missing_diagnostic := "%s price is missing its %s icon" % [probe_where, moved_resource]
+	if moved_resource.is_empty() or tampered_error != missing_diagnostic:
+		_fail("price validation did not report the exact missing resource after the icon swap: %s (expected %s)" % [
+			tampered_error, missing_diagnostic])
 		return false
 	# Training tiles are staged in the root row for their settled price/state
 	# measurement; Main's per-frame producer refresh is paused for the probe.
@@ -6309,22 +6356,20 @@ func _run() -> void:
 		_fail("minimap recenter for the Analyze leg leaked a command")
 		return
 	# The core pick needs a clear screen neighborhood: wave casualties have no
-	# view to clear, so every surviving Team-1 unit counts. Check the live
-	# clearance first — this journey raises sites beside the live workers, and
-	# the old fixed staging destination can be covered by one of them, which
-	# used to abort this leg before the real Analyze click. Only an unclear
-	# group marches, to a staging point derived from the live units.
+	# view to clear, so every surviving Team-1 unit counts. A clear group
+	# skips the march; an unclear one is staged to a live core-ring cell with
+	# whole-formation clearance — never to another worker's cell (which may be
+	# a traversable Gate, a covered site or a barely-clear spot) and never to
+	# an unchecked fixed offset.
 	var rc_screen := camera.unproject_position(rc_view.global_position)
 	if not Rect2(Vector2.ZERO, viewport_size).has_point(rc_screen):
 		_fail("Research Center does not project inside the viewport after the minimap recenter: %s" % rc_screen)
 		return
-	var clear_ids := PackedInt32Array()
 	var live_units: Array[Node3D] = []
 	for unit_node in get_tree().get_nodes_in_group("unit_views"):
 		var unit_view := unit_node as Node3D
 		if unit_view != null and int(unit_view.get_meta("team_id", -1)) == 1:
 			live_units.append(unit_view)
-			clear_ids.append(int(unit_view.get_meta("unit_id")))
 	if live_units.is_empty():
 		_fail("no live Team-1 units remain to clear the Research Center pick radius")
 		return
@@ -6338,54 +6383,75 @@ func _run() -> void:
 		return true
 	var already_clear: bool = clear_of_core.call()
 	var clear_target := Vector2.INF
+	var staged_candidates := PackedStringArray()
 	if not already_clear:
-		# The clearest live unit stands on proven-walkable ground; if every
-		# unit is still inside the pick radius, stage west of the live core.
-		var best_clear := 40.0
+		# Only workers actually inside the pick radius march: clear workers
+		# stay where they are, so a Gate crossing or a legitimate distant
+		# position can never be dragged into the destination. Destinations
+		# are live core-ring cells with whole-formation clearance; the sim's
+		# Move verdict is the walkability/occupancy authority, and a verdict
+		# that rejects or partially accepts any staged worker is retried, not
+		# counted as success.
+		var staged_ids := PackedInt32Array()
 		for unit_view in live_units:
-			var screen_distance := camera.unproject_position(
-				unit_view.global_position).distance_to(rc_screen)
-			if screen_distance > best_clear:
-				best_clear = screen_distance
-				clear_target = Vector2(unit_view.global_position.x, unit_view.global_position.z)
-		if clear_target == Vector2.INF:
-			clear_target = Vector2(rc_view.global_position.x - 12.0, rc_view.global_position.z)
+			if camera.unproject_position(unit_view.global_position).distance_to(
+					rc_screen) <= 40.0:
+				staged_ids.append(int(unit_view.get_meta("unit_id", -1)))
+		var staging_candidates := _analyze_staging_candidates(
+			camera, rc_screen, rc_view)
+		if staging_candidates.is_empty():
+			_fail("no live staging cell keeps the whole worker formation outside the Research Center pick radius")
+			return
 		if not GrusBridge.set_sim_speed(4.0):
 			_fail("could not accelerate the worker clear-out for the Analyze leg")
 			return
-		var clear_revision := int(GrusBridge.command_feedback_revision())
-		if not GrusBridge.move_units(clear_ids, clear_target):
-			_fail("worker clear-out move was not queued")
-			return
-		if not await _wait_until(_accepted_since.bind(clear_revision), 10.0,
-				"worker clear-out move was not accepted by the sim",
-				func():
-					var task_report := PackedStringArray()
-					for id in clear_ids:
-						task_report.append("%d:%s" % [id, str(GrusBridge.unit_task_snapshot(id))])
-					return "feedback=%s reject=%d revision=%d/%d speed=%s tasks=%s" % [
-						GrusBridge.command_feedback(), int(GrusBridge.last_reject_code()),
-						int(GrusBridge.command_feedback_revision()), clear_revision,
-						str(Engine.time_scale), " | ".join(task_report)]):
+		for candidate in staging_candidates:
+			var clear_revision := int(GrusBridge.command_feedback_revision())
+			if not GrusBridge.move_units(staged_ids, Vector2(candidate) + Vector2(0.5, 0.5)):
+				_fail("worker clear-out move for %s was not queued" % candidate)
+				return
+			if not await _wait_until(func():
+					return int(GrusBridge.command_feedback_revision()) > clear_revision,
+					10.0, "worker clear-out move produced no sim verdict",
+					func():
+						var task_report := PackedStringArray()
+						for id in staged_ids:
+							task_report.append("%d:%s" % [id, str(GrusBridge.unit_task_snapshot(id))])
+						return "feedback=%s reject=%d revision=%d/%d speed=%s tasks=%s" % [
+							GrusBridge.command_feedback(), int(GrusBridge.last_reject_code()),
+							int(GrusBridge.command_feedback_revision()), clear_revision,
+							str(Engine.time_scale), " | ".join(task_report)]):
+				return
+			staged_candidates.append("%s: %s" % [candidate, GrusBridge.command_feedback()])
+			if str(GrusBridge.command_feedback()) \
+					== "Command accepted for %d unit(s)" % staged_ids.size():
+				clear_target = Vector2(candidate) + Vector2(0.5, 0.5)
+				break
+		if clear_target == Vector2.INF:
+			_fail("no live staging destination accepted every unclear worker: %s" % [
+				" | ".join(staged_candidates)])
 			return
 		if not await _wait_until(func():
 				if not clear_of_core.call():
 					return false
 				for moved_node in get_tree().get_nodes_in_group("unit_views"):
 					var moved_unit := moved_node as Node3D
-					if moved_unit == null or int(moved_unit.get_meta("team_id", -1)) != 1:
+					if moved_unit == null or int(moved_unit.get_meta("team_id", -1)) != 1 \
+							or not staged_ids.has(int(moved_unit.get_meta("unit_id", -1))):
 						continue
 					if moved_unit.global_position.distance_to(
 							Vector3(clear_target.x, 0.0, clear_target.y)) > 5.0:
 						return false
 				return true,
-				20.0, "live workers never arrived clear of the Research Center"):
+				20.0, "unclear live workers never arrived clear of the Research Center"):
 			return
 		if not GrusBridge.set_sim_speed(1.0):
 			_fail("could not restore sim speed after the clear-out")
 			return
-	print("SMOKE_ANALYZE_CLEAR units=%d already_clear=%s target=%s" % [
-		clear_ids.size(), str(already_clear), str(clear_target)])
+	print("SMOKE_ANALYZE_CLEAR units=%d already_clear=%s target=%s attempts=%s" % [
+		live_units.size(), str(already_clear), str(clear_target),
+		" | ".join(staged_candidates)])
+
 	# parse_input_event clicks are buffered across iterations — poll the
 	# selection outcome rather than guessing a fixed frame count.
 	_mouse_click(rc_screen, MOUSE_BUTTON_LEFT)
