@@ -179,11 +179,11 @@ func _run() -> void:
 		return
 	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
-	var anchor := SmokeHelpers.ring_anchor("Bunkhouse", _building_view(1))
-	if anchor.x < 0:
-		_fail("no valid Bunkhouse cell for the armed-reset probe")
-		return
 	var camera := get_node("Main/Camera3D") as Camera3D
+	var anchor := SmokeHelpers.ring_anchor("Bunkhouse", _building_view(1), camera, get_node("Main/HUD"))
+	if anchor.x < 0:
+		_fail("no valid visible Bunkhouse cell outside the HUD for the armed-reset probe")
+		return
 	var hover := InputEventMouseMotion.new()
 	hover.position = camera.unproject_position(Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25))
 	get_tree().root.push_input(hover)
@@ -200,15 +200,23 @@ func _run() -> void:
 		return
 	# Queue the placement and reset before the next fixed step applies it: the
 	# bridge reset must also drop the in-flight request ticket, not just the
-	# ghost and menu. No frame may run between these two calls.
+	# ghost and menu. No frame may run between these calls; the synchronous
+	# start hides the Start phase edge the controller otherwise uses.
 	SmokeHelpers.push_mouse_click(get_tree(),
 		camera.unproject_position(Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25)),
 		MOUSE_BUTTON_LEFT)
 	if not _pending_ticket_probe(main):
 		_fail("the armed-reset probe did not queue a placement request ticket")
 		return
+	wave_error = SmokeHelpers.no_launched_wave_error("reset smoke immediately before reset")
+	if not wave_error.is_empty():
+		_fail(wave_error)
+		return
 	if not GrusBridge.reset_fixture():
 		_fail("fixture reset bridge rejected reset")
+		return
+	if not GrusBridge.start_match():
+		_fail("synchronous post-reset Start was rejected")
 		return
 
 	var unique_ids: Dictionary = {}
@@ -313,6 +321,17 @@ func _run() -> void:
 	# boot the same 128x96 visibility payload as the first setup.
 	if not await _assert_runtime_visibility("restart"):
 		return
+
+	# The regression probe deliberately hid the Start edge with a synchronous
+	# reset+start. Reset once more without that start so the normal
+	# reset-to-Start contract below is still exercised.
+	if not GrusBridge.reset_fixture():
+		_fail("fixture reset bridge rejected the post-probe reset")
+		return
+	# Let one fixed tick republish heat/visibility after this reseed before
+	# the remaining post-reset assertions.
+	await get_tree().physics_frame
+	await get_tree().process_frame
 
 	# A normal-skirmish reset returns the session to Start.
 	if not GrusBridge.has_method("session_snapshot"):
