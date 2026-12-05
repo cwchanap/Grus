@@ -5278,6 +5278,58 @@ func _run() -> void:
 			or not _ring(unit_two).visible:
 		_fail("a hidden build tile intercepted the root-row click")
 		return
+	# Mouse-only menu navigation must not leave GUI focus behind for arrow keys
+	# or Space/Enter. The focus contract is only for a player who already had
+	# panel focus before the transition.
+	get_viewport().gui_release_focus()
+	SmokeHelpers.push_mouse_click(get_tree(), city_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_menu")) != "city" \
+			or get_viewport().gui_get_focus_owner() != null:
+		_fail("mouse-only City navigation left GUI focus active: menu=%s focus=%s" % [
+			crossover_main.get("_menu"), get_viewport().gui_get_focus_owner()])
+		return
+	_key_tap(KEY_ESCAPE)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_menu")) != "root" \
+			or get_viewport().gui_get_focus_owner() != null:
+		_fail("Esc after mouse-only navigation restored unwanted GUI focus: menu=%s focus=%s" % [
+			crossover_main.get("_menu"), get_viewport().gui_get_focus_owner()])
+		return
+
+	# A real double-click's second press must not fall through the overlapping
+	# rows: City onto Bunkhouse, Defense onto Gun Turret, or Back onto City.
+	SmokeHelpers.push_mouse_click(get_tree(), city_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	SmokeHelpers.push_mouse_click(get_tree(), city_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT, true)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_placement_kind")) != "" or str(crossover_main.get("_menu")) != "city":
+		_fail("a City double-click fell through to the City build row: placement=%s menu=%s" % [
+			crossover_main.get("_placement_kind"), crossover_main.get("_menu")])
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT, true)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_placement_kind")) != "" or str(crossover_main.get("_menu")) != "defense":
+		_fail("a Defense double-click fell through to the Defense build row: placement=%s menu=%s" % [
+			crossover_main.get("_placement_kind"), crossover_main.get("_menu")])
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT, true)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(crossover_main.get("_menu")) != "root":
+		_fail("a Back double-click fell through and reopened a submenu: menu=%s" % crossover_main.get("_menu"))
+		return
+
 	# The visible root row is the only row keyboard focus can walk into.
 	city_button.grab_focus()
 	await get_tree().process_frame
@@ -6463,10 +6515,11 @@ func _run() -> void:
 	var live_units: Array[Node3D] = []
 	for unit_node in get_tree().get_nodes_in_group("unit_views"):
 		var unit_view := unit_node as Node3D
-		if unit_view != null and int(unit_view.get_meta("team_id", -1)) == 1:
+		if unit_view != null and int(unit_view.get_meta("team_id", -1)) == 1 \
+				and str(unit_view.get_meta("unit_kind", "")) == "Worker":
 			live_units.append(unit_view)
 	if live_units.is_empty():
-		_fail("no live Team-1 units remain to clear the Research Center pick radius")
+		_fail("no live Team-1 workers remain to clear the Research Center pick radius")
 		return
 	var clear_of_core := func() -> bool:
 		for unit_node in get_tree().get_nodes_in_group("unit_views"):
@@ -6960,7 +7013,9 @@ func _run() -> void:
 	var resume_free_slots := 0
 	var resume_attempts := PackedStringArray()
 	var resume_target_ready := false
-	while not resume_target_ready:
+	var resume_scan_attempts := 0
+	while not resume_target_ready and resume_scan_attempts < 8:
+		resume_scan_attempts += 1
 		batch_target = _batch_resume_site(builder_cap, batch_crew.size())
 		if batch_target == null:
 			break

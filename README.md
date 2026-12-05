@@ -205,7 +205,7 @@ Select: left click / drag / Shift
 Command: right click
 Attack-move: A then right click
 Stop: S
-Pause: Esc · Underground: Tab
+Pause: Esc when no menu/targeting is open · Underground: Tab
 Camera: wheel / middle-drag
 Minimap: click to recenter
 ```

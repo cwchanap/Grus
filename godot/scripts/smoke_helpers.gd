@@ -37,11 +37,12 @@ static func no_launched_wave_error(where: String) -> String:
 ## Window->Viewport GUI routing a real OS click takes, synchronously — the
 ## reliable path for HUD controls in headless runs (the buffered
 ## parse_input_event path can be unreliable for GUI clicks there).
-static func push_mouse_click(tree: SceneTree, position: Vector2, button: int) -> void:
+static func push_mouse_click(tree: SceneTree, position: Vector2, button: int, double_click := false) -> void:
 	var press := InputEventMouseButton.new()
 	press.button_index = button
 	press.position = position
 	press.pressed = true
+	press.double_click = double_click
 	tree.root.push_input(press)
 	var release := InputEventMouseButton.new()
 	release.button_index = button
@@ -562,15 +563,20 @@ static func view_art_error(view: Node3D) -> String:
 ## building kind and all four directions. Placements already on the ground
 ## invalidate their own cells, so successive probes never collide. Returns
 ## (-1,-1) when no candidate validates so the caller can fail loudly.
-static func ring_anchor(kind: String, research_center: Node3D) -> Vector2i:
+static func ring_anchor(kind: String, research_center: Node3D,
+		camera: Camera3D = null, hud: Node = null) -> Vector2i:
 	var rc_anchor := footprint_anchor(research_center)
 	for offset in range(3, 14):
 		for direction in [Vector2i.RIGHT, Vector2i.LEFT, Vector2i.DOWN, Vector2i.UP]:
 			var candidate: Vector2i = rc_anchor + (direction as Vector2i) * offset
 			var preview: Dictionary = GrusBridge.placement_preview(
 				kind, candidate.x, candidate.y)
-			if bool(preview.get("valid", false)):
-				return candidate
+			if not bool(preview.get("valid", false)):
+				continue
+			if camera != null and default_view_clearance(camera, hud,
+					Vector3(candidate.x + 0.25, 0.0, candidate.y + 0.25)) < 0.0:
+				continue
+			return candidate
 	return Vector2i(-1, -1)
 
 ## HPA-698 live unaffordable command tile: an unaffordable action stays
