@@ -2969,10 +2969,17 @@ func _assert_story_intro() -> bool:
 		return false
 	SmokeHelpers.push_mouse_click(get_tree(), story_rect.get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
-	SmokeHelpers.push_mouse_click(get_tree(), center, MOUSE_BUTTON_LEFT)
+	var city_button := get_node("Main/HUD/CommandPanel/RootRow/CityButton") as Button
+	var menu_point := city_button.get_global_rect().get_center()
+	SmokeHelpers.push_mouse_click(get_tree(), menu_point, MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 	if intro.panel_index() != 1:
-		_fail("STORY did not replay the intro from its first panel")
+		_fail("the first replay click over the build menu did not advance the intro")
+		return false
+	SmokeHelpers.push_mouse_click(get_tree(), menu_point, MOUSE_BUTTON_LEFT, true)
+	await get_tree().process_frame
+	if intro.panel_index() != 2:
+		_fail("the menu double-click guard swallowed the second intro click")
 		return false
 	_key_tap(KEY_ESCAPE)
 	if not await _wait_until(func(): return not intro.visible, 2.0, "Esc did not close the intro"):
@@ -4791,6 +4798,8 @@ func _run() -> void:
 	# frontmost silhouette correctly wins that pick. Choose a friendly unit
 	# whose own projected point the real pick path resolves to itself, then
 	# assert that unit's ring through the additive/clear/recall journey.
+	_modifier_event(KEY_SHIFT, true)
+	await get_tree().process_frame
 	var shift_target: Node3D = null
 	var shift_point := Vector2.ZERO
 	for candidate in [unit_two, unit_three, _unit_view(4)]:
@@ -4804,8 +4813,6 @@ func _run() -> void:
 	if shift_target == null:
 		_fail("no HUD-clear physically pickable friendly unit is available for the Shift-click probe")
 		return
-	_modifier_event(KEY_SHIFT, true)
-	await get_tree().process_frame
 	_push_sync_mouse_click(shift_point, MOUSE_BUTTON_LEFT, true)
 	await get_tree().process_frame
 	_modifier_event(KEY_SHIFT, false)
