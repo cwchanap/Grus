@@ -758,6 +758,14 @@ func _run() -> void:
 		return
 	if not _assert_input_gated("Start"):
 		return
+	var menu_city_button := _button("HUD/CommandPanel/RootRow/CityButton")
+	SmokeHelpers.push_mouse_click(get_tree(), menu_city_button.get_global_rect().get_center(),
+		MOUSE_BUTTON_LEFT, true)
+	await get_tree().process_frame
+	if get_viewport().gui_get_focus_owner() != menu_city_button:
+		_fail("Start-phase menu double-click is still swallowed behind the Start overlay")
+		return
+	menu_city_button.release_focus()
 	# The Start card hides the battlefield, so a held pan key must leave the
 	# authored opening camera exactly where it was.
 	var start_drift: float = await _pan_drift()
@@ -792,6 +800,12 @@ func _run() -> void:
 	if not await _wait_until(
 			func(): return not _session_panel().visible and _button("HUD/PauseButton").visible,
 			5.0, "Playing phase did not hide the overlay and show Pause"):
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), menu_city_button.get_global_rect().get_center(),
+		MOUSE_BUTTON_LEFT, true)
+	await get_tree().process_frame
+	if str(_main.get("_menu")) != "root" or get_viewport().gui_get_focus_owner() == menu_city_button:
+		_fail("Playing menu double-click reached the City tile instead of being swallowed")
 		return
 	if int((_fx.get("cue_counts") as Dictionary).get("winter_wind", 0)) < 1:
 		_fail("Playing did not start the pilot wind cue")
@@ -1096,6 +1110,16 @@ func _run() -> void:
 	if str(_main.get("_menu")) != "city" \
 			or not _button("HUD/CommandPanel/BuildGrid/BunkhouseButton").is_visible_in_tree():
 		_fail("Pause dismissed the open City submenu")
+		return
+	var paused_bunkhouse_button := _button("HUD/CommandPanel/BuildGrid/BunkhouseButton")
+	var paused_focus_owner := get_viewport().gui_get_focus_owner()
+	if paused_focus_owner != null:
+		paused_focus_owner.release_focus()
+	SmokeHelpers.push_mouse_click(get_tree(), paused_bunkhouse_button.get_global_rect().get_center(),
+		MOUSE_BUTTON_LEFT, true)
+	await get_tree().process_frame
+	if get_viewport().gui_get_focus_owner() == paused_bunkhouse_button:
+		_fail("Paused menu double-click reached the Bunkhouse tile instead of being swallowed")
 		return
 	if not await _wait_until(
 			func(): return _session_panel().visible \
@@ -1655,6 +1679,10 @@ func _run() -> void:
 	# and handler — rather than a private handler call.
 	SmokeHelpers.push_mouse_click(get_tree(),
 		_button("HUD/SessionPanel/RestartButton").get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	if int(_main.get("_feedback_revision")) != int(GrusBridge.command_feedback_revision()) \
+			or _main.command_status.text != str(GrusBridge.command_feedback()):
+		_fail("restart did not consume its own Ready feedback revision")
+		return
 	if not await _wait_until(_restart_settled, 20.0,
 			"restart never re-settled to the exact fresh 4-unit fixture"):
 		return

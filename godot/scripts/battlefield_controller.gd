@@ -471,7 +471,7 @@ func _menu_focus_owner() -> Control:
 	var owner := get_viewport().gui_get_focus_owner()
 	if _click_focus_capture and owner != _click_pre_focus_owner:
 		owner = _click_pre_focus_owner
-	if owner != null and _command_panel.is_ancestor_of(owner):
+	if owner != null and is_instance_valid(owner) and _command_panel.is_ancestor_of(owner):
 		return owner
 	return null
 
@@ -480,6 +480,9 @@ func _menu_focus_owner() -> Control:
 ## the press never arms a tile or reopens a category. Training tiles are not
 ## included: repeated clicks there queue more units.
 func _menu_double_click_target(position: Vector2) -> bool:
+	if _shutting_down or _intro.is_visible_in_tree() \
+			or (_session_phase != "Playing" and _session_phase != "Paused"):
+		return false
 	if not _command_panel.is_visible_in_tree():
 		return false
 	for control: Control in [_city_button, _defense_button, _back_button]:
@@ -1331,6 +1334,8 @@ func _restart_match() -> void:
 	if _shutting_down:
 		return
 	GrusBridge.restart_match()
+	_feedback_revision = int(GrusBridge.command_feedback_revision())
+	command_status.text = str(GrusBridge.command_feedback())
 	_clear_reset_state()
 
 func _selected_worker_ids() -> Array[int]:
