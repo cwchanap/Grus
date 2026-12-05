@@ -907,7 +907,8 @@ func _run() -> void:
 	# awaited authoritatively below.
 	var bunkhouse_tile := _button("HUD/CommandPanel/BuildGrid/BunkhouseButton")
 	# Navigate the real City submenu on the 1x clock so its category click
-	# cannot burn the last prep seconds at 5x before the wave launches.
+	# cannot burn the last prep seconds at the combat march speed.
+	var menu_march := Engine.time_scale
 	if not GrusBridge.set_sim_speed(1.0):
 		_fail("failed to slow the sim for the build-menu navigation")
 		return
@@ -917,7 +918,7 @@ func _run() -> void:
 		return
 	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
-	if not GrusBridge.set_sim_speed(5.0):
+	if not GrusBridge.set_sim_speed(menu_march):
 		_fail("failed to restore the combat march after the build-menu navigation")
 		return
 	if str(_main._placement_kind) != "Bunkhouse" or str(_main._armed_order) != "":
@@ -1262,6 +1263,7 @@ func _run() -> void:
 	# mode and its ghost. Arm Bunkhouse in City and hover a valid cell through
 	# real input while the Research Center is still alive. The arm leg rides
 	# 1x so the dying core cannot flip the phase between the clicks.
+	var armed_probe_march := Engine.time_scale
 	if not GrusBridge.set_sim_speed(1.0):
 		_fail("failed to slow the sim for the armed-Result probe")
 		return
@@ -1271,9 +1273,10 @@ func _run() -> void:
 		return
 	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
-	var ghost_anchor := SmokeHelpers.ring_anchor("Bunkhouse", _building_view(1))
+	var ghost_anchor := SmokeHelpers.ring_anchor("Bunkhouse", _building_view(1),
+		_main.camera, _main.get_node("HUD"))
 	if ghost_anchor.x < 0:
-		_fail("no valid Bunkhouse cell for the armed-Result probe")
+		_fail("no valid visible Bunkhouse cell outside the HUD for the armed-Result probe")
 		return
 	var ghost_hover := InputEventMouseMotion.new()
 	ghost_hover.position = _main.camera.unproject_position(
@@ -1290,7 +1293,7 @@ func _run() -> void:
 			str(_main.get("_placement_kind")), str(_main.get("_menu")),
 			str(armed_ghost != null and armed_ghost.visible)])
 		return
-	if not GrusBridge.set_sim_speed(5.0):
+	if not GrusBridge.set_sim_speed(armed_probe_march):
 		_fail("failed to restore the combat march after the armed-Result probe")
 		return
 	if not await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Result", 45.0,
@@ -1303,8 +1306,11 @@ func _run() -> void:
 				and not (_main.get_node("HUD/CommandPanel") as Control).visible,
 			5.0, "Result did not reset the build menu and clear the armed placement/ghost"):
 		return
-	# HPA-1349: Result must drain result-path tickets, not clear them. Queue a
-	# real bridge request and install its controller ticket, then re-run the
+	# HPA-1349: Result must drain result-path tickets, not clear them.
+	# Convention exception: this is controller/bridge bookkeeping rather than a
+	# player-visible behavior, and timing a real placement click against the
+	# core's lethal tick would make the smoke depend on frame ordering. Queue
+	# a real bridge request and install its controller ticket, then re-run the
 	# cached Playing -> Result phase edge: the ticket must survive the edge so
 	# the next fixed tick's SessionLocked verdict is consumed by the existing
 	# poll (a Start reset is the only edge that clears the array). The request/

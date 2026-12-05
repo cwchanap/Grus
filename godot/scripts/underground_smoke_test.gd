@@ -1485,28 +1485,30 @@ func _run() -> void:
 		return
 	# The fourth row now overflows below the drawer viewport and the shorter
 	# command card starts beneath that strip, so clipping — not overlap — is
-	# the contract. A real command click on the card must still land.
-	# Real command click on the card while the drawer still holds a clipped
-	# fourth row: arm Move, then press Cancel's top edge. A stray row Button
-	# stealing that press leaves `_armed_order` set.
-	var probe_worker: Node3D = get_tree().get_nodes_in_group("unit_views")[0]
-	await _click_view(probe_worker, MOUSE_BUTTON_LEFT)
-	var probe_move := _main.get_node("HUD/CommandPanel/OrderGrid/MoveButton") as Button
-	var probe_cancel := _main.get_node("HUD/CommandPanel/OrderGrid/CancelButton") as Button
-	await _click(probe_move)
-	if not _check(str(_main.get("_armed_order")) == "move",
-			"deeper-row probe could not arm Move: %s" % str(_main.get("_armed_order"))):
+	# the contract. Press inside the clipped row but below the scroll viewport:
+	# only the battlefield controller may receive that press. If clipping
+	# regresses, the row's disabled Button still stops the mouse before
+	# `_unhandled_input` can mark the world press.
+	var row_probe_point: Vector2 = deeper_row.get_global_rect().get_center()
+	if not _check(deeper_row.get_global_rect().has_point(row_probe_point) \
+			and not scroll.get_global_rect().has_point(row_probe_point),
+			"deeper-row world probe point is not inside the row and outside the viewport: %s row=%s scroll=%s" % [
+				row_probe_point, deeper_row.get_global_rect(), scroll.get_global_rect()]):
 		return
-	var probe_revision: int = GrusBridge.command_feedback_revision()
-	SmokeHelpers.push_mouse_click(get_tree(),
-		probe_cancel.get_global_rect().position + Vector2(probe_cancel.size.x * 0.5, 6.0),
-		MOUSE_BUTTON_LEFT)
+	var world_press := InputEventMouseButton.new()
+	world_press.button_index = MOUSE_BUTTON_LEFT
+	world_press.position = row_probe_point
+	world_press.pressed = true
+	get_tree().root.push_input(world_press)
+	if not _check(bool(_main.get("_left_pressed")),
+			"clipped deeper row intercepted a battlefield press at %s" % row_probe_point):
+		return
+	var world_release := InputEventMouseButton.new()
+	world_release.button_index = MOUSE_BUTTON_LEFT
+	world_release.position = row_probe_point
+	world_release.pressed = false
+	get_tree().root.push_input(world_release)
 	await _settle()
-	if not _check(str(_main.get("_armed_order")) == "" and _status.text == "Order canceled" \
-			and int(GrusBridge.command_feedback_revision()) == probe_revision,
-			"deeper row intercepted the command-card Cancel click: armed=%s status=%s" % [
-				str(_main.get("_armed_order")), _status.text]):
-		return
 	# Real wheel input must reach the deeper row, not just the visible three.
 	for _attempt in 10:
 		if scroll.get_global_rect().encloses(deeper_row.get_global_rect()):
