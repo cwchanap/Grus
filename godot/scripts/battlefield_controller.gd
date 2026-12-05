@@ -34,9 +34,13 @@ const PAINTED_MUZZLE_UV := {
 @onready var _hud = $HUD
 @onready var analyze_button: Button = $HUD/ResearchPanel/AnalyzeButton
 @onready var idle_button: Button = $HUD/EconomyPanel/IdleButton
+@onready var _command_panel: Control = $HUD/CommandPanel
 @onready var _build_grid: Container = $HUD/CommandPanel/BuildGrid
-@onready var _train_grid: Container = $HUD/CommandPanel/TrainGrid
+@onready var _train_grid: Container = $HUD/CommandPanel/RootRow/TrainGrid
 @onready var _order_grid: Container = $HUD/CommandPanel/OrderGrid
+@onready var _back_button: Button = $HUD/CommandPanel/BackButton
+@onready var _city_button: Button = $HUD/CommandPanel/RootRow/CityButton
+@onready var _defense_button: Button = $HUD/CommandPanel/RootRow/DefenseButton
 @onready var _preview_box: MeshInstance3D = $PlacementPreview
 @onready var _fx: Node3D = $CombatFx
 @onready var start_button: Button = $HUD/SessionPanel/StartButton
@@ -64,6 +68,10 @@ var _control_groups: Dictionary = {}
 var _feedback_revision := -1
 var _left_press_position := Vector2.ZERO
 var _left_pressed := false
+## Focus captured before a left mouse press reaches GUI. A focus created by
+## that activating click must not decide menu focus restoration.
+var _click_pre_focus_owner: Control = null
+var _click_focus_capture := false
 var _scrolled_last_frame := false
 var _placement_kind := ""
 var _placement_generation := 0
@@ -98,6 +106,9 @@ var _views_indexed := false
 ## "rally". Build placement stays a separate `_placement_kind` because it has
 ## its own preview/queued-placement lifecycle.
 var _armed_order := ""
+## The one build menu state: "root" shows City/Defense plus eligible training;
+## "city"/"defense" show Back and that category's authored tiles.
+var _menu := "root"
 ## Producer building kinds come from the Rust catalogue via
 ## catalogue_snapshot — GDScript hardcodes no gameplay data.
 var _producer_kinds: Array[String] = []
@@ -150,6 +161,10 @@ func _ready() -> void:
 	for button in _order_grid.get_children():
 		if button is Button:
 			button.pressed.connect(_on_order_pressed.bind(str(button.get_meta("order", ""))))
+	_city_button.pressed.connect(_on_category_pressed.bind("city"))
+	_defense_button.pressed.connect(_on_category_pressed.bind("defense"))
+	_back_button.pressed.connect(_on_back_pressed)
+	_hud.render_build_menu(_menu)
 	analyze_button.pressed.connect(_on_analyze_pressed)
 	idle_button.pressed.connect(_on_idle_pressed)
 	start_button.pressed.connect(_on_start_pressed)
@@ -168,6 +183,15 @@ func _exit_tree() -> void:
 		tree.auto_accept_quit = _previous_auto_accept_quit
 
 func _process(delta: float) -> void:
+	if _click_focus_capture and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+		_click_focus_capture = false
+		_click_pre_focus_owner = null
+	var revision := int(GrusBridge.command_feedback_revision())
+	var feedback := str(GrusBridge.command_feedback())
+	if revision != _feedback_revision and feedback == "Ready":
+		_feedback_revision = revision
+		command_status.text = feedback
+		_clear_reset_state()
 	var scrolled := _scroll_camera(delta)
 	# The placement ghost follows the pointer's ground point, which moves with
 	# the camera even when the pointer is still. The camera's projection only
@@ -178,11 +202,10 @@ func _process(delta: float) -> void:
 	_scrolled_last_frame = scrolled
 	_index_views()
 	var placement_feedback_handled := _consume_placement_results()
-	var revision := int(GrusBridge.command_feedback_revision())
 	if revision != _feedback_revision:
 		_feedback_revision = revision
 		if not placement_feedback_handled:
-			command_status.text = str(GrusBridge.command_feedback())
+			command_status.text = feedback
 	_refresh_session()
 	_previous_unit_kinds = _unit_kinds
 	_reconcile_selection()
@@ -274,6 +297,18 @@ func _refresh_session() -> void:
 		_armed_order = ""
 	var winner_team := int(snap.get("winner_team", -1))
 	if _session_phase != previous_phase:
+		# A bridge-originated Start/Result edge hides the build panel and any
+		# armed category: clear placement (ghost and generation) and land on the
+		# root row without grabbing focus. Paused keeps the menu and targeting.
+		if _session_phase == "Start" or _session_phase == "Result":
+			_cancel_placement()
+			# Only a reset reseeds the world and clears the bridge result map.
+			# Result leaves queued/ticket results intact so the existing poll
+			# can drain their SessionLocked verdicts and suppress the stale
+			# shared-feedback echo.
+			if _session_phase == "Start":
+				_pending_placement_requests.clear()
+			_set_menu("root", false)
 		_fx.set_wind_phase(_wind_phase())
 	if _session_phase != previous_phase or winner_team != _session_winner:
 		_session_winner = winner_team
@@ -430,6 +465,33 @@ func _refresh_hud() -> void:
 		core_health = float(_research_center_view.call("health_ratio"))
 	_hud.refresh_rc_alert(core_health, Time.get_ticks_msec() < _rc_alert_until_msec)
 
+## The focus that existed before the activating mouse click, when that click
+## is what focused the control. Keyboard/programmatic focus is unchanged.
+func _menu_focus_owner() -> Control:
+	var owner := get_viewport().gui_get_focus_owner()
+	if _click_focus_capture and owner != _click_pre_focus_owner:
+		owner = _click_pre_focus_owner
+	if owner != null and _command_panel.is_ancestor_of(owner):
+		return owner
+	return null
+
+## A double-click's second press can land on whichever overlapping menu row
+## replaced the first row under the pointer. Swallow it before GUI routing;
+## the press never arms a tile or reopens a category. Training tiles are not
+## included: repeated clicks there queue more units.
+func _menu_double_click_target(position: Vector2) -> bool:
+	if not _command_panel.is_visible_in_tree():
+		return false
+	for control: Control in [_city_button, _defense_button, _back_button]:
+		if control.is_visible_in_tree() and control.get_global_rect().has_point(position):
+			return true
+	for node in _build_grid.get_children():
+		var button := node as Button
+		if button != null and button.is_visible_in_tree() \
+				and button.get_global_rect().has_point(position):
+			return true
+	return false
+
 ## Tab and Esc-while-open route through `_input` (not `_unhandled_input`)
 ## and mark the event handled: `ui_focus_next` would otherwise consume Tab
 ## once a panel button holds keyboard focus, and the open panel owns Esc
@@ -440,6 +502,14 @@ func _refresh_hud() -> void:
 func _input(event: InputEvent) -> void:
 	if _shutting_down:
 		get_viewport().set_input_as_handled()
+		return
+	if event is InputEventMouseButton:
+		var mouse := event as InputEventMouseButton
+		if mouse.button_index == MOUSE_BUTTON_LEFT and mouse.pressed:
+			_click_pre_focus_owner = get_viewport().gui_get_focus_owner()
+			_click_focus_capture = true
+			if mouse.double_click and _menu_double_click_target(mouse.position):
+				get_viewport().set_input_as_handled()
 		return
 	if not event is InputEventKey:
 		return
@@ -510,6 +580,8 @@ func _handle_key(event: InputEventKey) -> void:
 		elif _armed_order != "":
 			_armed_order = ""
 			command_status.text = "Order canceled"
+		elif _session_phase == "Playing" and _menu != "root":
+			_set_menu("root")
 		elif _session_phase == "Playing":
 			GrusBridge.set_paused(true)
 		elif _session_phase == "Paused":
@@ -1230,11 +1302,9 @@ func _notification(what: int) -> void:
 ## Restart clears every transient Godot-side fact while the bridge reseeds:
 ## selection, control groups, placement, attack-move arming, the armed
 ## underground room kind, and live combat effects. No dead stable ids
-## survive the reset.
-func _restart_match() -> void:
-	if _shutting_down:
-		return
-	GrusBridge.restart_match()
+## survive the reset. The feedback "Ready" bump is the bridge reset epoch:
+## it also reaches this path when a harness reset+start hides the Start edge.
+func _clear_reset_state() -> void:
 	selected_ids.clear()
 	selected_building_id = -1
 	_selected_building_snap = {}
@@ -1253,8 +1323,15 @@ func _restart_match() -> void:
 	_last_placement_refusal = {}
 	_last_placement_verdict = {}
 	_cancel_placement()
+	_set_menu("root", false)
 	_fx.clear_all()
 	_hud.clear_minimap_pings()
+
+func _restart_match() -> void:
+	if _shutting_down:
+		return
+	GrusBridge.restart_match()
+	_clear_reset_state()
 
 func _selected_worker_ids() -> Array[int]:
 	var workers: Array[int] = []
@@ -1363,6 +1440,47 @@ func _selected_producer_kind() -> String:
 			or not bool(_selected_building_snap.get("complete", false)):
 		return ""
 	return str(_selected_building_snap.get("kind", ""))
+
+## The one build-navigation transition. Focus follows navigation only when
+## the command panel already had focus before the transition; mouse-only
+## navigation leaves keyboard control with the battlefield. Lifecycle resets
+## call it with move_focus false so a hidden or quitting panel never grabs
+## focus.
+func _set_menu(menu: String, move_focus := true) -> void:
+	var previous := _menu
+	var focus_owner := _menu_focus_owner() if move_focus else null
+	_menu = menu
+	_hud.render_build_menu(menu)
+	if focus_owner == null:
+		return
+	if menu == "root":
+		if previous == "city" and _city_button.is_visible_in_tree():
+			_city_button.grab_focus()
+		elif previous == "defense" and _defense_button.is_visible_in_tree():
+			_defense_button.grab_focus()
+	elif _back_button.is_visible_in_tree():
+		_back_button.grab_focus()
+
+## Category and Back are UI-only: same session gate as camera scrolling (never
+## during Start/Result/shutdown), no command dispatch and no selection change.
+func _on_category_pressed(menu: String) -> void:
+	if _shutting_down or (_session_phase != "Playing" and _session_phase != "Paused"):
+		return
+	if _menu != menu:
+		_set_menu(menu)
+
+func _on_back_pressed() -> void:
+	if _shutting_down or (_session_phase != "Playing" and _session_phase != "Paused"):
+		return
+	# Back drops any active placement (ghost + stale request generation) but
+	# leaves a visible armed order alone, then returns to the category row.
+	# The modal placement hint would otherwise keep asking for a click that now
+	# only selects; a submitted site is untouched and keeps its own verdict.
+	var was_placing := _placement_kind != ""
+	_cancel_placement()
+	if was_placing:
+		command_status.text = "Placement mode cleared"
+	_set_menu("root")
 
 func _on_build_pressed(kind: String) -> void:
 	if not _playing():

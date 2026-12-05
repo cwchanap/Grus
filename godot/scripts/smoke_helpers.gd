@@ -37,17 +37,68 @@ static func no_launched_wave_error(where: String) -> String:
 ## Window->Viewport GUI routing a real OS click takes, synchronously — the
 ## reliable path for HUD controls in headless runs (the buffered
 ## parse_input_event path can be unreliable for GUI clicks there).
-static func push_mouse_click(tree: SceneTree, position: Vector2, button: int) -> void:
+static func push_mouse_click(tree: SceneTree, position: Vector2, button: int, double_click := false) -> void:
 	var press := InputEventMouseButton.new()
 	press.button_index = button
 	press.position = position
 	press.pressed = true
+	press.double_click = double_click
 	tree.root.push_input(press)
 	var release := InputEventMouseButton.new()
 	release.button_index = button
 	release.position = position
 	release.pressed = false
 	tree.root.push_input(release)
+
+## The command panel that owns a real build tile (BuildGrid -> CommandPanel).
+static func build_menu_panel(tile: Button) -> Control:
+	var node: Node = tile
+	while node != null and not node.has_node("BackButton"):
+		node = node.get_parent()
+	return node as Control
+
+## Real GUI navigation to the authored submenu that owns `tile`: click Back
+## when another submenu is open, then the tile's scene-category button. It
+## never clicks the tile itself. Returns "" once the tile is visible and laid
+## out, else an explicit error.
+static func open_build_menu(tree: SceneTree, tile: Button) -> String:
+	var category := str(tile.get_meta("category", ""))
+	if category != "city" and category != "defense":
+		return "%s has no city/defense scene category" % tile.name
+	var panel := build_menu_panel(tile)
+	if panel == null:
+		return "%s has no command panel" % tile.name
+	var back := panel.get_node_or_null("BackButton") as Button
+	var category_button := panel.get_node_or_null(
+		"RootRow/%sButton" % category.capitalize()) as Button
+	if back == null or category_button == null:
+		return "build category navigation controls are missing"
+	if not tile.is_visible_in_tree() and back.is_visible_in_tree():
+		push_mouse_click(tree, back.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+		for _frame in 30:
+			await tree.process_frame
+			if not back.is_visible_in_tree():
+				break
+		if back.is_visible_in_tree():
+			return "Back did not return the build menu to root"
+	if not tile.is_visible_in_tree():
+		if not category_button.is_visible_in_tree():
+			return "%s category button is hidden at root" % category
+		push_mouse_click(tree, category_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+		for _frame in 30:
+			await tree.process_frame
+			if tile.is_visible_in_tree():
+				break
+	if not tile.is_visible_in_tree():
+		return "%s never became visible in its %s submenu" % [tile.name, category]
+	for _frame in 30:
+		var minimum := tile.get_combined_minimum_size()
+		if tile.size.x > 0.0 and tile.size.y > 0.0 \
+				and absf(tile.size.x - minimum.x) < 0.5 and absf(tile.size.y - minimum.y) < 0.5:
+			return ""
+		await tree.process_frame
+	return "%s was never laid out in its %s submenu: %s" % [tile.name, category, tile.size]
+
 
 ## The research label renders "Research P/T · N% · ETA M:SS" from the live
 ## snapshot's ceil-ed eta_seconds (frostline_hud.refresh_research_controls).
@@ -512,15 +563,20 @@ static func view_art_error(view: Node3D) -> String:
 ## building kind and all four directions. Placements already on the ground
 ## invalidate their own cells, so successive probes never collide. Returns
 ## (-1,-1) when no candidate validates so the caller can fail loudly.
-static func ring_anchor(kind: String, research_center: Node3D) -> Vector2i:
+static func ring_anchor(kind: String, research_center: Node3D,
+		camera: Camera3D = null, hud: Node = null) -> Vector2i:
 	var rc_anchor := footprint_anchor(research_center)
 	for offset in range(3, 14):
 		for direction in [Vector2i.RIGHT, Vector2i.LEFT, Vector2i.DOWN, Vector2i.UP]:
 			var candidate: Vector2i = rc_anchor + (direction as Vector2i) * offset
 			var preview: Dictionary = GrusBridge.placement_preview(
 				kind, candidate.x, candidate.y)
-			if bool(preview.get("valid", false)):
-				return candidate
+			if not bool(preview.get("valid", false)):
+				continue
+			if camera != null and default_view_clearance(camera, hud,
+					Vector3(candidate.x + 0.25, 0.0, candidate.y + 0.25)) < 0.0:
+				continue
+			return candidate
 	return Vector2i(-1, -1)
 
 ## HPA-698 live unaffordable command tile: an unaffordable action stays

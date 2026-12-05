@@ -553,7 +553,7 @@ anchor_top = 1.0
 anchor_right = 1.0
 anchor_bottom = 1.0
 offset_left = -544.0
-offset_top = -320.0
+offset_top = -210.0
 offset_right = -8.0
 offset_bottom = -10.0
 grow_horizontal = 0
@@ -723,70 +723,133 @@ theme_override_font_sizes/font_size = 11
 text = "Cancel"
 horizontal_alignment = 1
 
-[node name="BuildGrid" type="GridContainer" parent="HUD/CommandPanel"]
+[node name="BuildHeading" type="Label" parent="HUD/CommandPanel"]
 layout_mode = 0
 offset_left = 12.0
-offset_top = 74.0
+offset_top = 70.0
 offset_right = 524.0
-offset_bottom = 224.0
-theme_override_constants/h_separation = 6
-theme_override_constants/v_separation = 6
-columns = 5
+offset_bottom = 88.0
+mouse_filter = 2
+theme_override_colors/font_color = Color(0.62, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 13
+text = "BUILD"
+vertical_alignment = 1
+
+[node name="BackButton" type="Button" parent="HUD/CommandPanel"]
+visible = false
+layout_mode = 0
+offset_left = 12.0
+offset_top = 90.0
+offset_right = 64.0
+offset_bottom = 162.0
+theme_type_variation = &"CommandTile"
+text = "‹ Back"
+accessibility_name = "Back to build categories"
+tooltip_text = "Back to City and Defense"
+
+[node name="BuildGrid" type="HBoxContainer" parent="HUD/CommandPanel"]
+visible = false
+layout_mode = 0
+offset_left = 70.0
+offset_top = 90.0
+offset_right = 524.0
+offset_bottom = 162.0
+theme_override_constants/separation = 6
 
 [node name="BunkhouseButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "Bunkhouse"
+metadata/category = "city"
 
 [node name="DepotButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "Depot"
+metadata/category = "city"
 
 [node name="BarracksButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "Barracks"
+metadata/category = "city"
 
 [node name="WallButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "Wall"
+metadata/category = "defense"
 
 [node name="GateButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "Gate"
+metadata/category = "defense"
 
 [node name="GunTurretButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "GunTurret"
+metadata/category = "defense"
 
 [node name="CoalFurnaceButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "CoalFurnace"
+metadata/category = "city"
 
 [node name="FlameTowerButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "FlameTower"
+metadata/category = "defense"
 
 [node name="CrystalLanceButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
+visible = false
 layout_mode = 2
 metadata/kind = "CrystalLance"
+metadata/category = "defense"
 
-[node name="TrainGrid" type="GridContainer" parent="HUD/CommandPanel"]
+[node name="RootRow" type="HBoxContainer" parent="HUD/CommandPanel"]
 layout_mode = 0
 offset_left = 12.0
-offset_top = 230.0
-offset_right = 524.0
-offset_bottom = 302.0
-theme_override_constants/h_separation = 6
-columns = 3
+offset_top = 90.0
+offset_right = 522.0
+offset_bottom = 162.0
+theme_override_constants/separation = 6
 
-[node name="WorkerButton" parent="HUD/CommandPanel/TrainGrid" instance=ExtResource("7_tile")]
+[node name="CityButton" type="Button" parent="HUD/CommandPanel/RootRow"]
+custom_minimum_size = Vector2(160, 72)
+layout_mode = 2
+theme_type_variation = &"CommandTile"
+text = "City ›"
+accessibility_name = "City build menu"
+tooltip_text = "Open the city building menu"
+
+[node name="DefenseButton" type="Button" parent="HUD/CommandPanel/RootRow"]
+custom_minimum_size = Vector2(160, 72)
+layout_mode = 2
+theme_type_variation = &"CommandTile"
+text = "Defense ›"
+accessibility_name = "Defense build menu"
+tooltip_text = "Open the defense building menu"
+
+[node name="TrainGrid" type="GridContainer" parent="HUD/CommandPanel/RootRow"]
+visible = false
+custom_minimum_size = Vector2(178, 72)
+layout_mode = 2
+theme_override_constants/h_separation = 6
+columns = 2
+
+[node name="WorkerButton" parent="HUD/CommandPanel/RootRow/TrainGrid" instance=ExtResource("7_tile")]
 layout_mode = 2
 metadata/kind = "Worker"
 
-[node name="GuardButton" parent="HUD/CommandPanel/TrainGrid" instance=ExtResource("7_tile")]
+[node name="GuardButton" parent="HUD/CommandPanel/RootRow/TrainGrid" instance=ExtResource("7_tile")]
 layout_mode = 2
 metadata/kind = "Guard"
 
-[node name="RiflemanButton" parent="HUD/CommandPanel/TrainGrid" instance=ExtResource("7_tile")]
+[node name="RiflemanButton" parent="HUD/CommandPanel/RootRow/TrainGrid" instance=ExtResource("7_tile")]
 layout_mode = 2
 metadata/kind = "Rifleman"
 
@@ -798,7 +861,7 @@ offset_top = 4.0
 offset_right = -22.0
 offset_bottom = 52.0
 grow_horizontal = 0
-tooltip_text = "Pause (Esc)"
+tooltip_text = "Pause (Esc when no menu/targeting is open)"
 
 [node name="UndergroundPanel" type="Panel" parent="HUD"]
 visible = false
@@ -1224,6 +1287,6 @@ bbcode_enabled = true
 scroll_active = false
 autowrap_mode = 0
 text = "[center][img=18x18 alt=\"Left mouse button\"]res://assets/ui/icons/status/mouse_left.png[/img] Select: left click / drag / Shift   ·   [img=18x18 alt=\"Right mouse button\"]res://assets/ui/icons/status/mouse_right.png[/img] Command: right click   ·   Attack-move: A then right click   ·   Stop: S
-[img=18x18 alt=\"Pause action\"]res://assets/ui/icons/actions/pause.png[/img] Pause: Esc   ·   Underground: Tab   ·   [img=18x18 alt=\"Mouse wheel\"]res://assets/ui/icons/status/mouse_wheel.png[/img] Camera: wheel / middle-drag   ·   Minimap: click to recenter[/center]"
+[img=18x18 alt=\"Pause action\"]res://assets/ui/icons/actions/pause.png[/img] Pause: Esc when no menu/targeting is open   ·   Underground: Tab   ·   [img=18x18 alt=\"Mouse wheel\"]res://assets/ui/icons/status/mouse_wheel.png[/img] Camera: wheel / middle-drag   ·   Minimap: click to recenter[/center]"
 
 [node name="StoryIntro" parent="HUD" instance=ExtResource("18_story_intro")]

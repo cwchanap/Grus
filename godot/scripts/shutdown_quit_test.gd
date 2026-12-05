@@ -54,6 +54,18 @@ func _wait_until(predicate: Callable, seconds := 5.0) -> bool:
 func _playing() -> bool:
 	return bool(_main.call("_playing"))
 
+## Menu, targeting generation and GUI focus — the facts a guarded navigation
+## handler must leave untouched. Direct signal emits bypass GUI focus changes,
+## so any difference here is the handler acting.
+func _nav_state() -> Dictionary:
+	var focus := get_viewport().gui_get_focus_owner()
+	return {
+		"menu": str(_main.get("_menu")),
+		"placement": str(_main.get("_placement_kind")),
+		"generation": int(_main.get("_placement_generation")),
+		"focus": "" if focus == null else str(focus.get_path()),
+	}
+
 func _button(path: String) -> Button:
 	return _main.get_node(path) as Button
 
@@ -258,6 +270,15 @@ func _run() -> void:
 	if _note(barracks != null, "the Barracks build tile is missing"):
 		barracks.pressed.emit()
 		_note(str(_main.get("_placement_kind")) == "", "a build tile armed placement before Start")
+	# Category/Back share the same pre-Playing guard: attempted navigation is
+	# inert before Start (menu, placement generation and focus untouched).
+	var pre_start_nav := _nav_state()
+	_button("HUD/CommandPanel/RootRow/CityButton").pressed.emit()
+	_button("HUD/CommandPanel/BackButton").pressed.emit()
+	_button("HUD/CommandPanel/RootRow/DefenseButton").pressed.emit()
+	_note(_nav_state() == pre_start_nav,
+		"build navigation changed menu/targeting/focus before Start: before=%s after=%s" % [
+			pre_start_nav, _nav_state()])
 
 	# Normal session controls still work before the quit is committed.
 	_note(await _wait_phase("Start"), "restart/start fixture did not report Start")
@@ -283,13 +304,30 @@ func _run() -> void:
 		"the controller does not report Playing after the second Start")
 
 	# Pending quit: freeze the Playing session through the Rust pause seam and
-	# reject every controller/GUI action until the drain ends.
+	# reject every controller/GUI action until the drain ends. Open City first
+	# with no armed placement so the Barracks probe below still starts from an
+	# empty placement and every navigation attempt runs against a non-root menu.
 	var units_before := get_tree().get_nodes_in_group("unit_views").size()
 	var buildings_before := get_tree().get_nodes_in_group("building_views").size()
+	_button("HUD/CommandPanel/RootRow/CityButton").pressed.emit()
+	_note(await _wait_until(func() -> bool: return str(_main.get("_menu")) == "city"),
+		"the City submenu did not open before the pending quit")
+	var pending_nav := _nav_state()
 	_main.notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
 	_note(bool(_main.get("_shutting_down")), "the close request did not enter pending shutdown")
 	_note(not _playing(), "pending shutdown still reports Playing")
 	_note(_phase() == "Paused", "pending shutdown did not pause the Playing session (phase %s)" % _phase())
+	# While quitting, the controller still caches the pre-close Playing phase;
+	# the shutdown guard, not the phase, must keep navigation inert.
+	_note(str(_main.get("_session_phase")) == "Playing",
+		"pending shutdown refreshed the cached controller phase before the guard probes")
+	_button("HUD/CommandPanel/BackButton").pressed.emit()
+	_note(str(_main.get("_menu")) == "city",
+		"Back changed the menu during pending shutdown: %s" % _nav_state())
+	_button("HUD/CommandPanel/RootRow/DefenseButton").pressed.emit()
+	_note(_nav_state() == pending_nav,
+		"build navigation changed menu/targeting/focus during pending shutdown: before=%s after=%s" % [
+			pending_nav, _nav_state()])
 
 	var frozen_phase := _phase()
 	_button("HUD/SessionPanel/RestartButton").pressed.emit()

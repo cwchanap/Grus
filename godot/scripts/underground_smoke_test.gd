@@ -784,10 +784,31 @@ func _run() -> void:
 	await _key(KEY_TAB)
 	if not _check(not _panel.visible, "Tab after focused click did not close panel"):
 		return
+	# HPA-1349: a real category click leaves a submenu open while the focused
+	# drawer is reopened. The first Esc must close only the drawer and leave
+	# that submenu/Playing state alone; the next Esc closes the submenu, and
+	# only the Esc after that pauses.
+	var defense_button := _main.get_node("HUD/CommandPanel/RootRow/DefenseButton") as Button
+	if not _check(GrusBridge.set_sim_speed(1.0), "could not slow the menu input leg"):
+		return
+	await _click(defense_button)
+	if not _check(str(_main.get("_menu")) == "defense" \
+			and (_main.get_node("HUD/CommandPanel/BackButton") as Button).is_visible_in_tree(),
+			"real Defense category click did not open the submenu"):
+		return
 	await _key(KEY_TAB)
 	await _key(KEY_ESCAPE)
-	if not _check(not _panel.visible and str(GrusBridge.session_snapshot().phase) == "Playing",
-			"Esc while panel open leaked through to pause"):
+	if not _check(not _panel.visible \
+			and str(GrusBridge.session_snapshot().phase) == "Playing" \
+			and str(_main.get("_menu")) == "defense",
+			"Esc while panel open closed more than the drawer"):
+		return
+	await _key(KEY_ESCAPE)
+	if not _check(str(_main.get("_menu")) == "root" \
+			and str(GrusBridge.session_snapshot().phase) == "Playing",
+			"second Esc did not close only the Defense submenu"):
+		return
+	if not _check(GrusBridge.set_sim_speed(20.0), "could not restore the underground 20x clock"):
 		return
 
 	# Closed-panel Esc pauses. Inspection remains available but cannot mutate.
@@ -939,6 +960,55 @@ func _run() -> void:
 			return
 	if not _check(_slot(1, 0).disabled, "unarmed empty slot must be disabled"):
 		return
+	# Focused drawer Esc (HPA-1349 finding 2): arm a surface placement, then
+	# move focus to a real drawer Button. The Escape layers must peel in
+	# order: drawer first, surface placement second, Defense submenu third.
+	# Shelter is enabled at L1 and toggles the armed kind without spending;
+	# it is discharged again after the probe.
+	if not _check(GrusBridge.set_sim_speed(1.0), "could not slow the focused drawer Esc leg"):
+		return
+	await _click(_main.get_node("HUD/CommandPanel/RootRow/DefenseButton"))
+	if not _check(str(_main.get("_menu")) == "defense", "Defense did not open for the focused drawer Esc probe"):
+		return
+	var gun_turret := _main.get_node("HUD/CommandPanel/BuildGrid/GunTurretButton") as Button
+	await _click(gun_turret)
+	if not _check(str(_main.get("_placement_kind")) == "GunTurret" \
+			and gun_turret.button_pressed,
+			"focused drawer Esc probe did not arm the surface GunTurret tile"):
+		return
+	await _click(_kind("Shelter"))
+	if not _check(_kind("Shelter").button_pressed \
+			and get_viewport().gui_get_focus_owner() == _kind("Shelter") \
+			and str(_main.get("_placement_kind")) == "GunTurret",
+			"focused drawer Esc probe did not start on a focused Shelter tile with surface placement armed"):
+		return
+	await _key(KEY_ESCAPE)
+	if not _check(not _panel.visible \
+			and str(_main.get("_placement_kind")) == "GunTurret" \
+			and str(_main.get("_menu")) == "defense" \
+			and str(GrusBridge.session_snapshot().phase) == "Playing",
+			"focused drawer Esc closed more than the drawer"):
+		return
+	await _key(KEY_ESCAPE)
+	if not _check(str(_main.get("_placement_kind")) == "" \
+			and str(_main.get("_menu")) == "defense" \
+			and str(GrusBridge.session_snapshot().phase) == "Playing",
+			"second focused Esc did not clear only the armed surface placement"):
+		return
+	await _key(KEY_ESCAPE)
+	if not _check(str(_main.get("_menu")) == "root" \
+			and str(GrusBridge.session_snapshot().phase) == "Playing",
+			"third focused Esc did not close only the Defense submenu"):
+		return
+	await _key(KEY_TAB)
+	if not _check(_panel.visible, "Tab did not reopen the drawer after the focused Esc probe"):
+		return
+	await _click(_kind("Shelter"))
+	if not _check(not _kind("Shelter").button_pressed,
+			"Shelter stayed armed after the focused drawer Esc probe"):
+		return
+	if not _check(GrusBridge.set_sim_speed(20.0), "could not restore the underground 20x clock"):
+		return
 	if not await _dig(2):
 		return
 	# Once the final dig's Coal is banked, move that worker to Scrap:
@@ -1032,7 +1102,17 @@ func _run() -> void:
 		var id := int(worker.get_meta("unit_id"))
 		await _click_view(worker, MOUSE_BUTTON_LEFT)
 		var before_barracks := _stock()
-		await _click(_main.get_node("HUD/CommandPanel/BuildGrid/BarracksButton"))
+		var barracks_tile := _main.get_node("HUD/CommandPanel/BuildGrid/BarracksButton") as Button
+		if not _check(GrusBridge.set_sim_speed(1.0), "could not slow the Barracks menu input"):
+			return
+		var barracks_menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), barracks_tile)
+		if not _check(barracks_menu_error.is_empty() \
+				and str(_main.get("_menu")) == "city",
+				"Barracks tile navigation did not open City: %s" % barracks_menu_error):
+			return
+		await _click(barracks_tile)
+		if not _check(GrusBridge.set_sim_speed(20.0), "could not restore the underground 20x clock"):
+			return
 		# Scan immediately before the click: automatic staffing may reserve a
 		# slot goal inside a candidate footprint at any fixed tick, so a scan
 		# taken before the intervening awaits can be stale by click time.
@@ -1398,31 +1478,37 @@ func _run() -> void:
 			"deeper-row probe did not build a fourth row"):
 		return
 	if not _check(not scroll.get_global_rect().encloses(deeper_row.get_global_rect()) \
-			and deeper_row.get_global_rect().intersects(command_rect),
-			"fourth row does not sit clipped across the command-card strip: row=%s viewport=%s card=%s" % [
+			and deeper_row.get_global_rect().position.y >= scroll.get_global_rect().end.y \
+			and not command_rect.intersects(deeper_row.get_global_rect()),
+			"fourth row is not clipped below the drawer viewport or reaches the command card: row=%s viewport=%s card=%s" % [
 				deeper_row.get_global_rect(), scroll.get_global_rect(), command_rect]):
 		return
-	# Real command click on the strip the unclipped fourth row would cover:
-	# arm Move, then press Cancel's covered top edge. A row Button stealing
-	# that press leaves `_armed_order` set.
-	var probe_worker: Node3D = get_tree().get_nodes_in_group("unit_views")[0]
-	await _click_view(probe_worker, MOUSE_BUTTON_LEFT)
-	var probe_move := _main.get_node("HUD/CommandPanel/OrderGrid/MoveButton") as Button
-	var probe_cancel := _main.get_node("HUD/CommandPanel/OrderGrid/CancelButton") as Button
-	await _click(probe_move)
-	if not _check(str(_main.get("_armed_order")) == "move",
-			"deeper-row probe could not arm Move: %s" % str(_main.get("_armed_order"))):
+	# The fourth row now overflows below the drawer viewport and the shorter
+	# command card starts beneath that strip, so clipping — not overlap — is
+	# the contract. Press inside the clipped row but below the scroll viewport:
+	# only the battlefield controller may receive that press. If clipping
+	# regresses, the row's disabled Button still stops the mouse before
+	# `_unhandled_input` can mark the world press.
+	var row_probe_point: Vector2 = deeper_row.get_global_rect().get_center()
+	if not _check(deeper_row.get_global_rect().has_point(row_probe_point) \
+			and not scroll.get_global_rect().has_point(row_probe_point),
+			"deeper-row world probe point is not inside the row and outside the viewport: %s row=%s scroll=%s" % [
+				row_probe_point, deeper_row.get_global_rect(), scroll.get_global_rect()]):
 		return
-	var probe_revision: int = GrusBridge.command_feedback_revision()
-	SmokeHelpers.push_mouse_click(get_tree(),
-		probe_cancel.get_global_rect().position + Vector2(probe_cancel.size.x * 0.5, 6.0),
-		MOUSE_BUTTON_LEFT)
+	var world_press := InputEventMouseButton.new()
+	world_press.button_index = MOUSE_BUTTON_LEFT
+	world_press.position = row_probe_point
+	world_press.pressed = true
+	get_tree().root.push_input(world_press)
+	if not _check(bool(_main.get("_left_pressed")),
+			"clipped deeper row intercepted a battlefield press at %s" % row_probe_point):
+		return
+	var world_release := InputEventMouseButton.new()
+	world_release.button_index = MOUSE_BUTTON_LEFT
+	world_release.position = row_probe_point
+	world_release.pressed = false
+	get_tree().root.push_input(world_release)
 	await _settle()
-	if not _check(str(_main.get("_armed_order")) == "" and _status.text == "Order canceled" \
-			and int(GrusBridge.command_feedback_revision()) == probe_revision,
-			"deeper row intercepted the command-card Cancel click: armed=%s status=%s" % [
-				str(_main.get("_armed_order")), _status.text]):
-		return
 	# Real wheel input must reach the deeper row, not just the visible three.
 	for _attempt in 10:
 		if scroll.get_global_rect().encloses(deeper_row.get_global_rect()):
