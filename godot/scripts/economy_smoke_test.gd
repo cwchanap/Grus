@@ -280,16 +280,22 @@ func _show_build_tile(button: Button) -> bool:
 	var main := get_node("Main") as Node3D
 	var menu_before := str(main.get("_menu"))
 	var generation_before := int(main.get("_placement_generation"))
-	var revision_before := int(GrusBridge.command_feedback_revision())
 	var already_visible := button.is_visible_in_tree()
 	var march := _slow_for_input()
+	# Flush orders queued by the immediately preceding real input before the
+	# no-command baseline; only navigation may change feedback after this.
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	var revision_before := int(GrusBridge.command_feedback_revision())
 	var menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), button)
 	_restore_march(march)
 	if not menu_error.is_empty():
 		_fail(menu_error)
 		return false
 	if int(GrusBridge.command_feedback_revision()) != revision_before:
-		_fail("opening the %s build submenu dispatched a command" % button.name)
+		_fail("opening the %s build submenu dispatched a command: revision=%d->%d feedback=%s" % [
+			button.name, revision_before, int(GrusBridge.command_feedback_revision()),
+			GrusBridge.command_feedback()])
 		return false
 	if already_visible \
 			and (str(main.get("_menu")) != menu_before \
