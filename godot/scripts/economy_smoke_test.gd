@@ -902,7 +902,7 @@ func _select_unit(unit_id: int, gated := false) -> bool:
 ## id. Finite sources deplete at 20x virtual time, and a depleted source
 ## leaves the worker idled at its drop-off slot — sometimes inside a building
 ## click zone — so the scenario stops its gatherers once the banked
-## thresholds are met. Selection must resolve to exactly this id before S;
+## thresholds are met. Selection must resolve to exactly this id before E;
 ## otherwise a missed click would Stop whatever was selected instead.
 func _stop_unit(unit_id: int, gated := false) -> bool:
 	if not await _select_unit(unit_id, gated):
@@ -913,7 +913,7 @@ func _stop_unit(unit_id: int, gated := false) -> bool:
 			selected, unit_id, _staging_details(unit_id)])
 		return false
 	var stop_march := _slow_for_input()
-	_key_tap(KEY_S)
+	_key_tap(KEY_E)
 	await get_tree().process_frame
 	_restore_march(stop_march)
 	# Correlated Stop result: a worker (non-empty task snapshot) must be Idle,
@@ -2922,7 +2922,7 @@ func _run() -> void:
 	# Depot art between deposits.
 	if not await _select_unoccluded_unit(1, 30.0):
 		return
-	_key_tap(KEY_S)
+	_key_tap(KEY_E)
 	await get_tree().process_frame
 	if not await _wait_until(
 			func(): return str(GrusBridge.unit_task_snapshot(1).get("task", "")) == "Idle",

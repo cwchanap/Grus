@@ -24,6 +24,13 @@ var _fx: Node3D
 var _actions_before_journey := 0
 var _saw_attack_pose := false
 var _minimap: Control
+## Summed _process delta: the WASD regression's frame clock. The controller
+## pans with the same per-frame delta, so displacement / Σdelta over exactly
+## the held frames is the pan speed at any host load or sim speed.
+var _frame_delta_sum := 0.0
+
+func _process(delta: float) -> void:
+	_frame_delta_sum += delta
 
 func _ready() -> void:
 	call_deferred("_run")
@@ -143,6 +150,249 @@ func _key_tap(keycode: int) -> void:
 	Input.parse_input_event(release)
 	await get_tree().process_frame
 	await get_tree().process_frame
+
+## Synchronous right-gesture primitives (the main smoke's shape): pushed
+## events reach _input immediately, so a probe can read controller state
+## between press, travel and release.
+func _push_right_press(position: Vector2) -> void:
+	var press := InputEventMouseButton.new()
+	press.button_index = MOUSE_BUTTON_RIGHT
+	press.position = position
+	press.pressed = true
+	get_tree().root.push_input(press)
+
+func _push_right_motion(from: Vector2, to: Vector2, with_right_mask := true) -> void:
+	var motion := InputEventMouseMotion.new()
+	motion.position = to
+	motion.relative = to - from
+	if with_right_mask:
+		motion.button_mask = MOUSE_BUTTON_MASK_RIGHT
+	get_tree().root.push_input(motion)
+
+func _push_right_release(position: Vector2) -> void:
+	var release := InputEventMouseButton.new()
+	release.button_index = MOUSE_BUTTON_RIGHT
+	release.position = position
+	release.pressed = false
+	get_tree().root.push_input(release)
+
+## Holds the given PHYSICAL keys (keycode == physical_keycode == the key) for
+## `frames` process frames and reports the camera's (x, z) displacement and
+## the summed process delta of exactly those frames. The buffered press
+## flushes before the first counted frame; every key is released before the
+## helper returns, whatever the caller later asserts.
+func _held_pan(keys: Array, frames: int) -> Dictionary:
+	var camera: Camera3D = _main.camera
+	for keycode in keys:
+		var press := InputEventKey.new()
+		press.keycode = keycode
+		press.physical_keycode = keycode
+		press.pressed = true
+		Input.parse_input_event(press)
+	await get_tree().process_frame # press flushed; this frame pans
+	var home := Vector2(camera.position.x, camera.position.z)
+	var delta_before := _frame_delta_sum
+	for _frame in frames:
+		await get_tree().process_frame
+	# Counted window closed: read the displacement now, then release.
+	var moved := Vector2(camera.position.x, camera.position.z) - home
+	var delta := _frame_delta_sum - delta_before
+	for keycode in keys:
+		var release := InputEventKey.new()
+		release.keycode = keycode
+		release.physical_keycode = keycode
+		release.pressed = false
+		Input.parse_input_event(release)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	return {"moved": moved, "delta": delta}
+
+## Restores a panned probe camera and waits one frame so the next probe's
+## reads and clicks see the restored view.
+func _restore_camera(target: Camera3D, home: Vector3) -> void:
+	target.position = home
+	target.reset_physics_interpolation()
+	await get_tree().process_frame
+
+## A world-origin screen point for the phase-gesture probes: the projection
+## of the first live view that lands inside the viewport and outside every
+## non-IGNORE HUD rect, so the point follows real entities and is never a
+## hard-coded pixel. Vector2.INF when the frame offers none.
+func _phase_gesture_point() -> Vector2:
+	var hud_rects := SmokeHelpers.hud_rects(_main.get_node("HUD"))
+	for group in ["unit_views", "building_views"]:
+		for node in get_tree().get_nodes_in_group(group):
+			var view := node as Node3D
+			if view == null or not view.is_visible_in_tree():
+				continue
+			var point: Vector2 = _main.camera.unproject_position(view.global_position)
+			if not Rect2(Vector2.ZERO, Vector2(TEST_VIEWPORT_SIZE)).has_point(point):
+				continue
+			if hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(point)):
+				continue
+			return point
+	return Vector2.INF
+
+## HPA-1350 WASD pan regression, Playing. Physical key holds are measured
+## against the summed _process delta of exactly the held frames, so the
+## speed checks are load-independent: the controller pans
+## camera.size * PAN_SPEED * delta per active axis per frame and this script
+## sees the same frame deltas. Runs at 1x — at the journey's 20x one frame
+## pans ~16 world units and pins the camera against the map clamp before a
+## hold is measurable. Every hold releases its keys before returning, and
+## the camera is restored after every measurement.
+func _wasd_regression_leg() -> bool:
+	var camera: Camera3D = _main.camera
+	var pan_speed := camera.size * float(_main.get("PAN_SPEED"))
+	var tolerance := 0.02 * pan_speed
+	var regression_march := Engine.time_scale
+	if not GrusBridge.set_sim_speed(1.0):
+		_fail("failed to slow the sim for the WASD pan regression")
+		return false
+	var home: Vector3
+	var hold: Dictionary
+	var moved: Vector2
+	var speed: float
+	# Directions and arrow equivalence: per-axis sign, a ~zero cross axis and
+	# the zoom-relative speed, measured in the same run for both key sets.
+	var key_labels := {
+		KEY_W: "W", KEY_S: "S", KEY_A: "A", KEY_D: "D",
+		KEY_UP: "Up", KEY_DOWN: "Down", KEY_LEFT: "Left", KEY_RIGHT: "Right",
+	}
+	var axis_signs := {
+		KEY_W: -1.0, KEY_S: 1.0, KEY_UP: -1.0, KEY_DOWN: 1.0,
+		KEY_A: -1.0, KEY_D: 1.0, KEY_LEFT: -1.0, KEY_RIGHT: 1.0,
+	}
+	var axis_names := {
+		KEY_W: "y", KEY_S: "y", KEY_UP: "y", KEY_DOWN: "y",
+		KEY_A: "x", KEY_D: "x", KEY_LEFT: "x", KEY_RIGHT: "x",
+	}
+	var axis_speeds := {}
+	for keycode in [KEY_W, KEY_S, KEY_A, KEY_D, KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT]:
+		home = camera.position
+		hold = await _held_pan([keycode], 4)
+		moved = hold["moved"]
+		speed = moved.length() / float(hold["delta"])
+		axis_speeds[keycode] = speed
+		var axis_move: float = moved.x if axis_names[keycode] == "x" else moved.y
+		var cross_move: float = moved.y if axis_names[keycode] == "x" else moved.x
+		if axis_move * float(axis_signs[keycode]) <= 0.0:
+			_fail("holding %s while Playing did not pan the camera in its direction: %s" % [
+				key_labels[keycode], moved])
+			return false
+		if absf(cross_move) > 0.02 * absf(axis_move):
+			_fail("holding %s panned the camera off its axis: %s" % [key_labels[keycode], moved])
+			return false
+		if absf(speed - pan_speed) > tolerance:
+			_fail("the %s pan speed is not camera.size * PAN_SPEED: %.3f vs %.3f" % [
+				key_labels[keycode], speed, pan_speed])
+			return false
+		await _restore_camera(camera, home)
+	for pair in [[KEY_UP, KEY_W], [KEY_DOWN, KEY_S], [KEY_LEFT, KEY_A], [KEY_RIGHT, KEY_D]]:
+		if absf(float(axis_speeds[pair[0]]) - float(axis_speeds[pair[1]])) > tolerance:
+			_fail("arrow speed differs from its WASD twin: %.3f vs %.3f" % [
+				axis_speeds[pair[0]], axis_speeds[pair[1]]])
+			return false
+	# Same-axis aliases must not add speed.
+	home = camera.position
+	hold = await _held_pan([KEY_D, KEY_RIGHT], 4)
+	speed = (hold["moved"] as Vector2).length() / float(hold["delta"])
+	if absf(speed - float(axis_speeds[KEY_D])) > tolerance:
+		_fail("holding D and Right together changed the pan speed: %.3f vs %.3f" % [
+			speed, axis_speeds[KEY_D]])
+		return false
+	await _restore_camera(camera, home)
+	# Opposing keys cancel.
+	for pair in [[KEY_A, KEY_D], [KEY_W, KEY_S]]:
+		home = camera.position
+		hold = await _held_pan(pair, 4)
+		moved = hold["moved"]
+		if moved.length() > 0.001:
+			_fail("opposing keys did not cancel the pan: %s" % [moved])
+			return false
+		await _restore_camera(camera, home)
+	# Diagonal semantics unchanged: both axes move at the full single-axis
+	# speed each, identically for the arrow pair.
+	home = camera.position
+	hold = await _held_pan([KEY_D, KEY_W], 4)
+	moved = hold["moved"]
+	var diagonal_x := absf(moved.x) / float(hold["delta"])
+	var diagonal_y := absf(moved.y) / float(hold["delta"])
+	if moved.x <= 0.0 or moved.y >= 0.0 \
+			or absf(diagonal_x - pan_speed) > tolerance \
+			or absf(diagonal_y - pan_speed) > tolerance:
+		_fail("the WASD diagonal did not move both axes at the full single-axis speed: %s x-speed=%.3f y-speed=%.3f" % [
+			moved, diagonal_x, diagonal_y])
+		return false
+	await _restore_camera(camera, home)
+	home = camera.position
+	hold = await _held_pan([KEY_RIGHT, KEY_UP], 4)
+	moved = hold["moved"]
+	if absf(absf(moved.x) / float(hold["delta"]) - diagonal_x) > tolerance \
+			or absf(absf(moved.y) / float(hold["delta"]) - diagonal_y) > tolerance:
+		_fail("the arrow diagonal speed differs from the WASD diagonal: %s" % [moved])
+		return false
+	await _restore_camera(camera, home)
+	# Zoom-relative speed: one real wheel click out must scale the pan speed
+	# with the new camera size, and one click back in must restore it.
+	var size_before_zoom: float = camera.size
+	SmokeHelpers.push_mouse_click(get_tree(), Vector2(TEST_VIEWPORT_SIZE) / 2.0, MOUSE_BUTTON_WHEEL_DOWN)
+	await get_tree().process_frame
+	var size_zoomed: float = camera.size
+	if not is_equal_approx(size_zoomed, size_before_zoom + float(_main.get("ZOOM_STEP"))):
+		_fail("one wheel-out click did not step the camera size by ZOOM_STEP: %.1f -> %.1f" % [
+			size_before_zoom, size_zoomed])
+		return false
+	home = camera.position
+	hold = await _held_pan([KEY_D], 4)
+	speed = (hold["moved"] as Vector2).length() / float(hold["delta"])
+	var zoomed_expected := size_zoomed * float(_main.get("PAN_SPEED"))
+	if absf(speed - zoomed_expected) > 0.02 * zoomed_expected \
+			or absf(speed - float(axis_speeds[KEY_D]) * size_zoomed / size_before_zoom) > 0.02 * zoomed_expected:
+		_fail("the D pan speed did not follow the zoomed camera size: %.3f vs %.3f" % [
+			speed, zoomed_expected])
+		return false
+	await _restore_camera(camera, home)
+	SmokeHelpers.push_mouse_click(get_tree(), Vector2(TEST_VIEWPORT_SIZE) / 2.0, MOUSE_BUTTON_WHEEL_UP)
+	await get_tree().process_frame
+	if not is_equal_approx(camera.size, size_before_zoom):
+		_fail("the wheel-in click did not restore the camera size: %.1f" % camera.size)
+		return false
+	# The map clamp is shared with the arrows: holding A pins the camera at
+	# the map's west edge, and the arrow twin moves a pinned camera nothing.
+	home = camera.position
+	var clamp_key := InputEventKey.new()
+	clamp_key.keycode = KEY_A
+	clamp_key.physical_keycode = KEY_A
+	clamp_key.pressed = true
+	Input.parse_input_event(clamp_key)
+	var pinned_x := INF
+	var pinned := false
+	var clamp_deadline := Time.get_ticks_msec() + 10000
+	while Time.get_ticks_msec() < clamp_deadline:
+		await get_tree().process_frame
+		var x := camera.position.x
+		if is_equal_approx(x, pinned_x):
+			pinned = true
+			break
+		pinned_x = x
+	clamp_key.pressed = false
+	Input.parse_input_event(clamp_key)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if not pinned:
+		_fail("holding A never pinned the camera against the map clamp")
+		return false
+	hold = await _held_pan([KEY_LEFT], 4)
+	moved = hold["moved"]
+	if moved.length() > 0.001:
+		_fail("Left still panned a camera pinned by the A clamp: %s" % [moved])
+		return false
+	await _restore_camera(camera, home)
+	if not GrusBridge.set_sim_speed(regression_march):
+		_fail("failed to restore the sim speed after the WASD pan regression")
+		return false
+	return true
 
 ## Holds the physical Right arrow for several frames and reports how far the
 ## main camera drifted, then restores it. The press is buffered, so the key is
@@ -348,12 +598,12 @@ func _focus_error(button: Button, what: String) -> String:
 	return ""
 
 ## Outside Playing neither input handler may reach the bridge: right-click
-## is refused, A arms nothing, and the command feedback revision is stable.
+## is refused, Q arms nothing, and the command feedback revision is stable.
 func _assert_input_gated(where: String) -> bool:
 	var revision := int(GrusBridge.command_feedback_revision())
 	_main.call("_issue_context_command", Vector2(TEST_VIEWPORT_SIZE) / 2.0)
 	var key := InputEventKey.new()
-	key.keycode = KEY_A
+	key.keycode = KEY_Q
 	key.pressed = true
 	_main.call("_handle_key", key)
 	if _main.command_status.text != "Match is not playing":
@@ -767,10 +1017,34 @@ func _run() -> void:
 		return
 	menu_city_button.release_focus()
 	# The Start card hides the battlefield, so a held pan key must leave the
-	# authored opening camera exactly where it was.
+	# authored opening camera exactly where it was. HPA-1350: the WASD twin is
+	# gated the same way, and a right press + 12 px travel neither pans nor
+	# dispatches while Start owns the screen.
 	var start_drift: float = await _pan_drift()
 	if start_drift > 0.001:
 		_fail("pan key drifted the opening camera during Start (moved %.3f)" % start_drift)
+		return
+	var start_d: Dictionary = await _held_pan([KEY_D], 4)
+	if (start_d["moved"] as Vector2).length() > 0.001:
+		_fail("holding D drifted the opening camera during Start (moved %.3f)" % [
+			(start_d["moved"] as Vector2).length()])
+		return
+	var start_point := _phase_gesture_point()
+	if start_point == Vector2.INF:
+		_fail("no clear world point for the Start right-gesture probe")
+		return
+	_main.command_status.text = "<no command issued>"
+	var start_gesture_revision := int(GrusBridge.command_feedback_revision())
+	var start_gesture_camera: Vector3 = _main.camera.position
+	_push_right_press(start_point)
+	_push_right_motion(start_point, start_point + Vector2(12.0, 0.0))
+	_push_right_release(start_point + Vector2(12.0, 0.0))
+	await get_tree().process_frame
+	if not _main.camera.position.is_equal_approx(start_gesture_camera) \
+				or int(GrusBridge.command_feedback_revision()) != start_gesture_revision \
+				or _main.command_status.text != "<no command issued>":
+		_fail("a right gesture during Start panned, dispatched or consumed the sentinel: %s" % [
+			_main.command_status.text])
 		return
 	var start_capture := await SmokeHelpers.capture_frame(get_tree(), "combat-start")
 	if not start_capture.is_empty():
@@ -813,6 +1087,8 @@ func _run() -> void:
 	var playing_drift: float = await _pan_drift()
 	if playing_drift < 1.0:
 		_fail("pan key did not move the camera while Playing (moved %.3f)" % playing_drift)
+		return
+	if not await _wasd_regression_leg():
 		return
 
 	# HPA-188: the fresh match's exact zero-Crystal stockpile makes this the
@@ -913,7 +1189,6 @@ func _run() -> void:
 	# clears the re-laid-out top research card: a click aimed under a HUD
 	# STOP surface would be swallowed rather than exercising the order.
 	var defender_target := Vector2(anchor.x, anchor.y + 32.0)
-	var defenders_revision := int(GrusBridge.command_feedback_revision())
 	if not await _select_guards(guards, guard_ids):
 		return
 	# Keyboard Attack-move must also leave an active build placement; these are
@@ -938,27 +1213,140 @@ func _run() -> void:
 	if str(_main._placement_kind) != "Bunkhouse" or str(_main._armed_order) != "":
 		_fail("build tile did not arm placement before the Guard attack-move crossover")
 		return
-	await _key_tap(KEY_A)
+	# HPA-1350 Q/E through the real key route, with the relevant HUD tile
+	# focused: Q must cancel the placement, arm attack-move and leave both the
+	# City submenu and the GUI focus alone (Q/E are not focus-navigation keys).
+	bunkhouse_tile.grab_focus()
+	await _key_tap(KEY_Q)
 	if str(_main._placement_kind) != "" or str(_main._armed_order) != "attack_move":
-		_fail("controller A-key did not leave placement before arming Guard attack-move")
+		_fail("controller Q-key did not leave placement before arming Guard attack-move")
 		return
 	if str(_main.get("_menu")) != "city" or not bunkhouse_tile.is_visible_in_tree():
-		_fail("A-key placement cancel closed the City submenu")
+		_fail("Q-key placement cancel closed the City submenu")
 		return
+	if get_viewport().gui_get_focus_owner() != bunkhouse_tile:
+		_fail("Q-key moved GUI focus away from the focused build tile")
+		return
+	bunkhouse_tile.release_focus()
 	var defender_screen: Vector2 = _main.camera.unproject_position(Vector3(defender_target.x, 0.0, defender_target.y))
+	# The armed press must queue nothing: only a drained tick makes that
+	# provable, because a queued leak publishes its feedback batch at the
+	# start of the next fixed step. The release dispatches the armed
+	# attack-move at the press point.
+	var guard_arm_revision := int(GrusBridge.command_feedback_revision())
+	var guard_arm_tick0 := int(GrusBridge.sim_tick())
+	_main.command_status.text = "<no command issued>"
+	_push_right_press(defender_screen)
+	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= guard_arm_tick0 + 2, 10.0,
+			"the Guard attack-move press's sim never drained past the press"):
+		return
+	if str(_main.command_status.text) != "<no command issued>" \
+				or int(GrusBridge.command_feedback_revision()) != guard_arm_revision:
+		_fail("the armed right press dispatched a command: %s" % _main.command_status.text)
+		return
 	# The "queued" text is a synchronous transient written inside the input
 	# dispatch itself; _process later mirrors the real verdict over it. Read
 	# it before any frame await — under fps throttling several physics ticks
 	# (and the verdict) can land before the next render pass.
-	SmokeHelpers.push_mouse_click(get_tree(), defender_screen, MOUSE_BUTTON_RIGHT)
+	_push_right_release(defender_screen)
 	if str(_main.command_status.text) != "Attack-move queued":
 		_fail("controller ground right-click did not queue the announced-entry attack-move: %s" % [_main.command_status.text])
 		return
 	if not await _wait_until(
-			func(): return int(GrusBridge.command_feedback_revision()) > defenders_revision \
+			func(): return int(GrusBridge.command_feedback_revision()) > guard_arm_revision \
 					and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
 			10.0, "Guard attack-move was not accepted by the simulation"):
 		return
+	# Authoritative march evidence: the Guards' sim positions must close on
+	# the staged target while the accepted attack-move is live.
+	var guard_start_position: Dictionary = GrusBridge.unit_position_snapshot(int(guard_ids[0]))
+	if guard_start_position.is_empty():
+		_fail("the trained Guard has no authoritative position for the attack-move march check")
+		return
+	var guard_start := Vector2(
+		float(guard_start_position.get("pos_x", 0.0)), float(guard_start_position.get("pos_y", 0.0)))
+	if not await _wait_until(func():
+			var position: Dictionary = GrusBridge.unit_position_snapshot(int(guard_ids[0]))
+			if position.is_empty():
+				return false
+			var now := Vector2(float(position.get("pos_x", 0.0)), float(position.get("pos_y", 0.0)))
+			return now.distance_to(defender_target) < guard_start.distance_to(defender_target) - 1.0,
+			15.0, "the accepted Guard attack-move never marched toward the staged target"):
+		return
+	# E stops the resulting march through the same non-echo key route, again
+	# with the relevant HUD tile focused: E must reach the controller and
+	# leave the GUI focus alone.
+	bunkhouse_tile.grab_focus()
+	var guard_stop_revision := int(GrusBridge.command_feedback_revision())
+	await _key_tap(KEY_E)
+	if str(_main._armed_order) != "" or str(_main.command_status.text) != "Stop command queued":
+		_fail("controller E-key did not stop the Guard march: order=%s status=%s" % [
+			str(_main._armed_order), _main.command_status.text])
+		return
+	if get_viewport().gui_get_focus_owner() != bunkhouse_tile:
+		_fail("E-key moved GUI focus away from the focused build tile")
+		return
+	bunkhouse_tile.release_focus()
+	if not await _wait_until(
+			func(): return int(GrusBridge.command_feedback_revision()) > guard_stop_revision \
+						and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
+			10.0, "Guard stop was not accepted by the simulation"):
+		return
+	# Settled is not stopped: the Guards' authoritative sim positions must
+	# stop changing once the accepted Stop lands.
+	var settled_positions := {}
+	var previous_positions := {}
+	var guard_settle_deadline := Time.get_ticks_msec() + 10000
+	while Time.get_ticks_msec() < guard_settle_deadline:
+		await get_tree().process_frame
+		var positions := {}
+		for guard in _guard_views():
+			positions[int(guard.get_meta("unit_id", -1))] = Vector2(
+				guard.global_position.x, guard.global_position.z)
+		if not positions.is_empty() and positions == previous_positions:
+			settled_positions = positions
+			break
+		previous_positions = positions
+	if settled_positions.is_empty():
+		_fail("the Guards never settled to fixed positions after the E stop")
+		return
+	# Echo guard: one real E press settles exactly one feedback batch, and
+	# echo repeats must dispatch nothing — the drain barrier separates press
+	# and echoes, so a leaked echo Stop could not hide inside one published
+	# batch (four Stops in one batch would publish once).
+	var echo_revision := int(GrusBridge.command_feedback_revision())
+	var echo_tick0 := int(GrusBridge.sim_tick())
+	var echo_press := InputEventKey.new()
+	echo_press.keycode = KEY_E
+	echo_press.pressed = true
+	Input.parse_input_event(echo_press)
+	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= echo_tick0 + 2, 10.0,
+			"the E echo probe's sim never drained past the press"):
+		return
+	if int(GrusBridge.command_feedback_revision()) != echo_revision + 1:
+		_fail("the E echo probe's press did not settle exactly one feedback batch: %d -> %d" % [
+			echo_revision, int(GrusBridge.command_feedback_revision())])
+		return
+	for _echo in 3:
+		var echo_event := InputEventKey.new()
+		echo_event.keycode = KEY_E
+		echo_event.pressed = true
+		echo_event.echo = true
+		Input.parse_input_event(echo_event)
+	var echo_tick1 := int(GrusBridge.sim_tick())
+	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= echo_tick1 + 2, 10.0,
+			"the E echo probe's sim never drained past the echo presses"):
+		return
+	if int(GrusBridge.command_feedback_revision()) != echo_revision + 1:
+		_fail("echo E events dispatched extra Stops: %d -> %d" % [
+			echo_revision + 1, int(GrusBridge.command_feedback_revision())])
+		return
+	var echo_release := InputEventKey.new()
+	echo_release.keycode = KEY_E
+	echo_release.pressed = false
+	Input.parse_input_event(echo_release)
+	await get_tree().process_frame
+	await get_tree().process_frame
 
 	if not await _wait_until(func():
 			var snapshot: Dictionary = GrusBridge.wave_snapshot()
@@ -1187,6 +1575,20 @@ func _run() -> void:
 		return
 	if not _assert_input_gated("Paused"):
 		return
+	# HPA-1350: Paused inspection keeps the pan — a held D must move the
+	# camera without dispatching anything or touching the armed order.
+	var paused_home: Vector3 = _main.camera.position
+	var paused_revision := int(GrusBridge.command_feedback_revision())
+	var paused_armed: String = str(_main.get("_armed_order"))
+	var paused_hold: Dictionary = await _held_pan([KEY_D], 4)
+	if (paused_hold["moved"] as Vector2).x <= 0.0:
+		_fail("holding D while Paused did not pan the camera for inspection: %s" % [paused_hold])
+		return
+	if int(GrusBridge.command_feedback_revision()) != paused_revision \
+				or str(_main.get("_armed_order")) != paused_armed:
+		_fail("the Paused pan dispatched a command or changed the armed order")
+		return
+	await _restore_camera(_main.camera, paused_home)
 	# Paused inspection stays available: a real Tab opens the drawer without
 	# resuming, and the drawer survives Resume so the Result transition below
 	# is the one that must close it.
@@ -1562,6 +1964,30 @@ func _run() -> void:
 	var result_drift: float = await _pan_drift()
 	if result_drift > 0.001:
 		_fail("pan key drifted the camera during Result (moved %.3f)" % result_drift)
+		return
+	# HPA-1350: the WASD twin is gated the same way, and a right press +
+	# 12 px travel neither pans nor dispatches while Result owns the screen.
+	var result_d: Dictionary = await _held_pan([KEY_D], 4)
+	if (result_d["moved"] as Vector2).length() > 0.001:
+		_fail("holding D drifted the camera during Result (moved %.3f)" % [
+			(result_d["moved"] as Vector2).length()])
+		return
+	var result_point := _phase_gesture_point()
+	if result_point == Vector2.INF:
+		_fail("no clear world point for the Result right-gesture probe")
+		return
+	_main.command_status.text = "<no command issued>"
+	var result_gesture_revision := int(GrusBridge.command_feedback_revision())
+	var result_camera_home: Vector3 = _main.camera.position
+	_push_right_press(result_point)
+	_push_right_motion(result_point, result_point + Vector2(12.0, 0.0))
+	_push_right_release(result_point + Vector2(12.0, 0.0))
+	await get_tree().process_frame
+	if not _main.camera.position.is_equal_approx(result_camera_home) \
+				or int(GrusBridge.command_feedback_revision()) != result_gesture_revision \
+				or _main.command_status.text != "<no command issued>":
+		_fail("a right gesture during Result panned, dispatched or consumed the sentinel: %s" % [
+			_main.command_status.text])
 		return
 	# Live resize while Result is open: the bar and the buttons that ride on it
 	# must follow the viewport (a 4:3 and a wide window), then return to

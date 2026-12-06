@@ -1085,7 +1085,7 @@ func _run() -> void:
 	await _key(KEY_TAB)
 	for worker in workers:
 		await _click_view(worker, MOUSE_BUTTON_LEFT)
-		await _key(KEY_S)
+		await _key(KEY_E)
 	await _settle()
 	_track_deposits = false
 	var gathered_scrap := int(_deposits.scrap)
