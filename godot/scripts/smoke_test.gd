@@ -196,7 +196,10 @@ func _gesture_point_clear(viewport_size: Vector2, main: Node, point: Vector2) ->
 ## pick/projection checks pass AND the ground point keeps an 8 px
 ## default_view_clearance from the HUD and viewport edges — SmokeHelpers'
 ## live-rect measurement is the authority, never a copied rect table. Rings
-## stop at 120 px so a hopeless scan stays bounded. With `partner_offset`,
+## expand until one lies wholly outside the viewport (radius past the
+## anchor's farthest viewport corner) — no arbitrary pixel cap can hide a
+## clean pair — and the first clean candidate returns, so the common case
+## still stops within a few rings. With `partner_offset`,
 ## the partner pixel must be equally clean; with `distinct_cells`, the two
 ## must floor to different cells so a dispatch aimed at either one is
 ## observably distinguishable. Vector2.INF when the visible frame offers
@@ -211,7 +214,15 @@ func _gesture_ground_point(viewport_size: Vector2, main: Node,
 				or int(view.get_meta("team_id", -1)) != 1:
 			continue
 		var anchor := camera.unproject_position(view.global_position)
-		for radius in range(3, 121, 3):
+		# Bound the rings by the viewport, not a pixel cap: radius_max is the
+		# first 3 px multiple past the anchor's farthest corner, the first ring
+		# lying wholly outside the view.
+		var corner_reach := 0.0
+		for corner in [Vector2.ZERO, Vector2(viewport_size.x, 0.0),
+				Vector2(0.0, viewport_size.y), viewport_size]:
+			corner_reach = maxf(corner_reach, anchor.distance_to(corner))
+		var radius_max := (floori(corner_reach / 3.0) + 1) * 3
+		for radius in range(3, radius_max + 1, 3):
 			for dx in range(-radius, radius + 1, 3):
 				for dy in range(-radius, radius + 1, 3):
 					# Ring perimeter only: interior pixels were smaller radii.
@@ -5157,12 +5168,23 @@ func _run() -> void:
 	# in Paused below — a Playing-time scan can land under that card and be
 	# eaten by the GUI before _unhandled_input. Paused rects are the
 	# superset (the card is the only additive surface), so a Paused-clean
-	# point is Playing-clean too.
+	# point is Playing-clean too. The bridge phase can read Paused a physics
+	# step before the controller's _process refreshes the HUD, so wait until
+	# the HUD itself shows the Pause card (session_label visible in tree)
+	# plus one layout frame before scanning — otherwise the scan can still
+	# pick a point under the not-yet-visible card.
 	_key_tap(KEY_ESCAPE)
 	if not await _wait_until(func():
 			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
 			10.0, "Esc did not pause for the phase-press scan"):
 		return
+	var phase_hud := get_node("Main/HUD")
+	if not await _wait_until(func():
+			var paused_label := phase_hud.get("session_label") as Label
+			return paused_label != null and paused_label.is_visible_in_tree(),
+			10.0, "the HUD never showed the Pause card for the phase-press scan"):
+		return
+	await get_tree().process_frame
 	var phase_press := _gesture_ground_point(viewport_size, gesture_controller)
 	if phase_press == Vector2.INF:
 		_fail("no clear ground point for the phase-edge gesture probes")
@@ -8187,8 +8209,10 @@ func _run() -> void:
 	_push_right_release(forbidden_press)
 	for _staged_frame in range(3):
 		await get_tree().physics_frame
-	# A surviving gesture would dispatch here and write "Match is not
-	# playing": the status sentinel and the feedback revision must both stay.
+	# The release dispatch has its own phase gate, so a surviving Start-phase
+	# gesture would not dispatch here — the camera/active-state assertions
+	# above are what catch a missing motion guard. The status sentinel and
+	# the feedback revision must both stay.
 	if command_status.text != "<no command issued>" \
 			or int(GrusBridge.command_feedback_revision()) != forbidden_revision:
 		_fail("the staged forbidden-phase release dispatched a command: %s" % command_status.text)
