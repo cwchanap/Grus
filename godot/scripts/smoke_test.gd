@@ -198,9 +198,9 @@ func _gesture_point_clear(viewport_size: Vector2, main: Node, point: Vector2) ->
 ## live-rect measurement is the authority, never a copied rect table. Rings
 ## expand until one lies wholly outside the viewport (radius past the
 ## anchor's farthest viewport corner) — no arbitrary pixel cap can hide a
-## clean pair — only each ring's perimeter is visited, never its interior,
-## and the first clean candidate returns, so the common case still stops
-## within a few rings. With `partner_offset`,
+## clean pair — only the in-viewport index ranges of each ring's perimeter
+## are enumerated, never the interior, and the first clean candidate
+## returns, so the common case still stops within a few rings. With `partner_offset`,
 ## the partner pixel must be equally clean; with `distinct_cells`, the two
 ## must floor to different cells so a dispatch aimed at either one is
 ## observably distinguishable. Vector2.INF when the visible frame offers
@@ -223,19 +223,36 @@ func _gesture_ground_point(viewport_size: Vector2, main: Node,
 				Vector2(0.0, viewport_size.y), viewport_size]:
 			corner_reach = maxf(corner_reach, anchor.distance_to(corner))
 		var radius_max := (floori(corner_reach / 3.0) + 1) * 3
-		for radius in range(3, radius_max + 1, 3):
-			var r := float(radius)
-			# Perimeter only — top/bottom rows, then the left/right columns without
-			# repeating the corners — each pixel clipped to the viewport. An interior
-			# scan is O(radius²) per ring and can stall a frame on a no-candidate anchor.
-			var ring: Array[Vector2] = []
-			for dx in range(-radius, radius + 1, 3):
-				ring.append(anchor + Vector2(float(dx), -r))
-				ring.append(anchor + Vector2(float(dx), r))
-			for dy in range(-radius + 3, radius, 3):
-				ring.append(anchor + Vector2(-r, float(dy)))
-				ring.append(anchor + Vector2(r, float(dy)))
-			for point in ring:
+		# Grid indices of the anchor's 3 px lattice that fall inside the
+		# viewport (Rect2.has_point keeps the top/left edges and excludes the
+		# bottom/right ones). Clipping the index ranges before enumerating
+		# keeps an off-screen anchor from paying for pixels it cannot use.
+		var k_min := ceili(-anchor.x / 3.0)
+		var k_max := floori((viewport_size.x - anchor.x) / 3.0)
+		if anchor.x + 3.0 * k_max >= viewport_size.x:
+			k_max -= 1
+		var j_min := ceili(-anchor.y / 3.0)
+		var j_max := floori((viewport_size.y - anchor.y) / 3.0)
+		if anchor.y + 3.0 * j_max >= viewport_size.y:
+			j_max -= 1
+		for n in range(1, int(radius_max / 3) + 1):
+			# Same visiting order as the original dx-major square scan: the
+			# left column, then each interior column's top and bottom pixel,
+			# then the right column — perimeter only, never the interior.
+			var ring: Array[Vector2i] = []
+			for k in range(maxi(-n, k_min), mini(n, k_max) + 1):
+				if absi(k) == n:
+					for j in range(maxi(-n, j_min), mini(n, j_max) + 1):
+						ring.append(Vector2i(k, j))
+				else:
+					if -n >= j_min and -n <= j_max:
+						ring.append(Vector2i(k, -n))
+					if n >= j_min and n <= j_max:
+						ring.append(Vector2i(k, n))
+			for ij in ring:
+				var point := anchor + Vector2(3.0 * ij.x, 3.0 * ij.y)
+				# Float-safety net for lattice points that land on the
+				# excluded right/bottom edge after rounding.
 				if not Rect2(Vector2.ZERO, viewport_size).has_point(point):
 					continue
 				if not _gesture_point_clear(viewport_size, main, point):
