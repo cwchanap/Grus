@@ -740,6 +740,10 @@ func _edge_direction(mouse: Vector2) -> Vector2:
 	return direction
 
 func _pan_camera(relative: Vector2) -> void:
+	# A held drag can deliver a zero-relative motion: that is no movement,
+	# so it must not resync interpolation or flag the ghost refresh.
+	if relative == Vector2.ZERO:
+		return
 	var viewport_height := maxf(get_viewport().get_visible_rect().size.y, 1.0)
 	var world_per_pixel := camera.size / viewport_height
 	camera.position.x -= relative.x * world_per_pixel
