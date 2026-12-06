@@ -188,27 +188,62 @@ func _gesture_point_clear(viewport_size: Vector2, main: Node, point: Vector2) ->
 			return false
 	return true
 
-## A right-gesture probe point: outside every HUD rect, off every building,
-## unit and resource pick, projecting onto a walkable on-map ground cell.
-## With `partner_offset`, the pixel `partner_offset` away must be equally
-## clean; with `distinct_cells`, the two must also floor to different cells
-## so a dispatch aimed at either one is observably distinguishable.
-## Vector2.INF when the visible frame offers none.
+## A right-gesture probe point anchored on the live battlefield: expanding
+## 3 px rings around every visible team-1 unit view's projection, so the
+## candidate set follows real entities instead of a fixed sampling grid (a
+## fixed stride can alias one fractional cell phase and hide every
+## distinct-cell pair). A candidate is clean when the controller's own
+## pick/projection checks pass AND the ground point keeps an 8 px
+## default_view_clearance from the HUD and viewport edges — SmokeHelpers'
+## live-rect measurement is the authority, never a copied rect table. Rings
+## stop at 120 px so a hopeless scan stays bounded. With `partner_offset`,
+## the partner pixel must be equally clean; with `distinct_cells`, the two
+## must floor to different cells so a dispatch aimed at either one is
+## observably distinguishable. Vector2.INF when the visible frame offers
+## none.
 func _gesture_ground_point(viewport_size: Vector2, main: Node,
 		partner_offset := Vector2.ZERO, distinct_cells := false) -> Vector2:
-	for row in [viewport_size.y - 30.0, viewport_size.y - 60.0, viewport_size.y * 0.5, 40.0]:
-		for column in range(20, int(viewport_size.x) - 20, 40):
-			var point := Vector2(float(column), row)
-			if not _gesture_point_clear(viewport_size, main, point):
-				continue
-			if partner_offset != Vector2.ZERO \
-					and not _gesture_point_clear(viewport_size, main, point + partner_offset):
-				continue
-			if distinct_cells and _gesture_ground_cell(main, point) \
-					== _gesture_ground_cell(main, point + partner_offset):
-				continue
-			return point
+	var camera := main.get("camera") as Camera3D
+	var hud := get_node("Main/HUD")
+	for unit_view in get_tree().get_nodes_in_group("unit_views"):
+		var view := unit_view as Node3D
+		if view == null or not view.is_visible_in_tree() \
+				or int(view.get_meta("team_id", -1)) != 1:
+			continue
+		var anchor := camera.unproject_position(view.global_position)
+		for radius in range(3, 121, 3):
+			for dx in range(-radius, radius + 1, 3):
+				for dy in range(-radius, radius + 1, 3):
+					# Ring perimeter only: interior pixels were smaller radii.
+					if absi(dx) != radius and absi(dy) != radius:
+						continue
+					var point := anchor + Vector2(float(dx), float(dy))
+					if not Rect2(Vector2.ZERO, viewport_size).has_point(point):
+						continue
+					if not _gesture_point_clear(viewport_size, main, point):
+						continue
+					if not _gesture_hud_clearance_ok(main, camera, hud, point):
+						continue
+					if partner_offset != Vector2.ZERO \
+							and (not _gesture_point_clear(viewport_size, main, point + partner_offset)
+								or not _gesture_hud_clearance_ok(main, camera, hud, point + partner_offset)):
+						continue
+					if distinct_cells and _gesture_ground_cell(main, point) \
+							== _gesture_ground_cell(main, point + partner_offset):
+						continue
+					return point
 	return Vector2.INF
+
+## The ground point under a candidate pixel must sit 8 px clear of every
+## visible clickable HUD surface and the viewport edges, per SmokeHelpers'
+## per-axis distance — "not under a rect" alone misses near-misses.
+func _gesture_hud_clearance_ok(main: Node, camera: Camera3D, hud: Node, point: Vector2) -> bool:
+	var ground: Variant = main.call("_ground_target", point)
+	if ground == null:
+		return false
+	var ground_v := ground as Vector2
+	return SmokeHelpers.default_view_clearance(camera, hud,
+			Vector3(ground_v.x, 0.0, ground_v.y)) >= 8.0
 
 func _find_unit(units: Array[Node], id: int) -> Node3D:
 	for unit in units:
@@ -347,6 +382,17 @@ func _hidden(view: Node3D) -> bool:
 func _accepted_since(revision: int) -> bool:
 	return int(GrusBridge.command_feedback_revision()) > revision \
 		and str(GrusBridge.command_feedback()).begins_with("Command accepted")
+
+## Drain barrier for the right-gesture probes: apply_pending_commands runs
+## at the start of every fixed step and publishes exactly one feedback
+## revision per drained batch, so a "nothing was dispatched" assert is only
+## sound after >= 2 sim ticks have drained the pushed event's batch. Playing
+## only: Paused/Start never step the sim, so those probes keep their
+## synchronous status/revision reads.
+func _wait_sim_drain(from_tick: int, message: String) -> bool:
+	return await _wait_until(
+		func(): return int(GrusBridge.sim_tick()) >= from_tick + 2,
+		10.0, message)
 
 ## HPA-1349 Analyze staging destinations, derived only from live state: a
 ## compass ring around the live core. A candidate qualifies only when every
@@ -4644,12 +4690,18 @@ func _run() -> void:
 	if gesture_ground == Vector2.INF:
 		_fail("no clear ground point for the right-gesture probes")
 		return
+	# Let _process consume the stop's feedback revision before any sentinel:
+	# a pending status-label refresh must never land after the sentinel.
+	await get_tree().process_frame
 	# A 6 px right drag pans once and issues nothing: the selected worker's
-	# task, selection and the feedback revision must all come through
-	# unchanged.
+	# task, selection, the feedback revision and the status sentinel must
+	# all come through unchanged — asserted only after a drained tick, so a
+	# queued leak cannot land its batch after the read.
 	var drag_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 	var gesture_revision := int(GrusBridge.command_feedback_revision())
+	var drag_tick0 := int(GrusBridge.sim_tick())
 	var gesture_camera := Vector2(camera.position.x, camera.position.z)
+	command_status.text = "<no command issued>"
 	# The exact-threshold drag must route press→motion→release in order, so
 	# it uses the synchronous push primitives: parse_input_event defers
 	# motion events past the release (accumulated-input ordering), which a
@@ -4662,10 +4714,13 @@ func _run() -> void:
 	if gesture_panned.distance_to(gesture_camera) <= 0.3:
 		_fail("a 6 px right drag did not pan the camera: %s vs %s" % [gesture_camera, gesture_panned])
 		return
-	if int(GrusBridge.command_feedback_revision()) != gesture_revision \
+	if not await _wait_sim_drain(drag_tick0, "the 6 px right drag probe's sim never drained past the release"):
+		return
+	if command_status.text != "<no command issued>" \
+			or int(GrusBridge.command_feedback_revision()) != gesture_revision \
 			or GrusBridge.unit_task_snapshot(drag_unit_id).hash() != drag_task.hash() \
 			or (gesture_controller.get("selected_ids") as Array) != drag_ids:
-		_fail("a 6 px right drag leaked a command, a task change or a selection change")
+		_fail("a 6 px right drag leaked a command, a task change or a selection change: %s" % command_status.text)
 		return
 
 	# The short-click dispatch: the worker above is still selected, and the
@@ -4679,12 +4734,22 @@ func _run() -> void:
 		_fail("no clear ground pair across a cell boundary for the right short-click probe")
 		return
 	var short_revision := int(GrusBridge.command_feedback_revision())
+	var short_tick0 := int(GrusBridge.sim_tick())
 	command_status.text = "<no command issued>"
 	_push_right_press(short_click)
 	if command_status.text != "<no command issued>" \
 			or int(GrusBridge.command_feedback_revision()) != short_revision \
 			or gesture_controller.get("_right_pressed") != true:
 		_fail("the world right press dispatched a command or failed to arm the gesture: %s" % command_status.text)
+		return
+	# The press must not queue anything either: only a drained tick makes
+	# that provable, because a queued leak publishes its feedback batch at
+	# the start of the next fixed step.
+	if not await _wait_sim_drain(short_tick0, "the 5 px short-click probe's sim never drained past the press"):
+		return
+	if command_status.text != "<no command issued>" \
+			or int(GrusBridge.command_feedback_revision()) != short_revision:
+		_fail("the world right press dispatched a command that survived a drained tick: %s" % command_status.text)
 		return
 	_push_right_motion(short_click, short_click + Vector2(5.0, 0.0))
 	if gesture_controller.get("_right_drag_latched") == true:
@@ -4697,11 +4762,17 @@ func _run() -> void:
 	if not await _wait_until(_accepted_since.bind(short_revision), 10.0,
 			"the 5 px short-click move was not accepted by the sim"):
 		return
+	if int(GrusBridge.command_feedback_revision()) != short_revision + 1:
+		_fail("the 5 px short-click settled more than one feedback batch: %d -> %d" % [
+			short_revision, int(GrusBridge.command_feedback_revision())])
+		return
 	var short_ground: Vector2 = gesture_controller.call("_ground_target", short_click)
 	var short_release_ground: Vector2 = gesture_controller.call("_ground_target", short_click + Vector2(5.0, 0.0))
 	var short_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 	if int(short_task.get("move_goal_x", -1)) != floori(short_ground.x) \
-			or int(short_task.get("move_goal_y", -1)) != floori(short_ground.y):
+			or int(short_task.get("move_goal_y", -1)) != floori(short_ground.y) \
+			or (int(short_task.get("move_goal_x", -1)) == floori(short_release_ground.x) \
+				and int(short_task.get("move_goal_y", -1)) == floori(short_release_ground.y)):
 		_fail("the short-click move did not target the press cell exactly once: task=%s press=%s release=%s" % [
 			str(short_task), str(short_ground), str(short_release_ground)])
 		return
@@ -4796,9 +4867,19 @@ func _run() -> void:
 		return
 	var hud_revision := int(GrusBridge.command_feedback_revision())
 	command_status.text = "<no command issued>"
+	var hud_tick0 := int(GrusBridge.sim_tick())
 	_push_right_press(hud_press)
-	if gesture_controller.get("_right_pressed") != true:
-		_fail("the HUD-release probe's world press did not acquire the gesture")
+	if gesture_controller.get("_right_pressed") != true \
+			or command_status.text != "<no command issued>":
+		_fail("the HUD-release probe's world press dispatched a command or did not acquire the gesture: %s" % command_status.text)
+		return
+	# The press must not dispatch either: assert only after a drained tick
+	# so a queued leak cannot slip between the pushes and the read.
+	if not await _wait_sim_drain(hud_tick0, "the HUD-release probe's sim never drained past the press"):
+		return
+	if command_status.text != "<no command issued>" \
+			or int(GrusBridge.command_feedback_revision()) != hud_revision:
+		_fail("the HUD-release probe's world press dispatched a command that survived a drained tick: %s" % command_status.text)
 		return
 	_push_right_release(hud_release)
 	if command_status.text != "Move command queued":
@@ -4806,6 +4887,10 @@ func _run() -> void:
 		return
 	if not await _wait_until(_accepted_since.bind(hud_revision), 10.0,
 			"the HUD-release move was not accepted by the sim"):
+		return
+	if int(GrusBridge.command_feedback_revision()) != hud_revision + 1:
+		_fail("the HUD-release release settled more than one feedback batch: %d -> %d" % [
+			hud_revision, int(GrusBridge.command_feedback_revision())])
 		return
 	var hud_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 	if int(hud_task.get("move_goal_x", -1)) != hud_press_cell.x \
@@ -4816,11 +4901,34 @@ func _run() -> void:
 
 	# An armed attack-move survives a right drag and is consumed only by
 	# the next short click (the design's Q arm, written with the existing
-	# A arm until that key lands).
-	_key_tap(KEY_A)
+	# A arm until that key lands). The worker is pinned idle first so the
+	# settled verdict can prove no second dispatch leaked a move order: a
+	# same-batch plain move after the armed dispatch would leave the task
+	# Idle with move_goal -1 only when nothing leaked.
+	var armed_stop_revision := int(GrusBridge.command_feedback_revision())
+	_key_tap(KEY_S)
 	# Two process frames: buffered keys flush at the start of the next
 	# iteration, and this continuation resumed inside the current one (the
 	# HUD-release probe's acceptance wait runs on physics frames).
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if command_status.text != "Stop command queued":
+		_fail("the armed-order probe could not stop worker 1: %s" % command_status.text)
+		return
+	if not await _wait_until(func():
+			return int(GrusBridge.command_feedback_revision()) > armed_stop_revision \
+				and str(GrusBridge.command_feedback()).begins_with("Command accepted") \
+				and str(GrusBridge.unit_task_snapshot(drag_unit_id).get("task", "")) == "Idle" \
+				and int(GrusBridge.unit_task_snapshot(drag_unit_id).get("move_goal_x", -1)) == -1 \
+				and int(GrusBridge.unit_task_snapshot(drag_unit_id).get("move_goal_y", -1)) == -1,
+			10.0, "the armed-order probe's stop never settled worker 1 idle"):
+		return
+	# Let _process consume the stop's feedback label before A rewrites it:
+	# a pending status-label refresh must never land after the armed hint.
+	await get_tree().process_frame
+	_key_tap(KEY_A)
+	# Two process frames again: the buffered A flushes at the start of the
+	# next iteration before the arm is readable.
 	await get_tree().process_frame
 	await get_tree().process_frame
 	if str(gesture_controller.get("_armed_order")) != "attack_move":
@@ -4855,14 +4963,21 @@ func _run() -> void:
 		return
 	# The queue is the controller contract; an all-Worker attack-move
 	# settles as the sim's authoritative NotCombatant rejection, and that
-	# verdict must land before the next probe baselines its own revision.
+	# verdict must land as exactly one feedback batch before the next probe
+	# baselines its own revision.
 	if not await _wait_until(func():
-			return int(GrusBridge.command_feedback_revision()) > armed_revision,
+			return int(GrusBridge.command_feedback_revision()) == armed_revision + 1,
 			10.0, "the post-drag armed attack-move never settled a sim verdict",
 			func(): return str(GrusBridge.command_feedback())):
 		return
 	if not str(GrusBridge.command_feedback()).contains("NotCombatant"):
 		_fail("the post-drag armed attack-move settled an unexpected verdict: %s" % GrusBridge.command_feedback())
+		return
+	var armed_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
+	if str(armed_task.get("task", "")) != "Idle" \
+			or int(armed_task.get("move_goal_x", -1)) != -1 \
+			or int(armed_task.get("move_goal_y", -1)) != -1:
+		_fail("the armed short click leaked a second dispatch's move order: task=%s" % str(armed_task))
 		return
 
 	# One motion without the right mask cancels the active gesture: a lost
@@ -4962,24 +5077,50 @@ func _run() -> void:
 		_fail("the placement ghost did not follow the drag's panned view at the fixed pointer: ghost=%s expected=%s" % [
 			str(ghost_box.position), str(ghost_expected2)])
 		return
+	var placement_release_tick0 := int(GrusBridge.sim_tick())
 	_push_right_release(placement_parked2)
 	if str(gesture_controller.get("_placement_kind")) != "GunTurret":
 		_fail("the latched placement drag release canceled the mode")
+		return
+	# No-spend must hold past a drained tick: a placement queued on release
+	# would be charged and publish its feedback batch within two sim ticks.
+	if not await _wait_sim_drain(placement_release_tick0, "the placement release probe's sim never drained past the release"):
 		return
 	var placement_economy: Dictionary = GrusBridge.economy_snapshot()
 	if int(placement_economy.get("food", -1)) != placement_food \
 			or int(placement_economy.get("scrap", -1)) != placement_scrap \
 			or int(placement_economy.get("coal", -1)) != placement_coal \
 			or int(placement_economy.get("crystals", -1)) != placement_crystals \
-			or int(GrusBridge.command_feedback_revision()) != placement_revision:
+			or int(GrusBridge.command_feedback_revision()) != placement_revision \
+			or int(gesture_controller.get("_placement_generation")) != placement_generation \
+			or ghost_box == null or not ghost_box.visible:
 		_fail("the placement drag or its release spent resources or leaked feedback: %s" % [placement_economy])
 		return
+	# `_cancel_placement()` writes no status text, so the sentinel is the
+	# discriminator: a second dispatch in the same batch would fall through
+	# to a plain move and overwrite it with "Move command queued".
+	command_status.text = "<no command issued>"
+	var placement_cancel_tick0 := int(GrusBridge.sim_tick())
 	SmokeHelpers.push_mouse_click(get_tree(), placement_press, MOUSE_BUTTON_RIGHT)
 	if str(gesture_controller.get("_placement_kind")) != "" \
 			or str(gesture_controller.get("_menu")) != "defense" \
-			or ghost_box.visible:
-		_fail("the short right click did not cancel the placement inside the Defense submenu: kind=%s menu=%s" % [
-			str(gesture_controller.get("_placement_kind")), str(gesture_controller.get("_menu"))])
+			or ghost_box.visible \
+			or command_status.text != "<no command issued>":
+		_fail("the short right click did not cancel the placement exactly once inside the Defense submenu: kind=%s menu=%s status=%s" % [
+			str(gesture_controller.get("_placement_kind")), str(gesture_controller.get("_menu")), command_status.text])
+		return
+	if not await _wait_sim_drain(placement_cancel_tick0, "the placement cancel probe's sim never drained past the click"):
+		return
+	var cancel_economy: Dictionary = GrusBridge.economy_snapshot()
+	if int(cancel_economy.get("food", -1)) != placement_food \
+			or int(cancel_economy.get("scrap", -1)) != placement_scrap \
+			or int(cancel_economy.get("coal", -1)) != placement_coal \
+			or int(cancel_economy.get("crystals", -1)) != placement_crystals \
+			or int(GrusBridge.command_feedback_revision()) != placement_revision \
+			or str(gesture_controller.get("_menu")) != "defense":
+		_fail("the placement cancel click leaked a dispatch after a drained tick: menu=%s economy=%s revision=%d" % [
+			str(gesture_controller.get("_menu")), str(cancel_economy),
+			int(GrusBridge.command_feedback_revision())])
 		return
 	SmokeHelpers.push_mouse_click(get_tree(),
 		(get_node("Main/HUD/CommandPanel/BackButton") as Button).get_global_rect().get_center(),
@@ -5011,10 +5152,29 @@ func _run() -> void:
 	# Let _process consume the stop's feedback revision before any sentinel:
 	# a pending status-label refresh must never land after the sentinel.
 	await get_tree().process_frame
+	# Scan the shared phase-press point under the PAUSED HUD: the centered
+	# Pause card exists only while paused, and this point is pressed again
+	# in Paused below — a Playing-time scan can land under that card and be
+	# eaten by the GUI before _unhandled_input. Paused rects are the
+	# superset (the card is the only additive surface), so a Paused-clean
+	# point is Playing-clean too.
+	_key_tap(KEY_ESCAPE)
+	if not await _wait_until(func():
+			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
+			10.0, "Esc did not pause for the phase-press scan"):
+		return
 	var phase_press := _gesture_ground_point(viewport_size, gesture_controller)
 	if phase_press == Vector2.INF:
 		_fail("no clear ground point for the phase-edge gesture probes")
 		return
+	_key_tap(KEY_ESCAPE)
+	if not await _wait_until(func():
+			return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
+			10.0, "Esc did not resume after the phase-press scan"):
+		return
+	# Same edge race as below: consume the phase transition first.
+	await get_tree().process_frame
+	await get_tree().process_frame
 	var phase_camera := camera.position
 	var phase_revision := int(GrusBridge.command_feedback_revision())
 	var phase_task: Dictionary = GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1)))
@@ -8008,6 +8168,30 @@ func _run() -> void:
 	if command_status.text != "<no command issued>" \
 			or int(GrusBridge.command_feedback_revision()) != forbidden_revision:
 		_fail("a release inside the forbidden Start phase dispatched a command: %s" % command_status.text)
+		return
+	# R13: no real path leaves a gesture active in a forbidden phase — every
+	# transition clears it first — so stage the active state directly
+	# (precedent: combat_lifecycle_smoke_test.gd stages _session_phase) and
+	# drive real motion: the motion path itself must drop the gesture
+	# without panning. Removing the phase guard from the motion path would
+	# latch this 12 px travel and pan the camera, failing the next assert.
+	gesture_controller.set("_right_press_position", forbidden_press)
+	gesture_controller.set("_right_drag_latched", false)
+	gesture_controller.set("_right_pressed", true)
+	_push_right_motion(forbidden_press, forbidden_press + Vector2(12.0, 0.0))
+	if not camera.position.is_equal_approx(forbidden_camera) \
+			or gesture_controller.get("_right_pressed") == true:
+		_fail("a staged forbidden-phase gesture survived a masked motion without clearing: camera=%s pressed=%s" % [
+			str(camera.position), str(gesture_controller.get("_right_pressed"))])
+		return
+	_push_right_release(forbidden_press)
+	for _staged_frame in range(3):
+		await get_tree().physics_frame
+	# A surviving gesture would dispatch here and write "Match is not
+	# playing": the status sentinel and the feedback revision must both stay.
+	if command_status.text != "<no command issued>" \
+			or int(GrusBridge.command_feedback_revision()) != forbidden_revision:
+		_fail("the staged forbidden-phase release dispatched a command: %s" % command_status.text)
 		return
 	if not await _wait_until(func():
 			var restarted_view := get_tree().get_nodes_in_group("building_views")[0] as Node3D
