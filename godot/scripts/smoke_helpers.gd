@@ -7,6 +7,7 @@ extends RefCounted
 ## Static access to building_view.gd's shared sprite alpha helpers and
 ## art-geometry predicate — the same cache the live picking uses.
 const BuildingView := preload("res://scripts/building_view.gd")
+const BattlefieldController := preload("res://scripts/battlefield_controller.gd")
 
 ## The grid cell under a live view's origin — the sim's world_to_cell.
 static func cell_of(view: Node3D) -> Vector2i:
@@ -357,34 +358,65 @@ static func default_view_clearance(camera: Camera3D, hud: Node, world_point: Vec
 
 ## HPA-698: the closer authored framing can leave a far world target behind a
 ## HUD card. Real wheel zoom-out at the viewport center restores the former
-## coverage until every world point projects off the HUD, without panning.
-## Returns the authored camera size for restore_camera_size, or -1.0 when the
-## points stay covered at the maximum zoom. Presentation-only: no gameplay,
-## selection or camera position is written.
+## coverage until every world point is clickable again — visibility is
+## default_view_clearance >= 0, so behind-camera, off-screen and under-HUD
+## points all read as covered — without panning. Bounded by the controller's
+## own range and step with a no-progress break, and every point is re-checked
+## after the final click. Returns the authored camera size for
+## wheel_to_camera_size, or -1.0 when the points stay covered at the maximum
+## zoom. Presentation-only: no gameplay, selection or camera position is
+## written.
 static func zoom_until_visible(tree: SceneTree, camera: Camera3D, hud: Node,
 		world_points: Array) -> float:
 	var authored_size := camera.size
-	for _step in 16:
-		var rects := hud_rects(hud)
+	var step := BattlefieldController.ZOOM_STEP
+	var max_steps := int((BattlefieldController.MAX_CAMERA_SIZE
+			- BattlefieldController.MIN_CAMERA_SIZE) / step)
+	for _click in max_steps:
 		var clear := true
 		for point in world_points:
-			var screen := camera.unproject_position(point as Vector3)
-			if rects.any(func(rect: Rect2) -> bool: return rect.has_point(screen)):
+			if default_view_clearance(camera, hud, point as Vector3) < 0.0:
 				clear = false
 				break
 		if clear:
 			return authored_size
+		var before := camera.size
 		push_mouse_click(tree, tree.root.get_visible_rect().size * 0.5, MOUSE_BUTTON_WHEEL_DOWN)
 		await tree.process_frame
-	return -1.0
+		if is_equal_approx(camera.size, before):
+			return -1.0
+	for point in world_points:
+		if default_view_clearance(camera, hud, point as Vector3) < 0.0:
+			return -1.0
+	return authored_size
 
-## Wheel back in through real input to the authored size captured above.
-static func restore_camera_size(tree: SceneTree, camera: Camera3D, size: float) -> bool:
-	for _step in 16:
-		if camera.size <= size:
-			break
-		push_mouse_click(tree, tree.root.get_visible_rect().size * 0.5, MOUSE_BUTTON_WHEEL_UP)
+## Real wheel clicks at the viewport center until the camera reaches `size`
+## exactly, in either direction. Bounded by the controller's own range and
+## step: at most (MAX_CAMERA_SIZE - MIN_CAMERA_SIZE) / ZOOM_STEP clicks, and
+## every click must change the size toward the target without overshooting
+## it. Returns true only when camera.size equals `size` at the end, so an
+## unreachable target, a dead wheel or a wrong direction all read as false.
+static func wheel_to_camera_size(tree: SceneTree, camera: Camera3D, size: float) -> bool:
+	if size < BattlefieldController.MIN_CAMERA_SIZE \
+			or size > BattlefieldController.MAX_CAMERA_SIZE:
+		return false
+	if is_equal_approx(camera.size, size):
+		return true
+	var button := MOUSE_BUTTON_WHEEL_DOWN if size > camera.size else MOUSE_BUTTON_WHEEL_UP
+	var step := BattlefieldController.ZOOM_STEP
+	var max_steps := int((BattlefieldController.MAX_CAMERA_SIZE
+			- BattlefieldController.MIN_CAMERA_SIZE) / step)
+	for _click in max_steps:
+		var before := camera.size
+		push_mouse_click(tree, tree.root.get_visible_rect().size * 0.5, button)
 		await tree.process_frame
+		if is_equal_approx(camera.size, before):
+			return false
+		if (button == MOUSE_BUTTON_WHEEL_DOWN and camera.size > size + step * 0.5) \
+				or (button == MOUSE_BUTTON_WHEEL_UP and camera.size < size - step * 0.5):
+			return false
+		if is_equal_approx(camera.size, size):
+			return true
 	return is_equal_approx(camera.size, size)
 
 ## Whether this run is an opt-in real-render capture. Journey points that only
