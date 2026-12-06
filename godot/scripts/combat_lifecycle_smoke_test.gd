@@ -246,8 +246,19 @@ func _wasd_regression_leg() -> bool:
 	var pan_speed := camera.size * float(_main.get("PAN_SPEED"))
 	var tolerance := 0.02 * pan_speed
 	var regression_march := Engine.time_scale
+	var regression_home: Vector3 = camera.position
+	var regression_size: float = camera.size
+	# Every verdict in this leg restores the captured entry camera and entry
+	# speed BEFORE reporting: a bare _fail resets the speed to 1.0 instead of
+	# the journey's saved pace and leaves the panned camera behind.
+	var regression_fail := func(message: String) -> void:
+		camera.position = regression_home
+		camera.size = regression_size
+		camera.reset_physics_interpolation()
+		GrusBridge.set_sim_speed(regression_march)
+		_fail(message)
 	if not GrusBridge.set_sim_speed(1.0):
-		_fail("failed to slow the sim for the WASD pan regression")
+		regression_fail.call("failed to slow the sim for the WASD pan regression")
 		return false
 	var home: Vector3
 	var hold: Dictionary
@@ -277,20 +288,20 @@ func _wasd_regression_leg() -> bool:
 		var axis_move: float = moved.x if axis_names[keycode] == "x" else moved.y
 		var cross_move: float = moved.y if axis_names[keycode] == "x" else moved.x
 		if axis_move * float(axis_signs[keycode]) <= 0.0:
-			_fail("holding %s while Playing did not pan the camera in its direction: %s" % [
+			regression_fail.call("holding %s while Playing did not pan the camera in its direction: %s" % [
 				key_labels[keycode], moved])
 			return false
 		if absf(cross_move) > 0.02 * absf(axis_move):
-			_fail("holding %s panned the camera off its axis: %s" % [key_labels[keycode], moved])
+			regression_fail.call("holding %s panned the camera off its axis: %s" % [key_labels[keycode], moved])
 			return false
 		if absf(speed - pan_speed) > tolerance:
-			_fail("the %s pan speed is not camera.size * PAN_SPEED: %.3f vs %.3f" % [
+			regression_fail.call("the %s pan speed is not camera.size * PAN_SPEED: %.3f vs %.3f" % [
 				key_labels[keycode], speed, pan_speed])
 			return false
 		await _restore_camera(camera, home)
 	for pair in [[KEY_UP, KEY_W], [KEY_DOWN, KEY_S], [KEY_LEFT, KEY_A], [KEY_RIGHT, KEY_D]]:
 		if absf(float(axis_speeds[pair[0]]) - float(axis_speeds[pair[1]])) > tolerance:
-			_fail("arrow speed differs from its WASD twin: %.3f vs %.3f" % [
+			regression_fail.call("arrow speed differs from its WASD twin: %.3f vs %.3f" % [
 				axis_speeds[pair[0]], axis_speeds[pair[1]]])
 			return false
 	# Same-axis aliases must not add speed.
@@ -298,7 +309,7 @@ func _wasd_regression_leg() -> bool:
 	hold = await _held_pan([KEY_D, KEY_RIGHT], 4)
 	speed = (hold["moved"] as Vector2).length() / float(hold["delta"])
 	if absf(speed - float(axis_speeds[KEY_D])) > tolerance:
-		_fail("holding D and Right together changed the pan speed: %.3f vs %.3f" % [
+		regression_fail.call("holding D and Right together changed the pan speed: %.3f vs %.3f" % [
 			speed, axis_speeds[KEY_D]])
 		return false
 	await _restore_camera(camera, home)
@@ -308,7 +319,7 @@ func _wasd_regression_leg() -> bool:
 		hold = await _held_pan(pair, 4)
 		moved = hold["moved"]
 		if moved.length() > 0.001:
-			_fail("opposing keys did not cancel the pan: %s" % [moved])
+			regression_fail.call("opposing keys did not cancel the pan: %s" % [moved])
 			return false
 		await _restore_camera(camera, home)
 	# Diagonal semantics unchanged: both axes move at the full single-axis
@@ -321,7 +332,7 @@ func _wasd_regression_leg() -> bool:
 	if moved.x <= 0.0 or moved.y >= 0.0 \
 			or absf(diagonal_x - pan_speed) > tolerance \
 			or absf(diagonal_y - pan_speed) > tolerance:
-		_fail("the WASD diagonal did not move both axes at the full single-axis speed: %s x-speed=%.3f y-speed=%.3f" % [
+		regression_fail.call("the WASD diagonal did not move both axes at the full single-axis speed: %s x-speed=%.3f y-speed=%.3f" % [
 			moved, diagonal_x, diagonal_y])
 		return false
 	await _restore_camera(camera, home)
@@ -330,7 +341,7 @@ func _wasd_regression_leg() -> bool:
 	moved = hold["moved"]
 	if absf(absf(moved.x) / float(hold["delta"]) - diagonal_x) > tolerance \
 			or absf(absf(moved.y) / float(hold["delta"]) - diagonal_y) > tolerance:
-		_fail("the arrow diagonal speed differs from the WASD diagonal: %s" % [moved])
+		regression_fail.call("the arrow diagonal speed differs from the WASD diagonal: %s" % [moved])
 		return false
 	await _restore_camera(camera, home)
 	# Zoom-relative speed: one real wheel click out must scale the pan speed
@@ -340,7 +351,7 @@ func _wasd_regression_leg() -> bool:
 	await get_tree().process_frame
 	var size_zoomed: float = camera.size
 	if not is_equal_approx(size_zoomed, size_before_zoom + float(_main.get("ZOOM_STEP"))):
-		_fail("one wheel-out click did not step the camera size by ZOOM_STEP: %.1f -> %.1f" % [
+		regression_fail.call("one wheel-out click did not step the camera size by ZOOM_STEP: %.1f -> %.1f" % [
 			size_before_zoom, size_zoomed])
 		return false
 	home = camera.position
@@ -349,14 +360,14 @@ func _wasd_regression_leg() -> bool:
 	var zoomed_expected := size_zoomed * float(_main.get("PAN_SPEED"))
 	if absf(speed - zoomed_expected) > 0.02 * zoomed_expected \
 			or absf(speed - float(axis_speeds[KEY_D]) * size_zoomed / size_before_zoom) > 0.02 * zoomed_expected:
-		_fail("the D pan speed did not follow the zoomed camera size: %.3f vs %.3f" % [
+		regression_fail.call("the D pan speed did not follow the zoomed camera size: %.3f vs %.3f" % [
 			speed, zoomed_expected])
 		return false
 	await _restore_camera(camera, home)
 	SmokeHelpers.push_mouse_click(get_tree(), Vector2(TEST_VIEWPORT_SIZE) / 2.0, MOUSE_BUTTON_WHEEL_UP)
 	await get_tree().process_frame
 	if not is_equal_approx(camera.size, size_before_zoom):
-		_fail("the wheel-in click did not restore the camera size: %.1f" % camera.size)
+		regression_fail.call("the wheel-in click did not restore the camera size: %.1f" % camera.size)
 		return false
 	# The map clamp is shared with the arrows: holding A pins the camera at
 	# the map's west edge, and the arrow twin moves a pinned camera nothing.
@@ -381,16 +392,16 @@ func _wasd_regression_leg() -> bool:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	if not pinned:
-		_fail("holding A never pinned the camera against the map clamp")
+		regression_fail.call("holding A never pinned the camera against the map clamp")
 		return false
 	hold = await _held_pan([KEY_LEFT], 4)
 	moved = hold["moved"]
 	if moved.length() > 0.001:
-		_fail("Left still panned a camera pinned by the A clamp: %s" % [moved])
+		regression_fail.call("Left still panned a camera pinned by the A clamp: %s" % [moved])
 		return false
 	await _restore_camera(camera, home)
 	if not GrusBridge.set_sim_speed(regression_march):
-		_fail("failed to restore the sim speed after the WASD pan regression")
+		regression_fail.call("failed to restore the sim speed after the WASD pan regression")
 		return false
 	return true
 
@@ -1039,7 +1050,15 @@ func _run() -> void:
 	_push_right_press(start_point)
 	_push_right_motion(start_point, start_point + Vector2(12.0, 0.0))
 	_push_right_release(start_point + Vector2(12.0, 0.0))
-	await get_tree().process_frame
+	# A leaked gesture command only reaches the bridge through
+	# apply_pending_commands at the start of a fixed step, so the
+	# nothing-dispatched verdict must wait for two sim ticks past the LAST
+	# injected event; advance_sim bumps SimTick in every phase, Start
+	# included.
+	var start_gesture_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= start_gesture_tick0 + 2, 10.0,
+			"the Start right-gesture probe's sim never drained past the release"):
+		return
 	if not _main.camera.position.is_equal_approx(start_gesture_camera) \
 				or int(GrusBridge.command_feedback_revision()) != start_gesture_revision \
 				or _main.command_status.text != "<no command issued>":
@@ -1275,12 +1294,37 @@ func _run() -> void:
 		return
 	# E stops the resulting march through the same non-echo key route, again
 	# with the relevant HUD tile focused: E must reach the controller and
-	# leave the GUI focus alone.
+	# leave the GUI focus alone. The attack-move is re-armed through the real
+	# Q tap first so E's disarm is observable, and the Guards' attack-move
+	# goals are pinned while the order is still live — Stop clears the goal,
+	# so the short-of-goal proof below compares against these captured
+	# cells. The queued text is then read with no frame await after the
+	# release: buffered key events flush at the start of the next iteration,
+	# and _key_tap's two render frames let the sim's accepted verdict
+	# overwrite the transient through the feedback mirror before the read —
+	# push_input dispatches synchronously instead.
 	bunkhouse_tile.grab_focus()
+	await _key_tap(KEY_Q)
+	if str(_main._armed_order) != "attack_move":
+		_fail("controller Q-key did not re-arm attack-move before the E stop probe: order=%s" % [
+			str(_main._armed_order)])
+		return
+	var guard_goals := {}
+	for guard_id in guard_ids:
+		var goal_task: Dictionary = GrusBridge.unit_task_snapshot(int(guard_id))
+		guard_goals[int(guard_id)] = Vector2(
+			float(goal_task.get("move_goal_x", -1)) + 0.5, float(goal_task.get("move_goal_y", -1)) + 0.5)
 	var guard_stop_revision := int(GrusBridge.command_feedback_revision())
-	await _key_tap(KEY_E)
+	var e_press := InputEventKey.new()
+	e_press.keycode = KEY_E
+	e_press.pressed = true
+	get_tree().root.push_input(e_press)
+	var e_release := InputEventKey.new()
+	e_release.keycode = KEY_E
+	e_release.pressed = false
+	get_tree().root.push_input(e_release)
 	if str(_main._armed_order) != "" or str(_main.command_status.text) != "Stop command queued":
-		_fail("controller E-key did not stop the Guard march: order=%s status=%s" % [
+		_fail("controller E-key did not disarm and stop the Guard march: order=%s status=%s" % [
 			str(_main._armed_order), _main.command_status.text])
 		return
 	if get_viewport().gui_get_focus_owner() != bunkhouse_tile:
@@ -1292,41 +1336,49 @@ func _run() -> void:
 						and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
 			10.0, "Guard stop was not accepted by the simulation"):
 		return
-	# Settled is not stopped: the Guards' authoritative sim positions must
-	# stop changing once the accepted Stop lands.
-	var settled_positions := {}
-	var previous_positions := {}
-	var guard_settle_deadline := Time.get_ticks_msec() + 10000
-	while Time.get_ticks_msec() < guard_settle_deadline:
-		await get_tree().process_frame
-		var positions := {}
-		for guard in _guard_views():
-			positions[int(guard.get_meta("unit_id", -1))] = Vector2(
-				guard.global_position.x, guard.global_position.z)
-		if not positions.is_empty() and positions == previous_positions:
-			settled_positions = positions
-			break
-		previous_positions = positions
-	if settled_positions.is_empty():
-		_fail("the Guards never settled to fixed positions after the E stop")
+	# Settled is not stopped, and neither is a rendered view: the Guards'
+	# authoritative sim positions must stay fixed across two sim ticks, and
+	# each Guard must still sit more than a world unit short of its own
+	# attack-move goal, so "stopped" cannot be confused with "arrived".
+	var stopped_positions := {}
+	for guard_id in guard_ids:
+		var stop_position: Dictionary = GrusBridge.unit_position_snapshot(int(guard_id))
+		stopped_positions[int(guard_id)] = Vector2(
+			float(stop_position.get("pos_x", 0.0)), float(stop_position.get("pos_y", 0.0)))
+	var stop_fix_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= stop_fix_tick0 + 2, 10.0,
+			"the Guard stop probe's sim never drained past the accepted stop"):
 		return
+	for guard_id in guard_ids:
+		var fix_position: Dictionary = GrusBridge.unit_position_snapshot(int(guard_id))
+		var fix_pos := Vector2(
+			float(fix_position.get("pos_x", 0.0)), float(fix_position.get("pos_y", 0.0)))
+		if fix_pos != (stopped_positions[int(guard_id)] as Vector2):
+			_fail("a Guard's authoritative position kept changing after the E stop: guard=%d" % int(guard_id))
+			return
+		if fix_pos.distance_to(guard_goals[int(guard_id)]) <= 1.0:
+			_fail("the stopped Guard reached its attack-move goal — E interrupted no live march: guard=%d" % int(guard_id))
+			return
 	# Echo guard: one real E press settles exactly one feedback batch, and
 	# echo repeats must dispatch nothing — the drain barrier separates press
 	# and echoes, so a leaked echo Stop could not hide inside one published
-	# batch (four Stops in one batch would publish once).
+	# batch (four Stops in one batch would publish once). Every injected key
+	# is released before any verdict is reported: collect the drain
+	# outcomes, release, settle, only then assert.
 	var echo_revision := int(GrusBridge.command_feedback_revision())
 	var echo_tick0 := int(GrusBridge.sim_tick())
 	var echo_press := InputEventKey.new()
 	echo_press.keycode = KEY_E
 	echo_press.pressed = true
 	Input.parse_input_event(echo_press)
-	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= echo_tick0 + 2, 10.0,
-			"the E echo probe's sim never drained past the press"):
-		return
-	if int(GrusBridge.command_feedback_revision()) != echo_revision + 1:
-		_fail("the E echo probe's press did not settle exactly one feedback batch: %d -> %d" % [
-			echo_revision, int(GrusBridge.command_feedback_revision())])
-		return
+	var echo_press_drained := false
+	var echo_press_deadline := Time.get_ticks_msec() + 10000
+	while Time.get_ticks_msec() < echo_press_deadline:
+		if int(GrusBridge.sim_tick()) >= echo_tick0 + 2:
+			echo_press_drained = true
+			break
+		await get_tree().physics_frame
+	var echo_press_revision := int(GrusBridge.command_feedback_revision())
 	for _echo in 3:
 		var echo_event := InputEventKey.new()
 		echo_event.keycode = KEY_E
@@ -1334,19 +1386,33 @@ func _run() -> void:
 		echo_event.echo = true
 		Input.parse_input_event(echo_event)
 	var echo_tick1 := int(GrusBridge.sim_tick())
-	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= echo_tick1 + 2, 10.0,
-			"the E echo probe's sim never drained past the echo presses"):
-		return
-	if int(GrusBridge.command_feedback_revision()) != echo_revision + 1:
-		_fail("echo E events dispatched extra Stops: %d -> %d" % [
-			echo_revision + 1, int(GrusBridge.command_feedback_revision())])
-		return
+	var echo_echoes_drained := false
+	var echo_echoes_deadline := Time.get_ticks_msec() + 10000
+	while Time.get_ticks_msec() < echo_echoes_deadline:
+		if int(GrusBridge.sim_tick()) >= echo_tick1 + 2:
+			echo_echoes_drained = true
+			break
+		await get_tree().physics_frame
 	var echo_release := InputEventKey.new()
 	echo_release.keycode = KEY_E
 	echo_release.pressed = false
 	Input.parse_input_event(echo_release)
 	await get_tree().process_frame
 	await get_tree().process_frame
+	if not echo_press_drained:
+		_fail("the E echo probe's sim never drained past the press")
+		return
+	if echo_press_revision != echo_revision + 1:
+		_fail("the E echo probe's press did not settle exactly one feedback batch: %d -> %d" % [
+			echo_revision, echo_press_revision])
+		return
+	if not echo_echoes_drained:
+		_fail("the E echo probe's sim never drained past the echo presses")
+		return
+	if int(GrusBridge.command_feedback_revision()) != echo_revision + 1:
+		_fail("echo E events dispatched extra Stops: %d -> %d" % [
+			echo_revision + 1, int(GrusBridge.command_feedback_revision())])
+		return
 
 	if not await _wait_until(func():
 			var snapshot: Dictionary = GrusBridge.wave_snapshot()
@@ -1583,6 +1649,12 @@ func _run() -> void:
 	var paused_hold: Dictionary = await _held_pan([KEY_D], 4)
 	if (paused_hold["moved"] as Vector2).x <= 0.0:
 		_fail("holding D while Paused did not pan the camera for inspection: %s" % [paused_hold])
+		return
+	# Same drain rule as the Start/Result gestures: two sim ticks past the
+	# hold's release before the nothing-dispatched read is sound.
+	var paused_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= paused_tick0 + 2, 10.0,
+			"the Paused pan probe's sim never drained past the release"):
 		return
 	if int(GrusBridge.command_feedback_revision()) != paused_revision \
 				or str(_main.get("_armed_order")) != paused_armed:
@@ -1982,7 +2054,12 @@ func _run() -> void:
 	_push_right_press(result_point)
 	_push_right_motion(result_point, result_point + Vector2(12.0, 0.0))
 	_push_right_release(result_point + Vector2(12.0, 0.0))
-	await get_tree().process_frame
+	# The same two-tick drain barrier as the Start gesture: anchor it after
+	# the last injected event, then compare the revision and sentinel.
+	var result_gesture_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= result_gesture_tick0 + 2, 10.0,
+			"the Result right-gesture probe's sim never drained past the release"):
+		return
 	if not _main.camera.position.is_equal_approx(result_camera_home) \
 				or int(GrusBridge.command_feedback_revision()) != result_gesture_revision \
 				or _main.command_status.text != "<no command issued>":

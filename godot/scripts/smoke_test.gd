@@ -151,6 +151,37 @@ func _held_pan_displacement(keys: Array, frames: int) -> Vector2:
 	await get_tree().process_frame
 	return moved
 
+## A fresh long march for the A/S no-order probes: right-click a HUD-clear
+## screen point ~10-14 cells from the worker's authoritative position through
+## the real press + 5 px release dispatch, taking the first candidate the sim
+## accepts, and wait for the position to actually advance. Returns the fresh
+## task snapshot, or an empty Dictionary when no candidate was accepted.
+func _fresh_march_snapshot(unit_id: int, viewport_size: Vector2) -> Dictionary:
+	var before: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
+	var origin := Vector2(
+		float(before.get("pos_x", 0.0)), float(before.get("pos_y", 0.0)))
+	var camera := get_node("Main/Camera3D") as Camera3D
+	var hud := get_node("Main/HUD")
+	for offset: Vector2 in [Vector2(14.0, 0.0), Vector2(-14.0, 0.0), Vector2(0.0, 14.0), Vector2(0.0, -14.0),
+			Vector2(10.0, 10.0), Vector2(-10.0, 10.0), Vector2(10.0, -10.0), Vector2(-10.0, -10.0)]:
+		var screen := camera.unproject_position(Vector3(origin.x + offset.x, 0.0, origin.y + offset.y))
+		if not Rect2(Vector2.ZERO, viewport_size).has_point(screen):
+			continue
+		if SmokeHelpers.hud_rects(hud).any(func(rect: Rect2) -> bool: return rect.has_point(screen)):
+			continue
+		var revision := int(GrusBridge.command_feedback_revision())
+		_push_right_press(screen)
+		_push_right_release(screen + Vector2(5.0, 0.0))
+		var deadline := Time.get_ticks_msec() + 5000
+		while Time.get_ticks_msec() < deadline:
+			var now: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
+			if int(GrusBridge.command_feedback_revision()) > revision \
+					and str(GrusBridge.command_feedback()).begins_with("Command accepted") \
+					and Vector2(float(now.get("pos_x", 0.0)), float(now.get("pos_y", 0.0))) != origin:
+				return now
+			await get_tree().physics_frame
+	return {}
+
 ## Synchronous right-gesture primitives for the HPA-1350 probes: pushed
 ## events reach _input immediately, so a probe can read controller state
 ## between press, travel and release the way the gather legs read dispatch
@@ -4843,46 +4874,109 @@ func _run() -> void:
 
 	# HPA-1350 worker no-order legs: with worker 1 selected and marching, the
 	# physical A/S keys pan and must never arm or dispatch — the orders live
-	# on Q/E now. The sim slows to 0.25x for the window so the short-click
-	# march is still live across both holds (the camera pan itself is
-	# process-driven, so sim speed only paces the march and the drain);
-	# every hold releases its key before the asserts, and every no-order
-	# assert waits for a drained tick so a queued leak cannot land its batch
-	# after the read.
+	# on Q/E now. The sim slows to 0.25x for the window so the march is
+	# still live across both holds (the camera pan itself is process-driven,
+	# so sim speed only paces the march and the drain); every hold releases
+	# its key before the asserts; each leg proves the march live first —
+	# goal set, authoritative position advancing across two sim ticks, safely
+	# short of the goal, else a fresh long move through the real right-click
+	# path — and every no-order assert waits for two sim ticks past the
+	# release so a queued leak cannot land its batch after the read. Every
+	# verdict restores the captured entry camera and entry speed before
+	# reporting: _fail quits without touching either.
 	var march_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 	if str(march_task.get("task", "")) == "" or int(march_task.get("move_goal_x", -1)) == -1:
 		_fail("worker 1's short-click march was no longer live for the A/S no-order probes: %s" % [march_task])
 		return
+	var wasd_entry_speed := Engine.time_scale
+	var wasd_camera: Vector3 = camera.position
+	var wasd_fail := func(message: String) -> void:
+		camera.position = wasd_camera
+		camera.reset_physics_interpolation()
+		GrusBridge.set_sim_speed(wasd_entry_speed)
+		_fail(message)
 	if not GrusBridge.set_sim_speed(0.25):
-		_fail("failed to slow the sim for the A/S no-order probes")
+		wasd_fail.call("failed to slow the sim for the A/S no-order probes")
 		return
-	var wasd_camera := camera.position
+	var march_previous: Dictionary = march_task
 	for leg in [[KEY_A, "x", -1.0], [KEY_S, "z", 1.0]]:
-		var wasd_revision := int(GrusBridge.command_feedback_revision())
+		# Liveness: the goal must be set, the position must advance across two
+		# sim ticks and the worker must stay well short of the goal — a
+		# finished or nearly finished march would let a no-op key pass on an
+		# already cleared goal, so it gets a fresh long move instead.
+		var wasd_sample0: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
+		var liveness_tick0 := int(GrusBridge.sim_tick())
+		var liveness_drained := false
+		var liveness_deadline := Time.get_ticks_msec() + 10000
+		while Time.get_ticks_msec() < liveness_deadline:
+			if int(GrusBridge.sim_tick()) >= liveness_tick0 + 2:
+				liveness_drained = true
+				break
+			await get_tree().physics_frame
 		var wasd_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
-		var wasd_tick0 := int(GrusBridge.sim_tick())
+		var wasd_goal := Vector2i(
+			int(wasd_task.get("move_goal_x", -1)), int(wasd_task.get("move_goal_y", -1)))
+		var wasd_pos := Vector2(
+			float(wasd_task.get("pos_x", 0.0)), float(wasd_task.get("pos_y", 0.0)))
+		var wasd_goal_center := Vector2(float(wasd_goal.x) + 0.5, float(wasd_goal.y) + 0.5)
+		var march_live := liveness_drained \
+				and wasd_goal.x >= 0 \
+				and wasd_goal_center.distance_to(wasd_pos) > 3.0 \
+				and wasd_pos != Vector2(
+					float(wasd_sample0.get("pos_x", 0.0)), float(wasd_sample0.get("pos_y", 0.0)))
+		if not march_live:
+			wasd_task = await _fresh_march_snapshot(drag_unit_id, viewport_size)
+			if wasd_task.is_empty():
+				wasd_fail.call("the A/S no-order probes could not re-establish a live worker march")
+				return
+		# Let _process consume any pending feedback mirror (e.g. the fresh
+		# long move's own acceptance) before the sentinel: the mirror fires
+		# on the first _process after a revision bump, which can be the very
+		# frame the acceptance poll returned, so one frame is not enough.
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var wasd_revision := int(GrusBridge.command_feedback_revision())
 		command_status.text = "<no command issued>"
 		var wasd_moved: Vector2 = await _held_pan_displacement([leg[0]], 4)
 		var wasd_axis: float = wasd_moved.x if leg[1] == "x" else wasd_moved.y
 		if wasd_axis * float(leg[2]) <= 0.0:
-			_fail("holding physical %s while Playing did not pan the camera: %s" % [str(leg[0]), wasd_moved])
+			wasd_fail.call("holding physical %s while Playing did not pan the camera: %s" % [str(leg[0]), wasd_moved])
 			return
-		if not await _wait_sim_drain(wasd_tick0, "the A/S no-order probe's sim never drained past the hold"):
-			return
+		# The drain baseline anchors AFTER the release: a baseline taken
+		# before the hold cannot prove the hold's own leak drained.
+		var wasd_tick0 := int(GrusBridge.sim_tick())
+		var wasd_drained := false
+		var wasd_drain_deadline := Time.get_ticks_msec() + 10000
+		while Time.get_ticks_msec() < wasd_drain_deadline:
+			if int(GrusBridge.sim_tick()) >= wasd_tick0 + 2:
+				wasd_drained = true
+				break
+			await get_tree().physics_frame
 		var wasd_now: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
-		if command_status.text != "<no command issued>" \
+		var wasd_task_plain: Dictionary = wasd_task.duplicate()
+		wasd_task_plain.erase("pos_x")
+		wasd_task_plain.erase("pos_y")
+		var wasd_now_plain: Dictionary = wasd_now.duplicate()
+		wasd_now_plain.erase("pos_x")
+		wasd_now_plain.erase("pos_y")
+		if not wasd_drained \
+				or command_status.text != "<no command issued>" \
 				or int(GrusBridge.command_feedback_revision()) != wasd_revision \
 				or str(gesture_controller.get("_armed_order")) != "" \
 				or int(wasd_now.get("move_goal_x", -1)) != int(wasd_task.get("move_goal_x", -1)) \
-				or int(wasd_now.get("move_goal_y", -1)) != int(wasd_task.get("move_goal_y", -1)):
-			_fail("a held A/S key panned but also dispatched or disturbed worker 1: status=%s armed=%s task=%s -> %s" % [
+				or int(wasd_now.get("move_goal_y", -1)) != int(wasd_task.get("move_goal_y", -1)) \
+				or wasd_now_plain != wasd_task_plain:
+			wasd_fail.call("a held A/S key panned but also dispatched or disturbed worker 1: status=%s armed=%s task=%s -> %s" % [
 				command_status.text, str(gesture_controller.get("_armed_order")),
 				str(wasd_task), str(wasd_now)])
 			return
+		march_previous = wasd_now
 		camera.position = wasd_camera
 		camera.reset_physics_interpolation()
 		await get_tree().process_frame
-	if not GrusBridge.set_sim_speed(1.0):
+	camera.position = wasd_camera
+	camera.reset_physics_interpolation()
+	if not GrusBridge.set_sim_speed(wasd_entry_speed):
 		_fail("failed to restore the sim speed after the A/S no-order probes")
 		return
 
