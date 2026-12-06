@@ -248,14 +248,13 @@ func _wasd_regression_leg() -> bool:
 	var regression_march := Engine.time_scale
 	var regression_home: Vector3 = camera.position
 	var regression_size: float = camera.size
-	# Every verdict in this leg restores the captured entry camera and entry
-	# speed BEFORE reporting: a bare _fail resets the speed to 1.0 instead of
-	# the journey's saved pace and leaves the panned camera behind.
+	# Every verdict in this leg restores the captured entry camera BEFORE
+	# reporting. The exit speed is owned by _fail's normalisation (R17) on
+	# failure paths; the success path below restores the captured pace.
 	var regression_fail := func(message: String) -> void:
 		camera.position = regression_home
 		camera.size = regression_size
 		camera.reset_physics_interpolation()
-		GrusBridge.set_sim_speed(regression_march)
 		_fail(message)
 	if not GrusBridge.set_sim_speed(1.0):
 		regression_fail.call("failed to slow the sim for the WASD pan regression")
@@ -1035,8 +1034,11 @@ func _run() -> void:
 	if start_drift > 0.001:
 		_fail("pan key drifted the opening camera during Start (moved %.3f)" % start_drift)
 		return
+	var start_home: Vector3 = _main.camera.position
 	var start_d: Dictionary = await _held_pan([KEY_D], 4)
 	if (start_d["moved"] as Vector2).length() > 0.001:
+		_main.camera.position = start_home
+		_main.camera.reset_physics_interpolation()
 		_fail("holding D drifted the opening camera during Start (moved %.3f)" % [
 			(start_d["moved"] as Vector2).length()])
 		return
@@ -1058,10 +1060,14 @@ func _run() -> void:
 	var start_gesture_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= start_gesture_tick0 + 2, 10.0,
 			"the Start right-gesture probe's sim never drained past the release"):
+		_main.camera.position = start_gesture_camera
+		_main.camera.reset_physics_interpolation()
 		return
 	if not _main.camera.position.is_equal_approx(start_gesture_camera) \
 				or int(GrusBridge.command_feedback_revision()) != start_gesture_revision \
 				or _main.command_status.text != "<no command issued>":
+		_main.camera.position = start_gesture_camera
+		_main.camera.reset_physics_interpolation()
 		_fail("a right gesture during Start panned, dispatched or consumed the sentinel: %s" % [
 			_main.command_status.text])
 		return
@@ -1295,14 +1301,14 @@ func _run() -> void:
 	# E stops the resulting march through the same non-echo key route, again
 	# with the relevant HUD tile focused: E must reach the controller and
 	# leave the GUI focus alone. The attack-move is re-armed through the real
-	# Q tap first so E's disarm is observable, and the Guards' attack-move
-	# goals are pinned while the order is still live — Stop clears the goal,
-	# so the short-of-goal proof below compares against these captured
-	# cells. The queued text is then read with no frame await after the
-	# release: buffered key events flush at the start of the next iteration,
-	# and _key_tap's two render frames let the sim's accepted verdict
-	# overwrite the transient through the feedback mirror before the read —
-	# push_input dispatches synchronously instead.
+	# Q tap first so E's disarm is observable, and the short-of-goal proof
+	# below measures every Guard against the real staged destination —
+	# unit_task_snapshot covers Workers only (a Guard has no WorkerTask), so
+	# a Guard's goal cannot be pinned from it. The queued text is then read
+	# with no frame await after the release: buffered key events flush at the
+	# start of the next iteration, and _key_tap's two render frames let the
+	# sim's accepted verdict overwrite the transient through the feedback
+	# mirror before the read — push_input dispatches synchronously instead.
 	bunkhouse_tile.grab_focus()
 	await _key_tap(KEY_Q)
 	if str(_main._armed_order) != "attack_move":
@@ -1311,9 +1317,7 @@ func _run() -> void:
 		return
 	var guard_goals := {}
 	for guard_id in guard_ids:
-		var goal_task: Dictionary = GrusBridge.unit_task_snapshot(int(guard_id))
-		guard_goals[int(guard_id)] = Vector2(
-			float(goal_task.get("move_goal_x", -1)) + 0.5, float(goal_task.get("move_goal_y", -1)) + 0.5)
+		guard_goals[int(guard_id)] = defender_target
 	var guard_stop_revision := int(GrusBridge.command_feedback_revision())
 	var e_press := InputEventKey.new()
 	e_press.keycode = KEY_E
@@ -1338,11 +1342,16 @@ func _run() -> void:
 		return
 	# Settled is not stopped, and neither is a rendered view: the Guards'
 	# authoritative sim positions must stay fixed across two sim ticks, and
-	# each Guard must still sit more than a world unit short of its own
-	# attack-move goal, so "stopped" cannot be confused with "arrived".
+	# each Guard must still sit more than a world unit short of the staged
+	# attack-move destination, so "stopped" cannot be confused with
+	# "arrived". A missing position sample fails the probe; it never
+	# defaults to the origin.
 	var stopped_positions := {}
 	for guard_id in guard_ids:
 		var stop_position: Dictionary = GrusBridge.unit_position_snapshot(int(guard_id))
+		if stop_position.is_empty():
+			_fail("the pre-stop Guard position sample is empty: guard=%d" % int(guard_id))
+			return
 		stopped_positions[int(guard_id)] = Vector2(
 			float(stop_position.get("pos_x", 0.0)), float(stop_position.get("pos_y", 0.0)))
 	var stop_fix_tick0 := int(GrusBridge.sim_tick())
@@ -1351,6 +1360,9 @@ func _run() -> void:
 		return
 	for guard_id in guard_ids:
 		var fix_position: Dictionary = GrusBridge.unit_position_snapshot(int(guard_id))
+		if fix_position.is_empty():
+			_fail("the post-stop Guard position sample is empty: guard=%d" % int(guard_id))
+			return
 		var fix_pos := Vector2(
 			float(fix_position.get("pos_x", 0.0)), float(fix_position.get("pos_y", 0.0)))
 		if fix_pos != (stopped_positions[int(guard_id)] as Vector2):
@@ -1648,16 +1660,24 @@ func _run() -> void:
 	var paused_armed: String = str(_main.get("_armed_order"))
 	var paused_hold: Dictionary = await _held_pan([KEY_D], 4)
 	if (paused_hold["moved"] as Vector2).x <= 0.0:
+		_main.camera.position = paused_home
+		_main.camera.reset_physics_interpolation()
 		_fail("holding D while Paused did not pan the camera for inspection: %s" % [paused_hold])
 		return
 	# Same drain rule as the Start/Result gestures: two sim ticks past the
-	# hold's release before the nothing-dispatched read is sound.
+	# hold's release before the nothing-dispatched read is sound. Its timeout
+	# restores the panned inspection camera before returning (_fail already
+	# fired inside the wait and owns the exit speed per R17).
 	var paused_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= paused_tick0 + 2, 10.0,
 			"the Paused pan probe's sim never drained past the release"):
+		_main.camera.position = paused_home
+		_main.camera.reset_physics_interpolation()
 		return
 	if int(GrusBridge.command_feedback_revision()) != paused_revision \
 				or str(_main.get("_armed_order")) != paused_armed:
+		_main.camera.position = paused_home
+		_main.camera.reset_physics_interpolation()
 		_fail("the Paused pan dispatched a command or changed the armed order")
 		return
 	await _restore_camera(_main.camera, paused_home)
@@ -2039,8 +2059,11 @@ func _run() -> void:
 		return
 	# HPA-1350: the WASD twin is gated the same way, and a right press +
 	# 12 px travel neither pans nor dispatches while Result owns the screen.
+	var result_home: Vector3 = _main.camera.position
 	var result_d: Dictionary = await _held_pan([KEY_D], 4)
 	if (result_d["moved"] as Vector2).length() > 0.001:
+		_main.camera.position = result_home
+		_main.camera.reset_physics_interpolation()
 		_fail("holding D drifted the camera during Result (moved %.3f)" % [
 			(result_d["moved"] as Vector2).length()])
 		return
@@ -2059,10 +2082,14 @@ func _run() -> void:
 	var result_gesture_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= result_gesture_tick0 + 2, 10.0,
 			"the Result right-gesture probe's sim never drained past the release"):
+		_main.camera.position = result_camera_home
+		_main.camera.reset_physics_interpolation()
 		return
 	if not _main.camera.position.is_equal_approx(result_camera_home) \
 				or int(GrusBridge.command_feedback_revision()) != result_gesture_revision \
 				or _main.command_status.text != "<no command issued>":
+		_main.camera.position = result_camera_home
+		_main.camera.reset_physics_interpolation()
 		_fail("a right gesture during Result panned, dispatched or consumed the sentinel: %s" % [
 			_main.command_status.text])
 		return
