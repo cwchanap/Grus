@@ -69,11 +69,15 @@ func _shortcut_badge_error(order_buttons: Dictionary) -> String:
 		if not button_rect.encloses(badge.get_global_rect().grow(2.0)):
 			return "%s badge sits closer than 2 px to its tile edge: badge+2px=%s tile=%s" % [
 				spec[0], badge.get_global_rect().grow(2.0), button_rect]
-		var badge_center := badge.get_global_rect().get_center()
-		var button_center := button_rect.get_center()
-		if badge_center.x <= button_center.x or badge_center.y >= button_center.y:
-			return "%s badge is not in the tile's top-right quadrant: badge_center=%s tile_center=%s" % [
-				spec[0], badge_center, button_center]
+		var badge_rect := badge.get_global_rect()
+		# Board A: the badge hugs the tile's top-right corner (authored insets are
+		# 3 px from the right edge and 3 px from the top edge), so it can never
+		# drift over the centred icon glyph.
+		var right_inset := button_rect.end.x - badge_rect.end.x
+		var top_inset := badge_rect.position.y - button_rect.position.y
+		if right_inset < 0.0 or right_inset > 4.0 or top_inset < 0.0 or top_inset > 4.0:
+			return "%s's shortcut badge left the top-right corner: right_inset=%.1f top_inset=%.1f badge=%s button=%s" % [
+				spec[0], right_inset, top_inset, badge_rect, button_rect]
 		var action := button.get_node_or_null("ActionLabel") as Label
 		if action != null and badge.get_global_rect().intersects(action.get_global_rect()):
 			return "%s badge overlaps its ActionLabel: badge=%s label=%s" % [
