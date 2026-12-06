@@ -13,9 +13,10 @@ const DRAG_THRESHOLD := 6.0
 const MIN_CAMERA_SIZE := 24.0
 const MAX_CAMERA_SIZE := 120.0
 const ZOOM_STEP := 6.0
-## Arrow keys and the screen edge pan at this many camera heights per second,
-## so the apparent speed stays constant at every zoom level. WASD is not
-## used: S (stop) and A (attack-move) are unit orders.
+## Arrow keys or WASD pan at this many camera heights per second, so the
+## apparent speed stays constant at every zoom level; same-axis aliases do
+## not add speed and opposing keys cancel. Q (attack-move) and E (stop) are
+## unit orders, so WASD itself carries none.
 const PAN_SPEED := 0.9
 const EDGE_PAN_MARGIN := 3.0
 const RC_ALERT_SECONDS := 5.0
@@ -647,11 +648,11 @@ func _handle_key(event: InputEventKey) -> void:
 		elif _session_phase == "Paused":
 			GrusBridge.set_paused(false)
 		return
-	if event.keycode == KEY_S:
+	if event.keycode == KEY_E:
 		_armed_order = ""
 		_issue_stop()
 		return
-	if event.keycode == KEY_A:
+	if event.keycode == KEY_Q:
 		if _playing() and not selected_ids.is_empty():
 			if _placement_kind != "":
 				_cancel_placement()
@@ -682,19 +683,21 @@ func _handle_key(event: InputEventKey) -> void:
 func _camera_input_allowed() -> bool:
 	return not _shutting_down and (_session_phase == "Playing" or _session_phase == "Paused")
 
-## Arrow keys and a mouse resting on the window edge pan the camera. The edge
-## only counts while the window is focused, the pointer is inside the viewport
-## and no drag is in progress. A headless display server reports the pointer
-## parked at (0, 0), so it never edge-scrolls and smokes keep a still camera.
-## Returns whether the camera moved this frame.
+## Arrow keys or WASD, and a mouse resting on the window edge, pan the
+## camera. The edge only counts while the window is focused, the pointer is
+## inside the viewport and no drag is in progress. A headless display server
+## reports the pointer parked at (0, 0), so it never edge-scrolls and smokes
+## keep a still camera. Same-axis aliases OR instead of add, so holding D
+## and Right pans no faster than either alone; opposing keys still cancel
+## through the subtraction. Returns whether the camera moved this frame.
 func _scroll_camera(delta: float) -> bool:
 	if not _camera_input_allowed():
 		return false
 	var direction := Vector2.ZERO
-	direction.x = float(Input.is_physical_key_pressed(KEY_RIGHT)) \
-			- float(Input.is_physical_key_pressed(KEY_LEFT))
-	direction.y = float(Input.is_physical_key_pressed(KEY_DOWN)) \
-			- float(Input.is_physical_key_pressed(KEY_UP))
+	direction.x = float(Input.is_physical_key_pressed(KEY_RIGHT) or Input.is_physical_key_pressed(KEY_D)) \
+			- float(Input.is_physical_key_pressed(KEY_LEFT) or Input.is_physical_key_pressed(KEY_A))
+	direction.y = float(Input.is_physical_key_pressed(KEY_DOWN) or Input.is_physical_key_pressed(KEY_S)) \
+			- float(Input.is_physical_key_pressed(KEY_UP) or Input.is_physical_key_pressed(KEY_W))
 	if direction == Vector2.ZERO and not _left_pressed and not _right_pressed \
 			and not Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE) \
 			and not Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT) \

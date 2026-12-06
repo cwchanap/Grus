@@ -122,6 +122,35 @@ func _key_tap(keycode: int, ctrl_pressed := false) -> void:
 	release.ctrl_pressed = ctrl_pressed
 	Input.parse_input_event(release)
 
+## Holds the given PHYSICAL keys (keycode == physical_keycode == the key) for
+## `frames` process frames and reports the camera's (x, z) displacement over
+## exactly those frames. parse_input_event with only `keycode` set does not
+## update the physical-key state the controller's pan polls, so both are
+## set. The buffered press flushes before the first counted frame; every key
+## is released before the helper returns, whatever the caller asserts.
+func _held_pan_displacement(keys: Array, frames: int) -> Vector2:
+	var camera := get_node("Main/Camera3D") as Camera3D
+	for keycode in keys:
+		var press := InputEventKey.new()
+		press.keycode = keycode
+		press.physical_keycode = keycode
+		press.pressed = true
+		Input.parse_input_event(press)
+	await get_tree().process_frame # press flushed; this frame pans
+	var home := Vector2(camera.position.x, camera.position.z)
+	for _frame in frames:
+		await get_tree().process_frame
+	var moved := Vector2(camera.position.x, camera.position.z) - home
+	for keycode in keys:
+		var release := InputEventKey.new()
+		release.keycode = keycode
+		release.physical_keycode = keycode
+		release.pressed = false
+		Input.parse_input_event(release)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	return moved
+
 ## Synchronous right-gesture primitives for the HPA-1350 probes: pushed
 ## events reach _input immediately, so a probe can read controller state
 ## between press, travel and release the way the gather legs read dispatch
@@ -4028,7 +4057,7 @@ func _run() -> void:
 	# A real gather on each source proves the click reaches the world and Rust
 	# acquires that exact source — an accepted Move (a pick miss) also reports
 	# "Command accepted", so the authoritative worker task must name the live
-	# source id. S then stops the last order so no gather task leaks into the
+	# source id. E then stops the last order so no gather task leaks into the
 	# later fixture and stockpile legs.
 	var opening_worker_id := int(framing_main.selected_ids[0])
 	for source in opening_safe_sources:
@@ -4045,7 +4074,7 @@ func _run() -> void:
 					source_id, opening_worker_id,
 					GrusBridge.unit_task_snapshot(opening_worker_id)]):
 			return
-	_key_tap(KEY_S)
+	_key_tap(KEY_E)
 	if not await _wait_until(func():
 			return str(GrusBridge.unit_task_snapshot(opening_worker_id).get("task", "")) == "Idle",
 			5.0, "the opening safe-source gather probe did not stop worker %d" % opening_worker_id):
@@ -4707,7 +4736,7 @@ func _run() -> void:
 		_fail("the gesture probe could not select worker 1: %s" % [drag_ids])
 		return
 	var drag_stop_revision := int(GrusBridge.command_feedback_revision())
-	_key_tap(KEY_S)
+	_key_tap(KEY_E)
 	await get_tree().process_frame
 	if command_status.text != "Stop command queued":
 		_fail("the gesture drag probe could not stop worker 1: %s" % command_status.text)
@@ -4810,6 +4839,51 @@ func _run() -> void:
 				and int(short_task.get("move_goal_y", -1)) == floori(short_release_ground.y)):
 		_fail("the short-click move did not target the press cell exactly once: task=%s press=%s release=%s" % [
 			str(short_task), str(short_ground), str(short_release_ground)])
+		return
+
+	# HPA-1350 worker no-order legs: with worker 1 selected and marching, the
+	# physical A/S keys pan and must never arm or dispatch — the orders live
+	# on Q/E now. The sim slows to 0.25x for the window so the short-click
+	# march is still live across both holds (the camera pan itself is
+	# process-driven, so sim speed only paces the march and the drain);
+	# every hold releases its key before the asserts, and every no-order
+	# assert waits for a drained tick so a queued leak cannot land its batch
+	# after the read.
+	var march_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
+	if str(march_task.get("task", "")) == "" or int(march_task.get("move_goal_x", -1)) == -1:
+		_fail("worker 1's short-click march was no longer live for the A/S no-order probes: %s" % [march_task])
+		return
+	if not GrusBridge.set_sim_speed(0.25):
+		_fail("failed to slow the sim for the A/S no-order probes")
+		return
+	var wasd_camera := camera.position
+	for leg in [[KEY_A, "x", -1.0], [KEY_S, "z", 1.0]]:
+		var wasd_revision := int(GrusBridge.command_feedback_revision())
+		var wasd_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
+		var wasd_tick0 := int(GrusBridge.sim_tick())
+		command_status.text = "<no command issued>"
+		var wasd_moved: Vector2 = await _held_pan_displacement([leg[0]], 4)
+		var wasd_axis: float = wasd_moved.x if leg[1] == "x" else wasd_moved.y
+		if wasd_axis * float(leg[2]) <= 0.0:
+			_fail("holding physical %s while Playing did not pan the camera: %s" % [str(leg[0]), wasd_moved])
+			return
+		if not await _wait_sim_drain(wasd_tick0, "the A/S no-order probe's sim never drained past the hold"):
+			return
+		var wasd_now: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
+		if command_status.text != "<no command issued>" \
+				or int(GrusBridge.command_feedback_revision()) != wasd_revision \
+				or str(gesture_controller.get("_armed_order")) != "" \
+				or int(wasd_now.get("move_goal_x", -1)) != int(wasd_task.get("move_goal_x", -1)) \
+				or int(wasd_now.get("move_goal_y", -1)) != int(wasd_task.get("move_goal_y", -1)):
+			_fail("a held A/S key panned but also dispatched or disturbed worker 1: status=%s armed=%s task=%s -> %s" % [
+				command_status.text, str(gesture_controller.get("_armed_order")),
+				str(wasd_task), str(wasd_now)])
+			return
+		camera.position = wasd_camera
+		camera.reset_physics_interpolation()
+		await get_tree().process_frame
+	if not GrusBridge.set_sim_speed(1.0):
+		_fail("failed to restore the sim speed after the A/S no-order probes")
 		return
 
 	# A drag that crosses the STOP HUD control and returns to its origin
@@ -4935,13 +5009,12 @@ func _run() -> void:
 		return
 
 	# An armed attack-move survives a right drag and is consumed only by
-	# the next short click (the design's Q arm, written with the existing
-	# A arm until that key lands). The worker is pinned idle first so the
+	# the next short click. The worker is pinned idle first so the
 	# settled verdict can prove no second dispatch leaked a move order: a
 	# same-batch plain move after the armed dispatch would leave the task
 	# Idle with move_goal -1 only when nothing leaked.
 	var armed_stop_revision := int(GrusBridge.command_feedback_revision())
-	_key_tap(KEY_S)
+	_key_tap(KEY_E)
 	# Two process frames: buffered keys flush at the start of the next
 	# iteration, and this continuation resumed inside the current one (the
 	# HUD-release probe's acceptance wait runs on physics frames).
@@ -4958,16 +5031,16 @@ func _run() -> void:
 				and int(GrusBridge.unit_task_snapshot(drag_unit_id).get("move_goal_y", -1)) == -1,
 			10.0, "the armed-order probe's stop never settled worker 1 idle"):
 		return
-	# Let _process consume the stop's feedback label before A rewrites it:
+	# Let _process consume the stop's feedback label before Q rewrites it:
 	# a pending status-label refresh must never land after the armed hint.
 	await get_tree().process_frame
-	_key_tap(KEY_A)
-	# Two process frames again: the buffered A flushes at the start of the
+	_key_tap(KEY_Q)
+	# Two process frames again: the buffered Q flushes at the start of the
 	# next iteration before the arm is readable.
 	await get_tree().process_frame
 	await get_tree().process_frame
 	if str(gesture_controller.get("_armed_order")) != "attack_move":
-		_fail("the gesture probe could not arm attack-move with A: %s" % [
+		_fail("the gesture probe could not arm attack-move with Q: %s" % [
 			str(gesture_controller.get("_armed_order"))])
 		return
 	var armed_press := _gesture_ground_point(viewport_size, gesture_controller)
@@ -5173,7 +5246,7 @@ func _run() -> void:
 	# idle first so its move goal is a stable -1 only a real dispatch could
 	# change.
 	var gesture_stop_revision := int(GrusBridge.command_feedback_revision())
-	_key_tap(KEY_S)
+	_key_tap(KEY_E)
 	await get_tree().process_frame
 	if command_status.text != "Stop command queued":
 		_fail("the gesture phase probe could not stop worker 1: %s" % command_status.text)
@@ -5731,9 +5804,9 @@ func _run() -> void:
 			str(stop_task), str(stop_cell)])
 		return
 	if _unit_idle(stop_unit):
-		_fail("the stop probe worker was idle before S — no live order to interrupt")
+		_fail("the stop probe worker was idle before E — no live order to interrupt")
 		return
-	# S must interrupt a live march: a click that never issued the move
+	# E must interrupt a live march: a click that never issued the move
 	# leaves the worker parked and the settle check below passes on a no-op
 	# key, and a worker that already reached the target passes on a finished
 	# march — both read as a working stop. Wait for the first authoritative
@@ -5755,22 +5828,22 @@ func _run() -> void:
 	# once the Move's own verdict has settled: the pre-press baseline must
 	# sit past every earlier command's feedback.
 	var stop_feedback := int(GrusBridge.command_feedback_revision())
-	# A live march only proves S had something to interrupt; the label
+	# A live march only proves E had something to interrupt; the label
 	# verdict is the one signal a dead key cannot fake — a no-op press
 	# leaves the right-click's "Move command queued" standing, and neither
 	# arrival nor a mid-march replan ever writes "Stop command queued".
 	# push_input dispatches synchronously so the verdict is read before the
 	# sim's own accept overwrites the label through the feedback mirror.
 	var stop_press := InputEventKey.new()
-	stop_press.keycode = KEY_S
+	stop_press.keycode = KEY_E
 	stop_press.pressed = true
 	get_tree().root.push_input(stop_press)
 	var stop_release := InputEventKey.new()
-	stop_release.keycode = KEY_S
+	stop_release.keycode = KEY_E
 	stop_release.pressed = false
 	get_tree().root.push_input(stop_release)
 	if str(command_status.text) != "Stop command queued":
-		_fail("the stop probe's S press did not dispatch through _issue_stop: %s" % command_status.text)
+		_fail("the stop probe's E press did not dispatch through _issue_stop: %s" % command_status.text)
 		return
 	# Dispatch is not application either: a queued-but-rejected Stop would
 	# still clear the label check while the march ran on and arrival cleared
@@ -5781,11 +5854,11 @@ func _run() -> void:
 			"the stop probe's queued Stop was never accepted by the sim"):
 		return
 	# Stop-specific acceptance: idle (which excludes MoveOrder owners) must be
-	# true and the goal gone once S lands. Arrival also clears both, but the
+	# true and the goal gone once E lands. Arrival also clears both, but the
 	# pre-key goal pin plus the outside-cell verdict below reject a worker
 	# that got there on its own.
 	if not await _wait_until(_unit_idle.bind(stop_unit), 5.0,
-			"Stop left the worker busy — the move order survived S"):
+			"Stop left the worker busy — the move order survived E"):
 		return
 	var stopped_snapshot: Dictionary = GrusBridge.unit_task_snapshot(stop_worker_id)
 	if int(stopped_snapshot.get("move_goal_x", -1)) != -1:
@@ -5802,7 +5875,7 @@ func _run() -> void:
 	# view stopped moving — not that the position it renders is current.
 	if Vector2i(floori(float(stopped_snapshot.get("pos_x", 0.0))),
 			floori(float(stopped_snapshot.get("pos_y", 0.0)))) == stop_cell:
-		_fail("the stopped worker entered its goal cell — S interrupted no live march")
+		_fail("the stopped worker entered its goal cell — E interrupted no live march")
 		return
 
 	if not _assert_cross_team_unit_cover(controller, camera, viewport_size):
@@ -6417,7 +6490,7 @@ func _run() -> void:
 		return
 
 	# HPA-698 targeting modes are mutually exclusive. A build tile and an
-	# armed order may not coexist, in either entry order, and keyboard A must
+	# armed order may not coexist, in either entry order, and keyboard Q must
 	# leave placement before arming Attack-move. The next right-click must
 	# execute the modal order rather than merely canceling placement.
 	if not _ring(shift_target).visible:
@@ -6467,20 +6540,20 @@ func _run() -> void:
 			or int(GrusBridge.command_feedback_revision()) != placement_cancel_revision:
 		_fail("placement right-click dispatched a latent order or changed feedback")
 		return
-	# Keyboard A while placement is active must cancel placement first.
+	# Keyboard Q while placement is active must cancel placement first.
 	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
-	_key_tap(KEY_A)
+	_key_tap(KEY_Q)
 	await get_tree().process_frame
 	if str(crossover_main.get("_placement_kind")) != "" or str(crossover_main.get("_armed_order")) != "attack_move":
-		_fail("keyboard A did not leave placement before arming attack-move: placement=%s order=%s" % [
+		_fail("keyboard Q did not leave placement before arming attack-move: placement=%s order=%s" % [
 			crossover_main.get("_placement_kind"), crossover_main.get("_armed_order")])
 		return
 	var crossover_attack_revision := int(GrusBridge.command_feedback_revision())
 	SmokeHelpers.push_mouse_click(get_tree(), camera.unproject_position(target), MOUSE_BUTTON_RIGHT)
 	if str(command_status.text) != "Attack-move queued" \
 			or str(crossover_main.get("_armed_order")) != "":
-		_fail("A armed attack-move did not win the placement crossover: %s" % command_status.text)
+		_fail("Q armed attack-move did not win the placement crossover: %s" % command_status.text)
 		return
 	# The worker is a non-combatant, so the authoritative outcome of this
 	# intentional Attack-move is the typed NotCombatant reject — still a
@@ -6493,7 +6566,7 @@ func _run() -> void:
 			return int(GrusBridge.command_feedback_revision()) > crossover_attack_revision \
 				and int(GrusBridge.last_reject_code()) == REJECT_NOT_COMBATANT \
 				and str(GrusBridge.command_feedback()).contains("NotCombatant"),
-			10.0, "A armed attack-move crossover feedback did not settle"):
+			10.0, "Q armed attack-move crossover feedback did not settle"):
 		return
 
 	# The obsolete InputShield rectangle is gone: the full-width top bar's own
