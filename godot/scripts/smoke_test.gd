@@ -69,6 +69,11 @@ func _shortcut_badge_error(order_buttons: Dictionary) -> String:
 		if not button_rect.encloses(badge.get_global_rect().grow(2.0)):
 			return "%s badge sits closer than 2 px to its tile edge: badge+2px=%s tile=%s" % [
 				spec[0], badge.get_global_rect().grow(2.0), button_rect]
+		var badge_center := badge.get_global_rect().get_center()
+		var button_center := button_rect.get_center()
+		if badge_center.x <= button_center.x or badge_center.y >= button_center.y:
+			return "%s badge is not in the tile's top-right quadrant: badge_center=%s tile_center=%s" % [
+				spec[0], badge_center, button_center]
 		var action := button.get_node_or_null("ActionLabel") as Label
 		if action != null and badge.get_global_rect().intersects(action.get_global_rect()):
 			return "%s badge overlaps its ActionLabel: badge=%s label=%s" % [
@@ -3498,6 +3503,8 @@ func _run() -> void:
 	# a same-length wrong key (Underground: Tab -> Underground: Halt) would
 	# otherwise pass. The parsed text is whitespace-normalised so the painted
 	# separators and inline-image placeholders cannot hide a changed mapping.
+	# The camera mapping is asserted as one complete phrase so wheel/edge
+	# cannot drift under another action.
 	var control_mappings := controls_text.replace("\n", " ").replace("·", " ")
 	while control_mappings.contains("  "):
 		control_mappings = control_mappings.replace("  ", " ")
@@ -3509,8 +3516,7 @@ func _run() -> void:
 			"stop: e",
 			"pause: esc",
 			"underground: tab",
-			"camera: wasd / arrows",
-			"right or middle drag",
+			"camera: wasd / arrows wheel right or middle drag edge",
 			"minimap: click to recenter"]:
 		if not control_mappings.contains(mapping):
 			_fail("ControlsLabel lost the documented mapping '%s': %s" % [
