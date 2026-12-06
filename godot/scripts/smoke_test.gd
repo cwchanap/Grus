@@ -459,6 +459,18 @@ func _wait_until(condition: Callable, timeout_s: float, message: String, details
 	_fail("%s (waited %.0fs)%s" % [message, timeout_s, suffix])
 	return false
 
+## Drain barrier: true once the sim has stepped `ticks` fixed ticks past
+## `from_tick`; false when the same frame budget as _wait_until runs out.
+## Never fails on its own, so a probe can restore its camera (and speed)
+## BEFORE it reports the timeout.
+func _wait_sim_ticks(from_tick: int, ticks: int, timeout_s: float) -> bool:
+	var frame_budget := int(ceilf(timeout_s * Engine.physics_ticks_per_second))
+	for _frame in frame_budget:
+		if int(GrusBridge.sim_tick()) >= from_tick + ticks:
+			return true
+		await get_tree().physics_frame
+	return int(GrusBridge.sim_tick()) >= from_tick + ticks
+
 func _find_view(group: String, meta: String, id: int) -> Node3D:
 	for node in get_tree().get_nodes_in_group(group):
 		if int(node.get_meta(meta, -1)) == id:
@@ -4912,10 +4924,8 @@ func _run() -> void:
 		# already cleared goal, so it gets a fresh long move instead.
 		var wasd_sample0: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 		var liveness_tick0 := int(GrusBridge.sim_tick())
-		if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= liveness_tick0 + 2, 10.0,
-				"the A/S no-order probes' sim never drained past the liveness sample"):
-			camera.position = wasd_camera
-			camera.reset_physics_interpolation()
+		if not await _wait_sim_ticks(liveness_tick0, 2, 10.0):
+			wasd_fail.call("the A/S no-order probes' sim never drained past the liveness sample (waited 10s)")
 			return
 		var wasd_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 		var wasd_goal := Vector2i(
@@ -4957,10 +4967,8 @@ func _run() -> void:
 		# The drain baseline anchors AFTER the release: a baseline taken
 		# before the hold cannot prove the hold's own leak drained.
 		var wasd_tick0 := int(GrusBridge.sim_tick())
-		if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= wasd_tick0 + 2, 10.0,
-				"the A/S no-order probe's sim never drained past the release"):
-			camera.position = wasd_camera
-			camera.reset_physics_interpolation()
+		if not await _wait_sim_ticks(wasd_tick0, 2, 10.0):
+			wasd_fail.call("the A/S no-order probe's sim never drained past the release (waited 10s)")
 			return
 		var wasd_now: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 		var wasd_task_plain: Dictionary = wasd_task.duplicate()

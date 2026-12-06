@@ -49,6 +49,18 @@ func _wait_until(condition: Callable, timeout_s: float, message: String) -> bool
 	_fail("%s (waited %.0fs)" % [message, timeout_s])
 	return false
 
+## Drain barrier: true once the sim has stepped `ticks` fixed ticks past
+## `from_tick`; false when the same frame budget as _wait_until runs out.
+## Never fails on its own, so a probe can restore its camera (and speed)
+## BEFORE it reports the timeout.
+func _wait_sim_ticks(from_tick: int, ticks: int, timeout_s: float) -> bool:
+	var frame_budget := int(ceilf(timeout_s * Engine.physics_ticks_per_second))
+	for _frame in frame_budget:
+		if int(GrusBridge.sim_tick()) >= from_tick + ticks:
+			return true
+		await get_tree().physics_frame
+	return int(GrusBridge.sim_tick()) >= from_tick + ticks
+
 func _find_view(group: String, meta: String, id: int) -> Node3D:
 	for node in get_tree().get_nodes_in_group(group):
 		if int(node.get_meta(meta, -1)) == id:
@@ -1058,10 +1070,10 @@ func _run() -> void:
 	# injected event; advance_sim bumps SimTick in every phase, Start
 	# included.
 	var start_gesture_tick0 := int(GrusBridge.sim_tick())
-	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= start_gesture_tick0 + 2, 10.0,
-			"the Start right-gesture probe's sim never drained past the release"):
+	if not await _wait_sim_ticks(start_gesture_tick0, 2, 10.0):
 		_main.camera.position = start_gesture_camera
 		_main.camera.reset_physics_interpolation()
+		_fail("the Start right-gesture probe's sim never drained past the release (waited 10s)")
 		return
 	if not _main.camera.position.is_equal_approx(start_gesture_camera) \
 				or int(GrusBridge.command_feedback_revision()) != start_gesture_revision \
@@ -1262,8 +1274,11 @@ func _run() -> void:
 	var guard_arm_tick0 := int(GrusBridge.sim_tick())
 	_main.command_status.text = "<no command issued>"
 	_push_right_press(defender_screen)
-	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= guard_arm_tick0 + 2, 10.0,
-			"the Guard attack-move press's sim never drained past the press"):
+	# The press is still held here, so its timeout must release it before
+	# reporting (R17: nothing injected stays held past a failure report).
+	if not await _wait_sim_ticks(guard_arm_tick0, 2, 10.0):
+		_push_right_release(defender_screen)
+		_fail("the Guard attack-move press's sim never drained past the press (waited 10s)")
 		return
 	if str(_main.command_status.text) != "<no command issued>" \
 				or int(GrusBridge.command_feedback_revision()) != guard_arm_revision:
@@ -1666,13 +1681,13 @@ func _run() -> void:
 		return
 	# Same drain rule as the Start/Result gestures: two sim ticks past the
 	# hold's release before the nothing-dispatched read is sound. Its timeout
-	# restores the panned inspection camera before returning (_fail already
-	# fired inside the wait and owns the exit speed per R17).
+	# restores the panned inspection camera before _fail reports (R17: the
+	# restore precedes the report; _fail owns the exit speed).
 	var paused_tick0 := int(GrusBridge.sim_tick())
-	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= paused_tick0 + 2, 10.0,
-			"the Paused pan probe's sim never drained past the release"):
+	if not await _wait_sim_ticks(paused_tick0, 2, 10.0):
 		_main.camera.position = paused_home
 		_main.camera.reset_physics_interpolation()
+		_fail("the Paused pan probe's sim never drained past the release (waited 10s)")
 		return
 	if int(GrusBridge.command_feedback_revision()) != paused_revision \
 				or str(_main.get("_armed_order")) != paused_armed:
@@ -2080,10 +2095,10 @@ func _run() -> void:
 	# The same two-tick drain barrier as the Start gesture: anchor it after
 	# the last injected event, then compare the revision and sentinel.
 	var result_gesture_tick0 := int(GrusBridge.sim_tick())
-	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= result_gesture_tick0 + 2, 10.0,
-			"the Result right-gesture probe's sim never drained past the release"):
+	if not await _wait_sim_ticks(result_gesture_tick0, 2, 10.0):
 		_main.camera.position = result_camera_home
 		_main.camera.reset_physics_interpolation()
+		_fail("the Result right-gesture probe's sim never drained past the release (waited 10s)")
 		return
 	if not _main.camera.position.is_equal_approx(result_camera_home) \
 				or int(GrusBridge.command_feedback_revision()) != result_gesture_revision \
