@@ -198,8 +198,9 @@ func _gesture_point_clear(viewport_size: Vector2, main: Node, point: Vector2) ->
 ## live-rect measurement is the authority, never a copied rect table. Rings
 ## expand until one lies wholly outside the viewport (radius past the
 ## anchor's farthest viewport corner) — no arbitrary pixel cap can hide a
-## clean pair — and the first clean candidate returns, so the common case
-## still stops within a few rings. With `partner_offset`,
+## clean pair — only each ring's perimeter is visited, never its interior,
+## and the first clean candidate returns, so the common case still stops
+## within a few rings. With `partner_offset`,
 ## the partner pixel must be equally clean; with `distinct_cells`, the two
 ## must floor to different cells so a dispatch aimed at either one is
 ## observably distinguishable. Vector2.INF when the visible frame offers
@@ -223,26 +224,32 @@ func _gesture_ground_point(viewport_size: Vector2, main: Node,
 			corner_reach = maxf(corner_reach, anchor.distance_to(corner))
 		var radius_max := (floori(corner_reach / 3.0) + 1) * 3
 		for radius in range(3, radius_max + 1, 3):
+			var r := float(radius)
+			# Perimeter only — top/bottom rows, then the left/right columns without
+			# repeating the corners — each pixel clipped to the viewport. An interior
+			# scan is O(radius²) per ring and can stall a frame on a no-candidate anchor.
+			var ring: Array[Vector2] = []
 			for dx in range(-radius, radius + 1, 3):
-				for dy in range(-radius, radius + 1, 3):
-					# Ring perimeter only: interior pixels were smaller radii.
-					if absi(dx) != radius and absi(dy) != radius:
-						continue
-					var point := anchor + Vector2(float(dx), float(dy))
-					if not Rect2(Vector2.ZERO, viewport_size).has_point(point):
-						continue
-					if not _gesture_point_clear(viewport_size, main, point):
-						continue
-					if not _gesture_hud_clearance_ok(main, camera, hud, point):
-						continue
-					if partner_offset != Vector2.ZERO \
-							and (not _gesture_point_clear(viewport_size, main, point + partner_offset)
-								or not _gesture_hud_clearance_ok(main, camera, hud, point + partner_offset)):
-						continue
-					if distinct_cells and _gesture_ground_cell(main, point) \
-							== _gesture_ground_cell(main, point + partner_offset):
-						continue
-					return point
+				ring.append(anchor + Vector2(float(dx), -r))
+				ring.append(anchor + Vector2(float(dx), r))
+			for dy in range(-radius + 3, radius, 3):
+				ring.append(anchor + Vector2(-r, float(dy)))
+				ring.append(anchor + Vector2(r, float(dy)))
+			for point in ring:
+				if not Rect2(Vector2.ZERO, viewport_size).has_point(point):
+					continue
+				if not _gesture_point_clear(viewport_size, main, point):
+					continue
+				if not _gesture_hud_clearance_ok(main, camera, hud, point):
+					continue
+				if partner_offset != Vector2.ZERO \
+						and (not _gesture_point_clear(viewport_size, main, point + partner_offset)
+							or not _gesture_hud_clearance_ok(main, camera, hud, point + partner_offset)):
+					continue
+				if distinct_cells and _gesture_ground_cell(main, point) \
+						== _gesture_ground_cell(main, point + partner_offset):
+					continue
+				return point
 	return Vector2.INF
 
 ## The ground point under a candidate pixel must sit 8 px clear of every
