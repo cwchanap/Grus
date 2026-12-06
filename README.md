@@ -215,14 +215,14 @@ The full reference:
 - Left click: select a friendly unit or building — a unit keeps the click unless a real opaque building silhouette in front of the unit's visible geometry wins it (the unit's mesh depth when the ray meets its body, otherwise its ground-level body reference); a fallback-only building hit never steals a unit
 - Shift + left click: add to selection
 - Left drag: box select
-- Right click: the press only begins a gesture — nothing is issued until the release. A drag whose displacement from the press point reaches 6 px latches a camera pan and issues nothing (armed placement and armed orders stay armed); a short release — one whose drag never latched — issues exactly one contextual command at the press point: it cancels armed placement, fires an armed order (move, attack-move, gather or rally targeting) at that point, or otherwise gathers on a resource, resumes construction on an incomplete friendly building, attacks an enemy unit/building only while the selection holds a combatant (an enemy body pixel behind an opaque building of either team is not targetable, so that click stays a move; and when the click names a gather/resume target only a direct silhouette hit on the enemy preempts it — a 20 px fallback pick cannot), set a rally point when a producer is selected, otherwise move
+- Right click: the press only begins a gesture — nothing is issued until the release. A drag whose displacement from the press point reaches 6 px latches a camera pan and issues nothing (armed placement and armed orders stay armed); a short release — one whose drag never latched and whose pointer ends less than 6 px from the press point — issues exactly one contextual command at the press point: it cancels armed placement, fires an armed order (move, attack-move, gather or rally targeting) at that point, or otherwise gathers on a resource, resumes construction on an incomplete friendly building, attacks an enemy unit/building only while the selection holds a combatant (an enemy body pixel behind an opaque building of either team is not targetable, so that click stays a move; and when the click names a gather/resume target only a direct silhouette hit on the enemy preempts it — a 20 px fallback pick cannot), set a rally point when a producer is selected, otherwise move
 - `Q`: arm attack-move; the next right-click moves to the ground point and engages enemies acquired on the way
 - `E`: stop selected units
 - `Tab`: toggle the underground panel (also when a panel button holds focus)
 - `Esc`: close an open underground panel without pausing; otherwise cancel armed placement, clear an armed order, close an open build submenu, or pause/resume — one layer per press
 - `Ctrl+1` through `Ctrl+9`: assign a control group
 - `1` through `9`: recall a control group
-- Mouse wheel: zoom
+- Mouse wheel: zoom in 9-unit steps between camera sizes 18 and 117; the match opens at size 27 — twice as close as before — with the former 54 view three wheel-out steps away
 - Middle drag or right drag: pan the camera
 - Arrow keys or WASD, or resting the mouse on a window edge: pan the camera; the view stays on the map
 - Minimap (bottom left): left-click recenters the camera on that map cell (view only — no commands, no reveal)
