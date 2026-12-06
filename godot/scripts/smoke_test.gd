@@ -154,8 +154,9 @@ func _held_pan_displacement(keys: Array, frames: int) -> Vector2:
 ## A fresh long march for the A/S no-order probes: right-click a HUD-clear
 ## screen point ~10-14 cells from the worker's authoritative position through
 ## the real press + 5 px release dispatch, taking the first candidate the sim
-## accepts, and wait for the position to actually advance. Returns the fresh
-## task snapshot, or an empty Dictionary when no candidate was accepted.
+## accepts, and wait for the position to actually advance on a still-live
+## march (goal set and well short of the goal cell). Returns the fresh task
+## snapshot, or an empty Dictionary when no candidate qualified.
 func _fresh_march_snapshot(unit_id: int, viewport_size: Vector2) -> Dictionary:
 	var before: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
 	var origin := Vector2(
@@ -175,9 +176,15 @@ func _fresh_march_snapshot(unit_id: int, viewport_size: Vector2) -> Dictionary:
 		var deadline := Time.get_ticks_msec() + 5000
 		while Time.get_ticks_msec() < deadline:
 			var now: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
+			var now_goal := Vector2i(
+				int(now.get("move_goal_x", -1)), int(now.get("move_goal_y", -1)))
+			var now_pos := Vector2(
+				float(now.get("pos_x", 0.0)), float(now.get("pos_y", 0.0)))
 			if int(GrusBridge.command_feedback_revision()) > revision \
 					and str(GrusBridge.command_feedback()).begins_with("Command accepted") \
-					and Vector2(float(now.get("pos_x", 0.0)), float(now.get("pos_y", 0.0))) != origin:
+					and now_pos != origin \
+					and now_goal.x >= 0 \
+					and Vector2(float(now_goal.x) + 0.5, float(now_goal.y) + 0.5).distance_to(now_pos) > 3.0:
 				return now
 			await get_tree().physics_frame
 	return {}
@@ -4898,7 +4905,6 @@ func _run() -> void:
 	if not GrusBridge.set_sim_speed(0.25):
 		wasd_fail.call("failed to slow the sim for the A/S no-order probes")
 		return
-	var march_previous: Dictionary = march_task
 	for leg in [[KEY_A, "x", -1.0], [KEY_S, "z", 1.0]]:
 		# Liveness: the goal must be set, the position must advance across two
 		# sim ticks and the worker must stay well short of the goal — a
@@ -4906,21 +4912,18 @@ func _run() -> void:
 		# already cleared goal, so it gets a fresh long move instead.
 		var wasd_sample0: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 		var liveness_tick0 := int(GrusBridge.sim_tick())
-		var liveness_drained := false
-		var liveness_deadline := Time.get_ticks_msec() + 10000
-		while Time.get_ticks_msec() < liveness_deadline:
-			if int(GrusBridge.sim_tick()) >= liveness_tick0 + 2:
-				liveness_drained = true
-				break
-			await get_tree().physics_frame
+		if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= liveness_tick0 + 2, 10.0,
+				"the A/S no-order probes' sim never drained past the liveness sample"):
+			camera.position = wasd_camera
+			camera.reset_physics_interpolation()
+			return
 		var wasd_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 		var wasd_goal := Vector2i(
 			int(wasd_task.get("move_goal_x", -1)), int(wasd_task.get("move_goal_y", -1)))
 		var wasd_pos := Vector2(
 			float(wasd_task.get("pos_x", 0.0)), float(wasd_task.get("pos_y", 0.0)))
 		var wasd_goal_center := Vector2(float(wasd_goal.x) + 0.5, float(wasd_goal.y) + 0.5)
-		var march_live := liveness_drained \
-				and wasd_goal.x >= 0 \
+		var march_live := wasd_goal.x >= 0 \
 				and wasd_goal_center.distance_to(wasd_pos) > 3.0 \
 				and wasd_pos != Vector2(
 					float(wasd_sample0.get("pos_x", 0.0)), float(wasd_sample0.get("pos_y", 0.0)))
@@ -4929,6 +4932,15 @@ func _run() -> void:
 			if wasd_task.is_empty():
 				wasd_fail.call("the A/S no-order probes could not re-establish a live worker march")
 				return
+		# Whatever snapshot the leg proceeds with — fresh or not — must itself
+		# prove the live march: goal set and well short of the goal cell.
+		var held_goal := Vector2i(
+			int(wasd_task.get("move_goal_x", -1)), int(wasd_task.get("move_goal_y", -1)))
+		if held_goal.x < 0 \
+				or Vector2(float(held_goal.x) + 0.5, float(held_goal.y) + 0.5).distance_to(
+						Vector2(float(wasd_task.get("pos_x", 0.0)), float(wasd_task.get("pos_y", 0.0)))) <= 3.0:
+			wasd_fail.call("the A/S no-order probes proceeded without a live march goal: %s" % [wasd_task])
+			return
 		# Let _process consume any pending feedback mirror (e.g. the fresh
 		# long move's own acceptance) before the sentinel: the mirror fires
 		# on the first _process after a revision bump, which can be the very
@@ -4945,13 +4957,11 @@ func _run() -> void:
 		# The drain baseline anchors AFTER the release: a baseline taken
 		# before the hold cannot prove the hold's own leak drained.
 		var wasd_tick0 := int(GrusBridge.sim_tick())
-		var wasd_drained := false
-		var wasd_drain_deadline := Time.get_ticks_msec() + 10000
-		while Time.get_ticks_msec() < wasd_drain_deadline:
-			if int(GrusBridge.sim_tick()) >= wasd_tick0 + 2:
-				wasd_drained = true
-				break
-			await get_tree().physics_frame
+		if not await _wait_until(func(): return int(GrusBridge.sim_tick()) >= wasd_tick0 + 2, 10.0,
+				"the A/S no-order probe's sim never drained past the release"):
+			camera.position = wasd_camera
+			camera.reset_physics_interpolation()
+			return
 		var wasd_now: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 		var wasd_task_plain: Dictionary = wasd_task.duplicate()
 		wasd_task_plain.erase("pos_x")
@@ -4959,10 +4969,10 @@ func _run() -> void:
 		var wasd_now_plain: Dictionary = wasd_now.duplicate()
 		wasd_now_plain.erase("pos_x")
 		wasd_now_plain.erase("pos_y")
-		if not wasd_drained \
-				or command_status.text != "<no command issued>" \
+		if command_status.text != "<no command issued>" \
 				or int(GrusBridge.command_feedback_revision()) != wasd_revision \
 				or str(gesture_controller.get("_armed_order")) != "" \
+				or int(wasd_now.get("move_goal_x", -1)) < 0 \
 				or int(wasd_now.get("move_goal_x", -1)) != int(wasd_task.get("move_goal_x", -1)) \
 				or int(wasd_now.get("move_goal_y", -1)) != int(wasd_task.get("move_goal_y", -1)) \
 				or wasd_now_plain != wasd_task_plain:
@@ -4970,7 +4980,6 @@ func _run() -> void:
 				command_status.text, str(gesture_controller.get("_armed_order")),
 				str(wasd_task), str(wasd_now)])
 			return
-		march_previous = wasd_now
 		camera.position = wasd_camera
 		camera.reset_physics_interpolation()
 		await get_tree().process_frame
