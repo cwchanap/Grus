@@ -68,6 +68,16 @@ var _control_groups: Dictionary = {}
 var _feedback_revision := -1
 var _left_press_position := Vector2.ZERO
 var _left_pressed := false
+## Controller-local right-button gesture: acquired on a world press,
+## motion-observed in _input, dispatched or discarded on release. Injected
+## (pushed) input never updates the Input singleton, so recognition polls
+## no global button state.
+var _right_pressed := false
+var _right_press_position := Vector2.ZERO
+var _right_drag_latched := false
+## Set by every actual _pan_camera movement; _process folds it into the
+## placement ghost refresh and clears it.
+var _camera_drag_moved := false
 ## Focus captured before a left mouse press reaches GUI. A focus created by
 ## that activating click must not decide menu focus restoration.
 var _click_pre_focus_owner: Control = null
@@ -192,7 +202,8 @@ func _process(delta: float) -> void:
 		_feedback_revision = revision
 		command_status.text = feedback
 		_clear_reset_state()
-	var scrolled := _scroll_camera(delta)
+	var scrolled := _scroll_camera(delta) or _camera_drag_moved
+	_camera_drag_moved = false
 	# The placement ghost follows the pointer's ground point, which moves with
 	# the camera even when the pointer is still. The camera's projection only
 	# catches up on the frame after it moves, so refresh once more after the
@@ -297,6 +308,11 @@ func _refresh_session() -> void:
 		_armed_order = ""
 	var winner_team := int(snap.get("winner_team", -1))
 	if _session_phase != previous_phase:
+		# Every phase edge clears an in-flight right gesture: a Paused press
+		# must never turn into a Playing order after resume, and Start/Result
+		# own the screen anyway.
+		_right_pressed = false
+		_right_drag_latched = false
 		# A bridge-originated Start/Result edge hides the build panel and any
 		# armed category: clear placement (ghost and generation) and land on the
 		# root row without grabbing focus. Paused keeps the menu and targeting.
@@ -514,6 +530,28 @@ func _input(event: InputEvent) -> void:
 			if mouse.double_click and _menu_double_click_target(mouse.position):
 				get_viewport().set_input_as_handled()
 		return
+	if event is InputEventMouseMotion:
+		var motion := event as InputEventMouseMotion
+		if _right_pressed:
+			# A GUI STOP control consumes motion after _input, so only this
+			# observation sees a drag crossing HUD cards and returning. A
+			# missing mask (lost release) or a forbidden phase drops the
+			# gesture and lets ordinary motion route unchanged.
+			if not _camera_input_allowed() \
+					or not (motion.button_mask & MOUSE_BUTTON_MASK_RIGHT):
+				_right_pressed = false
+				_right_drag_latched = false
+			else:
+				if not _right_drag_latched \
+						and _right_press_position.distance_to(motion.position) >= DRAG_THRESHOLD:
+					_right_drag_latched = true
+					_pan_camera(motion.position - _right_press_position)
+				elif _right_drag_latched:
+					_pan_camera(motion.relative)
+				# Consume the captured motion so placement or middle motion
+				# in _unhandled_input never processes it twice.
+				get_viewport().set_input_as_handled()
+		return
 	if not event is InputEventKey:
 		return
 	var key := event as InputEventKey
@@ -569,10 +607,29 @@ func _unhandled_input(event: InputEvent) -> void:
 				_select_box(_left_press_position, mouse_event.position, mouse_event.shift_pressed)
 		return
 
+	if mouse_event.button_index == MOUSE_BUTTON_RIGHT:
+		if mouse_event.pressed:
+			# A world press only begins a potential gesture: no gameplay
+			# dispatch until the release.
+			if _camera_input_allowed():
+				_right_pressed = true
+				_right_press_position = mouse_event.position
+				_right_drag_latched = false
+			return
+		# Clear first, then dispatch the short click at the world press
+		# position: release routing over a HUD Control never proves the
+		# pointer is over the world, so the origin is the one target.
+		var was_active := _right_pressed
+		var latched := _right_drag_latched
+		var origin := _right_press_position
+		_right_pressed = false
+		_right_drag_latched = false
+		if was_active and _camera_input_allowed() and not latched \
+				and origin.distance_to(mouse_event.position) < DRAG_THRESHOLD:
+			_issue_context_command(origin)
+		return
 	if not mouse_event.pressed:
 		return
-	if mouse_event.button_index == MOUSE_BUTTON_RIGHT:
-		_issue_context_command(mouse_event.position)
 
 func _handle_key(event: InputEventKey) -> void:
 	if not event.pressed or event.echo:
@@ -617,24 +674,30 @@ func _handle_key(event: InputEventKey) -> void:
 	selected_building_id = -1
 	_apply_selection()
 
+## Continuous camera pan (edge/keys) and the right-drag gesture share one
+## gate. Start and Result cover the battlefield with a full-screen
+## composition, so a held key, an edge-resting pointer or a drag must not
+## drift the view out from under them; Paused keeps panning for deliberate
+## inspection. Gameplay dispatch keeps its own _playing() guard.
+func _camera_input_allowed() -> bool:
+	return not _shutting_down and (_session_phase == "Playing" or _session_phase == "Paused")
+
 ## Arrow keys and a mouse resting on the window edge pan the camera. The edge
 ## only counts while the window is focused, the pointer is inside the viewport
 ## and no drag is in progress. A headless display server reports the pointer
 ## parked at (0, 0), so it never edge-scrolls and smokes keep a still camera.
 ## Returns whether the camera moved this frame.
 func _scroll_camera(delta: float) -> bool:
-	# Start and Result cover the battlefield with a full-screen composition, so
-	# a held key or a pointer resting at an edge must not drift the opening view
-	# out from under it. Paused keeps panning for deliberate inspection.
-	if _shutting_down or (_session_phase != "Playing" and _session_phase != "Paused"):
+	if not _camera_input_allowed():
 		return false
 	var direction := Vector2.ZERO
 	direction.x = float(Input.is_physical_key_pressed(KEY_RIGHT)) \
 			- float(Input.is_physical_key_pressed(KEY_LEFT))
 	direction.y = float(Input.is_physical_key_pressed(KEY_DOWN)) \
 			- float(Input.is_physical_key_pressed(KEY_UP))
-	if direction == Vector2.ZERO and not _left_pressed \
+	if direction == Vector2.ZERO and not _left_pressed and not _right_pressed \
 			and not Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE) \
+			and not Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT) \
 			and DisplayServer.get_name() != "headless" and DisplayServer.window_is_focused():
 		direction = _edge_direction(get_viewport().get_mouse_position())
 	if direction == Vector2.ZERO:
@@ -681,6 +744,11 @@ func _pan_camera(relative: Vector2) -> void:
 	var world_per_pixel := camera.size / viewport_height
 	camera.position.x -= relative.x * world_per_pixel
 	camera.position.z -= relative.y * world_per_pixel
+	# The renderer reads the physics-interpolated transform, so every actual
+	# movement must resync it, and _process needs to know the view moved
+	# even when edge/key scrolling did not.
+	camera.reset_physics_interpolation()
+	_camera_drag_moved = true
 
 func _select_at(screen_position: Vector2, additive: bool) -> void:
 	var all_building_hit := _building_hit_at(screen_position, 0)
@@ -1269,6 +1337,8 @@ func request_quit() -> void:
 	if _shutting_down:
 		return
 	_shutting_down = true
+	_right_pressed = false
+	_right_drag_latched = false
 	var tree := get_tree()
 	if tree == null:
 		return
@@ -1321,6 +1391,8 @@ func _clear_reset_state() -> void:
 	_control_groups.clear()
 	_idle_cursor = 0
 	_armed_order = ""
+	_right_pressed = false
+	_right_drag_latched = false
 	_ug_drawer.reset()
 	_pending_placement_requests.clear()
 	_last_placement_refusal = {}
