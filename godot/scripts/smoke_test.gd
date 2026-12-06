@@ -96,6 +96,8 @@ func _mouse_drag(start: Vector2, finish: Vector2, button: int) -> void:
 		motion.button_mask = MOUSE_BUTTON_MASK_LEFT
 	elif button == MOUSE_BUTTON_MIDDLE:
 		motion.button_mask = MOUSE_BUTTON_MASK_MIDDLE
+	elif button == MOUSE_BUTTON_RIGHT:
+		motion.button_mask = MOUSE_BUTTON_MASK_RIGHT
 	Input.parse_input_event(motion)
 
 	var release := InputEventMouseButton.new()
@@ -116,6 +118,51 @@ func _key_tap(keycode: int, ctrl_pressed := false) -> void:
 	release.pressed = false
 	release.ctrl_pressed = ctrl_pressed
 	Input.parse_input_event(release)
+
+## Synchronous right-gesture primitives for the HPA-1350 probes: pushed
+## events reach _input immediately, so a probe can read controller state
+## between press, travel and release the way the gather legs read dispatch
+## status between press and release.
+func _push_right_press(position: Vector2) -> void:
+	var press := InputEventMouseButton.new()
+	press.button_index = MOUSE_BUTTON_RIGHT
+	press.position = position
+	press.pressed = true
+	get_tree().root.push_input(press)
+
+func _push_right_motion(from: Vector2, to: Vector2, with_right_mask := true) -> void:
+	var motion := InputEventMouseMotion.new()
+	motion.position = to
+	motion.relative = to - from
+	if with_right_mask:
+		motion.button_mask = MOUSE_BUTTON_MASK_RIGHT
+	get_tree().root.push_input(motion)
+
+func _push_right_release(position: Vector2) -> void:
+	var release := InputEventMouseButton.new()
+	release.button_index = MOUSE_BUTTON_RIGHT
+	release.position = position
+	release.pressed = false
+	get_tree().root.push_input(release)
+
+## A right-gesture probe point: outside every HUD rect, off every building,
+## unit and resource pick, so a short-click dispatch there can only ever
+## queue a ground move. Vector2.INF when the visible frame offers none.
+func _gesture_ground_point(viewport_size: Vector2, main: Node) -> Vector2:
+	var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+	for row in [viewport_size.y - 30.0, viewport_size.y - 60.0, viewport_size.y * 0.5, 40.0]:
+		for column in range(20, int(viewport_size.x) - 20, 40):
+			var point := Vector2(float(column), row)
+			if hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(point)):
+				continue
+			if (main.call("_building_at", point, 0) as Node3D) != null:
+				continue
+			if (main.call("_nearest_view", "unit_views", point, 0) as Node3D) != null:
+				continue
+			if (main.call("_resource_at", point) as Node3D) != null:
+				continue
+			return point
+	return Vector2.INF
 
 func _find_unit(units: Array[Node], id: int) -> Node3D:
 	for unit in units:
@@ -4513,6 +4560,307 @@ func _run() -> void:
 	if camera_after_pan.distance_to(camera_before_pan) <= 0.1:
 		_fail("middle-drag did not pan the camera")
 		return
+
+	# HPA-1350 right-button gesture: a world press only arms a potential
+	# drag, the release owns the short-click dispatch at the press point,
+	# and a >= 6 px travel latches a pan that never selects or dispatches.
+	# Every click point below is derived from the live frame (HUD rects and
+	# the real pick paths), never a hard-coded world coordinate.
+	var gesture_controller := get_node("Main")
+	var gesture_camera_position := camera.position
+	var gesture_ground := _gesture_ground_point(viewport_size, gesture_controller)
+	if gesture_ground == Vector2.INF:
+		_fail("no clear ground point for the right-gesture probes")
+		return
+	# A 6 px right drag pans once and issues nothing: the empty selection
+	# makes any accidental dispatch loudly visible in the feedback revision.
+	var gesture_revision := int(GrusBridge.command_feedback_revision())
+	var gesture_camera := Vector2(camera.position.x, camera.position.z)
+	_mouse_drag(gesture_ground, gesture_ground + Vector2(6.0, 0.0), MOUSE_BUTTON_RIGHT)
+	await get_tree().process_frame
+	var gesture_panned := Vector2(camera.position.x, camera.position.z)
+	if gesture_panned.distance_to(gesture_camera) <= 0.3:
+		_fail("a 6 px right drag did not pan the camera: %s vs %s" % [gesture_camera, gesture_panned])
+		return
+	if int(GrusBridge.command_feedback_revision()) != gesture_revision \
+			or not (gesture_controller.get("selected_ids") as Array).is_empty():
+		_fail("a 6 px right drag leaked a command or a selection change")
+		return
+
+	# The short-click dispatch: select the live worker through the real
+	# left-click path, then a 5 px press-travel-release must dispatch the
+	# move exactly once, on release, at the press point.
+	_push_sync_mouse_click(camera.unproject_position(unit_one.global_position), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	var short_click_ids: Array = gesture_controller.get("selected_ids")
+	if short_click_ids.size() != 1 or int(short_click_ids[0]) != int(unit_one.get_meta("unit_id", -1)):
+		_fail("the gesture probe could not select worker 1: %s" % [short_click_ids])
+		return
+	var short_click := _gesture_ground_point(viewport_size, gesture_controller)
+	if short_click == Vector2.INF:
+		_fail("no clear ground point for the right short-click probe")
+		return
+	var short_revision := int(GrusBridge.command_feedback_revision())
+	command_status.text = "<no command issued>"
+	_push_right_press(short_click)
+	if command_status.text != "<no command issued>" \
+			or int(GrusBridge.command_feedback_revision()) != short_revision \
+			or gesture_controller.get("_right_pressed") != true:
+		_fail("the world right press dispatched a command or failed to arm the gesture: %s" % command_status.text)
+		return
+	_push_right_motion(short_click, short_click + Vector2(5.0, 0.0))
+	if gesture_controller.get("_right_drag_latched") == true:
+		_fail("a 5 px travel latched the right gesture below the 6 px threshold")
+		return
+	_push_right_release(short_click + Vector2(5.0, 0.0))
+	if command_status.text != "Move command queued":
+		_fail("the 5 px right short-click did not dispatch one move on release: %s" % command_status.text)
+		return
+	if not await _wait_until(_accepted_since.bind(short_revision), 10.0,
+			"the 5 px short-click move was not accepted by the sim"):
+		return
+	var short_ground: Vector2 = gesture_controller.call("_ground_target", short_click)
+	var short_task: Dictionary = GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1)))
+	if int(short_task.get("move_goal_x", -1)) != floori(short_ground.x) \
+			or int(short_task.get("move_goal_y", -1)) != floori(short_ground.y):
+		_fail("the short-click move did not target the press point's ground cell: task=%s ground=%s" % [
+			str(short_task), str(short_ground)])
+		return
+
+	# A drag that crosses the STOP HUD control and returns to its origin
+	# stays latched: only the _input motion observation sees an excursion
+	# the all-unhandled path misses, so the release dispatches nothing.
+	var stop_button := get_node("Main/HUD/CommandPanel/OrderGrid/StopButton") as Button
+	if stop_button == null or not stop_button.is_visible_in_tree():
+		_fail("the STOP tile is missing for the right-gesture excursion probe")
+		return
+	var excursion_press := _gesture_ground_point(viewport_size, gesture_controller)
+	if excursion_press == Vector2.INF:
+		_fail("no clear ground point for the right-gesture excursion probe")
+		return
+	var excursion_apex := stop_button.get_global_rect().get_center()
+	if excursion_press.distance_to(excursion_apex) < 20.0:
+		_fail("the excursion press point sits inside the STOP tile's drag reach: %s" % str(excursion_press))
+		return
+	var excursion_revision := int(GrusBridge.command_feedback_revision())
+	var excursion_camera := camera.position
+	command_status.text = "<no command issued>"
+	_push_right_press(excursion_press)
+	_push_right_motion(excursion_press, excursion_apex)
+	_push_right_motion(excursion_apex, excursion_press)
+	_push_right_release(excursion_press)
+	await get_tree().process_frame
+	if command_status.text != "<no command issued>" \
+			or int(GrusBridge.command_feedback_revision()) != excursion_revision:
+		_fail("a right drag crossing the STOP tile and back lost its latch and dispatched: %s" % command_status.text)
+		return
+	if not camera.position.is_equal_approx(excursion_camera):
+		_fail("the out-and-back right drag left the camera displaced: %s vs %s" % [
+			excursion_camera, camera.position])
+		return
+
+	# An armed attack-move survives a right drag and is consumed only by
+	# the next short click (the design's Q arm, written with the existing
+	# A arm until that key lands).
+	_key_tap(KEY_A)
+	await get_tree().process_frame
+	if str(gesture_controller.get("_armed_order")) != "attack_move":
+		_fail("the gesture probe could not arm attack-move with A: %s" % [
+			str(gesture_controller.get("_armed_order"))])
+		return
+	var armed_press := _gesture_ground_point(viewport_size, gesture_controller)
+	if armed_press == Vector2.INF:
+		_fail("no clear ground point for the armed right-drag probe")
+		return
+	var armed_revision := int(GrusBridge.command_feedback_revision())
+	_push_right_press(armed_press)
+	_push_right_motion(armed_press, armed_press + Vector2(10.0, 0.0))
+	_push_right_release(armed_press + Vector2(10.0, 0.0))
+	await get_tree().process_frame
+	if str(gesture_controller.get("_armed_order")) != "attack_move" \
+			or command_status.text != "Attack-move: right-click a ground target":
+		_fail("an armed attack-move did not survive a latched right drag: order=%s status=%s" % [
+			str(gesture_controller.get("_armed_order")), command_status.text])
+		return
+	# The drag panned the view, so the consuming short click re-derives its
+	# ground target from the live frame before dispatching.
+	var armed_click := _gesture_ground_point(viewport_size, gesture_controller)
+	if armed_click == Vector2.INF:
+		_fail("no clear ground point for the post-drag armed short click")
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), armed_click, MOUSE_BUTTON_RIGHT)
+	if str(gesture_controller.get("_armed_order")) != "" \
+			or command_status.text != "Attack-move queued":
+		_fail("the short click after the drag did not consume the armed order: order=%s status=%s" % [
+			str(gesture_controller.get("_armed_order")), command_status.text])
+		return
+	# The queue is the controller contract; an all-Worker attack-move
+	# settles as the sim's authoritative NotCombatant rejection, and that
+	# verdict must land before the next probe baselines its own revision.
+	if not await _wait_until(func():
+			return int(GrusBridge.command_feedback_revision()) > armed_revision,
+			10.0, "the post-drag armed attack-move never settled a sim verdict",
+			func(): return str(GrusBridge.command_feedback())):
+		return
+	if not str(GrusBridge.command_feedback()).contains("NotCombatant"):
+		_fail("the post-drag armed attack-move settled an unexpected verdict: %s" % GrusBridge.command_feedback())
+		return
+
+	# One motion without the right mask cancels the active gesture: a lost
+	# release can never turn a later release into a dispatch or a pan.
+	var lost_press := _gesture_ground_point(viewport_size, gesture_controller)
+	if lost_press == Vector2.INF:
+		_fail("no clear ground point for the lost-mask right-gesture probe")
+		return
+	var lost_revision := int(GrusBridge.command_feedback_revision())
+	var lost_camera := camera.position
+	command_status.text = "<no command issued>"
+	_push_right_press(lost_press)
+	_push_right_motion(lost_press, lost_press + Vector2(8.0, 0.0), false)
+	if gesture_controller.get("_right_pressed") == true:
+		_fail("a motion without the right mask kept the gesture alive")
+		return
+	if not camera.position.is_equal_approx(lost_camera):
+		_fail("the missing-mask motion panned the cleared gesture's camera")
+		return
+	_push_right_release(lost_press)
+	await get_tree().process_frame
+	if command_status.text != "<no command issued>" \
+			or int(GrusBridge.command_feedback_revision()) != lost_revision:
+		_fail("a release after a missing-mask motion dispatched a command: %s" % command_status.text)
+		return
+
+	# An active build placement survives a right drag (ghost follows the
+	# panned view, no spend, no generation bump) and a short right click
+	# still cancels it without closing the Defense submenu.
+	var gesture_turret_tile := get_node("Main/HUD/CommandPanel/BuildGrid/GunTurretButton") as Button
+	if gesture_turret_tile == null:
+		_fail("the GunTurret build tile is missing for the placement right-drag probe")
+		return
+	if not await _arm_defense(gesture_controller, gesture_turret_tile, "GunTurret"):
+		return
+	var placement_generation := int(gesture_controller.get("_placement_generation"))
+	var placement_revision := int(GrusBridge.command_feedback_revision())
+	var placement_press := _gesture_ground_point(viewport_size, gesture_controller)
+	if placement_press == Vector2.INF:
+		_fail("no clear ground point for the placement right-drag probe")
+		return
+	var ghost_box := gesture_controller.get("_preview_box") as Node3D
+	_push_right_press(placement_press)
+	_push_right_motion(placement_press, placement_press + Vector2(60.0, 0.0))
+	await get_tree().process_frame
+	if str(gesture_controller.get("_placement_kind")) != "GunTurret" \
+			or int(gesture_controller.get("_placement_generation")) != placement_generation \
+			or int(GrusBridge.command_feedback_revision()) != placement_revision \
+			or ghost_box == null or not ghost_box.visible:
+		_fail("a right drag canceled the armed placement or hid its ghost: kind=%s ghost=%s" % [
+			str(gesture_controller.get("_placement_kind")),
+			str(ghost_box != null and ghost_box.visible)])
+		return
+	var ghost_after_drag := ghost_box.global_position
+	_push_right_motion(placement_press + Vector2(60.0, 0.0), placement_press + Vector2(90.0, 0.0))
+	await get_tree().process_frame
+	if not ghost_box.visible or ghost_box.global_position.is_equal_approx(ghost_after_drag):
+		_fail("the placement ghost did not follow the drag's panned view")
+		return
+	_push_right_release(placement_press + Vector2(90.0, 0.0))
+	if str(gesture_controller.get("_placement_kind")) != "GunTurret":
+		_fail("the latched placement drag release canceled the mode")
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), placement_press, MOUSE_BUTTON_RIGHT)
+	if str(gesture_controller.get("_placement_kind")) != "" \
+			or str(gesture_controller.get("_menu")) != "defense" \
+			or ghost_box.visible:
+		_fail("the short right click did not cancel the placement inside the Defense submenu: kind=%s menu=%s" % [
+			str(gesture_controller.get("_placement_kind")), str(gesture_controller.get("_menu"))])
+		return
+	SmokeHelpers.push_mouse_click(get_tree(),
+		(get_node("Main/HUD/CommandPanel/BackButton") as Button).get_global_rect().get_center(),
+		MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(gesture_controller.get("_menu")) != "root":
+		_fail("Back did not restore the root row after the placement cancel: %s" % [
+			str(gesture_controller.get("_menu"))])
+		return
+
+	# Phase edges kill the gesture: a Playing press dies at the pause edge
+	# (no masked pan, no release dispatch), while a Paused press may pan and
+	# still dies at the resume edge before its release. The worker is pinned
+	# idle first so its move goal is a stable -1 only a real dispatch could
+	# change.
+	var gesture_stop_revision := int(GrusBridge.command_feedback_revision())
+	_key_tap(KEY_S)
+	await get_tree().process_frame
+	if command_status.text != "Stop command queued":
+		_fail("the gesture phase probe could not stop worker 1: %s" % command_status.text)
+		return
+	if not await _wait_until(func():
+			return int(GrusBridge.command_feedback_revision()) > gesture_stop_revision \
+				and str(GrusBridge.command_feedback()).begins_with("Command accepted") \
+				and str(GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1))).get("task", "")) == "Idle",
+			10.0, "the gesture phase probe's stop never settled worker 1 idle"):
+		return
+	var phase_press := _gesture_ground_point(viewport_size, gesture_controller)
+	if phase_press == Vector2.INF:
+		_fail("no clear ground point for the phase-edge gesture probes")
+		return
+	var phase_camera := camera.position
+	var phase_revision := int(GrusBridge.command_feedback_revision())
+	var phase_task: Dictionary = GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1)))
+	command_status.text = "<no command issued>"
+	_push_right_press(phase_press)
+	if gesture_controller.get("_right_pressed") != true:
+		_fail("the Playing world press did not acquire the phase-edge gesture")
+		return
+	_key_tap(KEY_ESCAPE)
+	if not await _wait_until(func():
+			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
+			10.0, "Esc did not pause for the gesture phase probe"):
+		return
+	if gesture_controller.get("_right_pressed") == true:
+		_fail("the Playing->Paused phase edge did not clear the active right gesture")
+		return
+	_push_right_motion(phase_press, phase_press + Vector2(12.0, 0.0))
+	if not camera.position.is_equal_approx(phase_camera):
+		_fail("a masked motion after the phase edge panned a dead gesture")
+		return
+	_push_right_release(phase_press + Vector2(12.0, 0.0))
+	for _gesture_frame in range(3):
+		await get_tree().physics_frame
+	if command_status.text != "<no command issued>" \
+			or int(GrusBridge.command_feedback_revision()) != phase_revision:
+		_fail("the release after the pause edge dispatched a command: %s" % command_status.text)
+		return
+	var paused_camera := camera.position
+	_push_right_press(phase_press)
+	_push_right_motion(phase_press, phase_press + Vector2(40.0, 0.0))
+	if camera.position.is_equal_approx(paused_camera):
+		_fail("a right drag in Paused did not pan the camera")
+		return
+	_key_tap(KEY_ESCAPE)
+	if not await _wait_until(func():
+			return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
+			10.0, "Esc did not resume for the gesture phase probe"):
+		return
+	if gesture_controller.get("_right_pressed") == true:
+		_fail("the Paused->Playing resume edge did not clear the Paused-acquired gesture")
+		return
+	_push_right_release(phase_press + Vector2(40.0, 0.0))
+	for _gesture_frame in range(3):
+		await get_tree().physics_frame
+	var resumed_task: Dictionary = GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1)))
+	if command_status.text != "<no command issued>" \
+			or int(GrusBridge.command_feedback_revision()) != phase_revision \
+			or int(resumed_task.get("move_goal_x", -1)) != int(phase_task.get("move_goal_x", -1)) \
+			or int(resumed_task.get("move_goal_y", -1)) != int(phase_task.get("move_goal_y", -1)):
+		_fail("the Paused press became a Playing order across resume: status=%s revision=%d->%d task=%s->%s" % [
+			command_status.text, phase_revision, int(GrusBridge.command_feedback_revision()),
+			str(phase_task), str(resumed_task)])
+		return
+	camera.position = gesture_camera_position
+	camera.reset_physics_interpolation()
+	await get_tree().process_frame
 
 	_mouse_click(camera.unproject_position(unit_one.global_position), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
