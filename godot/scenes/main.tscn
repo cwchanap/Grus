@@ -94,6 +94,22 @@ corner_radius_top_right = 3
 corner_radius_bottom_right = 3
 corner_radius_bottom_left = 3
 
+[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_shortcut_badge"]
+content_margin_left = 2.0
+content_margin_top = 0.0
+content_margin_right = 2.0
+content_margin_bottom = 0.0
+bg_color = Color(0.05, 0.09, 0.13, 0.92)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.45, 0.85, 1, 1)
+corner_radius_top_left = 2
+corner_radius_top_right = 2
+corner_radius_bottom_right = 2
+corner_radius_bottom_left = 2
+
 [node name="Main" type="Node3D"]
 script = ExtResource("2_controller")
 
@@ -600,7 +616,8 @@ custom_minimum_size = Vector2(60, 60)
 layout_mode = 2
 theme_type_variation = &"OrderButton"
 toggle_mode = true
-tooltip_text = "Stop immediately (S)"
+tooltip_text = "Stop immediately (E)"
+accessibility_name = "Stop (E)"
 icon_alignment = 1
 
 [node name="ActionLabel" type="Label" parent="HUD/CommandPanel/OrderGrid/StopButton"]
@@ -620,13 +637,34 @@ theme_override_font_sizes/font_size = 11
 text = "Stop"
 horizontal_alignment = 1
 
+[node name="ShortcutBadge" type="Label" parent="HUD/CommandPanel/OrderGrid/StopButton"]
+layout_mode = 1
+anchors_preset = 1
+anchor_left = 1.0
+anchor_right = 1.0
+offset_left = -16.0
+offset_top = 3.0
+offset_right = -3.0
+offset_bottom = 15.0
+grow_horizontal = 0
+mouse_filter = 2
+theme_override_colors/font_color = Color(0.78, 0.95, 1, 1)
+theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
+theme_override_constants/outline_size = 4
+theme_override_font_sizes/font_size = 10
+theme_override_styles/normal = SubResource("StyleBoxFlat_shortcut_badge")
+text = "E"
+horizontal_alignment = 1
+vertical_alignment = 1
+
 [node name="AttackMoveButton" type="Button" parent="HUD/CommandPanel/OrderGrid"]
 metadata/order = "attack_move"
 custom_minimum_size = Vector2(60, 60)
 layout_mode = 2
 theme_type_variation = &"OrderButton"
 toggle_mode = true
-tooltip_text = "Attack-move: arm, then right-click a ground target (A)"
+tooltip_text = "Attack-move: arm, then right-click a ground target (Q)"
+accessibility_name = "Attack-move (Q)"
 icon_alignment = 1
 
 [node name="ActionLabel" type="Label" parent="HUD/CommandPanel/OrderGrid/AttackMoveButton"]
@@ -645,6 +683,26 @@ theme_override_constants/outline_size = 5
 theme_override_font_sizes/font_size = 11
 text = "A-Move"
 horizontal_alignment = 1
+
+[node name="ShortcutBadge" type="Label" parent="HUD/CommandPanel/OrderGrid/AttackMoveButton"]
+layout_mode = 1
+anchors_preset = 1
+anchor_left = 1.0
+anchor_right = 1.0
+offset_left = -16.0
+offset_top = 3.0
+offset_right = -3.0
+offset_bottom = 15.0
+grow_horizontal = 0
+mouse_filter = 2
+theme_override_colors/font_color = Color(0.78, 0.95, 1, 1)
+theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
+theme_override_constants/outline_size = 4
+theme_override_font_sizes/font_size = 10
+theme_override_styles/normal = SubResource("StyleBoxFlat_shortcut_badge")
+text = "Q"
+horizontal_alignment = 1
+vertical_alignment = 1
 
 [node name="GatherButton" type="Button" parent="HUD/CommandPanel/OrderGrid"]
 metadata/order = "gather"
@@ -704,6 +762,7 @@ custom_minimum_size = Vector2(60, 60)
 layout_mode = 2
 theme_type_variation = &"OrderButton"
 tooltip_text = "Cancel placement or armed order (Esc)"
+accessibility_name = "Cancel (Esc)"
 icon_alignment = 1
 
 [node name="ActionLabel" type="Label" parent="HUD/CommandPanel/OrderGrid/CancelButton"]
@@ -722,6 +781,26 @@ theme_override_constants/outline_size = 5
 theme_override_font_sizes/font_size = 11
 text = "Cancel"
 horizontal_alignment = 1
+
+[node name="ShortcutBadge" type="Label" parent="HUD/CommandPanel/OrderGrid/CancelButton"]
+layout_mode = 1
+anchors_preset = 1
+anchor_left = 1.0
+anchor_right = 1.0
+offset_left = -24.0
+offset_top = 3.0
+offset_right = -3.0
+offset_bottom = 15.0
+grow_horizontal = 0
+mouse_filter = 2
+theme_override_colors/font_color = Color(0.78, 0.95, 1, 1)
+theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
+theme_override_constants/outline_size = 4
+theme_override_font_sizes/font_size = 10
+theme_override_styles/normal = SubResource("StyleBoxFlat_shortcut_badge")
+text = "Esc"
+horizontal_alignment = 1
+vertical_alignment = 1
 
 [node name="BuildHeading" type="Label" parent="HUD/CommandPanel"]
 layout_mode = 0
@@ -1286,7 +1365,7 @@ theme_override_font_sizes/normal_font_size = 14
 bbcode_enabled = true
 scroll_active = false
 autowrap_mode = 0
-text = "[center][img=18x18 alt=\"Left mouse button\"]res://assets/ui/icons/status/mouse_left.png[/img] Select: left click / drag / Shift   ·   [img=18x18 alt=\"Right mouse button\"]res://assets/ui/icons/status/mouse_right.png[/img] Command: right click   ·   Attack-move: A then right click   ·   Stop: S
-[img=18x18 alt=\"Pause action\"]res://assets/ui/icons/actions/pause.png[/img] Pause: Esc when no menu/targeting is open   ·   Underground: Tab   ·   [img=18x18 alt=\"Mouse wheel\"]res://assets/ui/icons/status/mouse_wheel.png[/img] Camera: wheel / middle-drag   ·   Minimap: click to recenter[/center]"
+text = "[center][img=18x18 alt=\"Left mouse button\"]res://assets/ui/icons/status/mouse_left.png[/img] Select: left click / drag / Shift   ·   [img=18x18 alt=\"Right mouse button\"]res://assets/ui/icons/status/mouse_right.png[/img] Command: right click (on release)   ·   Attack-move: Q then right click   ·   Stop: E
+[img=18x18 alt=\"Pause action\"]res://assets/ui/icons/actions/pause.png[/img] Pause: Esc when no menu/targeting is open   ·   Underground: Tab   ·   [img=18x18 alt=\"Mouse wheel\"]res://assets/ui/icons/status/mouse_wheel.png[/img] Camera: WASD / arrows · wheel · right or middle drag · edge   ·   Minimap: click to recenter[/center]"
 
 [node name="StoryIntro" parent="HUD" instance=ExtResource("18_story_intro")]

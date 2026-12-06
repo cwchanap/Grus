@@ -46,6 +46,35 @@ func _fail(message: String) -> void:
 func _controls_cue_alt_error(controls: RichTextLabel, expected: Dictionary) -> String:
 	return SmokeHelpers.inline_image_alt_error(controls, expected, "ControlsLabel")
 
+## HPA-1350 shortcut badges: scene-authored Q/E/Esc labels on the order
+## tiles. Checks content, pointer pass-through configuration, visibility and
+## geometry against the 60x60 tile and the bottom ActionLabel in whatever
+## HUD state the journey currently shows. Returns "" or an explicit error.
+func _shortcut_badge_error(order_buttons: Dictionary) -> String:
+	for spec in [["AttackMoveButton", "Q"], ["StopButton", "E"], ["CancelButton", "Esc"]]:
+		var button: Button = order_buttons[spec[0]]
+		var badge := button.get_node_or_null("ShortcutBadge") as Label
+		if badge == null:
+			return "%s is missing its scene-authored ShortcutBadge label" % spec[0]
+		if badge.text != spec[1]:
+			return "%s badge must read '%s': '%s'" % [spec[0], spec[1], badge.text]
+		if badge.mouse_filter != Control.MOUSE_FILTER_IGNORE:
+			return "%s badge must not intercept the pointer" % spec[0]
+		if not badge.is_visible_in_tree():
+			return "%s badge is not visible in the tree" % spec[0]
+		var button_rect := button.get_global_rect()
+		if not button_rect.encloses(badge.get_global_rect()):
+			return "%s badge escapes its tile: badge=%s tile=%s" % [
+				spec[0], badge.get_global_rect(), button_rect]
+		if not button_rect.encloses(badge.get_global_rect().grow(2.0)):
+			return "%s badge sits closer than 2 px to its tile edge: badge+2px=%s tile=%s" % [
+				spec[0], badge.get_global_rect().grow(2.0), button_rect]
+		var action := button.get_node_or_null("ActionLabel") as Label
+		if action != null and badge.get_global_rect().intersects(action.get_global_rect()):
+			return "%s badge overlaps its ActionLabel: badge=%s label=%s" % [
+				spec[0], badge.get_global_rect(), action.get_global_rect()]
+	return ""
+
 func _modifier_event(keycode: int, pressed: bool) -> void:
 	var event := InputEventKey.new()
 	event.keycode = keycode
@@ -3455,12 +3484,12 @@ func _run() -> void:
 		return
 	var controls_label := controls_node as RichTextLabel
 	var controls_text := controls_label.get_parsed_text().to_lower()
-	for token in ["right click", "minimap", "esc"]:
+	for token in ["right click", "minimap", "esc", "wheel", "edge"]:
 		if not controls_text.contains(token):
 			_fail("ControlsLabel is missing '%s': %s" % [token, controls_label.get_parsed_text()])
 			return
 	var control_words := controls_text.replace("\n", " ").split(" ", false)
-	for token in ["a", "s"]:
+	for token in ["q", "e", "wasd", "arrows"]:
 		if not token in control_words:
 			_fail("ControlsLabel is missing standalone token '%s': %s" % [
 				token, controls_label.get_parsed_text()])
@@ -3475,12 +3504,13 @@ func _run() -> void:
 	control_mappings = control_mappings.strip_edges()
 	for mapping in [
 			"select: left click / drag / shift",
-			"command: right click",
-			"attack-move: a then right click",
-			"stop: s",
+			"command: right click (on release)",
+			"attack-move: q then right click",
+			"stop: e",
 			"pause: esc",
 			"underground: tab",
-			"camera: wheel / middle-drag",
+			"camera: wasd / arrows",
+			"right or middle drag",
 			"minimap: click to recenter"]:
 		if not control_mappings.contains(mapping):
 			_fail("ControlsLabel lost the documented mapping '%s': %s" % [
@@ -3616,6 +3646,14 @@ func _run() -> void:
 	if controls_text_size.x > controls_region.x + 0.5 or controls_text_size.y > controls_region.y + 0.5:
 		_fail("ControlsLabel text does not fit its allocated region: text=%s region=%s" % [
 			controls_text_size, controls_region])
+		return
+	# The non-wrapping strip must also fit inside its own control box, not
+	# only inside the stylebox margins (HPA-1350: longer camera wording).
+	if controls_label.get_content_width() > controls_label.size.x \
+			or controls_label.get_content_height() > controls_label.size.y:
+		_fail("ControlsLabel content overflows its own size: content=%d x %d size=%.0f x %.0f" % [
+			controls_label.get_content_width(), controls_label.get_content_height(),
+			controls_label.size.x, controls_label.size.y])
 		return
 	for control in [objectives, start_button, controls_label]:
 		if not viewport_rect.encloses(control.get_global_rect()):
@@ -6021,6 +6059,17 @@ func _run() -> void:
 		if button.size.x < 56.0 or absf(button.size.x - button.size.y) > 0.5:
 			_fail("%s does not render the round order plate square: %s" % [spec[0], button.size])
 			return
+	# HPA-1350: the tiles must advertise the real keys — A/S are camera
+	# keys now, so tooltip and accessibility name carry Q/E/Esc verbatim.
+	for key_spec in [["AttackMoveButton", "Attack-move: arm, then right-click a ground target (Q)", "Attack-move (Q)"],
+			["StopButton", "Stop immediately (E)", "Stop (E)"],
+			["CancelButton", "Cancel placement or armed order (Esc)", "Cancel (Esc)"]]:
+		var key_button: Button = order_buttons[key_spec[0]]
+		if key_button.tooltip_text != key_spec[1] or key_button.accessibility_name != key_spec[2]:
+			_fail("%s must advertise '%s' / '%s': tooltip='%s' accessibility='%s'" % [
+				key_spec[0], key_spec[1], key_spec[2],
+				key_button.tooltip_text, key_button.accessibility_name])
+			return
 	var fallback_resource := Vector2.INF
 	var fallback_resource_id := -1
 	var hud_surfaces := SmokeHelpers.hud_rects(get_node("Main/HUD"))
@@ -6199,7 +6248,13 @@ func _run() -> void:
 	# worker must settle idle — ordinary arrival at an old goal must never
 	# read as this probe's pass.
 	var stop_revision := int(GrusBridge.command_feedback_revision())
-	SmokeHelpers.push_mouse_click(get_tree(), order_buttons["StopButton"].get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	# HPA-1350: this dispatch lands on the E badge's own rect — the badge
+	# must pass the press through to the tile, which queues the Stop.
+	var stop_badge := order_buttons["StopButton"].get_node_or_null("ShortcutBadge") as Label
+	if stop_badge == null:
+		_fail("StopButton is missing its ShortcutBadge for the pass-through click probe")
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), stop_badge.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	if str(command_status.text) != "Stop command queued" \
 			or str(get_node("Main").get("_armed_order")) != "":
 		_fail("Stop tile did not execute immediately: %s" % command_status.text)
@@ -6270,6 +6325,25 @@ func _run() -> void:
 		if (node as Button).is_visible_in_tree():
 			_fail("root build menu still shows the %s tile" % node.name)
 			return
+	# HPA-1350: the Q/E/Esc badges must read and sit right with the root
+	# row visible, and a badge's surface must never intercept the pointer —
+	# real motion onto the badge centre leaves the tile itself hovered.
+	var badge_error := _shortcut_badge_error(order_buttons)
+	if not badge_error.is_empty():
+		_fail(badge_error)
+		return
+	var attack_badge := order_buttons["AttackMoveButton"].get_node("ShortcutBadge") as Label
+	var badge_hover := InputEventMouseMotion.new()
+	badge_hover.position = attack_badge.get_global_rect().get_center()
+	get_tree().root.push_input(badge_hover)
+	await get_tree().process_frame
+	if not (order_buttons["AttackMoveButton"] as Button).is_hovered():
+		_fail("motion onto the AttackMove badge centre did not leave its tile hovered")
+		return
+	var badge_clear := InputEventMouseMotion.new()
+	badge_clear.position = Vector2(TEST_VIEWPORT_SIZE) * 0.5
+	get_tree().root.push_input(badge_clear)
+	await get_tree().process_frame
 	var menu_revision := int(GrusBridge.command_feedback_revision())
 	var menu_selection := (crossover_main.get("selected_ids") as Array).duplicate()
 	# A click at a hidden tile's last laid-out rect must reach no build control:
@@ -6432,6 +6506,11 @@ func _run() -> void:
 	var city_menu_error = await SmokeHelpers.open_build_menu(get_tree(), bunkhouse_tile)
 	if not city_menu_error.is_empty():
 		_fail(city_menu_error)
+		return
+	# HPA-1350: the same badge contract with the City submenu open.
+	var city_badge_error := _shortcut_badge_error(order_buttons)
+	if not city_badge_error.is_empty():
+		_fail(city_badge_error)
 		return
 	# HPA-698 command-tile states through the real control tree: the idle
 	# field is the quiet plate, a true lock keeps the painted locked frame,

@@ -69,7 +69,7 @@ Systems tick in a fixed order (waves → underground → heat → combat → mov
 
 ## HPA-472 combat and match lifecycle
 
-Combat runs in `grus-sim` on the same fixed tick: melee/ranged range and cooldowns, attack-move acquisition with pursuit, and building attacks that path to the nearest walkable perimeter and range-check against `Footprint::closest_point`. Godot stays presentational: contextual right-click attacks on enemy units/buildings, `A`-armed attack-move, health bars and role markers on unit/building views, and transient tracer/hit/death effects with a generated audio blip — all driven by Playing-gated `CombatEvents` drained from the bridge.
+Combat runs in `grus-sim` on the same fixed tick: melee/ranged range and cooldowns, attack-move acquisition with pursuit, and building attacks that path to the nearest walkable perimeter and range-check against `Footprint::closest_point`. Godot stays presentational: contextual right-click attacks on enemy units/buildings, `Q`-armed attack-move, health bars and role markers on unit/building views, and transient tracer/hit/death effects with a generated audio blip — all driven by Playing-gated `CombatEvents` drained from the bridge.
 
 The match lifecycle is simulated-side: the skirmish boots into **Start** (gameplay orders reject with `SessionLocked`), the Start button moves to **Playing**, and `Esc` or the Pause button toggles **Paused** (sim and cosmetics freeze; interpolation collapses `previous = current` so nothing oscillates). In HPA-449, aliens destroying the sole Research Center settles **Result/Defeat**; since HPA-188, reaching the 24,000-point research target settles **Result/Victory** for Team 1 through the same session path. Later gameplay mutation is rejected. Restart/Quit belong to Result: Restart reseeds one fresh match — no duplicate nodes, stale ids, leftover selection/control groups, or lingering effects; Quit exits the app. Workers, buildings, and construction sites die with full economy/occupancy/queue cleanup.
 
@@ -202,11 +202,11 @@ The Start overlay shows a compact first-run controls label until the match start
 
 ```text
 Select: left click / drag / Shift
-Command: right click
-Attack-move: A then right click
-Stop: S
+Command: right click (on release)
+Attack-move: Q then right click
+Stop: E
 Pause: Esc when no menu/targeting is open · Underground: Tab
-Camera: wheel / middle-drag
+Camera: WASD / arrows · wheel · right or middle drag · edge
 Minimap: click to recenter
 ```
 
@@ -215,16 +215,16 @@ The full reference:
 - Left click: select a friendly unit or building — a unit keeps the click unless a real opaque building silhouette in front of the unit's visible geometry wins it (the unit's mesh depth when the ray meets its body, otherwise its ground-level body reference); a fallback-only building hit never steals a unit
 - Shift + left click: add to selection
 - Left drag: box select
-- Right click: contextual — gather on a resource, resume construction on an incomplete friendly building, attack an enemy unit/building only while the selection holds a combatant (an enemy body pixel behind an opaque building of either team is not targetable, so that click stays a move; and when the click names a gather/resume target only a direct silhouette hit on the enemy preempts it — a 20 px fallback pick cannot), set a rally point when a producer is selected, otherwise move
-- `A`: arm attack-move; the next right-click moves to the ground point and engages enemies acquired on the way
-- `S`: stop selected units
+- Right click: contextual — fires on release, at the press target, and only when the pointer travelled less than 6 px since the press; a right drag of 6 px or more pans the camera and issues nothing (it still cancels armed placement/targeting on a short click). Gather on a resource, resume construction on an incomplete friendly building, attack an enemy unit/building only while the selection holds a combatant (an enemy body pixel behind an opaque building of either team is not targetable, so that click stays a move; and when the click names a gather/resume target only a direct silhouette hit on the enemy preempts it — a 20 px fallback pick cannot), set a rally point when a producer is selected, otherwise move
+- `Q`: arm attack-move; the next right-click moves to the ground point and engages enemies acquired on the way
+- `E`: stop selected units
 - `Tab`: toggle the underground panel (also when a panel button holds focus)
 - `Esc`: close an open underground panel without pausing; otherwise cancel armed placement, clear an armed order, close an open build submenu, or pause/resume — one layer per press
 - `Ctrl+1` through `Ctrl+9`: assign a control group
 - `1` through `9`: recall a control group
 - Mouse wheel: zoom
-- Middle drag: pan the camera
-- Arrow keys, or resting the mouse on a window edge: pan the camera (WASD stays free for unit orders); the view stays on the map
+- Middle drag or right drag: pan the camera
+- Arrow keys or WASD, or resting the mouse on a window edge: pan the camera; the view stays on the map
 - Minimap (bottom left): left-click recenters the camera on that map cell (view only — no commands, no reveal)
 - Build buttons (bottom panel): the root row shows City and Defense; either opens that submenu (no command, no selection change) with Back first. City holds Bunkhouse/Depot/Barracks/Coal Furnace, Defense holds Wall/Gate/Gun Turret plus the research-gated Flame Tower (25%) and Crystal Lance (50%). Back cancels an active placement and returns to the root row. Placement stays a separate targeting mode: Wall and Gate stay armed for consecutive left-clicks. Locked towers show their unlock threshold in the tooltip and enable when banked research reaches it. Placement needs no worker selection — no selection, a soldier or a building selection all place the same way without changing it: a valid footprint is paid once and staffed automatically by up to four idle or gathering workers, and a site with no reachable worker waits without progress. A footprint with no possible approach cell rejects. The ground preview renders green when valid and red when blocked; right-click or `Esc` cancels placement without issuing a world command and without closing the submenu. Selecting an incomplete friendly site keeps its health and construction percent and replaces the rally row with the live builder readout — `Builders n / 4 · k× speed · t s left`, `0× speed · Waiting for workers` with none assigned, `0× speed · Workers en route` while they walk, and the em dash instead of a countdown while Paused; a completed site restores its normal rally/queue panel and enemy sites never show a builder line.
 - Train buttons: on the root row (hidden while a build submenu is open), queue Worker on a selected Research Center, or Guard/Rifleman on a selected Barracks
