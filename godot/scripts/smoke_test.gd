@@ -6,11 +6,12 @@ const TEST_VIEWPORT_SIZE := Vector2i(1280, 720)
 ## at run time, never copied from the fixture into GDScript.
 const EXPANSION_SALVAGE_ID := 14
 
-## HPA-698 framing: the opening orthographic size is closer than the former
-## 72.0 default so the real starting base reads larger, and one player
-## wheel-zoom must still reach that former coverage. Both are contracts on
-## the authored scene, not on any copied fixture coordinates.
-const INITIAL_CAMERA_SIZE := 54.0
+## HPA-1350 framing contracts on the authored scene, never on copied fixture
+## coordinates: the authored opening is 27.0 and the legacy coverage legs run
+## at the recorded 54.0 wide baseline reached by real wheel input, while the
+## prior 72.0 wide probe stays reachable.
+const INITIAL_CAMERA_SIZE := 27.0   # authored default — the initial framing contract only
+const WIDE_CAMERA_SIZE := 54.0       # legacy coverage: every leg that was authored at the old default
 const PRIOR_CAMERA_SIZE := 72.0
 
 const HudHelpers := preload("res://scripts/hud_helpers.gd")
@@ -887,9 +888,10 @@ func _capture_board_states(camera: Camera3D) -> bool:
 				or int(main.get("selected_building_id")) != -1 \
 				or str(main.get("_placement_kind")) != "" or preview_box.visible \
 				or heading.text != "BUILD" or not root_row.is_visible_in_tree() \
-				or back_button.is_visible_in_tree() or build_grid.is_visible_in_tree():
-			return "board A is not the root/no-selection state: menu=%s units=%s building=%s placement=%s heading=%s" % [
-				main.get("_menu"), main.get("selected_ids"), main.get("selected_building_id"),
+				or back_button.is_visible_in_tree() or build_grid.is_visible_in_tree() \
+				or not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
+			return "board A is not the root/no-selection state at size %.1f: menu=%s units=%s building=%s placement=%s heading=%s" % [
+				camera.size, main.get("_menu"), main.get("selected_ids"), main.get("selected_building_id"),
 				main.get("_placement_kind"), heading.text]
 		return ""
 	var board_root_error := str(board_root_state.call())
@@ -898,7 +900,7 @@ func _capture_board_states(camera: Camera3D) -> bool:
 	if not board_root_error.is_empty():
 		_fail(board_root_error)
 		return false
-	print("HPA1349_BOARD_A menu=root selection=none captures=1280x720,1920x1080")
+	print("HPA1349_BOARD_A menu=root selection=none camera_size=%.1f captures=1280x720,1920x1080" % camera.size)
 
 	var arm_revision := int(GrusBridge.command_feedback_revision())
 	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
@@ -915,14 +917,24 @@ func _capture_board_states(camera: Camera3D) -> bool:
 		_fail("board B: the real GunTurret click did not arm placement without a command")
 		return false
 	var anchor := _defense_placement_anchor(1, "GunTurret")
+	var board_wide := false
 	if anchor.x < 0:
-		_fail("board B: no valid explored GunTurret cell projects outside the HUD")
-		return false
+		# At the authored 27 opening most explored cells sit off-screen, so the
+		# armed-ghost capture falls back to the real-wheel 54 wide setup once.
+		if not await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, WIDE_CAMERA_SIZE):
+			_fail("board B: the wide fallback could not reach the %.1f camera size by real wheel input" % WIDE_CAMERA_SIZE)
+			return false
+		board_wide = true
+		anchor = _defense_placement_anchor(1, "GunTurret")
+		if anchor.x < 0:
+			_fail("board B: no valid explored GunTurret cell projects outside the HUD at the 27 or wide framing")
+			return false
 	var hover := InputEventMouseMotion.new()
 	hover.position = camera.unproject_position(Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25))
 	get_tree().root.push_input(hover)
 	await get_tree().process_frame
 	await get_tree().process_frame
+	var board_armed_size := camera.size
 	var board_armed_state := func() -> String:
 		var material := preview_box.material_override as StandardMaterial3D
 		if str(main.get("_menu")) != "defense" or str(main.get("_placement_kind")) != "GunTurret" \
@@ -930,6 +942,7 @@ func _capture_board_states(camera: Camera3D) -> bool:
 				or not gun_turret_button.is_visible_in_tree() or not back_button.is_visible_in_tree() \
 				or heading.text != "BUILD / DEFENSE" \
 				or not preview_box.visible or material == null \
+				or not is_equal_approx(camera.size, board_armed_size) \
 				or not (material.albedo_color.g > 0.7 and material.albedo_color.r < 0.5):
 			return "board B lost the armed green-ghost state: menu=%s placement=%s tile=%s back=%s heading=%s ghost=%s" % [
 				main.get("_menu"), main.get("_placement_kind"),
@@ -943,8 +956,8 @@ func _capture_board_states(camera: Camera3D) -> bool:
 		_fail(board_armed_error)
 		return false
 	var ghost_material := preview_box.material_override as StandardMaterial3D
-	print("HPA1349_BOARD_B menu=defense placement=GunTurret anchor=%s screen=%s ghost=%s captures=1280x720,1920x1080" % [
-		anchor, hover.position, ghost_material.albedo_color if ghost_material != null else null])
+	print("HPA1349_BOARD_B menu=defense placement=GunTurret camera_size=%.1f anchor=%s screen=%s ghost=%s captures=1280x720,1920x1080" % [
+		camera.size, anchor, hover.position, ghost_material.albedo_color if ghost_material != null else null])
 	# Cancel/return without a world click or spend, so the existing journey
 	# resumes from the same root/no-selection state it expects.
 	SmokeHelpers.push_mouse_click(get_tree(), hover.position, MOUSE_BUTTON_RIGHT)
@@ -955,6 +968,12 @@ func _capture_board_states(camera: Camera3D) -> bool:
 			or int(GrusBridge.command_feedback_revision()) != arm_revision:
 		_fail("board B right-click did not clear placement while keeping Defense open or leaked a command")
 		return false
+	# The captures are done: return the authored 27 framing before the
+	# return-to-root tail so board A's root predicate holds on its size again.
+	if board_wide:
+		if not await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, INITIAL_CAMERA_SIZE):
+			_fail("board B could not restore the %.1f opening framing after the wide capture" % INITIAL_CAMERA_SIZE)
+			return false
 	# The original revision must survive the whole return to root, checked only
 	# after a sim tick has had the chance to apply any command the real board
 	# clicks accidentally queued.
@@ -3743,45 +3762,6 @@ func _run() -> void:
 	if controls_label.is_visible_in_tree():
 		_fail("ControlsLabel stayed visible after the match reached Playing")
 		return
-	# HPA-698 map-edge provenance: only an opt-in real-render capture pans
-	# west past the authored ground edge, through the real middle-drag path,
-	# and restores the exact framing the rest of the journey projects through.
-	# A headless or uncaptured run must not move the camera at all. Restoring
-	# the logical position is not enough: the renderer reads the physics-
-	# interpolated camera transform, so without reset_physics_interpolation
-	# later projections stay on the panned frame (minimap.gd does the same
-	# after a jump). unit_one stands still here, so its projected point is a
-	# stable pixel-level probe of the rendered framing.
-	var edge_camera_position := camera.position
-	var edge_probe_point := unit_one.global_position
-	var edge_probe_screen := camera.unproject_position(edge_probe_point)
-	if SmokeHelpers.capture_enabled():
-		_mouse_drag(Vector2(200.0, 300.0), Vector2(800.0, 300.0), MOUSE_BUTTON_MIDDLE)
-		await get_tree().process_frame
-		if camera.position.is_equal_approx(edge_camera_position):
-			_fail("map-edge capture pan did not move the camera")
-			return
-		var edge_capture := await SmokeHelpers.capture_frame(get_tree(), "smoke-map-edge")
-		if not edge_capture.is_empty():
-			_fail(edge_capture)
-			return
-		camera.position = edge_camera_position
-		camera.reset_physics_interpolation()
-		await get_tree().process_frame
-	if not camera.global_transform.is_equal_approx(default_camera_transform) \
-			or not camera.position.is_equal_approx(edge_camera_position):
-		_fail("map-edge capture did not restore the logical camera framing: %s" % camera.position)
-		return
-	if not await _wait_until(func():
-			return camera.get_global_transform_interpolated().is_equal_approx(default_camera_transform) \
-				and camera.unproject_position(edge_probe_point).distance_to(edge_probe_screen) < 0.5,
-			2.0, "map-edge capture left the rendered camera projection stale",
-			func():
-				return "logical=%s interpolated=%s projection=%s expected=%s" % [
-					camera.global_transform, camera.get_global_transform_interpolated(),
-					camera.unproject_position(edge_probe_point), edge_probe_screen]):
-		return
-
 	# HPA-1349 §4 visual gate: the real post-Start root row and the real
 	# Defense/GunTurret armed green ghost, each at 1280x720 and 1920x1080 on
 	# the one logical layout. Opt-in, capture-only: without GRUS_CAPTURE_DIR
@@ -3822,6 +3802,179 @@ func _run() -> void:
 		await get_tree().process_frame
 	if salvage_view == null:
 		_fail("scout target view is missing (salvage %s)" % [salvage_view])
+		return
+
+	# HPA-1350 opening framing: the authored 27.0 view reads twice as close
+	# as the legacy coverage framing, so the real starting core and workers
+	# must be visible and clickable at it. This leg runs before any
+	# pan/zoom/minimap interaction: its opt-in capture shares the fixture,
+	# camera transform and selection state with the assertions around it.
+	var framing_capture := await SmokeHelpers.capture_frame(get_tree(), "framing-default")
+	if not framing_capture.is_empty():
+		_fail(framing_capture)
+		return
+	if not is_equal_approx(default_camera_size, INITIAL_CAMERA_SIZE) \
+			or not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
+			or not camera.global_transform.is_equal_approx(default_camera_transform):
+		_fail("the %.1f authored camera does not open at the %.1f framing contract: size=%.1f transform=%s" % [
+			default_camera_size, INITIAL_CAMERA_SIZE, camera.size, camera.global_transform])
+		return
+	var framing_main := get_node("Main")
+	var framing_hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+	var starting_workers: Array[Node3D] = [unit_one, unit_two, unit_three, _unit_view(4)]
+	for worker in starting_workers:
+		if worker == null or int(worker.get_meta("team_id", -1)) != 1:
+			_fail("a starting worker view is missing at the opening framing")
+			return
+		var worker_screen := camera.unproject_position(worker.global_position)
+		if camera.is_position_behind(worker.global_position) \
+				or not Rect2(Vector2.ZERO, viewport_size).has_point(worker_screen) \
+				or framing_hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(worker_screen)):
+			_fail("starting worker %s is not visible above the HUD at the opening framing: %s" % [
+				worker.get_meta("unit_id", -1), worker_screen])
+			return
+	var core_screen := camera.unproject_position(research_center_view.global_position)
+	if camera.is_position_behind(research_center_view.global_position) \
+			or not Rect2(Vector2.ZERO, viewport_size).has_point(core_screen) \
+			or framing_hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(core_screen)):
+		_fail("starting Research Center is not visible above the HUD at the opening framing: %s" % core_screen)
+		return
+	# Selectable means the real click path, not a direct state poke.
+	_mouse_click(core_screen, MOUSE_BUTTON_LEFT)
+	if not await _wait_until(func():
+			return int(framing_main.selected_building_id) == 1 and framing_main.selected_ids.is_empty(),
+			5.0, "left-click on the starting Research Center selected nothing at the opening framing"):
+		return
+	for worker in starting_workers:
+		var worker_id := int(worker.get_meta("unit_id", -1))
+		_mouse_click(camera.unproject_position(worker.global_position), MOUSE_BUTTON_LEFT)
+		if not await _wait_until(func():
+				return framing_main.selected_ids.size() == 1 \
+					and int(framing_main.selected_ids[0]) == worker_id \
+					and int(framing_main.selected_building_id) == -1,
+				5.0, "left-click on starting worker %d did not select it at the opening framing" % worker_id):
+			return
+	# The 27 proof ends deselected, so the zoom contract and the wide setup
+	# start from the root/no-selection state.
+	var framing_clear := _clear_click_point(viewport_size, framing_main)
+	if framing_clear == Vector2.INF:
+		_fail("no empty pixel exists to clear selection at the opening framing")
+		return
+	_mouse_click(framing_clear, MOUSE_BUTTON_LEFT)
+	if not await _wait_until(func():
+			return int(framing_main.selected_building_id) == -1 \
+				and (framing_main.selected_ids as Array).is_empty(),
+			5.0, "the opening-framing deselection click did not clear the selection"):
+		return
+
+	# Zoom contract: one real wheel click lands the exact controller step and
+	# returns, both endpoints clamp past their bound and every authored stop
+	# is reachable by the bounded helper — never panning or rotating the
+	# authored transform.
+	# The raw single-step clicks use the synchronous real-input primitive: a
+	# buffered wheel click can land a frame after the read in headless, which
+	# would both flake the exact-step check and let the endpoint clamp probes
+	# pass vacuously without the click ever landing.
+	_push_sync_mouse_click(viewport_size * 0.5, MOUSE_BUTTON_WHEEL_DOWN)
+	await get_tree().process_frame
+	if not is_equal_approx(camera.size,
+			INITIAL_CAMERA_SIZE + SmokeHelpers.BattlefieldController.ZOOM_STEP):
+		_fail("one wheel-out step from %.1f reached %.1f, not the +%.1f stop" % [
+			INITIAL_CAMERA_SIZE, camera.size, SmokeHelpers.BattlefieldController.ZOOM_STEP])
+		return
+	if not camera.global_transform.is_equal_approx(default_camera_transform):
+		_fail("wheel zoom-out moved the opening camera transform: %s" % camera.global_transform)
+		return
+	_push_sync_mouse_click(viewport_size * 0.5, MOUSE_BUTTON_WHEEL_UP)
+	await get_tree().process_frame
+	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
+		_fail("one wheel-in step did not return to the %.1f opening framing: %.1f" % [
+			INITIAL_CAMERA_SIZE, camera.size])
+		return
+	if not camera.global_transform.is_equal_approx(default_camera_transform):
+		_fail("wheel zoom-in moved the opening camera transform: %s" % camera.global_transform)
+		return
+	var min_zoom_reached := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, SmokeHelpers.BattlefieldController.MIN_CAMERA_SIZE)
+	if not min_zoom_reached \
+			or not is_equal_approx(camera.size, SmokeHelpers.BattlefieldController.MIN_CAMERA_SIZE):
+		_fail("wheel_to_camera_size never reached the minimum camera size: %s" % camera.size)
+		return
+	_push_sync_mouse_click(viewport_size * 0.5, MOUSE_BUTTON_WHEEL_UP)
+	await get_tree().process_frame
+	if not is_equal_approx(camera.size, SmokeHelpers.BattlefieldController.MIN_CAMERA_SIZE):
+		_fail("a wheel-in click past the minimum changed the size to %.1f" % camera.size)
+		return
+	var max_zoom_reached := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, SmokeHelpers.BattlefieldController.MAX_CAMERA_SIZE)
+	if not max_zoom_reached \
+			or not is_equal_approx(camera.size, SmokeHelpers.BattlefieldController.MAX_CAMERA_SIZE):
+		_fail("wheel_to_camera_size never reached the maximum camera size: %s" % camera.size)
+		return
+	_push_sync_mouse_click(viewport_size * 0.5, MOUSE_BUTTON_WHEEL_DOWN)
+	await get_tree().process_frame
+	if not is_equal_approx(camera.size, SmokeHelpers.BattlefieldController.MAX_CAMERA_SIZE):
+		_fail("a wheel-out click past the maximum changed the size to %.1f" % camera.size)
+		return
+	var opening_zoom_restored := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, INITIAL_CAMERA_SIZE)
+	if not opening_zoom_restored \
+			or not camera.global_transform.is_equal_approx(default_camera_transform):
+		_fail("the zoom contract never returned to the %.1f opening framing: size=%.1f transform=%s" % [
+			INITIAL_CAMERA_SIZE, camera.size, camera.global_transform])
+		return
+
+	# From here on the legacy journey runs at the recorded 54.0 wide framing
+	# every pre-HPA-1350 leg was authored at; reaching it by real wheel input
+	# is the wide stop of the zoom contract.
+	var wide_camera_size := WIDE_CAMERA_SIZE
+	var wide_reached := await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, wide_camera_size)
+	if not wide_reached or not is_equal_approx(camera.size, wide_camera_size):
+		_fail("the wide legacy setup never reached camera size %.1f: %s" % [wide_camera_size, camera.size])
+		return
+	if not camera.global_transform.is_equal_approx(default_camera_transform):
+		_fail("reaching the wide legacy framing moved the authored camera transform: %s" % camera.global_transform)
+		return
+
+	# HPA-1350 map-edge provenance: only an opt-in real-render capture pans
+	# west past the authored ground edge, through the real middle-drag path,
+	# and restores the exact framing the rest of the journey projects through.
+	# The pan starts from the 54.0 wide view, where the 600 px drag moves
+	# 45 world units and puts the west map edge well inside the frame. A
+	# headless or uncaptured run must not move the camera at all. Restoring
+	# the logical position is not enough: the renderer reads the physics-
+	# interpolated camera transform, so without reset_physics_interpolation
+	# later projections stay on the panned frame (minimap.gd does the same
+	# after a jump). unit_one stands still here, so its projected point is a
+	# stable pixel-level probe of the rendered framing.
+	var edge_camera_position := camera.position
+	var edge_probe_point := unit_one.global_position
+	var edge_probe_screen := camera.unproject_position(edge_probe_point)
+	if SmokeHelpers.capture_enabled():
+		_mouse_drag(Vector2(200.0, 300.0), Vector2(800.0, 300.0), MOUSE_BUTTON_MIDDLE)
+		await get_tree().process_frame
+		if camera.position.is_equal_approx(edge_camera_position):
+			_fail("map-edge capture pan did not move the camera")
+			return
+		var edge_capture := await SmokeHelpers.capture_frame(get_tree(), "smoke-map-edge")
+		if not edge_capture.is_empty():
+			_fail(edge_capture)
+			return
+		camera.position = edge_camera_position
+		camera.reset_physics_interpolation()
+		await get_tree().process_frame
+	if not camera.global_transform.is_equal_approx(default_camera_transform) \
+			or not camera.position.is_equal_approx(edge_camera_position):
+		_fail("map-edge capture did not restore the logical camera framing: %s" % camera.position)
+		return
+	if not await _wait_until(func():
+			return camera.get_global_transform_interpolated().is_equal_approx(default_camera_transform) \
+				and camera.unproject_position(edge_probe_point).distance_to(edge_probe_screen) < 0.5,
+			2.0, "map-edge capture left the rendered camera projection stale",
+			func():
+				return "logical=%s interpolated=%s projection=%s expected=%s" % [
+					camera.global_transform, camera.get_global_transform_interpolated(),
+					camera.unproject_position(edge_probe_point), edge_probe_screen]):
 		return
 
 	# HPA-188 research HUD: geometry, catalogue binding, live lock state and
@@ -4057,8 +4210,8 @@ func _run() -> void:
 			research_icon_rect, research_icon_minimum])
 		return
 	if not camera.global_transform.is_equal_approx(default_camera_transform) \
-			or not is_equal_approx(camera.size, default_camera_size):
-		_fail("research panel overlap probes are not using the default camera framing")
+			or not is_equal_approx(camera.size, wide_camera_size):
+		_fail("research panel overlap probes are not using the %.1f wide legacy camera framing" % wide_camera_size)
 		return
 	var salvage_screen := camera.unproject_position(salvage_view.global_position)
 	if research_rect.has_point(salvage_screen):
@@ -4077,61 +4230,20 @@ func _run() -> void:
 		_fail("Analyze button escapes the research panel")
 		return
 
-	# HPA-698 opening framing: a closer default view makes the real starting
-	# core and workers larger, while the player must still wheel back out to
-	# the former coverage. This leg runs before any unit command: its two
-	# opt-in captures share the fixture, camera transform and selection
-	# state; only the real wheel zoom (and the live countdown digits that
-	# advance while it settles) separates them.
-	var framing_capture := await SmokeHelpers.capture_frame(get_tree(), "framing-default")
-	if not framing_capture.is_empty():
-		_fail(framing_capture)
-		return
-	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
-		_fail("initial camera size is %.1f, not the %.1f opening framing" % [
-			camera.size, INITIAL_CAMERA_SIZE])
-		return
-	var framing_main := get_node("Main")
-	var framing_hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
-	var starting_workers: Array[Node3D] = [unit_one, unit_two, unit_three, _unit_view(4)]
-	for worker in starting_workers:
-		if worker == null or int(worker.get_meta("team_id", -1)) != 1:
-			_fail("a starting worker view is missing at the opening framing")
-			return
-		var worker_screen := camera.unproject_position(worker.global_position)
-		if camera.is_position_behind(worker.global_position) \
-				or not Rect2(Vector2.ZERO, viewport_size).has_point(worker_screen) \
-				or framing_hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(worker_screen)):
-			_fail("starting worker %s is not visible above the HUD at the opening framing: %s" % [
-				worker.get_meta("unit_id", -1), worker_screen])
-			return
-	var core_screen := camera.unproject_position(research_center_view.global_position)
-	if camera.is_position_behind(research_center_view.global_position) \
-			or not Rect2(Vector2.ZERO, viewport_size).has_point(core_screen) \
-			or framing_hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(core_screen)):
-		_fail("starting Research Center is not visible above the HUD at the opening framing: %s" % core_screen)
-		return
-	# Selectable means the real click path, not a direct state poke.
-	_mouse_click(core_screen, MOUSE_BUTTON_LEFT)
-	if not await _wait_until(func():
-			return int(framing_main.selected_building_id) == 1 and framing_main.selected_ids.is_empty(),
-			5.0, "left-click on the starting Research Center selected nothing at the opening framing"):
-		return
-	for worker in starting_workers:
-		var worker_id := int(worker.get_meta("unit_id", -1))
-		_mouse_click(camera.unproject_position(worker.global_position), MOUSE_BUTTON_LEFT)
-		if not await _wait_until(func():
-				return framing_main.selected_ids.size() == 1 \
-					and int(framing_main.selected_ids[0]) == worker_id \
-					and int(framing_main.selected_building_id) == -1,
-				5.0, "left-click on starting worker %d did not select it at the opening framing" % worker_id):
-			return
-	# HPA-698 opening access: every live starting safe source stays on screen,
+	# HPA-1350 wide access: every live starting safe source stays on screen,
 	# clear of the HUD, and commandable through the real right-click path at
-	# the authored framing. Membership comes from the boot-explored live views
+	# the wide legacy framing (at the authored 27 most sources sit
+	# off-screen). Membership comes from the boot-explored live views
 	# (the fixture's six authored safe sources are what team 1 has explored
-	# before any scouting), never an id or coordinate table; a worker is still
-	# selected here, so the command panel is at its real in-match size.
+	# before any scouting), never an id or coordinate table; worker 1 is
+	# re-selected through the real click path first, so the command panel is
+	# at its real in-match size.
+	_mouse_click(camera.unproject_position(unit_one.global_position), MOUSE_BUTTON_LEFT)
+	if not await _wait_until(func():
+			return (framing_main.selected_ids as Array).size() == 1 \
+				and int(framing_main.selected_ids[0]) == int(unit_one.get_meta("unit_id", -1)),
+			5.0, "the wide safe-source probe could not re-select worker 1"):
+		return
 	var opening_safe_sources: Array[Node3D] = []
 	for node in get_tree().get_nodes_in_group("resource_views"):
 		var source := node as Node3D
@@ -4178,24 +4290,87 @@ func _run() -> void:
 			5.0, "the opening safe-source gather probe did not stop worker %d" % opening_worker_id):
 		return
 	print("SMOKE_OPENING_SAFE_SOURCES %s" % " | ".join(opening_clearance_report))
-	var framing_clear := _clear_click_point(viewport_size, framing_main)
-	if framing_clear == Vector2.INF:
+	var safe_sources_clear := _clear_click_point(viewport_size, framing_main)
+	if safe_sources_clear == Vector2.INF:
 		_fail("no empty pixel exists to clear selection at the opening framing")
 		return
-	_mouse_click(framing_clear, MOUSE_BUTTON_LEFT)
+	_mouse_click(safe_sources_clear, MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			return int(framing_main.selected_building_id) == -1 \
 				and (framing_main.selected_ids as Array).is_empty(),
 			5.0, "the opening-framing deselection click did not clear the selection"):
 		return
-	# Three real wheel steps from 54.0 reach the former 72.0 view and beyond;
-	# zooming must not pan or rotate the authored opening transform.
-	for _step in 3:
-		_mouse_click(viewport_size * 0.5, MOUSE_BUTTON_WHEEL_DOWN)
-		await get_tree().process_frame
-	if camera.size < PRIOR_CAMERA_SIZE:
-		_fail("three wheel-out steps from %.1f reached only %.1f, short of the prior %.1f view" % [
-			INITIAL_CAMERA_SIZE, camera.size, PRIOR_CAMERA_SIZE])
+	# The six-source march ends at the northernmost source's approach slot,
+	# just north of the Research Center footprint, where the crew's body
+	# pixels pick behind the roof sprite at the closer framings and the
+	# later real-click probes could not re-select it. Park the crew west of
+	# the live Research Center footprint through a real move — beside, not
+	# behind, the building, its projection stays clickable at any framing.
+	var crew_park_view := _unit_view(opening_worker_id)
+	var crew_park_rc := _building_view(1)
+	var crew_park_catalogue: Dictionary = GrusBridge.catalogue_snapshot().get("buildings", {})
+	var crew_park_footprint_width := float(crew_park_catalogue.get("ResearchCenter", {}).get("width", 0))
+	if crew_park_view == null or crew_park_rc == null or crew_park_footprint_width <= 0.0:
+		_fail("the safe-source park is missing the crew, Research Center or catalogue footprint")
+		return
+	var crew_park_blocked: Dictionary = {}
+	var crew_park_rects: PackedInt32Array = GrusBridge.obstacle_rects()
+	for crew_park_rect_index in range(crew_park_rects.size() / 4):
+		for crew_park_py in range(crew_park_rects[crew_park_rect_index * 4 + 1], crew_park_rects[crew_park_rect_index * 4 + 3] + 1):
+			for crew_park_px in range(crew_park_rects[crew_park_rect_index * 4], crew_park_rects[crew_park_rect_index * 4 + 2] + 1):
+				crew_park_blocked[Vector2i(crew_park_px, crew_park_py)] = true
+	for crew_park_node in get_tree().get_nodes_in_group("resource_views"):
+		var crew_park_resource := crew_park_node as Node3D
+		if crew_park_resource != null:
+			crew_park_blocked[Vector2i(
+				floori(crew_park_resource.global_position.x), floori(crew_park_resource.global_position.z))] = true
+	var safe_park_target := Vector2.INF
+	for crew_park_dx in range(2, 7):
+		for crew_park_dz in range(-1, 2):
+			var crew_park_cell := Vector2i(
+				floori(crew_park_rc.global_position.x - crew_park_footprint_width * 0.5) - crew_park_dx,
+				floori(crew_park_rc.global_position.z) + crew_park_dz)
+			if crew_park_blocked.has(crew_park_cell):
+				continue
+			var crew_park_near_unit := false
+			for crew_park_unit_node in get_tree().get_nodes_in_group("unit_views"):
+				var crew_park_other := crew_park_unit_node as Node3D
+				if crew_park_other != null \
+						and int(crew_park_other.get_meta("unit_id", -1)) != opening_worker_id \
+						and Vector2(crew_park_other.global_position.x, crew_park_other.global_position.z) \
+							.distance_to(Vector2(float(crew_park_cell.x) + 0.5, float(crew_park_cell.y) + 0.5)) < 1.5:
+					crew_park_near_unit = true
+					break
+			if crew_park_near_unit:
+				continue
+			safe_park_target = Vector2(float(crew_park_cell.x) + 0.5, float(crew_park_cell.y) + 0.5)
+			break
+		if safe_park_target != Vector2.INF:
+			break
+	if safe_park_target == Vector2.INF:
+		_fail("no free park cell west of the Research Center for the safe-source crew")
+		return
+	var crew_park_revision := int(GrusBridge.command_feedback_revision())
+	if not GrusBridge.move_units(PackedInt32Array([opening_worker_id]), safe_park_target):
+		_fail("the safe-source crew park move was not queued")
+		return
+	if not await _wait_until(_accepted_since.bind(crew_park_revision), 10.0,
+			"the safe-source crew park move was not accepted by the sim"):
+		return
+	if not await _wait_until(func():
+			var crew_parked := _unit_view(opening_worker_id)
+			return crew_parked != null \
+				and (crew_parked as Node3D).global_position.distance_to(
+					Vector3(safe_park_target.x, 0.0, safe_park_target.y)) <= 0.5 \
+				and str(GrusBridge.unit_task_snapshot(opening_worker_id).get("task", "")) == "Idle",
+			30.0, "the safe-source crew never parked west of the Research Center"):
+		return
+	# Real wheel input must still reach the prior 72.0 wide view; zooming
+	# must not pan or rotate the authored opening transform.
+	var prior_zoom_reached := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, PRIOR_CAMERA_SIZE)
+	if not prior_zoom_reached or not is_equal_approx(camera.size, PRIOR_CAMERA_SIZE):
+		_fail("wheel-out never reached the prior %.1f view: %.1f" % [PRIOR_CAMERA_SIZE, camera.size])
 		return
 	if not camera.global_transform.is_equal_approx(default_camera_transform):
 		_fail("wheel zoom-out moved the opening camera transform: %s" % camera.global_transform)
@@ -4210,12 +4385,12 @@ func _run() -> void:
 	if not zoomout_capture.is_empty():
 		_fail(zoomout_capture)
 		return
-	for _step in 3:
-		_mouse_click(viewport_size * 0.5, MOUSE_BUTTON_WHEEL_UP)
-		await get_tree().process_frame
-	if not camera.global_transform.is_equal_approx(default_camera_transform) \
-			or not is_equal_approx(camera.size, default_camera_size):
-		_fail("wheel zoom never restored the opening framing: size=%.1f transform=%s" % [
+	var wide_zoom_restored := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, wide_camera_size)
+	if not wide_zoom_restored \
+			or not camera.global_transform.is_equal_approx(default_camera_transform) \
+			or not is_equal_approx(camera.size, wide_camera_size):
+		_fail("wheel zoom never restored the wide framing: size=%.1f transform=%s" % [
 			camera.size, camera.global_transform])
 		return
 
@@ -5127,7 +5302,8 @@ func _run() -> void:
 	if hud_press == Vector2.INF:
 		_fail("no STOP HUD control within 6 px of a clean world pixel for the HUD-release routing probe")
 		return
-	_push_sync_mouse_click(camera.unproject_position(unit_one.global_position), MOUSE_BUTTON_LEFT)
+	var hud_select_point := camera.unproject_position(unit_one.global_position)
+	_push_sync_mouse_click(hud_select_point, MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 	var hud_ids: Array = (gesture_controller.get("selected_ids") as Array).duplicate()
 	if hud_ids.size() != 1 or int(hud_ids[0]) != drag_unit_id:
@@ -5609,12 +5785,10 @@ func _run() -> void:
 	# not with a fixed pixel radius.
 	var controller := get_node("Main")
 	var gather_zoom_start := camera.size
-	for _step in range(16):
-		if camera.size <= controller.MIN_CAMERA_SIZE:
-			break
-		_mouse_click(Vector2(640.0, 360.0), MOUSE_BUTTON_WHEEL_UP)
-		await get_tree().process_frame
-	if camera.size > controller.MIN_CAMERA_SIZE:
+	var gather_camera_position := camera.position
+	var gather_min_zoom := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, controller.MIN_CAMERA_SIZE)
+	if not gather_min_zoom or not is_equal_approx(camera.size, controller.MIN_CAMERA_SIZE):
 		_fail("wheel zoom never reached the minimum camera size: %s" % camera.size)
 		return
 	# Every Food/Scrap/Coal model kind needs at least one targeted pick —
@@ -5625,9 +5799,26 @@ func _run() -> void:
 	# Click points must reach _unhandled_input: skip any spot a HUD Control
 	# would consume (top bar, minimap, panels, buttons).
 	var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+	var gather_minimap := get_node("Main/HUD/Minimap") as Control
 	for resource in get_tree().get_nodes_in_group("resource_views"):
 		if not resource.is_visible_in_tree():
 			continue
+		# At the 18.0 minimum a visible resource can sit wholly behind the
+		# bottom HUD or off-frame; recenter on it through the real minimap
+		# click path before projecting art corners, then wait until the view
+		# has settled on it.
+		SmokeHelpers.push_mouse_click(get_tree(),
+			_minimap_click_point(gather_minimap,
+				Vector2(resource.global_position.x, resource.global_position.z)),
+			MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if not await _wait_until(func():
+				return camera.unproject_position(resource.global_position) \
+					.distance_to(viewport_size * 0.5) <= 60.0,
+				5.0, "the minimap recenter never centered resource %d for the gather pick" % [
+					int(resource.get_meta("resource_id", -1))]):
+			return
 		var center_px := camera.unproject_position(resource.global_position)
 		var art_bounds := _art_bounds(resource)
 		var farthest := Vector2.ZERO
@@ -5817,15 +6008,20 @@ func _run() -> void:
 		if not gathered.has(kind):
 			_fail("no %s resource art accepted a targeted gather pick" % kind)
 			return
-	# Restore the prior zoom through real input: later legs unproject
-	# targets that only land inside the viewport at this camera size.
-	for _step in range(16):
-		if camera.size >= gather_zoom_start:
-			break
-		_mouse_click(Vector2(640.0, 360.0), MOUSE_BUTTON_WHEEL_DOWN)
-		await get_tree().process_frame
-	if camera.size != gather_zoom_start:
+	# Restore the pre-leg framing through real input plus the documented
+	# presentation-only position restore: later legs unproject targets that
+	# only land inside the viewport at this camera size and position.
+	var gather_zoom_restored := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, gather_zoom_start)
+	if not gather_zoom_restored or camera.size != gather_zoom_start:
 		_fail("wheel zoom never restored the pre-gather camera size: %s" % camera.size)
+		return
+	camera.position = gather_camera_position
+	camera.reset_physics_interpolation()
+	await get_tree().process_frame
+	if not await _wait_until(func():
+			return camera.get_global_transform_interpolated().is_equal_approx(camera.global_transform),
+			2.0, "the gather leg left the rendered camera projection stale"):
 		return
 
 	var start := unit_one.global_position
@@ -8232,11 +8428,11 @@ func _run() -> void:
 	if bunkhouse_screen.distance_to(viewport_center) > 60.0:
 		_fail("minimap recenter never centered the roof-pick Bunkhouse: %s" % bunkhouse_screen)
 		return
-	for _step in range(16):
-		if camera.size <= controller.MIN_CAMERA_SIZE:
-			break
-		_mouse_click(viewport_center, MOUSE_BUTTON_WHEEL_UP)
-		await get_tree().process_frame
+	var bunkhouse_min_zoom := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, controller.MIN_CAMERA_SIZE)
+	if not bunkhouse_min_zoom or not is_equal_approx(camera.size, controller.MIN_CAMERA_SIZE):
+		_fail("wheel zoom never reached the minimum camera size: %s" % camera.size)
+		return
 	bunkhouse_screen = camera.unproject_position(roof_bunkhouse.global_position)
 	var roof_point := _roof_pick_point(roof_bunkhouse, camera, viewport_size, main)
 	if roof_point == Vector2.INF:
@@ -8391,12 +8587,9 @@ func _run() -> void:
 
 	# Restore the prior zoom through real input like the gather leg — the
 	# reset and any later camera-dependent probes keep their framing.
-	for _step in range(16):
-		if camera.size >= bunkhouse_zoom_start:
-			break
-		_mouse_click(viewport_center, MOUSE_BUTTON_WHEEL_DOWN)
-		await get_tree().process_frame
-	if camera.size != bunkhouse_zoom_start:
+	var bunkhouse_zoom_restored := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, bunkhouse_zoom_start)
+	if not bunkhouse_zoom_restored or camera.size != bunkhouse_zoom_start:
 		_fail("wheel zoom never restored the pre-pick camera size: %s" % camera.size)
 		return
 
@@ -8629,13 +8822,10 @@ func _run() -> void:
 		MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	for _step in range(16):
-		if camera.size >= default_camera_size:
-			break
-		_mouse_click(viewport_center, MOUSE_BUTTON_WHEEL_DOWN)
-		await get_tree().process_frame
-	if not is_equal_approx(camera.size, default_camera_size):
-		_fail("wheel zoom never restored the default camera size for the radius-steal pick: %s" % camera.size)
+	var steal_zoom_restored := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, wide_camera_size)
+	if not is_equal_approx(camera.size, wide_camera_size):
+		_fail("wheel zoom never restored the wide camera size for the radius-steal pick: %s" % camera.size)
 		return
 	var steal_point := _radius_steal_pick_point(steal_rc, steal_wall, camera, viewport_size, main)
 	if steal_point == Vector2.INF:
@@ -8824,11 +9014,11 @@ func _run() -> void:
 	# behind-roof click at the wheel-zoomed-out view through real input,
 	# then restore the default size for the later legs.
 	var overlap_default_size := camera.size
-	for _step in 3:
-		_mouse_click(viewport_size * 0.5, MOUSE_BUTTON_WHEEL_DOWN)
-		await get_tree().process_frame
-	if camera.size < PRIOR_CAMERA_SIZE:
-		_fail("three wheel-out steps reached only %.1f, short of the %.1f zoom-out overlap framing" % [camera.size, PRIOR_CAMERA_SIZE])
+	var overlap_zoom_reached := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, PRIOR_CAMERA_SIZE)
+	if not overlap_zoom_reached or not is_equal_approx(camera.size, PRIOR_CAMERA_SIZE):
+		_fail("wheel-out never reached the %.1f zoom-out overlap framing: %.1f" % [
+			PRIOR_CAMERA_SIZE, camera.size])
 		return
 	var zoomout_clear := _clear_click_point(viewport_size, main)
 	if zoomout_clear == Vector2.INF:
@@ -8891,13 +9081,10 @@ func _run() -> void:
 		if not overlap_front_zoomout_capture.is_empty():
 			_fail(overlap_front_zoomout_capture)
 			return
-	for _step in range(16):
-		if is_equal_approx(camera.size, overlap_default_size):
-			break
-		_mouse_click(viewport_size * 0.5, MOUSE_BUTTON_WHEEL_UP)
-		await get_tree().process_frame
+	var overlap_zoom_restored := await SmokeHelpers.wheel_to_camera_size(
+		get_tree(), camera, overlap_default_size)
 	if not is_equal_approx(camera.size, overlap_default_size):
-		_fail("wheel zoom never restored the default camera size after the zoom-out overlap leg: %s" % camera.size)
+		_fail("wheel zoom never restored the pre-overlap camera size after the zoom-out overlap leg: %s" % camera.size)
 		return
 	# A completed Gate's shallow plinth must not take a Worker's click: place
 	# a real Gate through the bridge, march a worker into its corridor cell
@@ -9207,6 +9394,6 @@ func _run() -> void:
 			"the corridor worker never idled after the beam-overlap stop"):
 		return
 
-	print("GRUS_GODOT_SMOKE_OK units=4 controls=input-derived camera=pan-zoomed framing=54_zoomout_72 unreachable=feedback cadence=20hz interpolation=worst_excess_%.3f fog=scout_reveal_hide explored_persist=true markers=fog_gated recenter=command_free pre_wave=true winter_art=gltf_exact_cover_input_gather structures=painted_catalogue_hookup gate_corridor=clear wall_gate=edge_contact wall_gate_run=edge_contact push_contract=cached_once silhouette_pick=opaque_sprite_rc radius_steal=rect_scoped unstyled_fallback=center_radius overlap_pick=depth_scoped_right_click presentation_overlap=labelled_probe" % worst_excess)
+	print("GRUS_GODOT_SMOKE_OK units=4 controls=input-derived camera=pan-zoomed framing=27_wide54_zoomout72 unreachable=feedback cadence=20hz interpolation=worst_excess_%.3f fog=scout_reveal_hide explored_persist=true markers=fog_gated recenter=command_free pre_wave=true winter_art=gltf_exact_cover_input_gather structures=painted_catalogue_hookup gate_corridor=clear wall_gate=edge_contact wall_gate_run=edge_contact push_contract=cached_once silhouette_pick=opaque_sprite_rc radius_steal=rect_scoped unstyled_fallback=center_radius overlap_pick=depth_scoped_right_click presentation_overlap=labelled_probe" % worst_excess)
 	var quit_controller = get_node("Main")
 	await quit_controller.request_quit()

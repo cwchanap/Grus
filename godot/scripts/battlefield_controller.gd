@@ -10,9 +10,9 @@ const StoryIntro := preload("res://scripts/story_intro.gd")
 
 const CLICK_RADIUS := 20.0
 const DRAG_THRESHOLD := 6.0
-const MIN_CAMERA_SIZE := 24.0
-const MAX_CAMERA_SIZE := 120.0
-const ZOOM_STEP := 6.0
+const MIN_CAMERA_SIZE := 18.0
+const MAX_CAMERA_SIZE := 117.0
+const ZOOM_STEP := 9.0
 ## Arrow keys or WASD pan at this many camera heights per second, so the
 ## apparent speed stays constant at every zoom level; same-axis aliases do
 ## not add speed and opposing keys cancel. Q (attack-move) and E (stop) are
