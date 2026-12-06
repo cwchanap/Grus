@@ -256,7 +256,7 @@ func _click_visible(world_point: Vector3, button: int) -> void:
 	_mouse_click(_camera.unproject_position(world_point), button)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	var restored := await SmokeHelpers.restore_camera_size(get_tree(), _camera, authored_size)
+	var restored := await SmokeHelpers.wheel_to_camera_size(get_tree(), _camera, authored_size)
 	_restore_march(march)
 	if not restored:
 		_fail("real wheel zoom never restored the authored camera framing: %s" % _camera.size)
