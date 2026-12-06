@@ -393,14 +393,16 @@ static func zoom_until_visible(tree: SceneTree, camera: Camera3D, hud: Node,
 ## Real wheel clicks at the viewport center until the camera reaches `size`
 ## exactly, in either direction. Bounded by the controller's own range and
 ## step: at most (MAX_CAMERA_SIZE - MIN_CAMERA_SIZE) / ZOOM_STEP clicks, and
-## every click must change the size toward the target without overshooting
-## it. Returns true only when camera.size equals `size` at the end, so an
-## unreachable target, a dead wheel or a wrong direction all read as false.
+## a click that leaves the size unchanged, or carries it past the target —
+## an unreachable size, since reachable sizes are exact step multiples —
+## fails at once. Returns true only when camera.size equals `size` at the
+## end, so an unreachable target, a dead wheel or a wrong direction all read
+## as false.
 static func wheel_to_camera_size(tree: SceneTree, camera: Camera3D, size: float) -> bool:
 	if size < BattlefieldController.MIN_CAMERA_SIZE \
 			or size > BattlefieldController.MAX_CAMERA_SIZE:
 		return false
-	if is_equal_approx(camera.size, size):
+	if camera.size == size:
 		return true
 	var button := MOUSE_BUTTON_WHEEL_DOWN if size > camera.size else MOUSE_BUTTON_WHEEL_UP
 	var step := BattlefieldController.ZOOM_STEP
@@ -410,14 +412,14 @@ static func wheel_to_camera_size(tree: SceneTree, camera: Camera3D, size: float)
 		var before := camera.size
 		push_mouse_click(tree, tree.root.get_visible_rect().size * 0.5, button)
 		await tree.process_frame
-		if is_equal_approx(camera.size, before):
+		if camera.size == before:
 			return false
-		if (button == MOUSE_BUTTON_WHEEL_DOWN and camera.size > size + step * 0.5) \
-				or (button == MOUSE_BUTTON_WHEEL_UP and camera.size < size - step * 0.5):
+		if (button == MOUSE_BUTTON_WHEEL_DOWN and camera.size > size) \
+				or (button == MOUSE_BUTTON_WHEEL_UP and camera.size < size):
 			return false
-		if is_equal_approx(camera.size, size):
+		if camera.size == size:
 			return true
-	return is_equal_approx(camera.size, size)
+	return camera.size == size
 
 ## Whether this run is an opt-in real-render capture. Journey points that only
 ## exist to produce a frame (the map-edge camera pan) must gate on this, so a
