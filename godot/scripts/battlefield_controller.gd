@@ -629,8 +629,6 @@ func _unhandled_input(event: InputEvent) -> void:
 				and origin.distance_to(mouse_event.position) < DRAG_THRESHOLD:
 			_issue_context_command(origin)
 		return
-	if not mouse_event.pressed:
-		return
 
 func _handle_key(event: InputEventKey) -> void:
 	if not event.pressed or event.echo:
