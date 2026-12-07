@@ -547,6 +547,16 @@ func _wait_sim_drain(from_tick: int, message: String) -> bool:
 		func(): return int(GrusBridge.sim_tick()) >= from_tick + 2,
 		10.0, message)
 
+## The controller mirrors each new feedback revision onto the status label in
+## its next _process. A "<no command issued>" sentinel written before that
+## mirror would be overwritten by the verdict of an EARLIER command whenever
+## several fixed steps land in one frame, so wait until the controller has
+## consumed the bridge's current revision before writing the sentinel.
+func _await_status_mirror(controller: Node, message: String) -> bool:
+	return await _wait_until(func():
+		return int(controller.get("_feedback_revision")) == int(GrusBridge.command_feedback_revision()),
+		10.0, message)
+
 ## HPA-1349 Analyze staging destinations, derived only from live state: a
 ## compass ring around the live core. A candidate qualifies only when every
 ## cell the four-unit formation can occupy still projects outside the pick
@@ -4370,6 +4380,8 @@ func _run() -> void:
 		_fail("no free park cell west of the Research Center projects on-screen clear of the HUD for the safe-source crew")
 		return
 	var crew_park_revision := int(GrusBridge.command_feedback_revision())
+	if not await _await_status_mirror(framing_main, "the safe-source crew park probe's status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	SmokeHelpers.push_mouse_click(get_tree(), safe_park_screen, MOUSE_BUTTON_RIGHT)
 	if command_status.text != "Move command queued":
@@ -5070,9 +5082,6 @@ func _run() -> void:
 	if gesture_ground == Vector2.INF:
 		_fail("no clear ground point for the right-gesture probes")
 		return
-	# Let _process consume the stop's feedback revision before any sentinel:
-	# a pending status-label refresh must never land after the sentinel.
-	await get_tree().process_frame
 	# A 6 px right drag pans once and issues nothing: the selected worker's
 	# task, selection, the feedback revision and the status sentinel must
 	# all come through unchanged — asserted only after a drained tick, so a
@@ -5081,6 +5090,8 @@ func _run() -> void:
 	var gesture_revision := int(GrusBridge.command_feedback_revision())
 	var drag_tick0 := int(GrusBridge.sim_tick())
 	var gesture_camera := Vector2(camera.position.x, camera.position.z)
+	if not await _await_status_mirror(gesture_controller, "the 6 px right drag probe's status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	# The exact-threshold drag must route press→motion→release in order, so
 	# it uses the synchronous push primitives: parse_input_event defers
@@ -5115,6 +5126,8 @@ func _run() -> void:
 		return
 	var short_revision := int(GrusBridge.command_feedback_revision())
 	var short_tick0 := int(GrusBridge.sim_tick())
+	if not await _await_status_mirror(gesture_controller, "the 5 px short-click probe's status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	_push_right_press(short_click)
 	if command_status.text != "<no command issued>" \
@@ -5217,13 +5230,9 @@ func _run() -> void:
 						Vector2(float(wasd_task.get("pos_x", 0.0)), float(wasd_task.get("pos_y", 0.0)))) <= 3.0:
 			wasd_fail.call("the A/S no-order probes proceeded without a live march goal: %s" % [wasd_task])
 			return
-		# Let _process consume any pending feedback mirror (e.g. the fresh
-		# long move's own acceptance) before the sentinel: the mirror fires
-		# on the first _process after a revision bump, which can be the very
-		# frame the acceptance poll returned, so one frame is not enough.
-		await get_tree().process_frame
-		await get_tree().process_frame
 		var wasd_revision := int(GrusBridge.command_feedback_revision())
+		if not await _await_status_mirror(gesture_controller, "the A/S no-order probes' status mirror never settled"):
+			return
 		command_status.text = "<no command issued>"
 		var wasd_moved: Vector2 = await _held_pan_displacement([leg[0]], 4)
 		var wasd_axis: float = wasd_moved.x if leg[1] == "x" else wasd_moved.y
@@ -5280,6 +5289,8 @@ func _run() -> void:
 		return
 	var excursion_revision := int(GrusBridge.command_feedback_revision())
 	var excursion_camera := camera.position
+	if not await _await_status_mirror(gesture_controller, "the right-gesture excursion probe's status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	_push_right_press(excursion_press)
 	_push_right_motion(excursion_press, excursion_apex)
@@ -5355,6 +5366,8 @@ func _run() -> void:
 		_fail("the HUD-release probe could not select worker 1: %s" % [hud_ids])
 		return
 	var hud_revision := int(GrusBridge.command_feedback_revision())
+	if not await _await_status_mirror(gesture_controller, "the HUD-release probe's status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	var hud_tick0 := int(GrusBridge.sim_tick())
 	_push_right_press(hud_press)
@@ -5481,6 +5494,8 @@ func _run() -> void:
 		return
 	var lost_revision := int(GrusBridge.command_feedback_revision())
 	var lost_camera := camera.position
+	if not await _await_status_mirror(gesture_controller, "the lost-mask probe's status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	_push_right_press(lost_press)
 	_push_right_motion(lost_press, lost_press + Vector2(8.0, 0.0), false)
@@ -5594,6 +5609,8 @@ func _run() -> void:
 	# `_cancel_placement()` writes no status text, so the sentinel is the
 	# discriminator: a second dispatch in the same batch would fall through
 	# to a plain move and overwrite it with "Move command queued".
+	if not await _await_status_mirror(gesture_controller, "the placement cancel probe's status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	var placement_cancel_tick0 := int(GrusBridge.sim_tick())
 	SmokeHelpers.push_mouse_click(get_tree(), placement_press, MOUSE_BUTTON_RIGHT)
@@ -5693,6 +5710,8 @@ func _run() -> void:
 	var phase_camera := camera.position
 	var phase_revision := int(GrusBridge.command_feedback_revision())
 	var phase_task: Dictionary = GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1)))
+	if not await _await_status_mirror(gesture_controller, "the phase-edge gesture probes' status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	_push_right_press(phase_press)
 	if gesture_controller.get("_right_pressed") != true:
@@ -5763,8 +5782,8 @@ func _run() -> void:
 			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
 			10.0, "Esc did not pause for the motion-free Paused gesture probe"):
 		return
-	# Same pre-sentinel settle as above: consume any pending label refresh.
-	await get_tree().process_frame
+	if not await _await_status_mirror(gesture_controller, "the motion-free Paused press probe's status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	_push_right_press(phase_press)
 	if gesture_controller.get("_right_pressed") != true:
@@ -5916,6 +5935,8 @@ func _run() -> void:
 		# Sentinel reset: only a fresh _issue_context_command write replaces
 		# it, so input swallowed before _unhandled_input fails here instead
 		# of passing on the previous click's stale "Gather command queued".
+		if not await _await_status_mirror(controller, "the min-zoom gather pick's status mirror never settled"):
+			return
 		command_status.text = "<no command issued>"
 		var feedback_before := int(GrusBridge.command_feedback_revision())
 		# push_input dispatches through the same window->viewport routing a
@@ -5992,6 +6013,8 @@ func _run() -> void:
 				controller.selected_ids = workers_only
 				_fail("the staged alien did not read as a fallback-only enemy pick beside the resource click: %s" % staged_pick)
 				return
+			if not await _await_status_mirror(controller, "the alien-adjacent gather probe's status mirror never settled"):
+				return
 			command_status.text = "<no command issued>"
 			var alien_feedback := int(GrusBridge.command_feedback_revision())
 			var alien_press := InputEventMouseButton.new()
@@ -6057,6 +6080,8 @@ func _run() -> void:
 				controller.selected_ids = depth_workers_only
 				_fail("behind-resource alien was not a direct enemy pick: %s" % behind_pick)
 				return
+			if not await _await_status_mirror(controller, "the behind-resource depth probe's status mirror never settled"):
+				return
 			command_status.text = "<no command issued>"
 			var behind_feedback := int(GrusBridge.command_feedback_revision())
 			SmokeHelpers.push_mouse_click(get_tree(), res_mesh_click, MOUSE_BUTTON_RIGHT)
@@ -6074,6 +6099,8 @@ func _run() -> void:
 				return
 			# In front of resource: enemy_depth < resource_depth -> Attack wins.
 			depth_alien.global_position = res_origin + res_dir * maxf(1.0, res_depth - 1.5)
+			if not await _await_status_mirror(controller, "the in-front-of-resource depth probe's status mirror never settled"):
+				return
 			command_status.text = "<no command issued>"
 			SmokeHelpers.push_mouse_click(get_tree(), res_mesh_click, MOUSE_BUTTON_RIGHT)
 			var front_status := command_status.text
@@ -8423,6 +8450,8 @@ func _run() -> void:
 		_fail("the unrelated accepted gather satisfied the batch-resume verdict")
 		return
 	var resume_revision := int(GrusBridge.command_feedback_revision())
+	if not await _await_status_mirror(gesture_controller, "the batch-resume negative control's status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	SmokeHelpers.push_mouse_click(get_tree(),
 		camera.unproject_position(batch_target.global_position), MOUSE_BUTTON_RIGHT)
@@ -8723,6 +8752,8 @@ func _run() -> void:
 	if forbidden_press == Vector2.INF:
 		_fail("no clear ground point for the forbidden-phase gesture probe")
 		return
+	if not await _await_status_mirror(gesture_controller, "the forbidden-phase gesture probe's status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	_push_right_press(forbidden_press)
 	if gesture_controller.get("_right_pressed") != true:
@@ -8748,6 +8779,8 @@ func _run() -> void:
 		return
 	var forbidden_revision := int(GrusBridge.command_feedback_revision())
 	var forbidden_camera := camera.position
+	if not await _await_status_mirror(gesture_controller, "the forbidden Start-phase press probe's status mirror never settled"):
+		return
 	command_status.text = "<no command issued>"
 	_push_right_press(forbidden_press)
 	if gesture_controller.get("_right_pressed") == true:
