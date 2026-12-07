@@ -156,7 +156,7 @@ The ordinary four-worker Rust feasibility test gathers real resources for L1–L
 
 ### Build and launch
 
-Install Godot 4.7.1 with export templates, then from the repository root:
+Install Godot 4.7.2 Standard with matching export templates, then from the repository root:
 
 ```bash
 cargo build -p grus-godot
