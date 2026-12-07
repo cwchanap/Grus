@@ -37,14 +37,6 @@ func _run() -> void:
 	if not await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
 			5.0, "session did not enter Playing"):
 		return
-	# HPA-1350: the match opens at camera size 27; this journey's projections
-	# were authored at the former 54 default, so wheel out once, through the
-	# real wheel path, before the first projected pick.
-	if not await SmokeHelpers.wheel_to_camera_size(get_tree(), _main.camera, SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE):
-		_fail("the wide framing setup never reached camera size %.0f" % SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE)
-		return
-	await get_tree().process_frame
-	await get_tree().process_frame
 
 	var research_center := _building_view(1)
 	var builder := _find_view("unit_views", "unit_id", 4)
