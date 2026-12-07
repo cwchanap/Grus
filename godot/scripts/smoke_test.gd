@@ -916,18 +916,37 @@ func _capture_board_states(camera: Camera3D) -> bool:
 			or int(GrusBridge.command_feedback_revision()) != arm_revision:
 		_fail("board B: the real GunTurret click did not arm placement without a command")
 		return false
+	# The armed ghost must actually appear in the captured image, so an
+	# anchor is accepted only when its hover point projects inside the
+	# viewport and clear of every HUD surface — the anchor search rejects
+	# HUD hits but not off-screen ones, and the capture predicate checks
+	# the ghost's flags, not its pixels.
+	var board_hud := get_node("Main/HUD")
+	var board_anchor_ok := func(candidate: Vector2i) -> bool:
+		if candidate.x < 0:
+			return false
+		var board_world := Vector3(candidate.x + 0.25, 0.0, candidate.y + 0.25)
+		return Rect2(Vector2.ZERO, camera.get_viewport().get_visible_rect().size) \
+				.has_point(camera.unproject_position(board_world)) \
+			and SmokeHelpers.default_view_clearance(camera, board_hud, board_world) > 0.0
 	var anchor := _defense_placement_anchor(1, "GunTurret")
 	var board_wide := false
+	var board_size_reason := ""
 	if anchor.x < 0:
-		# At the authored 27 opening most explored cells sit off-screen, so the
-		# armed-ghost capture falls back to the real-wheel 54 wide setup once.
+		board_size_reason = "the 27 framing found no explored cell"
+	elif not board_anchor_ok.call(anchor):
+		board_size_reason = "the 27 anchor %s projects off-screen or under the HUD" % anchor
+	if board_size_reason != "":
+		# At the authored 27 opening most explored cells sit off-screen or
+		# under the HUD, so the armed-ghost capture falls back to the
+		# real-wheel 54 wide setup once.
 		if not await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, WIDE_CAMERA_SIZE):
 			_fail("board B: the wide fallback could not reach the %.1f camera size by real wheel input" % WIDE_CAMERA_SIZE)
 			return false
 		board_wide = true
 		anchor = _defense_placement_anchor(1, "GunTurret")
-		if anchor.x < 0:
-			_fail("board B: no valid explored GunTurret cell projects outside the HUD at the 27 or wide framing")
+		if not board_anchor_ok.call(anchor):
+			_fail("board B: no on-screen HUD-clear explored GunTurret cell at the 27 or wide framing (%s)" % board_size_reason)
 			return false
 	var hover := InputEventMouseMotion.new()
 	hover.position = camera.unproject_position(Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25))
@@ -956,8 +975,11 @@ func _capture_board_states(camera: Camera3D) -> bool:
 		_fail(board_armed_error)
 		return false
 	var ghost_material := preview_box.material_override as StandardMaterial3D
-	print("HPA1349_BOARD_B menu=defense placement=GunTurret camera_size=%.1f anchor=%s screen=%s ghost=%s captures=1280x720,1920x1080" % [
-		camera.size, anchor, hover.position, ghost_material.albedo_color if ghost_material != null else null])
+	print("HPA1349_BOARD_B menu=defense placement=GunTurret camera_size=%.1f size_reason=%s anchor=%s screen=%s ghost=%s captures=1280x720,1920x1080" % [
+		camera.size,
+		("wide %.0f fallback because %s" % [WIDE_CAMERA_SIZE, board_size_reason]) if board_wide \
+			else "authored 27: anchor on-screen and HUD-clear",
+		anchor, hover.position, ghost_material.albedo_color if ghost_material != null else null])
 	# Cancel/return without a world click or spend, so the existing journey
 	# resumes from the same root/no-selection state it expects.
 	SmokeHelpers.push_mouse_click(get_tree(), hover.position, MOUSE_BUTTON_RIGHT)
@@ -4040,8 +4062,8 @@ func _run() -> void:
 		return
 	# The compact top-centre research card sits fully inside the viewport and
 	# contains its Analyze button — never over the northwest corridor's or
-	# expansion salvage's projected cells, which must stay clickable under the
-	# default framing. The salvage point derives from its live view so the
+	# expansion salvage's projected cells, which must stay clickable under
+	# the wide 54 framing. The salvage point derives from its live view so the
 	# probe tracks the authored layout.
 	var research_rect := research_panel.get_global_rect()
 	if not Rect2(Vector2.ZERO, viewport_size).encloses(research_rect):
@@ -4250,7 +4272,7 @@ func _run() -> void:
 		if source != null and source.is_visible_in_tree():
 			opening_safe_sources.append(source)
 	if opening_safe_sources.size() != 6:
-		_fail("expected the six explored starting safe sources at the opening framing, found %d" % [
+		_fail("expected the six explored starting safe sources at the wide 54 framing, found %d" % [
 			opening_safe_sources.size()])
 		return
 	var opening_clearance_report := PackedStringArray()
@@ -4261,7 +4283,7 @@ func _run() -> void:
 			int(source.get_meta("resource_id", -1)), str(source.get_meta("resource_kind", "")),
 			camera.unproject_position(source.global_position), clearance])
 		if clearance <= 0.0:
-			_fail("starting safe source %d is hidden behind the HUD at the opening framing: %s" % [
+			_fail("starting safe source %d is hidden behind the HUD at the wide 54 framing: %s" % [
 				int(source.get_meta("resource_id", -1)), "; ".join(opening_clearance_report)])
 			return
 	# A real gather on each source proves the click reaches the world and Rust
@@ -4275,7 +4297,7 @@ func _run() -> void:
 		var gather_revision := int(GrusBridge.command_feedback_revision())
 		_mouse_click(camera.unproject_position(source.global_position), MOUSE_BUTTON_RIGHT)
 		if not await _wait_until(_accepted_since.bind(gather_revision), 5.0,
-				"right-click on starting safe source %d was not accepted at the opening framing (screen %s)" % [
+				"right-click on starting safe source %d was not accepted at the wide 54 framing (screen %s)" % [
 					source_id, camera.unproject_position(source.global_position)]):
 			return
 		if not await _wait_until(func():
@@ -4290,21 +4312,12 @@ func _run() -> void:
 			5.0, "the opening safe-source gather probe did not stop worker %d" % opening_worker_id):
 		return
 	print("SMOKE_OPENING_SAFE_SOURCES %s" % " | ".join(opening_clearance_report))
-	var safe_sources_clear := _clear_click_point(viewport_size, framing_main)
-	if safe_sources_clear == Vector2.INF:
-		_fail("no empty pixel exists to clear selection at the opening framing")
-		return
-	_mouse_click(safe_sources_clear, MOUSE_BUTTON_LEFT)
-	if not await _wait_until(func():
-			return int(framing_main.selected_building_id) == -1 \
-				and (framing_main.selected_ids as Array).is_empty(),
-			5.0, "the opening-framing deselection click did not clear the selection"):
-		return
 	# The six-source march ends at the northernmost source's approach slot,
 	# just north of the Research Center footprint, where the crew's body
 	# pixels pick behind the roof sprite at the closer framings and the
-	# later real-click probes could not re-select it. Park the crew west of
-	# the live Research Center footprint through a real move — beside, not
+	# later real-click probes could not re-select it. The worker stays
+	# selected through the E stop, so park the crew west of the live
+	# Research Center footprint through a real move click — beside, not
 	# behind, the building, its projection stays clickable at any framing.
 	var crew_park_view := _unit_view(opening_worker_id)
 	var crew_park_rc := _building_view(1)
@@ -4325,6 +4338,7 @@ func _run() -> void:
 			crew_park_blocked[Vector2i(
 				floori(crew_park_resource.global_position.x), floori(crew_park_resource.global_position.z))] = true
 	var safe_park_target := Vector2.INF
+	var safe_park_screen := Vector2.INF
 	for crew_park_dx in range(2, 7):
 		for crew_park_dz in range(-1, 2):
 			var crew_park_cell := Vector2i(
@@ -4343,16 +4357,24 @@ func _run() -> void:
 					break
 			if crew_park_near_unit:
 				continue
+			var crew_park_world := Vector3(float(crew_park_cell.x) + 0.5, 0.0, float(crew_park_cell.y) + 0.5)
+			if SmokeHelpers.default_view_clearance(
+					camera, get_node("Main/HUD"), crew_park_world) <= 0.0:
+				continue
 			safe_park_target = Vector2(float(crew_park_cell.x) + 0.5, float(crew_park_cell.y) + 0.5)
+			safe_park_screen = camera.unproject_position(crew_park_world)
 			break
 		if safe_park_target != Vector2.INF:
 			break
 	if safe_park_target == Vector2.INF:
-		_fail("no free park cell west of the Research Center for the safe-source crew")
+		_fail("no free park cell west of the Research Center projects on-screen clear of the HUD for the safe-source crew")
 		return
 	var crew_park_revision := int(GrusBridge.command_feedback_revision())
-	if not GrusBridge.move_units(PackedInt32Array([opening_worker_id]), safe_park_target):
-		_fail("the safe-source crew park move was not queued")
+	command_status.text = "<no command issued>"
+	SmokeHelpers.push_mouse_click(get_tree(), safe_park_screen, MOUSE_BUTTON_RIGHT)
+	if command_status.text != "Move command queued":
+		_fail("the safe-source crew park right-click at %s queued no move: %s" % [
+			safe_park_screen, command_status.text])
 		return
 	if not await _wait_until(_accepted_since.bind(crew_park_revision), 10.0,
 			"the safe-source crew park move was not accepted by the sim"):
@@ -4365,6 +4387,16 @@ func _run() -> void:
 				and str(GrusBridge.unit_task_snapshot(opening_worker_id).get("task", "")) == "Idle",
 			30.0, "the safe-source crew never parked west of the Research Center"):
 		return
+	var safe_sources_clear := _clear_click_point(viewport_size, framing_main)
+	if safe_sources_clear == Vector2.INF:
+		_fail("no empty pixel exists to clear selection at the wide 54 framing")
+		return
+	_mouse_click(safe_sources_clear, MOUSE_BUTTON_LEFT)
+	if not await _wait_until(func():
+			return int(framing_main.selected_building_id) == -1 \
+				and (framing_main.selected_ids as Array).is_empty(),
+			5.0, "the wide-framing deselection click did not clear the selection"):
+		return
 	# Real wheel input must still reach the prior 72.0 wide view; zooming
 	# must not pan or rotate the authored opening transform.
 	var prior_zoom_reached := await SmokeHelpers.wheel_to_camera_size(
@@ -4373,12 +4405,14 @@ func _run() -> void:
 		_fail("wheel-out never reached the prior %.1f view: %.1f" % [PRIOR_CAMERA_SIZE, camera.size])
 		return
 	if not camera.global_transform.is_equal_approx(default_camera_transform):
-		_fail("wheel zoom-out moved the opening camera transform: %s" % camera.global_transform)
+		_fail("wheel zoom-out to the prior %.1f view moved the camera transform: %s" % [
+			PRIOR_CAMERA_SIZE, camera.global_transform])
 		return
 	# The captured frame can trail the camera.size property by a few frames
-	# after buffered wheel input: a 3-frame settle still captured the 66.0
-	# view, while 10 frames captured the final 72.0 view. Settle frames so the
-	# opt-in capture shows the final zoom, not a transitional one.
+	# after wheel input: on the way from the wide 54 view to the prior 72
+	# view the helper passes through 63, so a short settle could capture a
+	# transitional size. Settle frames so the opt-in capture shows the final
+	# 72.0 zoom, not a transitional one.
 	for _frame in 10:
 		await get_tree().process_frame
 	var zoomout_capture := await SmokeHelpers.capture_frame(get_tree(), "framing-zoomout")
@@ -5786,6 +5820,21 @@ func _run() -> void:
 	var controller := get_node("Main")
 	var gather_zoom_start := camera.size
 	var gather_camera_position := camera.position
+	# Freeze the leg's test set before any await advances the sim: only
+	# resources visible at leg start may be targeted, never ones the earlier
+	# minimap and gather waits reveal later.
+	var gather_resources: Array[Node3D] = []
+	var gather_snapshot_kinds := {}
+	for gather_node in get_tree().get_nodes_in_group("resource_views"):
+		var gather_resource := gather_node as Node3D
+		if gather_resource != null and gather_resource.is_visible_in_tree():
+			gather_resources.append(gather_resource)
+			gather_snapshot_kinds[str(gather_resource.get_meta("resource_kind", ""))] = true
+	if gather_resources.is_empty() or not gather_snapshot_kinds.has("Food") \
+			or not gather_snapshot_kinds.has("Scrap") or not gather_snapshot_kinds.has("Coal"):
+		_fail("the min-zoom gather leg did not start with a visible Food/Scrap/Coal snapshot: %d resources, kinds %s" % [
+			gather_resources.size(), gather_snapshot_kinds.keys()])
+		return
 	var gather_min_zoom := await SmokeHelpers.wheel_to_camera_size(
 		get_tree(), camera, controller.MIN_CAMERA_SIZE)
 	if not gather_min_zoom or not is_equal_approx(camera.size, controller.MIN_CAMERA_SIZE):
@@ -5795,14 +5844,13 @@ func _run() -> void:
 	# their imported bounds differ, so a silhouette that picks nothing or
 	# the wrong neighbour can no longer pass on a stale status label.
 	var gathered := {}
+	var gathered_ids := {}
 	var alien_gather_probe_done := false
 	# Click points must reach _unhandled_input: skip any spot a HUD Control
 	# would consume (top bar, minimap, panels, buttons).
 	var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
 	var gather_minimap := get_node("Main/HUD/Minimap") as Control
-	for resource in get_tree().get_nodes_in_group("resource_views"):
-		if not resource.is_visible_in_tree():
-			continue
+	for resource in gather_resources:
 		# At the 18.0 minimum a visible resource can sit wholly behind the
 		# bottom HUD or off-frame; recenter on it through the real minimap
 		# click path before projecting art corners, then wait until the view
@@ -5875,7 +5923,11 @@ func _run() -> void:
 				_fail("right-click on resource %d tasked worker %d with %s" % [
 					resource_id, worker_id, task])
 				return
-		gathered[str(resource.get_meta("resource_kind", "?"))] = resource_id
+		var gathered_kind := str(resource.get_meta("resource_kind", "?"))
+		gathered[gathered_kind] = resource_id
+		if not gathered_ids.has(gathered_kind):
+			gathered_ids[gathered_kind] = PackedStringArray()
+		gathered_ids[gathered_kind].append(str(resource_id))
 		# A neighbouring enemy must not swallow a worker's gather click:
 		# park a synthetic team-2 unit ~12 px from this click — inside the
 		# 20 px fallback radius but carrying no Model the pick ray could
@@ -6008,6 +6060,10 @@ func _run() -> void:
 		if not gathered.has(kind):
 			_fail("no %s resource art accepted a targeted gather pick" % kind)
 			return
+	var gather_report := PackedStringArray()
+	for kind in resource_models:
+		gather_report.append("%s=%s" % [kind, ",".join(gathered_ids[kind])])
+	print("SMOKE_MIN_ZOOM_GATHER %s" % " ".join(gather_report))
 	# Restore the pre-leg framing through real input plus the documented
 	# presentation-only position restore: later legs unproject targets that
 	# only land inside the viewport at this camera size and position.
@@ -8413,7 +8469,7 @@ func _run() -> void:
 			return SmokeHelpers.building_model_error(roof_bunkhouse, "Bunkhouse", true).is_empty(),
 			10.0, "completed Bunkhouse never displayed its painted sprite"):
 		return
-	# The 2x2 cabin is too small at the default framing to probe a point
+	# The 2x2 cabin is too small at the wide 54 framing to probe a point
 	# past the old 20 px center radius, so frame it like the resource-pick
 	# leg: minimap-recenter the view onto it and wheel-zoom to the minimum
 	# size. Both are the real input paths the game itself handles.
@@ -8824,7 +8880,7 @@ func _run() -> void:
 	await get_tree().process_frame
 	var steal_zoom_restored := await SmokeHelpers.wheel_to_camera_size(
 		get_tree(), camera, wide_camera_size)
-	if not is_equal_approx(camera.size, wide_camera_size):
+	if not steal_zoom_restored or not is_equal_approx(camera.size, wide_camera_size):
 		_fail("wheel zoom never restored the wide camera size for the radius-steal pick: %s" % camera.size)
 		return
 	var steal_point := _radius_steal_pick_point(steal_rc, steal_wall, camera, viewport_size, main)
@@ -8932,6 +8988,13 @@ func _run() -> void:
 	# HPA-697 Step 2 unit/building overlap legs through real input. The
 	# radius-steal park keeps every other worker clear, so each hop leaves
 	# exactly one eligible unit near the Research Center's scanned pixels.
+	# The overlap probes and their restore target all assume the wide 54
+	# framing the radius-steal leg left behind; an intervening zoom would let
+	# the checks run at the wrong size yet still pass a self-sampled restore.
+	if not is_equal_approx(camera.size, wide_camera_size):
+		_fail("the overlap legs did not start at the wide %.1f framing: %.1f" % [
+			wide_camera_size, camera.size])
+		return
 	var overlap_workers: Array[Node3D] = []
 	for unit_node in get_tree().get_nodes_in_group("unit_views"):
 		var view := unit_node as Node3D
@@ -9011,9 +9074,8 @@ func _run() -> void:
 			_fail(overlap_behind_capture)
 			return
 	# The depth contract holds at both authored framings (spec): repeat the
-	# behind-roof click at the wheel-zoomed-out view through real input,
-	# then restore the default size for the later legs.
-	var overlap_default_size := camera.size
+	# behind-roof click at the wheel-zoomed-out prior 72 view through real
+	# input, then restore the wide 54 size for the later legs.
 	var overlap_zoom_reached := await SmokeHelpers.wheel_to_camera_size(
 		get_tree(), camera, PRIOR_CAMERA_SIZE)
 	if not overlap_zoom_reached or not is_equal_approx(camera.size, PRIOR_CAMERA_SIZE):
@@ -9082,9 +9144,10 @@ func _run() -> void:
 			_fail(overlap_front_zoomout_capture)
 			return
 	var overlap_zoom_restored := await SmokeHelpers.wheel_to_camera_size(
-		get_tree(), camera, overlap_default_size)
-	if not is_equal_approx(camera.size, overlap_default_size):
-		_fail("wheel zoom never restored the pre-overlap camera size after the zoom-out overlap leg: %s" % camera.size)
+		get_tree(), camera, wide_camera_size)
+	if not overlap_zoom_restored or not is_equal_approx(camera.size, wide_camera_size):
+		_fail("wheel zoom never restored the wide %.1f framing after the zoom-out overlap leg: %.1f" % [
+			wide_camera_size, camera.size])
 		return
 	# A completed Gate's shallow plinth must not take a Worker's click: place
 	# a real Gate through the bridge, march a worker into its corridor cell
