@@ -539,9 +539,9 @@ func _accepted_since(revision: int) -> bool:
 ## Drain barrier for the right-gesture probes: apply_pending_commands runs
 ## at the start of every fixed step and publishes exactly one feedback
 ## revision per drained batch, so a "nothing was dispatched" assert is only
-## sound after >= 2 sim ticks have drained the pushed event's batch. Playing
-## only: Paused/Start never step the sim, so those probes keep their
-## synchronous status/revision reads.
+## sound after >= 2 sim ticks have drained the pushed event's batch. Valid
+## in every phase: the Paused/Start probes simply keep their synchronous
+## status/revision reads because _playing() refuses gameplay commands there.
 func _wait_sim_drain(from_tick: int, message: String) -> bool:
 	return await _wait_until(
 		func(): return int(GrusBridge.sim_tick()) >= from_tick + 2,
@@ -5043,8 +5043,17 @@ func _run() -> void:
 		_fail("the gesture probe could not select worker 1: %s" % [drag_ids])
 		return
 	var drag_stop_revision := int(GrusBridge.command_feedback_revision())
-	_key_tap(KEY_E)
-	await get_tree().process_frame
+	# push_input dispatches synchronously: a buffered tap plus frame waits
+	# can let a fixed tick accept the Stop and the feedback mirror overwrite
+	# the label before the read.
+	var drag_stop_press := InputEventKey.new()
+	drag_stop_press.keycode = KEY_E
+	drag_stop_press.pressed = true
+	get_tree().root.push_input(drag_stop_press)
+	var drag_stop_release := InputEventKey.new()
+	drag_stop_release.keycode = KEY_E
+	drag_stop_release.pressed = false
+	get_tree().root.push_input(drag_stop_release)
 	if command_status.text != "Stop command queued":
 		_fail("the gesture drag probe could not stop worker 1: %s" % command_status.text)
 		return
@@ -5276,7 +5285,9 @@ func _run() -> void:
 	_push_right_motion(excursion_press, excursion_apex)
 	_push_right_motion(excursion_apex, excursion_press)
 	_push_right_release(excursion_press)
-	await get_tree().process_frame
+	var excursion_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_sim_drain(excursion_tick0, "the excursion probe's sim never drained past the drag"):
+		return
 	if command_status.text != "<no command issued>" \
 			or int(GrusBridge.command_feedback_revision()) != excursion_revision:
 		_fail("a right drag crossing the STOP tile and back lost its latch and dispatched: %s" % command_status.text)
@@ -5383,12 +5394,17 @@ func _run() -> void:
 	# same-batch plain move after the armed dispatch would leave the task
 	# Idle with move_goal -1 only when nothing leaked.
 	var armed_stop_revision := int(GrusBridge.command_feedback_revision())
-	_key_tap(KEY_E)
-	# Two process frames: buffered keys flush at the start of the next
-	# iteration, and this continuation resumed inside the current one (the
-	# HUD-release probe's acceptance wait runs on physics frames).
-	await get_tree().process_frame
-	await get_tree().process_frame
+	# Synchronous push like the script's other E probe: buffered taps plus
+	# frame waits can let a fixed tick accept the Stop and the feedback
+	# mirror overwrite the label before the read.
+	var armed_stop_press := InputEventKey.new()
+	armed_stop_press.keycode = KEY_E
+	armed_stop_press.pressed = true
+	get_tree().root.push_input(armed_stop_press)
+	var armed_stop_release := InputEventKey.new()
+	armed_stop_release.keycode = KEY_E
+	armed_stop_release.pressed = false
+	get_tree().root.push_input(armed_stop_release)
 	if command_status.text != "Stop command queued":
 		_fail("the armed-order probe could not stop worker 1: %s" % command_status.text)
 		return
@@ -5475,7 +5491,9 @@ func _run() -> void:
 		_fail("the missing-mask motion panned the cleared gesture's camera")
 		return
 	_push_right_release(lost_press)
-	await get_tree().process_frame
+	var lost_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_sim_drain(lost_tick0, "the lost-mask probe's sim never drained past the release"):
+		return
 	if command_status.text != "<no command issued>" \
 			or int(GrusBridge.command_feedback_revision()) != lost_revision:
 		_fail("a release after a missing-mask motion dispatched a command: %s" % command_status.text)
@@ -5615,8 +5633,17 @@ func _run() -> void:
 	# idle first so its move goal is a stable -1 only a real dispatch could
 	# change.
 	var gesture_stop_revision := int(GrusBridge.command_feedback_revision())
-	_key_tap(KEY_E)
-	await get_tree().process_frame
+	# Synchronous push like the script's other E probe: buffered taps plus
+	# frame waits can let a fixed tick accept the Stop and the feedback
+	# mirror overwrite the label before the read.
+	var gesture_stop_press := InputEventKey.new()
+	gesture_stop_press.keycode = KEY_E
+	gesture_stop_press.pressed = true
+	get_tree().root.push_input(gesture_stop_press)
+	var gesture_stop_release := InputEventKey.new()
+	gesture_stop_release.keycode = KEY_E
+	gesture_stop_release.pressed = false
+	get_tree().root.push_input(gesture_stop_release)
 	if command_status.text != "Stop command queued":
 		_fail("the gesture phase probe could not stop worker 1: %s" % command_status.text)
 		return
