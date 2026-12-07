@@ -2692,6 +2692,17 @@ func _run() -> void:
 	if str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
 		_fail("start_match did not reach Playing")
 		return
+	# HPA-1350: the match opens at camera size 27; this journey's projections
+	# were authored at the former 54 default, so wheel out once, through the
+	# real wheel path, before the first projected pick.
+	if not await SmokeHelpers.wheel_to_camera_size(get_tree(), _camera, SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE):
+		_fail("the wide framing setup never reached camera size %.0f" % SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE)
+		return
+	# The boot baseline recorded the boot framing; re-bind it to the framing
+	# the wheel just reached so the opening probes still assert no drift.
+	_authored_camera_size = _camera.size
+	await get_tree().process_frame
+	await get_tree().process_frame
 	# The premise legs below sample two physics frames apart: at 20x a slow
 	# windowed renderer stretches that into several simulated seconds, wide
 	# enough for a full gather-and-deposit cycle to slip between the

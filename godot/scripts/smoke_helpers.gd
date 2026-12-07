@@ -9,6 +9,11 @@ extends RefCounted
 const BuildingView := preload("res://scripts/building_view.gd")
 const BattlefieldController := preload("res://scripts/battlefield_controller.gd")
 
+## The pre-HPA-1350 authored default (camera size 54): the framing every
+## legacy journey's projected pick was written against. A journey wheels to
+## it once, with real wheel input, when its match first reaches Playing.
+const LEGACY_WIDE_CAMERA_SIZE := 54.0
+
 ## The grid cell under a live view's origin — the sim's world_to_cell.
 static func cell_of(view: Node3D) -> Vector2i:
 	return Vector2i(int(view.global_position.x), int(view.global_position.z))
