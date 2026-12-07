@@ -539,9 +539,11 @@ func _accepted_since(revision: int) -> bool:
 ## Drain barrier for the right-gesture probes: apply_pending_commands runs
 ## at the start of every fixed step and publishes exactly one feedback
 ## revision per drained batch, so a "nothing was dispatched" assert is only
-## sound after >= 2 sim ticks have drained the pushed event's batch. Valid
-## in every phase: the Paused/Start probes simply keep their synchronous
-## status/revision reads because _playing() refuses gameplay commands there.
+## sound after >= 2 sim ticks have drained the pushed event's batch. The
+## Paused/Start phase probes drain the same way across their post-release
+## revision reads (>= 2 fixed steps); only their press-time status/revision
+## checks stay synchronous, because _playing() refuses gameplay commands
+## there.
 func _wait_sim_drain(from_tick: int, message: String) -> bool:
 	return await _wait_until(
 		func(): return int(GrusBridge.sim_tick()) >= from_tick + 2,
@@ -5088,7 +5090,6 @@ func _run() -> void:
 	# queued leak cannot land its batch after the read.
 	var drag_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 	var gesture_revision := int(GrusBridge.command_feedback_revision())
-	var drag_tick0 := int(GrusBridge.sim_tick())
 	var gesture_camera := Vector2(camera.position.x, camera.position.z)
 	if not await _await_status_mirror(gesture_controller, "the 6 px right drag probe's status mirror never settled"):
 		return
@@ -5097,6 +5098,11 @@ func _run() -> void:
 	# it uses the synchronous push primitives: parse_input_event defers
 	# motion events past the release (accumulated-input ordering), which a
 	# stateful gesture cannot survive.
+	# The drain baseline anchors here, with no await between it and the
+	# pushes: the mirror wait above can span several fixed steps at low
+	# frame rates, and an earlier baseline could drain before any tick
+	# processed the gesture under test.
+	var drag_tick0 := int(GrusBridge.sim_tick())
 	_push_right_press(gesture_ground)
 	_push_right_motion(gesture_ground, gesture_ground + Vector2(6.0, 0.0))
 	_push_right_release(gesture_ground + Vector2(6.0, 0.0))
@@ -5125,10 +5131,12 @@ func _run() -> void:
 		_fail("no clear ground pair across a cell boundary for the right short-click probe")
 		return
 	var short_revision := int(GrusBridge.command_feedback_revision())
-	var short_tick0 := int(GrusBridge.sim_tick())
 	if not await _await_status_mirror(gesture_controller, "the 5 px short-click probe's status mirror never settled"):
 		return
 	command_status.text = "<no command issued>"
+	# Same no-await baseline as the 6 px probe above: the mirror wait must
+	# not skew the drain window ahead of the press it guards.
+	var short_tick0 := int(GrusBridge.sim_tick())
 	_push_right_press(short_click)
 	if command_status.text != "<no command issued>" \
 			or int(GrusBridge.command_feedback_revision()) != short_revision \
@@ -5230,6 +5238,12 @@ func _run() -> void:
 						Vector2(float(wasd_task.get("pos_x", 0.0)), float(wasd_task.get("pos_y", 0.0)))) <= 3.0:
 			wasd_fail.call("the A/S no-order probes proceeded without a live march goal: %s" % [wasd_task])
 			return
+		# The two settles let the interpolated unit-view transforms and the
+		# camera settle after the preceding pan before the next real click
+		# is projected; the sentinel is guarded separately by the mirror
+		# wait below.
+		await get_tree().process_frame
+		await get_tree().process_frame
 		var wasd_revision := int(GrusBridge.command_feedback_revision())
 		if not await _await_status_mirror(gesture_controller, "the A/S no-order probes' status mirror never settled"):
 			return
@@ -5358,6 +5372,13 @@ func _run() -> void:
 	if hud_press == Vector2.INF:
 		_fail("no STOP HUD control within 6 px of a clean world pixel for the HUD-release routing probe")
 		return
+	# The two settles let the interpolated unit-view transforms and the
+	# camera settle after the preceding pan before the re-selection click
+	# is projected — the pick hits the rendered view, which can lag the
+	# authoritative position the projection reads. The sentinel is guarded
+	# separately by the mirror wait below.
+	await get_tree().process_frame
+	await get_tree().process_frame
 	var hud_select_point := camera.unproject_position(unit_one.global_position)
 	_push_sync_mouse_click(hud_select_point, MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
@@ -5670,9 +5691,6 @@ func _run() -> void:
 				and str(GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1))).get("task", "")) == "Idle",
 			10.0, "the gesture phase probe's stop never settled worker 1 idle"):
 		return
-	# Let _process consume the stop's feedback revision before any sentinel:
-	# a pending status-label refresh must never land after the sentinel.
-	await get_tree().process_frame
 	# Scan the shared phase-press point under the PAUSED HUD: the centered
 	# Pause card exists only while paused, and this point is pressed again
 	# in Paused below — a Playing-time scan can land under that card and be
@@ -5721,6 +5739,10 @@ func _run() -> void:
 	if not await _wait_until(func():
 			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
 			10.0, "Esc did not pause for the gesture phase probe"):
+		return
+	if not await _wait_until(func():
+			return str(gesture_controller.get("_session_phase")) == "Paused",
+			10.0, "the controller never observed Paused before the right press"):
 		return
 	# The bridge snapshot can read the new phase a physics step before
 	# _refresh_session consumes the edge (and process_frame fires before
@@ -5781,6 +5803,10 @@ func _run() -> void:
 	if not await _wait_until(func():
 			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
 			10.0, "Esc did not pause for the motion-free Paused gesture probe"):
+		return
+	if not await _wait_until(func():
+			return str(gesture_controller.get("_session_phase")) == "Paused",
+			10.0, "the controller never observed Paused before the right press"):
 		return
 	if not await _await_status_mirror(gesture_controller, "the motion-free Paused press probe's status mirror never settled"):
 		return
@@ -6343,6 +6369,8 @@ func _run() -> void:
 		_fail("the stopped worker entered its goal cell — E interrupted no live march")
 		return
 
+	if not await _await_status_mirror(gesture_controller, "the cross-team cover probe's status mirror never settled"):
+		return
 	if not _assert_cross_team_unit_cover(controller, camera, viewport_size):
 		return
 
