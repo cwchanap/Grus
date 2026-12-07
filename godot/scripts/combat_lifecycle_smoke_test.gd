@@ -1108,6 +1108,14 @@ func _run() -> void:
 	if str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
 		_fail("start_match did not reach Playing")
 		return
+	# HPA-1350: the match opens at camera size 27; this journey's projections
+	# were authored at the former 54 default, so wheel out once, through the
+	# real wheel path, before the first projected pick.
+	if not await SmokeHelpers.wheel_to_camera_size(get_tree(), _main.camera, SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE):
+		_fail("the wide framing setup never reached camera size %.0f" % SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE)
+		return
+	await get_tree().process_frame
+	await get_tree().process_frame
 	if not await _wait_until(
 			func(): return not _session_panel().visible and _button("HUD/PauseButton").visible,
 			5.0, "Playing phase did not hide the overlay and show Pause"):

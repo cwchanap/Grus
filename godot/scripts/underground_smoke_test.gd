@@ -637,6 +637,13 @@ func _run() -> void:
 	await _click(_main.get_node("HUD/SessionPanel/StartButton"))
 	if not _check(str(GrusBridge.session_snapshot().phase) == "Playing", "Start UI failed"):
 		return
+	# HPA-1350: the match opens at camera size 27; this journey's projections
+	# were authored at the former 54 default, so wheel out once, through the
+	# real wheel path, before the first projected pick.
+	if not await SmokeHelpers.wheel_to_camera_size(get_tree(), _main.camera, SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE):
+		_check(false, "the wide framing setup never reached camera size %d" % int(SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE))
+		return
+	await _settle()
 
 	# First click really pays for L1 and leaves GUI focus on Excavate.
 	await _key(KEY_TAB)
