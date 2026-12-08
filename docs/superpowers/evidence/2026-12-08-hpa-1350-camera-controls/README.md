@@ -1,11 +1,12 @@
-# HPA-1350 camera controls and 2× closer view — acceptance record and remaining-gate handoff
+# HPA-1350 camera controls and 2× closer view — acceptance record
 
-Branch `hpa-1350-camera-controls`, PR https://github.com/cwchanap/Grus/pull/42 (kept draft until the
-two open items below are recorded). Design: [spec](../../specs/2026-12-05-hpa-1350-camera-controls-design.md),
+Branch `hpa-1350-camera-controls`, PR https://github.com/cwchanap/Grus/pull/42. Design:
+[spec](../../specs/2026-12-05-hpa-1350-camera-controls-design.md),
 [plan](../../plans/2026-12-05-hpa-1350-camera-controls.md). No captures or logs are committed; the
-1920×1080 Board A capture at camera size 27 is attached to Linear issue HPA-1350 as linked evidence.
+green-run 1920×1080 Board A capture at camera size 27 is attached to Linear issue HPA-1350 as
+**HPA-1350 opening view — MCP acceptance Board A at camera size 27, 1920×1080**.
 
-## Passed on the final code head `1bc7ecd`
+## Passed on head `e042c21` (docs-only successor to code head `1bc7ecd`)
 
 | Gate | Result | Evidence |
 | --- | --- | --- |
@@ -13,35 +14,59 @@ two open items below are recorded). Design: [spec](../../specs/2026-12-05-hpa-13
 | Seven Godot smokes, packaged smoke, 200-unit benchmark | markers present, exit 0 | same run, `e2e` job 146863116136 |
 | Exported Linux x86_64 process E2E, non-skipped | `test boot_ready_and_fixture_markers ... ok`, `1 passed; 0 ignored` | same job |
 | Local, pinned Godot 4.7.1 (`4.7.1.stable.official.a13da4feb`), headless: main, reset, economy, combat lifecycle, underground, shutdown journey | green (`GRUS_GODOT_SMOKE_OK` + `SMOKE_STRUCTURE_AUDIT source_bytes=editor`, `GRUS_SHUTDOWN_QUIT_OK`, …) | controller-run logs in the executing session's plan workspace (not committed) |
-| Wave and defenses journeys | green in CI on this head; on the shared executing host they flake on their box-select/settle timing guards under co-tenant load 18–28 | CI log |
-| Whole-branch review | two independent reviewers (GPT-6.2, Claude Opus): spec compliant, merge-ready apart from the items below | PR body |
-| Visual comparison vs Linear boards D and A | pass: the Board A capture at 27 is the 2× closer framing of board D's proposed half; Q/E/Esc badges match board A; west map edge visible in `smoke-map-edge` | same reviewers |
+| Renderer-backed real-input main smoke, pinned Godot 4.7.1, non-headless Xvfb/llvmpipe | green, exit 0 | final MCP acceptance record below |
+| The same renderer-backed run executed through MCP | green, exit 0 | final MCP acceptance record below |
+| Whole-branch review | two independent reviewers (GPT-6.2, Claude Opus): spec compliant, merge-ready apart from the formerly open renderer/MCP items | PR body |
+| Visual comparison vs Linear boards D and A | pass: the Board A capture at 27 is the 2× closer framing of board D's proposed half; Q/E/Esc badges match board A; west map edge visible in `smoke-map-edge` | same reviewers plus the green-run capture attached to HPA-1350 |
 
-## Open — environment-bound, not code defects
+## Final renderer/MCP acceptance record
 
-Both remaining items need one renderer-backed run of the real-input main smoke
-(`res://scenes/smoke_test.tscn`) on a quiet machine. On the shared executing host
-(4 cores, co-tenant load 19–29 from other sessions' headless-browser suites, llvmpipe at ≈1 fps)
-13 pinned-CLI attempts and 5 MCP-launched attempts all reached the live gameplay legs — and every
-capture checkpoint (Boards A and B at camera size 27, 1280×720 and 1920×1080) — then failed only on
-unchanged, frame-rate-bound guards: the 20 Hz cadence guard
-(`authoritative simulation is not running near 20 Hz: speed-6 unit moved 2.13–2.40 units in one second`),
-an interpolation-settle guard, a near-core pick settle, or a hover-target race. None of those
-thresholds was relaxed.
+- Revision: `e042c210af9f3bb7a0cd402be434e55432eabdc8` (`e042c21`). The runtime code is unchanged
+  from `1bc7ecd94056142f6c3eccb0e01fa7d305539c06`; `e042c21` adds this evidence document only.
+- Host: Linux x86_64, 8 logical CPUs, no co-tenant load; Xvfb `:99` at 1920×1080, Mesa llvmpipe
+  (`OpenGL API 4.5 ... Compatibility ... llvmpipe`). Rust `1.95.0 (59807616e 2026-04-14)`.
+- Engine: `Godot Engine v4.7.1.stable.official.a13da4feb` (the pinned binary, not the 4.7.2 Mono
+  launcher used by the earlier failed attempts).
+- Build/setup: `cargo build -p grus-godot --locked`; `target/debug/libgrus_godot.so` staged to
+  `godot/bin/libgrus_godot.so`; pinned `Godot_v4.7.1-stable_linux.x86_64 --headless --path godot
+  --import` completed with exit 0.
+- MCP execution: `@cwchanap/godot-plugin` 0.1.5 over stdio MCP, tool `run_project` with
+  `projectPath = /home/ubuntu/repos/Grus/godot` and `scene = res://scenes/smoke_test.tscn`.
+  The MCP server's environment set `GODOT_PATH` to the pinned 4.7.1 binary,
+  `GRUS_CAPTURE_DIR=/home/ubuntu/acceptance-hpa-1350/captures`, `LIBGL_ALWAYS_SOFTWARE=1`, and
+  `DISPLAY=:99`; the OS pointer was parked at `(960,540)` before launch. The plugin launched Godot in
+  its normal `-d --path ... res://scenes/smoke_test.tscn` mode.
+- Exit status: the MCP server logged `Godot process exited with code 0`.
+- Required markers: `GRUS_GODOT_SMOKE_OK ... framing=27_wide54_zoomout72 ... cadence=20hz
+  interpolation=worst_excess_0.000 ...` and `SMOKE_STRUCTURE_AUDIT source_bytes=editor` are both in
+  Godot's file log and in the MCP server's streamed `[Godot stdout]` debug output. The known plugin
+  behavior still applies: after process exit `get_debug_output` discards the finished process's
+  buffer, so the file log/streamed MCP debug output is the durable record.
+- Cadence line: `GRUS_CADENCE_MOTION frames=12 changes=11 mean_frame_s=0.0897 worst_excess=0.000
+  max_subtick_step=0.000 worst_snap_step=0.000`.
+- Capture dimensions: `hpa-1349-board-a-root-1280x720.png` 1280×720,
+  `hpa-1349-board-a-root-1920x1080.png` 1920×1080 (sha256
+  `91ad7b08c9db340edceeebf1144c0ec4ca8a38f17b812dd06c3bf3b0c7317609`),
+  `hpa-1349-board-b-defense-armed-1280x720.png` 1280×720,
+  `hpa-1349-board-b-defense-armed-1920x1080.png` 1920×1080, plus the expected command-tile,
+  framing, map-edge, construction, overlap and gate captures at 1280×720.
+- Board evidence: the green-run 1920×1080 Board A image is attached to Linear HPA-1350 under the
+  title above.
 
-1. **Renderer-backed run on pinned Godot 4.7.1, with captures, green.**
-2. **That run executed or driven through an MCP.** The installed Godot MCP
-   (`@cwchanap/godot-plugin` 0.1.5) launches with Godot **4.7.2.stable.mono** — not the pinned
-   engine — and cannot set `GRUS_CAPTURE_DIR`; its five launches on `1bc7ecd` are recorded in
-   Godot's own file log (`~/.local/share/godot/app_userdata/Grus/logs/`, banner
-   `Godot Engine v4.7.2.stable.mono`, no `GRUS_GODOT_SMOKE_OK`; one log is attached to HPA-1350).
+## Earlier environment-bound attempts (superseded)
 
-## Recipe for the remaining gate
+On the earlier shared executing host (4 cores, co-tenant load 19–29 from other sessions'
+headless-browser suites, llvmpipe at ≈1 fps) 13 pinned-CLI attempts and 5 MCP-launched attempts all
+reached the live gameplay legs — and every capture checkpoint (Boards A and B at camera size 27,
+1280×720 and 1920×1080) — then failed only on unchanged, frame-rate-bound guards: the 20 Hz cadence
+guard, an interpolation-settle guard, a near-core pick settle, or a hover-target race. None of those
+thresholds was relaxed. The first quiet-host MCP attempt on this machine reached the same guard at
+a marginal `worst_snap_step=0.301`; the green run above then passed the unchanged guard with exit 0.
+
+## Reproduction recipe
 
 Host: Linux desktop target (a virtual display is fine) that can sustain the run for ~7 minutes
-without starving the renderer — the smoke's cadence guard needs the simulation to keep 20 fixed
-ticks per wall-second, which fails below ≈3 rendered frames per second under Godot's 8-step
-physics catch-up cap. A software renderer is fine when the machine is otherwise idle.
+without starving the renderer. A software renderer is fine when the machine is otherwise idle.
 
 ```bash
 cargo build -p grus-godot --locked
@@ -66,16 +91,12 @@ MCP execution — either:
 - the Godot MCP with a server entry whose environment names the pinned binary, e.g. a project
   `.mcp.json` (needs project trust and per-server approval in an interactive session):
   `{"mcpServers":{"godot-pinned":{"command":"npx","args":["-y","@cwchanap/godot-plugin@latest"],"env":{"GODOT_PATH":"/path/to/Godot_v4.7.1-stable_<platform>","GRUS_CAPTURE_DIR":"/absolute/path/to/captures","LIBGL_ALWAYS_SOFTWARE":"1"}}}}`,
-  then `godot_run_project` with `projectPath` = this repository's `godot/` and
+  then `run_project` with `projectPath` = this repository's `godot/` and
   `scene` = `res://scenes/smoke_test.tscn`. `DISPLAY` is inherited by the server.
-  This MCP build discards a finished process's output (`godot_get_debug_output` reports
-  "No active Godot process" after exit and streams nothing before it): read Godot's file log at
+  This MCP build discards a finished process's buffered output (`get_debug_output` reports
+  "No active Godot process" after exit): read Godot's file log at
   `~/.local/share/godot/app_userdata/Grus/logs/godot.log` after the run, or poll the debug output
   while it runs.
-
-To record: revision, engine build string, exact command or MCP invocation, exit status, both
-markers, capture dimensions, and where the Board A image is attached (PR or Linear — not the
-repository). Then tick the two open checkboxes in the PR body and mark the PR ready for review.
 
 ## Pitfalls
 
