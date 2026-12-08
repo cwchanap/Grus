@@ -108,10 +108,11 @@ MCP execution — either:
   preparation guard is the most load-sensitive.
 - The main smoke's opt-in captures only run with `GRUS_CAPTURE_DIR` set and a non-headless display.
 
-## Follow-ups found by the final review (out of scope here)
+## Follow-ups found by the final review
 
-- AZERTY-style layouts: pan polls the physical W/A/S/D positions while `Q`/`E` use the logical
-  keycode, so logical `Q` (physical `A`) arms attack-move and pans left while held.
+- AZERTY-style layouts: addressed after the acceptance run on this branch. `Q`/`E` now read the
+  same physical key space as WASD panning, and the main smoke proves that logical `Q` at the
+  physical `A` position does not arm attack-move.
 - `benchmark_200` instances `main.tscn`, so the benchmark now opens at camera size 27; the README
   frame-time table needs a new baseline or an explicit wheel to 54.
 - Canceling an armed placement leaves the stale `Placing …` status line (`_cancel_placement()` writes

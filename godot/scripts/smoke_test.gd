@@ -151,12 +151,14 @@ func _mouse_drag(start: Vector2, finish: Vector2, button: int) -> void:
 func _key_tap(keycode: int, ctrl_pressed := false) -> void:
 	var press := InputEventKey.new()
 	press.keycode = keycode
+	press.physical_keycode = keycode
 	press.pressed = true
 	press.ctrl_pressed = ctrl_pressed
 	Input.parse_input_event(press)
 
 	var release := InputEventKey.new()
 	release.keycode = keycode
+	release.physical_keycode = keycode
 	release.pressed = false
 	release.ctrl_pressed = ctrl_pressed
 	Input.parse_input_event(release)
@@ -4398,7 +4400,7 @@ func _run() -> void:
 			return crew_parked != null \
 				and (crew_parked as Node3D).global_position.distance_to(
 					Vector3(safe_park_target.x, 0.0, safe_park_target.y)) <= 0.5 \
-				and str(GrusBridge.unit_task_snapshot(opening_worker_id).get("task", "")) == "Idle",
+				and _unit_idle(crew_parked),
 			30.0, "the safe-source crew never parked west of the Research Center"):
 		return
 	var safe_sources_clear := _clear_click_point(viewport_size, framing_main)
@@ -5062,10 +5064,12 @@ func _run() -> void:
 	# the label before the read.
 	var drag_stop_press := InputEventKey.new()
 	drag_stop_press.keycode = KEY_E
+	drag_stop_press.physical_keycode = KEY_E
 	drag_stop_press.pressed = true
 	get_tree().root.push_input(drag_stop_press)
 	var drag_stop_release := InputEventKey.new()
 	drag_stop_release.keycode = KEY_E
+	drag_stop_release.physical_keycode = KEY_E
 	drag_stop_release.pressed = false
 	get_tree().root.push_input(drag_stop_release)
 	if command_status.text != "Stop command queued":
@@ -5176,6 +5180,57 @@ func _run() -> void:
 				and int(short_task.get("move_goal_y", -1)) == floori(short_release_ground.y)):
 		_fail("the short-click move did not target the press cell exactly once: task=%s press=%s release=%s" % [
 			str(short_task), str(short_ground), str(short_release_ground)])
+		return
+
+	# A key-pan or zoom while the right button is held must not retarget the
+	# click: the release reuses the ground point and picks resolved at press.
+	var pan_click := _gesture_ground_point(viewport_size, gesture_controller)
+	if pan_click == Vector2.INF:
+		_fail("no clear ground point for the panned right-click probe")
+		return
+	var press_ground = gesture_controller.call("_ground_target", pan_click)
+	if press_ground == null:
+		_fail("the panned right-click probe's press point has no ground target")
+		return
+	var pan_revision := int(GrusBridge.command_feedback_revision())
+	if not await _await_status_mirror(gesture_controller, "the panned right-click probe's status mirror never settled"):
+		return
+	command_status.text = "<no command issued>"
+	var pan_home := camera.position
+	_push_right_press(pan_click)
+	if gesture_controller.get("_right_pressed") != true:
+		_fail("the panned right-click probe's press never acquired the gesture")
+		return
+	var key_pan_moved: Vector2 = await _held_pan_displacement([KEY_D], 4)
+	if key_pan_moved.x <= 0.5:
+		_fail("holding D during the right press did not pan the camera far enough: %s" % [key_pan_moved])
+		return
+	var release_ground = gesture_controller.call("_ground_target", pan_click)
+	if release_ground == null:
+		_fail("the panned right-click probe's release frame has no ground target")
+		return
+	var pan_press_cell := Vector2i(floori(press_ground.x), floori(press_ground.y))
+	var pan_release_cell := Vector2i(floori(release_ground.x), floori(release_ground.y))
+	if pan_press_cell == pan_release_cell:
+		_fail("the panned right-click probe never separated its press and release cells: %s" % [pan_press_cell])
+		return
+	_push_right_release(pan_click)
+	if command_status.text != "Move command queued":
+		_fail("the panned right-click did not dispatch one move on release: %s" % command_status.text)
+		return
+	if not await _wait_until(_accepted_since.bind(pan_revision), 10.0,
+			"the panned right-click move was not accepted by the sim"):
+		return
+	var pan_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
+	camera.position = pan_home
+	camera.reset_physics_interpolation()
+	await get_tree().process_frame
+	if int(pan_task.get("move_goal_x", -1)) != pan_press_cell.x \
+			or int(pan_task.get("move_goal_y", -1)) != pan_press_cell.y \
+			or (int(pan_task.get("move_goal_x", -1)) == pan_release_cell.x \
+				and int(pan_task.get("move_goal_y", -1)) == pan_release_cell.y):
+		_fail("the panned right-click did not keep its press-time target: task=%s press=%s release=%s" % [
+			str(pan_task), str(pan_press_cell), str(pan_release_cell)])
 		return
 
 	# HPA-1350 worker no-order legs: with worker 1 selected and marching, the
@@ -5433,10 +5488,12 @@ func _run() -> void:
 	# mirror overwrite the label before the read.
 	var armed_stop_press := InputEventKey.new()
 	armed_stop_press.keycode = KEY_E
+	armed_stop_press.physical_keycode = KEY_E
 	armed_stop_press.pressed = true
 	get_tree().root.push_input(armed_stop_press)
 	var armed_stop_release := InputEventKey.new()
 	armed_stop_release.keycode = KEY_E
+	armed_stop_release.physical_keycode = KEY_E
 	armed_stop_release.pressed = false
 	get_tree().root.push_input(armed_stop_release)
 	if command_status.text != "Stop command queued":
@@ -5453,6 +5510,23 @@ func _run() -> void:
 	# Let _process consume the stop's feedback label before Q rewrites it:
 	# a pending status-label refresh must never land after the armed hint.
 	await get_tree().process_frame
+	# Non-QWERTY proof: a logical Q produced at the physical A position (the
+	# AZERTY conflict from the review) must not arm attack-move; the order key
+	# is the physical Q position, the same key space WASD panning uses.
+	var logical_q_press := InputEventKey.new()
+	logical_q_press.keycode = KEY_Q
+	logical_q_press.physical_keycode = KEY_A
+	logical_q_press.pressed = true
+	get_tree().root.push_input(logical_q_press)
+	var logical_q_release := InputEventKey.new()
+	logical_q_release.keycode = KEY_Q
+	logical_q_release.physical_keycode = KEY_A
+	logical_q_release.pressed = false
+	get_tree().root.push_input(logical_q_release)
+	if str(gesture_controller.get("_armed_order")) != "":
+		_fail("logical Q at the physical A position armed attack-move: %s" % [
+			str(gesture_controller.get("_armed_order"))])
+		return
 	_key_tap(KEY_Q)
 	# Two process frames again: the buffered Q flushes at the start of the
 	# next iteration before the arm is readable.
@@ -5519,6 +5593,9 @@ func _run() -> void:
 		return
 	command_status.text = "<no command issued>"
 	_push_right_press(lost_press)
+	if gesture_controller.get("_right_pressed") != true:
+		_fail("the lost-mask probe's press never acquired the right gesture")
+		return
 	_push_right_motion(lost_press, lost_press + Vector2(8.0, 0.0), false)
 	if gesture_controller.get("_right_pressed") == true:
 		_fail("a motion without the right mask kept the gesture alive")
@@ -5676,10 +5753,12 @@ func _run() -> void:
 	# mirror overwrite the label before the read.
 	var gesture_stop_press := InputEventKey.new()
 	gesture_stop_press.keycode = KEY_E
+	gesture_stop_press.physical_keycode = KEY_E
 	gesture_stop_press.pressed = true
 	get_tree().root.push_input(gesture_stop_press)
 	var gesture_stop_release := InputEventKey.new()
 	gesture_stop_release.keycode = KEY_E
+	gesture_stop_release.physical_keycode = KEY_E
 	gesture_stop_release.pressed = false
 	get_tree().root.push_input(gesture_stop_release)
 	if command_status.text != "Stop command queued":
@@ -6327,10 +6406,12 @@ func _run() -> void:
 	# sim's own accept overwrites the label through the feedback mirror.
 	var stop_press := InputEventKey.new()
 	stop_press.keycode = KEY_E
+	stop_press.physical_keycode = KEY_E
 	stop_press.pressed = true
 	get_tree().root.push_input(stop_press)
 	var stop_release := InputEventKey.new()
 	stop_release.keycode = KEY_E
+	stop_release.physical_keycode = KEY_E
 	stop_release.pressed = false
 	get_tree().root.push_input(stop_release)
 	if str(command_status.text) != "Stop command queued":
