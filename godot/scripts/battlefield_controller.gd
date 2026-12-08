@@ -78,7 +78,8 @@ var _right_pressed := false
 var _right_press_position := Vector2.ZERO
 var _right_drag_latched := false
 ## Spatial picks resolved when the press lands; the release reuses them so a
-## camera pan or zoom during the held click cannot retarget it.
+## camera pan or zoom during the held click cannot retarget it. Empty in
+## Paused, where gameplay dispatch cannot use them.
 var _right_press_scan := {}
 ## Set by every actual _pan_camera movement; _process folds it into the
 ## placement ghost refresh and clears it.
@@ -624,7 +625,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				_right_pressed = true
 				_right_press_position = mouse_event.position
 				_right_drag_latched = false
-				_right_press_scan = _scan_context_click(mouse_event.position)
+				_right_press_scan = _scan_context_click(mouse_event.position) if _playing() else {}
 			return
 		# Clear first, then dispatch the short click with the targets resolved
 		# when the world press landed: release routing over a HUD Control never
@@ -761,12 +762,17 @@ func _pan_camera(relative: Vector2, clamp_to_map := false) -> void:
 		return
 	var viewport_height := maxf(get_viewport().get_visible_rect().size.y, 1.0)
 	var world_per_pixel := camera.size / viewport_height
+	var before := camera.position
 	camera.position.x -= relative.x * world_per_pixel
 	camera.position.z -= relative.y * world_per_pixel
 	# The new right-drag pan keeps the center on the map; middle drag keeps
 	# the legacy direct-drag bounds called out in the HPA-1350 contract.
 	if clamp_to_map:
 		_clamp_camera_to_map()
+	# Pinned at the map edge the clamp cancels the whole drag step: that is
+	# no movement, matching _scroll_camera's no-op report.
+	if camera.position.is_equal_approx(before):
+		return
 	# The renderer reads the physics-interpolated transform, so every actual
 	# movement must resync it, and _process needs to know the view moved
 	# even when edge/key scrolling did not.

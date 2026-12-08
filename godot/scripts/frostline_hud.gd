@@ -287,17 +287,13 @@ func _ready() -> void:
 
 ## The controller binds WASD panning and Q/E orders by physical key position.
 ## Show the keycap those positions have in the active layout (AZERTY reads
-## ZQSD/A/E), not invariant QWERTY letters.
+## ZQSD/A/E); positions with empty or multi-character key names keep the
+## one-character QWERTY fallback rather than overflowing the keycaps.
 func _localize_physical_key_hints() -> void:
-	if DisplayServer.get_name() == "headless":
-		return
-	var q_text := OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(KEY_Q))
-	var e_text := OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(KEY_E))
-	var wasd_text := ""
-	for key in [KEY_W, KEY_A, KEY_S, KEY_D]:
-		wasd_text += OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(key))
-	if q_text.is_empty() or e_text.is_empty() or wasd_text.length() != 4:
-		return
+	var key_hints := HudHelpers.physical_key_hints()
+	var q_text := str(key_hints["q"])
+	var e_text := str(key_hints["e"])
+	var wasd_text := str(key_hints["wasd"])
 	var attack_button := get_node("CommandPanel/OrderGrid/AttackMoveButton") as Button
 	var stop_button := get_node("CommandPanel/OrderGrid/StopButton") as Button
 	(attack_button.get_node("ShortcutBadge") as Label).text = q_text
