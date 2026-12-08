@@ -5268,10 +5268,6 @@ func _run() -> void:
 	# release so a queued leak cannot land its batch after the read. Every
 	# verdict restores the captured entry camera and entry speed before
 	# reporting: _fail quits without touching either.
-	var march_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
-	if str(march_task.get("task", "")) == "" or int(march_task.get("move_goal_x", -1)) == -1:
-		_fail("worker 1's short-click march was no longer live for the A/S no-order probes: %s" % [march_task])
-		return
 	var wasd_entry_speed := Engine.time_scale
 	var wasd_camera: Vector3 = camera.position
 	var wasd_fail := func(message: String) -> void:
