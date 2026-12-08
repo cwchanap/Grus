@@ -151,11 +151,13 @@ func _mouse_motion(position: Vector2) -> void:
 func _key_tap(keycode: int) -> void:
 	var press := InputEventKey.new()
 	press.keycode = keycode
+	press.physical_keycode = keycode
 	press.pressed = true
 	Input.parse_input_event(press)
 
 	var release := InputEventKey.new()
 	release.keycode = keycode
+	release.physical_keycode = keycode
 	release.pressed = false
 	Input.parse_input_event(release)
 

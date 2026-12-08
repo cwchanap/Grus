@@ -16,7 +16,8 @@ const ZOOM_STEP := 9.0
 ## Arrow keys or WASD pan at this many camera heights per second, so the
 ## apparent speed stays constant at every zoom level; same-axis aliases do
 ## not add speed and opposing keys cancel. Q (attack-move) and E (stop) are
-## unit orders, so WASD itself carries none.
+## unit orders read in the same physical key space, so WASD itself carries
+## none and non-QWERTY layouts cannot overlap the two bindings.
 const PAN_SPEED := 0.9
 const EDGE_PAN_MARGIN := 3.0
 const RC_ALERT_SECONDS := 5.0
@@ -76,6 +77,9 @@ var _left_pressed := false
 var _right_pressed := false
 var _right_press_position := Vector2.ZERO
 var _right_drag_latched := false
+## Spatial picks resolved when the press lands; the release reuses them so a
+## camera pan or zoom during the held click cannot retarget it.
+var _right_press_scan := {}
 ## Set by every actual _pan_camera movement; _process folds it into the
 ## placement ghost refresh and clears it.
 var _camera_drag_moved := false
@@ -312,8 +316,7 @@ func _refresh_session() -> void:
 		# Every phase edge clears an in-flight right gesture: a Paused press
 		# must never turn into a Playing order after resume, and Start/Result
 		# own the screen anyway.
-		_right_pressed = false
-		_right_drag_latched = false
+		_clear_right_gesture()
 		# A bridge-originated Start/Result edge hides the build panel and any
 		# armed category: clear placement (ghost and generation) and land on the
 		# root row without grabbing focus. Paused keeps the menu and targeting.
@@ -512,6 +515,11 @@ func _menu_double_click_target(position: Vector2) -> bool:
 			return true
 	return false
 
+func _clear_right_gesture() -> void:
+	_right_pressed = false
+	_right_drag_latched = false
+	_right_press_scan = {}
+
 ## Tab and Esc-while-open route through `_input` (not `_unhandled_input`)
 ## and mark the event handled: `ui_focus_next` would otherwise consume Tab
 ## once a panel button holds keyboard focus, and the open panel owns Esc
@@ -540,8 +548,7 @@ func _input(event: InputEvent) -> void:
 			# gesture and lets ordinary motion route unchanged.
 			if not _camera_input_allowed() \
 					or not (motion.button_mask & MOUSE_BUTTON_MASK_RIGHT):
-				_right_pressed = false
-				_right_drag_latched = false
+				_clear_right_gesture()
 			else:
 				if not _right_drag_latched \
 						and _right_press_position.distance_to(motion.position) >= DRAG_THRESHOLD:
@@ -616,18 +623,20 @@ func _unhandled_input(event: InputEvent) -> void:
 				_right_pressed = true
 				_right_press_position = mouse_event.position
 				_right_drag_latched = false
+				_right_press_scan = _scan_context_click(mouse_event.position)
 			return
-		# Clear first, then dispatch the short click at the world press
-		# position: release routing over a HUD Control never proves the
-		# pointer is over the world, so the origin is the one target.
+		# Clear first, then dispatch the short click with the targets resolved
+		# when the world press landed: release routing over a HUD Control never
+		# proves the pointer is over the world, and a camera moved during the
+		# held click must not retarget it.
 		var was_active := _right_pressed
 		var latched := _right_drag_latched
 		var origin := _right_press_position
-		_right_pressed = false
-		_right_drag_latched = false
+		var press_scan := _right_press_scan
+		_clear_right_gesture()
 		if was_active and _camera_input_allowed() and not latched \
 				and origin.distance_to(mouse_event.position) < DRAG_THRESHOLD:
-			_issue_context_command(origin)
+			_issue_context_command_from_scan(press_scan)
 		return
 
 func _handle_key(event: InputEventKey) -> void:
@@ -646,11 +655,15 @@ func _handle_key(event: InputEventKey) -> void:
 		elif _session_phase == "Paused":
 			GrusBridge.set_paused(false)
 		return
-	if event.keycode == KEY_E:
+	# Real key events carry both codes; injected smoke events sometimes carry
+	# only keycode. Orders use the physical position when it exists so WASD
+	# panning and Q/E stay in one key space on non-QWERTY layouts.
+	var order_key := event.physical_keycode if event.physical_keycode != 0 else event.keycode
+	if order_key == KEY_E:
 		_armed_order = ""
 		_issue_stop()
 		return
-	if event.keycode == KEY_Q:
+	if order_key == KEY_Q:
 		if _playing() and not selected_ids.is_empty():
 			if _placement_kind != "":
 				_cancel_placement()
@@ -828,7 +841,42 @@ func _clear_invalid_armed_order() -> void:
 			if selected_ids.is_empty():
 				_armed_order = ""
 
+func _scan_context_click(screen_position: Vector2) -> Dictionary:
+	var all_building_hit := _building_hit_at(screen_position, 0)
+	var resource := _resource_at(screen_position)
+	var resource_id := -1
+	var resource_depth := -1.0
+	if resource != null:
+		resource_id = int(resource.get_meta("resource_id", -1))
+		var ray_origin := camera.project_ray_origin(screen_position)
+		var ray_direction := camera.project_ray_normal(screen_position)
+		resource_depth = _model_ray_hit_depth(resource, ray_origin, ray_direction)
+	var site := all_building_hit.get("view") as Node3D
+	var enemy_pick := _enemy_pick_at(screen_position, all_building_hit)
+	var enemy := enemy_pick.get("view") as Node3D
+	var scan := {
+		"ground": _ground_target(screen_position),
+		"resource_id": resource_id,
+		"resource_depth": resource_depth,
+		"site_id": -1,
+		"site_team": -1,
+		"enemy_id": -1,
+		"enemy_kind": "",
+		"enemy_direct": bool(enemy_pick.get("direct", false)),
+		"enemy_depth": float(enemy_pick.get("depth", INF)),
+	}
+	if site != null:
+		scan["site_id"] = int(site.get_meta("building_id", -1))
+		scan["site_team"] = int(site.get_meta("team_id", -1))
+	if enemy != null:
+		scan["enemy_kind"] = "unit" if enemy.is_in_group("unit_views") else "building"
+		scan["enemy_id"] = int(enemy.get_meta("unit_id", enemy.get_meta("building_id", -1)))
+	return scan
+
 func _issue_context_command(screen_position: Vector2) -> void:
+	_issue_context_command_from_scan(_scan_context_click(screen_position))
+
+func _issue_context_command_from_scan(scan: Dictionary) -> void:
 	if not _playing():
 		command_status.text = "Match is not playing"
 		return
@@ -840,7 +888,7 @@ func _issue_context_command(screen_position: Vector2) -> void:
 	if _armed_order != "":
 		var armed := _armed_order
 		_armed_order = ""
-		_dispatch_armed_order(armed, screen_position)
+		_dispatch_armed_order(armed, scan)
 		return
 	# A right-click on an enemy unit/building attacks it with the whole
 	# selection; the sim rejects noncombatants per unit. The pick consumes
@@ -854,43 +902,32 @@ func _issue_context_command(screen_position: Vector2) -> void:
 	# and an enemy hidden behind the site's opaque sprite still falls
 	# through.
 	var workers := _selected_worker_ids()
-	var resource: Node3D = null
 	var resource_id := -1
-	var resumable: Node3D = null
-	var all_building_hit: Dictionary = {}
+	var resumable_id := -1
 	if not workers.is_empty():
-		resource = _resource_at(screen_position)
-		if resource != null:
-			resource_id = int(resource.get_meta("resource_id", -1))
+		resource_id = int(scan.get("resource_id", -1))
 		if resource_id <= 0:
-			all_building_hit = _building_hit_at(screen_position, 0)
-			var site := all_building_hit.get("view") as Node3D
-			if site != null and int(site.get_meta("team_id", -1)) == 1 \
-					and not _building_complete(int(site.get_meta("building_id", -1))):
-				resumable = site
+			var site_id := int(scan.get("site_id", -1))
+			if int(scan.get("site_team", -1)) == 1 and not _building_complete(site_id):
+				resumable_id = site_id
 	if workers.size() != selected_ids.size():
-		var enemy_pick := _enemy_pick_at(screen_position, all_building_hit)
-		var enemy := enemy_pick.get("view") as Node3D
+		var enemy_id := int(scan.get("enemy_id", -1))
 		var enemy_wins := false
-		if enemy != null:
-			if bool(enemy_pick.get("direct", false)):
+		if enemy_id > 0:
+			if bool(scan.get("enemy_direct", false)):
 				enemy_wins = true
 				# A visible resource nearer on the click ray than the enemy
 				# behind it keeps Gather priority for mixed selections; an
 				# enemy in front of the resource still takes Attack.
-				if resource_id > 0 and resource != null:
-					var ray_origin := camera.project_ray_origin(screen_position)
-					var ray_direction := camera.project_ray_normal(screen_position)
-					var resource_depth := _model_ray_hit_depth(resource, ray_origin, ray_direction)
-					var enemy_depth := float(enemy_pick.get("depth", INF))
+				if resource_id > 0:
+					var resource_depth := float(scan.get("resource_depth", -1.0))
+					var enemy_depth := float(scan.get("enemy_depth", INF))
 					if resource_depth >= 0.0 and resource_depth < enemy_depth:
 						enemy_wins = false
-			elif resource_id <= 0 and resumable == null:
+			elif resource_id <= 0 and resumable_id <= 0:
 				enemy_wins = true
 		if enemy_wins:
-			var target_kind := "unit" if enemy.is_in_group("unit_views") else "building"
-			var target_id := int(enemy.get_meta("unit_id", enemy.get_meta("building_id", -1)))
-			if GrusBridge.attack_units(PackedInt32Array(selected_ids), target_kind, target_id):
+			if GrusBridge.attack_units(PackedInt32Array(selected_ids), str(scan.get("enemy_kind", "")), enemy_id):
 				command_status.text = "Attack command queued"
 			else:
 				command_status.text = "Attack command rejected"
@@ -898,26 +935,25 @@ func _issue_context_command(screen_position: Vector2) -> void:
 	if resource_id > 0:
 		_issue_gather(workers, resource_id)
 		return
-	if resumable != null:
-		var resumable_id := int(resumable.get_meta("building_id", -1))
+	if resumable_id > 0:
 		if GrusBridge.resume_construction(PackedInt32Array(workers), resumable_id):
 			command_status.text = "Construction resume queued"
 		else:
 			command_status.text = "Construction resume rejected"
 		return
+	var ground = scan.get("ground")
 	if _producer_kinds.has(_selected_producer_kind()):
-		var target = _ground_target(screen_position)
-		if target != null:
-			_issue_rally(target)
+		if ground != null:
+			_issue_rally(ground)
 			return
-	_issue_move(screen_position)
+	_issue_move_target(ground)
 
 ## The one modal-order dispatch table. Each branch reuses the existing bridge
 ## operation and never falls through to a generic contextual pick.
-func _dispatch_armed_order(order: String, screen_position: Vector2) -> void:
+func _dispatch_armed_order(order: String, scan: Dictionary) -> void:
 	match order:
 		"attack_move":
-			var target = _ground_target(screen_position)
+			var target = scan.get("ground")
 			if target == null or selected_ids.is_empty():
 				command_status.text = "Attack-move rejected"
 				return
@@ -926,16 +962,16 @@ func _dispatch_armed_order(order: String, screen_position: Vector2) -> void:
 			else:
 				command_status.text = "Attack-move rejected"
 		"move":
-			_issue_move(screen_position)
+			_issue_move_target(scan.get("ground"))
 		"gather":
 			var workers := _selected_worker_ids()
-			var resource_id := _gatherable_resource_id(screen_position)
+			var resource_id := int(scan.get("resource_id", -1))
 			if workers.is_empty() or resource_id <= 0:
 				command_status.text = "Gather command rejected"
 				return
 			_issue_gather(workers, resource_id)
 		"rally":
-			var target = _ground_target(screen_position)
+			var target = scan.get("ground")
 			if target == null or not _producer_kinds.has(_selected_producer_kind()):
 				command_status.text = "Rally point rejected"
 				return
@@ -955,13 +991,12 @@ func _issue_rally(target: Vector2) -> void:
 	else:
 		command_status.text = "Rally point rejected"
 
-func _issue_move(screen_position: Vector2) -> void:
+func _issue_move_target(target) -> void:
 	if not _playing():
 		command_status.text = "Match is not playing"
 		return
 	if selected_ids.is_empty():
 		return
-	var target = _ground_target(screen_position)
 	if target == null:
 		command_status.text = "No ground target"
 		return
@@ -1342,8 +1377,7 @@ func request_quit() -> void:
 	if _shutting_down:
 		return
 	_shutting_down = true
-	_right_pressed = false
-	_right_drag_latched = false
+	_clear_right_gesture()
 	var tree := get_tree()
 	if tree == null:
 		return
@@ -1396,8 +1430,7 @@ func _clear_reset_state() -> void:
 	_control_groups.clear()
 	_idle_cursor = 0
 	_armed_order = ""
-	_right_pressed = false
-	_right_drag_latched = false
+	_clear_right_gesture()
 	_ug_drawer.reset()
 	_pending_placement_requests.clear()
 	_last_placement_refusal = {}
@@ -1422,14 +1455,6 @@ func _selected_worker_ids() -> Array[int]:
 			workers.append(id)
 	workers.sort()
 	return workers
-
-func _gatherable_resource_id(screen_position: Vector2) -> int:
-	# Only standalone finite sources are gatherable; buildings never carry
-	# resource metadata.
-	var resource := _resource_at(screen_position)
-	if resource != null:
-		return int(resource.get_meta("resource_id", -1))
-	return -1
 
 ## A resource is gathered by clicking anywhere on its projected art bounds
 ## — the silhouette itself, including height, at any window size or zoom —

@@ -153,11 +153,13 @@ func _mouse_drag(start: Vector2, finish: Vector2) -> void:
 func _key_tap(keycode: int) -> void:
 	var press := InputEventKey.new()
 	press.keycode = keycode
+	press.physical_keycode = keycode
 	press.pressed = true
 	Input.parse_input_event(press)
 
 	var release := InputEventKey.new()
 	release.keycode = keycode
+	release.physical_keycode = keycode
 	release.pressed = false
 	Input.parse_input_event(release)
 	await get_tree().process_frame
@@ -626,6 +628,7 @@ func _assert_input_gated(where: String) -> bool:
 	_main.call("_issue_context_command", Vector2(TEST_VIEWPORT_SIZE) / 2.0)
 	var key := InputEventKey.new()
 	key.keycode = KEY_Q
+	key.physical_keycode = KEY_Q
 	key.pressed = true
 	_main.call("_handle_key", key)
 	if _main.command_status.text != "Match is not playing":
@@ -1344,10 +1347,12 @@ func _run() -> void:
 	var guard_stop_revision := int(GrusBridge.command_feedback_revision())
 	var e_press := InputEventKey.new()
 	e_press.keycode = KEY_E
+	e_press.physical_keycode = KEY_E
 	e_press.pressed = true
 	get_tree().root.push_input(e_press)
 	var e_release := InputEventKey.new()
 	e_release.keycode = KEY_E
+	e_release.physical_keycode = KEY_E
 	e_release.pressed = false
 	get_tree().root.push_input(e_release)
 	if str(_main._armed_order) != "" or str(_main.command_status.text) != "Stop command queued":
@@ -1404,8 +1409,9 @@ func _run() -> void:
 	var echo_tick0 := int(GrusBridge.sim_tick())
 	var echo_press := InputEventKey.new()
 	echo_press.keycode = KEY_E
+	echo_press.physical_keycode = KEY_E
 	echo_press.pressed = true
-	Input.parse_input_event(echo_press)
+	get_tree().root.push_input(echo_press)
 	var echo_press_drained := false
 	var echo_press_deadline := Time.get_ticks_msec() + 10000
 	while Time.get_ticks_msec() < echo_press_deadline:
@@ -1417,9 +1423,10 @@ func _run() -> void:
 	for _echo in 3:
 		var echo_event := InputEventKey.new()
 		echo_event.keycode = KEY_E
+		echo_event.physical_keycode = KEY_E
 		echo_event.pressed = true
 		echo_event.echo = true
-		Input.parse_input_event(echo_event)
+		get_tree().root.push_input(echo_event)
 	var echo_tick1 := int(GrusBridge.sim_tick())
 	var echo_echoes_drained := false
 	var echo_echoes_deadline := Time.get_ticks_msec() + 10000
@@ -1430,8 +1437,9 @@ func _run() -> void:
 		await get_tree().physics_frame
 	var echo_release := InputEventKey.new()
 	echo_release.keycode = KEY_E
+	echo_release.physical_keycode = KEY_E
 	echo_release.pressed = false
-	Input.parse_input_event(echo_release)
+	get_tree().root.push_input(echo_release)
 	await get_tree().process_frame
 	await get_tree().process_frame
 	if not echo_press_drained:
