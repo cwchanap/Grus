@@ -20,6 +20,8 @@ const VISIBILITY_WAIT_FRAMES := 600
 const MOVEMENT_CHECK_INTERVAL := 20
 const MOVEMENT_EPSILON := 0.05
 
+const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
+
 var _last_combat_event_total := 0
 ## Live-unit and visible-in-tree samples, one of each per liveness window —
 ## the per-frame group scans these replaced would land in every measured
@@ -32,6 +34,9 @@ var _sample_window_seconds: Array[float] = []
 var _last_sample_ticks := 0
 
 func _ready() -> void:
+	# The recorded benchmark baselines were measured at the pre-HPA-1350 wide
+	# framing, even though the match now opens closer for players.
+	(get_node("Main/Camera3D") as Camera3D).size = SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE
 	call_deferred("_run")
 
 func _fail(message: String) -> void:

@@ -163,6 +163,7 @@ var _start_label_font := 0
 var _pause_layout := false
 
 func _ready() -> void:
+	_localize_physical_key_hints()
 	_start_card_rect = Rect2(session_panel.position, session_panel.size)
 	_start_label_rect = Rect2(session_label.position, session_label.size)
 	_start_resume_rect = Rect2(resume_button.position, resume_button.size)
@@ -283,6 +284,32 @@ func _ready() -> void:
 	quit_button.add_theme_font_size_override("font_size", 18)
 	quit_button.text = "QUIT"
 	_style_story_button()
+
+## The controller binds WASD panning and Q/E orders by physical key position.
+## Show the keycap those positions have in the active layout (AZERTY reads
+## ZQSD/A/E), not invariant QWERTY letters.
+func _localize_physical_key_hints() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var q_text := OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(KEY_Q))
+	var e_text := OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(KEY_E))
+	var wasd_text := ""
+	for key in [KEY_W, KEY_A, KEY_S, KEY_D]:
+		wasd_text += OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(key))
+	if q_text.is_empty() or e_text.is_empty() or wasd_text.length() != 4:
+		return
+	var attack_button := get_node("CommandPanel/OrderGrid/AttackMoveButton") as Button
+	var stop_button := get_node("CommandPanel/OrderGrid/StopButton") as Button
+	(attack_button.get_node("ShortcutBadge") as Label).text = q_text
+	attack_button.tooltip_text = "Attack-move: arm, then right-click a ground target (%s)" % q_text
+	attack_button.accessibility_name = "Attack-move (%s)" % q_text
+	(stop_button.get_node("ShortcutBadge") as Label).text = e_text
+	stop_button.tooltip_text = "Stop immediately (%s)" % e_text
+	stop_button.accessibility_name = "Stop (%s)" % e_text
+	controls_label.text = controls_label.text \
+		.replace("Attack-move: Q then right click", "Attack-move: %s then right click" % q_text) \
+		.replace("Stop: E", "Stop: %s" % e_text) \
+		.replace("Camera: WASD / arrows", "Camera: %s / arrows" % wasd_text)
 
 ## STORY replays the intro (HPA-1208): a dark steel secondary action with a
 ## cyan edge and play mark under the bright START, as in the intro mockup.

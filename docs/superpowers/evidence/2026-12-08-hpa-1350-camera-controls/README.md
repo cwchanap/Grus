@@ -6,7 +6,7 @@ Branch `hpa-1350-camera-controls`, PR https://github.com/cwchanap/Grus/pull/42. 
 green-run 1920×1080 Board A capture at camera size 27 is attached to Linear issue HPA-1350 as
 **HPA-1350 opening view — MCP acceptance Board A at camera size 27, 1920×1080**.
 
-## Passed on head `e042c21` (docs-only successor to code head `1bc7ecd`)
+## Historical acceptance on head `e042c21` (docs-only successor to code head `1bc7ecd`)
 
 | Gate | Result | Evidence |
 | --- | --- | --- |
@@ -18,6 +18,31 @@ green-run 1920×1080 Board A capture at camera size 27 is attached to Linear iss
 | The same renderer-backed run executed through MCP | green, exit 0 | final MCP acceptance record below |
 | Whole-branch review | two independent reviewers (GPT-6.2, Claude Opus): spec compliant, merge-ready apart from the formerly open renderer/MCP items | PR body |
 | Visual comparison vs Linear boards D and A | pass: the Board A capture at 27 is the 2× closer framing of board D's proposed half; Q/E/Esc badges match board A; west map edge visible in `smoke-map-edge` | same reviewers plus the green-run capture attached to HPA-1350 |
+
+## Current post-review revision
+
+The table above is historical: `fccfaa7` changed the controller and smoke scripts after `e042c21`, and this
+revision applies the second review batch on top of it. Do not treat the `e042c21` renderer/MCP record as
+certifying the current head. `fccfaa7` itself did have green hosted CI at
+https://github.com/cwchanap/Grus/actions/runs/48003335424.
+
+Current-revision validation before commit, on Linux aarch64 with the pinned Godot
+`4.7.1.stable.official.a13da4feb`:
+
+- headless main smoke: exit 0, `GRUS_GODOT_SMOKE_OK` and `SMOKE_STRUCTURE_AUDIT source_bytes=editor`;
+- short 200-unit benchmark (`GRUS_BENCHMARK_SECONDS=0.1`): exit 0, `GRUS_BENCHMARK_200`, with the benchmark
+  camera pinned back to legacy size 54;
+- renderer-backed Xvfb/llvmpipe main smoke with captures: attempted on this aarch64 host; it reached the
+  gameplay legs and all opening captures without key-label or script errors, then failed the pre-existing
+  short-click-march liveness guard because llvmpipe could not sustain the run. That matches the environment-bound
+  failure mode documented below and is not a renderer acceptance pass.
+
+The second review batch's intentional exceptions are also explicit now: wheel zoom and middle-drag pan keep
+their legacy every-phase behavior (including behind Start/Result), while WASD/edge pan and the new right-drag
+gesture remain phase-gated. The press-time right-click scan remains intentional: it is the fix for camera
+movement retargeting a held click, so its cost cannot be removed without weakening that contract, and an attack
+whose target disappears before release remains an attack rejection rather than being silently converted into a
+move.
 
 ## Final renderer/MCP acceptance record
 
@@ -113,7 +138,7 @@ MCP execution — either:
 - AZERTY-style layouts: addressed after the acceptance run on this branch. `Q`/`E` now read the
   same physical key space as WASD panning, and the main smoke proves that logical `Q` at the
   physical `A` position does not arm attack-move.
-- `benchmark_200` instances `main.tscn`, so the benchmark now opens at camera size 27; the README
-  frame-time table needs a new baseline or an explicit wheel to 54.
+- `benchmark_200` now pins the inherited camera back to legacy size 54 before sampling, preserving the
+  README baseline comparability while the player-facing match opens at 27.
 - Canceling an armed placement leaves the stale `Placing …` status line (`_cancel_placement()` writes
   no status); pre-existing, more visible now that the map-edge capture follows the Board B cancel.
