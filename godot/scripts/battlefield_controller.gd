@@ -553,12 +553,13 @@ func _input(event: InputEvent) -> void:
 				if not _right_drag_latched \
 						and _right_press_position.distance_to(motion.position) >= DRAG_THRESHOLD:
 					_right_drag_latched = true
-					_pan_camera(motion.position - _right_press_position)
+					_pan_camera(motion.position - _right_press_position, true)
 				elif _right_drag_latched:
-					_pan_camera(motion.relative)
-				# Consume the captured motion so placement or middle motion
-				# in _unhandled_input never processes it twice.
-				get_viewport().set_input_as_handled()
+					_pan_camera(motion.relative, true)
+				# Consume motion only once the gesture owns it as a drag; a
+				# sub-threshold move keeps the ordinary placement-preview route.
+				if _right_drag_latched:
+					get_viewport().set_input_as_handled()
 		return
 	if not event is InputEventKey:
 		return
@@ -753,7 +754,7 @@ func _edge_direction(mouse: Vector2) -> Vector2:
 		direction.y = 1.0
 	return direction
 
-func _pan_camera(relative: Vector2) -> void:
+func _pan_camera(relative: Vector2, clamp_to_map := false) -> void:
 	# A held drag can deliver a zero-relative motion: that is no movement,
 	# so it must not resync interpolation or flag the ghost refresh.
 	if relative == Vector2.ZERO:
@@ -762,6 +763,10 @@ func _pan_camera(relative: Vector2) -> void:
 	var world_per_pixel := camera.size / viewport_height
 	camera.position.x -= relative.x * world_per_pixel
 	camera.position.z -= relative.y * world_per_pixel
+	# The new right-drag pan keeps the center on the map; middle drag keeps
+	# the legacy direct-drag bounds called out in the HPA-1350 contract.
+	if clamp_to_map:
+		_clamp_camera_to_map()
 	# The renderer reads the physics-interpolated transform, so every actual
 	# movement must resync it, and _process needs to know the view moved
 	# even when edge/key scrolling did not.

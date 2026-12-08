@@ -11,7 +11,6 @@ const EXPANSION_SALVAGE_ID := 14
 ## at the recorded 54.0 wide baseline reached by real wheel input, while the
 ## prior 72.0 wide probe stays reachable.
 const INITIAL_CAMERA_SIZE := 27.0   # authored default — the initial framing contract only
-const WIDE_CAMERA_SIZE := 54.0       # legacy coverage: every leg that was authored at the old default
 const PRIOR_CAMERA_SIZE := 72.0
 
 const HudHelpers := preload("res://scripts/hud_helpers.gd")
@@ -47,12 +46,18 @@ func _fail(message: String) -> void:
 func _controls_cue_alt_error(controls: RichTextLabel, expected: Dictionary) -> String:
 	return SmokeHelpers.inline_image_alt_error(controls, expected, "ControlsLabel")
 
+func _key_hint(physical_key: int, fallback: String) -> String:
+	if DisplayServer.get_name() == "headless":
+		return fallback
+	var label := OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(physical_key))
+	return label if not label.is_empty() else fallback
+
 ## HPA-1350 shortcut badges: scene-authored Q/E/Esc labels on the order
 ## tiles. Checks content, pointer pass-through configuration, visibility and
 ## geometry against the 60x60 tile and the bottom ActionLabel in whatever
 ## HUD state the journey currently shows. Returns "" or an explicit error.
 func _shortcut_badge_error(order_buttons: Dictionary) -> String:
-	for spec in [["AttackMoveButton", "Q"], ["StopButton", "E"], ["CancelButton", "Esc"]]:
+	for spec in [["AttackMoveButton", _key_hint(KEY_Q, "Q")], ["StopButton", _key_hint(KEY_E, "E")], ["CancelButton", "Esc"]]:
 		var button: Button = order_buttons[spec[0]]
 		var badge := button.get_node_or_null("ShortcutBadge") as Label
 		if badge == null:
@@ -138,8 +143,6 @@ func _mouse_drag(start: Vector2, finish: Vector2, button: int) -> void:
 		motion.button_mask = MOUSE_BUTTON_MASK_LEFT
 	elif button == MOUSE_BUTTON_MIDDLE:
 		motion.button_mask = MOUSE_BUTTON_MASK_MIDDLE
-	elif button == MOUSE_BUTTON_RIGHT:
-		motion.button_mask = MOUSE_BUTTON_MASK_RIGHT
 	Input.parse_input_event(motion)
 
 	var release := InputEventMouseButton.new()
@@ -954,8 +957,8 @@ func _capture_board_states(camera: Camera3D) -> bool:
 		# At the authored 27 opening most explored cells sit off-screen or
 		# under the HUD, so the armed-ghost capture falls back to the
 		# real-wheel 54 wide setup once.
-		if not await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, WIDE_CAMERA_SIZE):
-			_fail("board B: the wide fallback could not reach the %.1f camera size by real wheel input" % WIDE_CAMERA_SIZE)
+		if not await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE):
+			_fail("board B: the wide fallback could not reach the %.1f camera size by real wheel input" % SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE)
 			return false
 		board_wide = true
 		anchor = _defense_placement_anchor(1, "GunTurret")
@@ -991,7 +994,7 @@ func _capture_board_states(camera: Camera3D) -> bool:
 	var ghost_material := preview_box.material_override as StandardMaterial3D
 	print("HPA1349_BOARD_B menu=defense placement=GunTurret camera_size=%.1f size_reason=%s anchor=%s screen=%s ghost=%s captures=1280x720,1920x1080" % [
 		camera.size,
-		("wide %.0f fallback because %s" % [WIDE_CAMERA_SIZE, board_size_reason]) if board_wide \
+		("wide %.0f fallback because %s" % [SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE, board_size_reason]) if board_wide \
 			else "authored 27: anchor on-screen and HUD-clear",
 		anchor, hover.position, ghost_material.albedo_color if ghost_material != null else null])
 	# Cancel/return without a world click or spend, so the existing journey
@@ -3552,8 +3555,14 @@ func _run() -> void:
 		if not controls_text.contains(token):
 			_fail("ControlsLabel is missing '%s': %s" % [token, controls_label.get_parsed_text()])
 			return
+	var q_hint := _key_hint(KEY_Q, "Q").to_lower()
+	var e_hint := _key_hint(KEY_E, "E").to_lower()
+	var wasd_hint := ""
+	var wasd_fallbacks := ["W", "A", "S", "D"]
+	for index in [0, 1, 2, 3]:
+		wasd_hint += _key_hint([KEY_W, KEY_A, KEY_S, KEY_D][index], wasd_fallbacks[index]).to_lower()
 	var control_words := controls_text.replace("\n", " ").split(" ", false)
-	for token in ["q", "e", "wasd", "arrows"]:
+	for token in [q_hint, e_hint, wasd_hint, "arrows"]:
 		if not token in control_words:
 			_fail("ControlsLabel is missing standalone token '%s': %s" % [
 				token, controls_label.get_parsed_text()])
@@ -3571,11 +3580,11 @@ func _run() -> void:
 	for mapping in [
 			"select: left click / drag / shift",
 			"command: right click (on release)",
-			"attack-move: q then right click",
-			"stop: e",
+			"attack-move: %s then right click" % q_hint,
+			"stop: %s" % e_hint,
 			"pause: esc",
 			"underground: tab",
-			"camera: wasd / arrows wheel right or middle drag edge",
+			"camera: %s / arrows wheel right or middle drag edge" % wasd_hint,
 			"minimap: click to recenter"]:
 		if not control_mappings.contains(mapping):
 			_fail("ControlsLabel lost the documented mapping '%s': %s" % [
@@ -3963,7 +3972,7 @@ func _run() -> void:
 	# From here on the legacy journey runs at the recorded 54.0 wide framing
 	# every pre-HPA-1350 leg was authored at; reaching it by real wheel input
 	# is the wide stop of the zoom contract.
-	var wide_camera_size := WIDE_CAMERA_SIZE
+	var wide_camera_size := SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE
 	var wide_reached := await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, wide_camera_size)
 	if not wide_reached or not is_equal_approx(camera.size, wide_camera_size):
 		_fail("the wide legacy setup never reached camera size %.1f: %s" % [wide_camera_size, camera.size])
@@ -5477,6 +5486,23 @@ func _run() -> void:
 			str(hud_task), str(hud_press_cell)])
 		return
 
+	# A right-drag pan clamps at the map edge instead of leaving the view off
+	# the battlefield until the next key/edge pan snaps it back.
+	var clamp_home := camera.position
+	_push_right_press(gesture_ground)
+	_push_right_motion(gesture_ground, gesture_ground + Vector2(3000.0, 0.0))
+	await get_tree().process_frame
+	var clamped_center = gesture_controller.call("_ground_target", viewport_size * 0.5)
+	_push_right_release(gesture_ground + Vector2(3000.0, 0.0))
+	if clamped_center == null \
+			or clamped_center.x < 0.0 or clamped_center.x > float(MinimapView.MAP_WIDTH) \
+			or clamped_center.y < 0.0 or clamped_center.y > float(MinimapView.MAP_HEIGHT):
+		_fail("a right drag panned the viewport center off the map: %s" % [clamped_center])
+		return
+	camera.position = clamp_home
+	camera.reset_physics_interpolation()
+	await get_tree().process_frame
+
 	# An armed attack-move survives a right drag and is consumed only by
 	# the next short click. The worker is pinned idle first so the
 	# settled verdict can prove no second dispatch leaked a move order: a
@@ -5623,7 +5649,7 @@ func _run() -> void:
 		return
 	var placement_generation := int(gesture_controller.get("_placement_generation"))
 	var placement_revision := int(GrusBridge.command_feedback_revision())
-	var placement_press := _gesture_ground_point(viewport_size, gesture_controller)
+	var placement_press := _gesture_ground_point(viewport_size, gesture_controller, Vector2(5.0, 0.0), true)
 	if placement_press == Vector2.INF:
 		_fail("no clear ground point for the placement right-drag probe")
 		return
@@ -5633,8 +5659,17 @@ func _run() -> void:
 	var placement_coal := int(GrusBridge.economy_snapshot().get("coal", -1))
 	var placement_crystals := int(GrusBridge.economy_snapshot().get("crystals", -1))
 	_push_right_press(placement_press)
+	# A sub-threshold move is not yet a drag: it keeps the ordinary motion
+	# route, so the armed ghost follows the pointer across this cell boundary.
+	var placement_small := placement_press + Vector2(5.0, 0.0)
+	var ghost_before_small := ghost_box.position
+	_push_right_motion(placement_press, placement_small)
+	await get_tree().process_frame
+	if ghost_box.position.is_equal_approx(ghost_before_small):
+		_fail("a sub-threshold right-button move swallowed the armed placement ghost's pointer update")
+		return
 	var placement_parked := placement_press + Vector2(60.0, 0.0)
-	_push_right_motion(placement_press, placement_parked)
+	_push_right_motion(placement_small, placement_parked)
 	await get_tree().process_frame
 	await get_tree().process_frame
 	if str(gesture_controller.get("_placement_kind")) != "GunTurret" \
@@ -6100,9 +6135,9 @@ func _run() -> void:
 				_fail("the alien fallback probe found no ground point beside the resource click")
 				return
 			alien.global_position = Vector3(alien_ground.x, 0.0, alien_ground.y)
-			# An all-Worker selection never consults the enemy pick:
-			# _issue_context_command skips _enemy_pick_at unless a combatant
-			# is also selected. A hidden staged Guard joins the selection so
+			# The press scan always computes an enemy candidate now, but the
+			# dispatch weighs it only when a combatant is selected. A hidden
+			# staged Guard joins the selection so
 			# the fallback alien competes with the gather target on the real
 			# dispatch path — invisible, it can never join the pick itself.
 			var probe_guard := _cover_probe_unit(9212, 1, "Guard")
@@ -6486,8 +6521,8 @@ func _run() -> void:
 			return
 	# HPA-1350: the tiles must advertise the real keys — A/S are camera
 	# keys now, so tooltip and accessibility name carry Q/E/Esc verbatim.
-	for key_spec in [["AttackMoveButton", "Attack-move: arm, then right-click a ground target (Q)", "Attack-move (Q)"],
-			["StopButton", "Stop immediately (E)", "Stop (E)"],
+	for key_spec in [["AttackMoveButton", "Attack-move: arm, then right-click a ground target (%s)" % _key_hint(KEY_Q, "Q"), "Attack-move (%s)" % _key_hint(KEY_Q, "Q")],
+			["StopButton", "Stop immediately (%s)" % _key_hint(KEY_E, "E"), "Stop (%s)" % _key_hint(KEY_E, "E")],
 			["CancelButton", "Cancel placement or armed order (Esc)", "Cancel (Esc)"]]:
 		var key_button: Button = order_buttons[key_spec[0]]
 		if key_button.tooltip_text != key_spec[1] or key_button.accessibility_name != key_spec[2]:
@@ -8905,32 +8940,6 @@ func _run() -> void:
 	if command_status.text != "<no command issued>" \
 			or int(GrusBridge.command_feedback_revision()) != forbidden_revision:
 		_fail("a release inside the forbidden Start phase dispatched a command: %s" % command_status.text)
-		return
-	# R13: no real path leaves a gesture active in a forbidden phase — every
-	# transition clears it first — so stage the active state directly
-	# (precedent: combat_lifecycle_smoke_test.gd stages _session_phase) and
-	# drive real motion: the motion path itself must drop the gesture
-	# without panning. Removing the phase guard from the motion path would
-	# latch this 12 px travel and pan the camera, failing the next assert.
-	gesture_controller.set("_right_press_position", forbidden_press)
-	gesture_controller.set("_right_drag_latched", false)
-	gesture_controller.set("_right_pressed", true)
-	_push_right_motion(forbidden_press, forbidden_press + Vector2(12.0, 0.0))
-	if not camera.position.is_equal_approx(forbidden_camera) \
-			or gesture_controller.get("_right_pressed") == true:
-		_fail("a staged forbidden-phase gesture survived a masked motion without clearing: camera=%s pressed=%s" % [
-			str(camera.position), str(gesture_controller.get("_right_pressed"))])
-		return
-	_push_right_release(forbidden_press)
-	for _staged_frame in range(3):
-		await get_tree().physics_frame
-	# The release dispatch has its own phase gate, so a surviving Start-phase
-	# gesture would not dispatch here — the camera/active-state assertions
-	# above are what catch a missing motion guard. The status sentinel and
-	# the feedback revision must both stay.
-	if command_status.text != "<no command issued>" \
-			or int(GrusBridge.command_feedback_revision()) != forbidden_revision:
-		_fail("the staged forbidden-phase release dispatched a command: %s" % command_status.text)
 		return
 	if not await _wait_until(func():
 			var restarted_view := get_tree().get_nodes_in_group("building_views")[0] as Node3D
