@@ -17,6 +17,38 @@ static var _icon_cache: Dictionary = {}
 static func display_name(kind: String) -> String:
 	return kind.capitalize()
 
+## Physical-position shortcut labels for Q/E and WASD panning. Headless runs
+## and labels that cannot fit the one-character keycaps keep the authored
+## QWERTY text; otherwise every label comes from the active keyboard layout.
+static func physical_key_hints() -> Dictionary:
+	if DisplayServer.get_name() == "headless":
+		return physical_key_hints_from_labels([])
+	return physical_key_hints_from_labels([
+		OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(KEY_Q)),
+		OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(KEY_E)),
+		OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(KEY_W)),
+		OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(KEY_A)),
+		OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(KEY_S)),
+		OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(KEY_D)),
+	])
+
+## Labels in physical Q/E/W/A/S/D order. The all-or-nothing QWERTY fallback
+## keeps the HUD and its smoke expectation in the same key space when any one
+## position reports an empty or multi-character key name.
+static func physical_key_hints_from_labels(labels: Array) -> Dictionary:
+	var hints := {"q": "Q", "e": "E", "wasd": "WASD"}
+	if labels.size() != 6:
+		return hints
+	for label in labels:
+		if str(label).length() != 1:
+			return hints
+	hints = {
+		"q": str(labels[0]),
+		"e": str(labels[1]),
+		"wasd": str(labels[2]) + str(labels[3]) + str(labels[4]) + str(labels[5]),
+	}
+	return hints
+
 static func icon_for_kind(group: String, kind: String) -> Texture2D:
 	var path := "res://assets/ui/icons/%s/%s.png" % [group, kind.to_snake_case()]
 	if not _icon_cache.has(path):

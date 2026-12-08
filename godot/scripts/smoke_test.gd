@@ -46,18 +46,13 @@ func _fail(message: String) -> void:
 func _controls_cue_alt_error(controls: RichTextLabel, expected: Dictionary) -> String:
 	return SmokeHelpers.inline_image_alt_error(controls, expected, "ControlsLabel")
 
-func _key_hint(physical_key: int, fallback: String) -> String:
-	if DisplayServer.get_name() == "headless":
-		return fallback
-	var label := OS.get_keycode_string(DisplayServer.keyboard_get_label_from_physical(physical_key))
-	return label if not label.is_empty() else fallback
-
 ## HPA-1350 shortcut badges: scene-authored Q/E/Esc labels on the order
 ## tiles. Checks content, pointer pass-through configuration, visibility and
 ## geometry against the 60x60 tile and the bottom ActionLabel in whatever
 ## HUD state the journey currently shows. Returns "" or an explicit error.
 func _shortcut_badge_error(order_buttons: Dictionary) -> String:
-	for spec in [["AttackMoveButton", _key_hint(KEY_Q, "Q")], ["StopButton", _key_hint(KEY_E, "E")], ["CancelButton", "Esc"]]:
+	var key_hints := HudHelpers.physical_key_hints()
+	for spec in [["AttackMoveButton", str(key_hints["q"])], ["StopButton", str(key_hints["e"])], ["CancelButton", "Esc"]]:
 		var button: Button = order_buttons[spec[0]]
 		var badge := button.get_node_or_null("ShortcutBadge") as Label
 		if badge == null:
@@ -3555,12 +3550,31 @@ func _run() -> void:
 		if not controls_text.contains(token):
 			_fail("ControlsLabel is missing '%s': %s" % [token, controls_label.get_parsed_text()])
 			return
-	var q_hint := _key_hint(KEY_Q, "Q").to_lower()
-	var e_hint := _key_hint(KEY_E, "E").to_lower()
-	var wasd_hint := ""
-	var wasd_fallbacks := ["W", "A", "S", "D"]
-	for index in [0, 1, 2, 3]:
-		wasd_hint += _key_hint([KEY_W, KEY_A, KEY_S, KEY_D][index], wasd_fallbacks[index]).to_lower()
+	# Synthetic labels pin the per-key guard: one multi-character or empty
+	# key name anywhere in Q/E/WASD must fall the whole strip back to QWERTY.
+	var azerty_hints: Dictionary = HudHelpers.physical_key_hints_from_labels(
+		["A", "E", "Z", "Q", "S", "D"])
+	if str(azerty_hints.get("q", "")) != "A" \
+			or str(azerty_hints.get("e", "")) != "E" \
+			or str(azerty_hints.get("wasd", "")) != "ZQSD":
+		_fail("physical key hints do not localize single-character labels: %s" % [azerty_hints])
+		return
+	var valid_hint_labels := ["Q", "E", "W", "A", "S", "D"]
+	for invalid_label in ["Apostrophe", ""]:
+		for index in range(valid_hint_labels.size()):
+			var multi_char_labels := valid_hint_labels.duplicate()
+			multi_char_labels[index] = invalid_label
+			var fallback_hints: Dictionary = HudHelpers.physical_key_hints_from_labels(multi_char_labels)
+			if str(fallback_hints.get("q", "")) != "Q" \
+					or str(fallback_hints.get("e", "")) != "E" \
+					or str(fallback_hints.get("wasd", "")) != "WASD":
+				_fail("invalid key label '%s' at index %d did not fall back to QWERTY: %s" % [
+					invalid_label, index, fallback_hints])
+				return
+	var key_hints := HudHelpers.physical_key_hints()
+	var q_hint := str(key_hints["q"]).to_lower()
+	var e_hint := str(key_hints["e"]).to_lower()
+	var wasd_hint := str(key_hints["wasd"]).to_lower()
 	var control_words := controls_text.replace("\n", " ").split(" ", false)
 	for token in [q_hint, e_hint, wasd_hint, "arrows"]:
 		if not token in control_words:
@@ -5492,8 +5506,21 @@ func _run() -> void:
 	_push_right_press(gesture_ground)
 	_push_right_motion(gesture_ground, gesture_ground + Vector2(3000.0, 0.0))
 	await get_tree().process_frame
+	if camera.position.is_equal_approx(clamp_home):
+		_fail("the right-drag clamp probe never moved the camera")
+		return
+	var clamped_edge_camera := camera.position
+	# Isolate the next motion from the first clamped step: process_frame can
+	# resume before the controller clears this flag in its own _process.
+	await get_tree().process_frame
+	_push_right_motion(gesture_ground + Vector2(3000.0, 0.0), gesture_ground + Vector2(3100.0, 0.0))
+	if not camera.position.is_equal_approx(clamped_edge_camera) \
+			or bool(gesture_controller.get("_camera_drag_moved")):
+		_fail("a fully clamped right-drag motion still flagged camera movement: %s vs %s" % [
+			camera.position, clamped_edge_camera])
+		return
 	var clamped_center = gesture_controller.call("_ground_target", viewport_size * 0.5)
-	_push_right_release(gesture_ground + Vector2(3000.0, 0.0))
+	_push_right_release(gesture_ground + Vector2(3100.0, 0.0))
 	if clamped_center == null \
 			or clamped_center.x < 0.0 or clamped_center.x > float(MinimapView.MAP_WIDTH) \
 			or clamped_center.y < 0.0 or clamped_center.y > float(MinimapView.MAP_HEIGHT):
@@ -5871,8 +5898,9 @@ func _run() -> void:
 		_fail("a masked motion after the phase edge panned a dead gesture")
 		return
 	_push_right_release(phase_press + Vector2(12.0, 0.0))
-	for _gesture_frame in range(3):
-		await get_tree().physics_frame
+	var pause_edge_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_sim_drain(pause_edge_tick0, "the pause-edge release probe's sim never drained past the release"):
+		return
 	if command_status.text != "<no command issued>" \
 			or int(GrusBridge.command_feedback_revision()) != phase_revision:
 		_fail("the release after the pause edge dispatched a command: %s" % command_status.text)
@@ -5881,6 +5909,10 @@ func _run() -> void:
 	_push_right_press(phase_press)
 	if gesture_controller.get("_right_pressed") != true:
 		_fail("the Paused press did not acquire the gesture")
+		return
+	var paused_scan: Dictionary = gesture_controller.get("_right_press_scan")
+	if not paused_scan.is_empty():
+		_fail("a Paused right press paid for gameplay picking it cannot use: %s" % [paused_scan])
 		return
 	_push_right_motion(phase_press, phase_press + Vector2(40.0, 0.0))
 	if camera.position.is_equal_approx(paused_camera):
@@ -5898,8 +5930,9 @@ func _run() -> void:
 		_fail("the Paused->Playing resume edge did not clear the Paused-acquired gesture")
 		return
 	_push_right_release(phase_press + Vector2(40.0, 0.0))
-	for _gesture_frame in range(3):
-		await get_tree().physics_frame
+	var resume_edge_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_sim_drain(resume_edge_tick0, "the resume-edge release probe's sim never drained past the release"):
+		return
 	var resumed_task: Dictionary = GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1)))
 	if command_status.text != "<no command issued>" \
 			or int(GrusBridge.command_feedback_revision()) != phase_revision \
@@ -5941,8 +5974,9 @@ func _run() -> void:
 		_fail("the resume edge did not clear the motion-free Paused gesture")
 		return
 	_push_right_release(phase_press)
-	for _gesture_frame in range(3):
-		await get_tree().physics_frame
+	var resume_free_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_sim_drain(resume_free_tick0, "the motion-free resume release probe's sim never drained past the release"):
+		return
 	var resumed_free_task: Dictionary = GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1)))
 	if command_status.text != "<no command issued>" \
 			or int(GrusBridge.command_feedback_revision()) != phase_revision \
@@ -6521,8 +6555,9 @@ func _run() -> void:
 			return
 	# HPA-1350: the tiles must advertise the real keys — A/S are camera
 	# keys now, so tooltip and accessibility name carry Q/E/Esc verbatim.
-	for key_spec in [["AttackMoveButton", "Attack-move: arm, then right-click a ground target (%s)" % _key_hint(KEY_Q, "Q"), "Attack-move (%s)" % _key_hint(KEY_Q, "Q")],
-			["StopButton", "Stop immediately (%s)" % _key_hint(KEY_E, "E"), "Stop (%s)" % _key_hint(KEY_E, "E")],
+	var order_key_hints := HudHelpers.physical_key_hints()
+	for key_spec in [["AttackMoveButton", "Attack-move: arm, then right-click a ground target (%s)" % str(order_key_hints["q"]), "Attack-move (%s)" % str(order_key_hints["q"])],
+			["StopButton", "Stop immediately (%s)" % str(order_key_hints["e"]), "Stop (%s)" % str(order_key_hints["e"])],
 			["CancelButton", "Cancel placement or armed order (Esc)", "Cancel (Esc)"]]:
 		var key_button: Button = order_buttons[key_spec[0]]
 		if key_button.tooltip_text != key_spec[1] or key_button.accessibility_name != key_spec[2]:
@@ -8935,8 +8970,9 @@ func _run() -> void:
 		_fail("a masked motion inside the forbidden Start phase panned the camera")
 		return
 	_push_right_release(forbidden_press + Vector2(12.0, 0.0))
-	for _forbidden_frame in range(3):
-		await get_tree().physics_frame
+	var forbidden_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_sim_drain(forbidden_tick0, "the forbidden Start-phase release probe's sim never drained past the release"):
+		return
 	if command_status.text != "<no command issued>" \
 			or int(GrusBridge.command_feedback_revision()) != forbidden_revision:
 		_fail("a release inside the forbidden Start phase dispatched a command: %s" % command_status.text)
