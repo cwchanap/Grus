@@ -9,6 +9,10 @@ extends Node3D
 ## dark and reveal terrain the player has not scouted.
 var _ruin_rects: Array[Rect2i] = []
 var _revision := -2
+## Cached authored map shape from the static layout snapshot — snapshot
+## payloads must match it before they are applied or acknowledged.
+var _map_width := 0
+var _map_height := 0
 
 const MODELS := [
 	preload("res://assets/winter/collapsed_building.glb"),
@@ -17,6 +21,11 @@ const MODELS := [
 ]
 
 func _ready() -> void:
+	var layout: Dictionary = GrusBridge.map_layout_snapshot()
+	_map_width = int(layout.get("width", 0))
+	_map_height = int(layout.get("height", 0))
+	assert(_map_width > 0 and _map_height > 0,
+		"map_layout_snapshot must carry positive dimensions")
 	var payload: PackedInt32Array = GrusBridge.obstacle_rects()
 	assert(
 		payload.size() % 4 == 0,
@@ -41,19 +50,29 @@ func _process(_delta: float) -> void:
 	var revision := int(GrusBridge.visibility_revision())
 	if revision == _revision:
 		return
-	var snap: Dictionary = {}
+	var states := PackedInt32Array()
+	var width := 0
 	if revision >= 0:
-		snap = GrusBridge.visibility_snapshot()
-		if int(snap.get("revision", -1)) != revision:
+		var snap: Dictionary = GrusBridge.visibility_snapshot()
+		width = int(snap.get("width", -1))
+		var height := int(snap.get("height", -1))
+		states = snap.get("states", PackedInt32Array())
+		# Validate before applying or acknowledging: a stale or foreign
+		# snapshot stays unconsumed so the next frame retries the live
+		# revision instead of recording one whose payload never applied.
+		if int(snap.get("revision", -1)) != revision \
+				or width != _map_width or height != _map_height \
+				or states.size() != _map_width * _map_height:
+			push_error("ruins visibility payload mismatch: expected revision %d on a %dx%d map (%d states); got revision %d on %dx%d (%d states)" % [
+				revision, _map_width, _map_height, _map_width * _map_height,
+				int(snap.get("revision", -1)), width, height, states.size()])
+			assert(false, "ruins visibility payload does not match the cached map layout")
 			return
 	_revision = revision
-	var width := int(snap.get("width", 0))
-	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
 	for index in _ruin_rects.size():
 		var ruin := get_child(index) as Node3D
 		# No visibility state (visibility-free benchmark): everything shows.
-		ruin.visible = revision < 0 or states.size() == 0 \
-				or _any_explored(states, width, _ruin_rects[index])
+		ruin.visible = revision < 0 or _any_explored(states, width, _ruin_rects[index])
 
 func _any_explored(states: PackedInt32Array, width: int, rect: Rect2i) -> bool:
 	for y in range(rect.position.y, rect.end.y):
