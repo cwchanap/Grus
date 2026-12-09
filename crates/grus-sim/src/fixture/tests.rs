@@ -14,22 +14,48 @@ use crate::movement::{SimPosition, Unit};
 use crate::session::{MatchPhase, MatchSession};
 use crate::underground::Underground;
 
-/// Team-1's Research Center anchors the authored central city: its 4×4
-/// footprint center must sit on the map midpoint derived from the map
-/// constants, within half a footprint of slack so a one-cell anchor shift
-/// still fails loudly.
+/// Phase B pins the authored map geometry to the spec values literally —
+/// not derived from the same constants the fixture uses, so a wrong
+/// constant flip cannot pass by agreeing with itself: 256×192 cells, the
+/// team-1 Research Center anchor at (126,94) with its 4×4 footprint
+/// centered on (128,96), the four cardinal entry anchors, and one fog
+/// state per cell (49,152).
 #[test]
 fn central_research_center_centers_on_the_map_midpoint() {
+    assert_eq!((MAP_WIDTH, MAP_HEIGHT), (256, 192));
+    let fixture = MapFixture::battlefield();
+    assert_eq!((fixture.map.width(), fixture.map.height()), (256, 192));
+
     let start = MapFixture::team_starts()
         .into_iter()
         .find(|start| start.team == TeamId(1))
         .expect("an authored team-1 start");
+    assert_eq!(start.research_center_anchor, GridPos::new(126, 94));
     let center = Footprint::new(start.research_center_anchor, 4, 4).center();
-    let midpoint = Vec2::new(MAP_WIDTH as f32 / 2.0, MAP_HEIGHT as f32 / 2.0);
+    assert_eq!(center, Vec2::new(128.0, 96.0));
 
-    assert!(
-        center.distance(midpoint) <= 2.0,
-        "team-1 Research Center center {center:?} is not the map midpoint {midpoint:?}"
+    assert_eq!(
+        ENTRY_ZONES.map(|(zone, anchor)| (zone, anchor)),
+        [
+            (EntryZone::North, GridPos::new(128, 0)),
+            (EntryZone::East, GridPos::new(255, 96)),
+            (EntryZone::South, GridPos::new(128, 191)),
+            (EntryZone::West, GridPos::new(0, 96)),
+        ]
+    );
+
+    // Fog coverage is one state per map cell: 256×192 = 49,152.
+    let mut world = World::new();
+    let mut map = fixture.map.clone();
+    seed_skirmish(&mut world, &mut map, &fixture);
+    world.insert_resource(crate::visibility::VisibilityMap::default());
+    crate::visibility::refresh_visibility(&mut world, &map);
+    let visibility = world.resource::<crate::visibility::VisibilityMap>();
+    assert_eq!(
+        visibility
+            .packed_cell_states(TeamId(1), map.width(), map.height())
+            .len(),
+        49_152
     );
 }
 
@@ -1208,6 +1234,11 @@ fn survival_seed_creates_one_real_human_core_four_workers_and_economy() {
             .find(|spawn| spawn.id == source.id)
             .expect("every seeded source resolves to a RESOURCES row");
         assert_eq!(source.kind, authored.kind);
+        assert_eq!(
+            footprint.anchor, authored.cell,
+            "source {:?} seeds at its authored cell",
+            source.id
+        );
         assert_eq!(
             source.remaining, authored.amount,
             "source {:?} seeds its authored amount",

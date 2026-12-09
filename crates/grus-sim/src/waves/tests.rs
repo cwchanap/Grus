@@ -164,6 +164,18 @@ fn seeded_wave_spawns_distinct_aliens_and_dispatches_attack_moves_in_the_launch_
         ));
         assert!(world.get::<MoveOrder>(entity).is_some());
     }
+
+    // Wave 1's only zone is North: at least one spawn must land on the
+    // anchor's immediate approach ring — the same near-anchor assertion the
+    // boosted multi-zone launches already make, so a wrong North spawn
+    // location cannot pass.
+    let north = EntryZone::North.anchor();
+    assert!(
+        spawned_cells
+            .iter()
+            .any(|cell| (cell.x - north.x).abs() <= 2 && (cell.y - north.y).abs() <= 2),
+        "no wave-1 alien spawned near the North anchor at {north:?}: {spawned_cells:?}"
+    );
 }
 
 #[test]
