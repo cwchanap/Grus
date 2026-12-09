@@ -29,11 +29,15 @@ fn battlefield() -> (World, GridMap) {
 }
 
 fn move_command() -> PlayerCommand {
+    // The move target keeps its authored displacement west of the city
+    // anchor (cell anchor+(−42,−2), center anchor+(−41.5,−1.5)) so route
+    // geometry stays comparable across map sizes.
+    let anchor = MapFixture::team_starts()[0].research_center_anchor;
     PlayerCommand::Units(UnitCommand {
         issuer: TeamId(1),
         units: vec![UnitId(1)],
         kind: UnitCommandKind::Move {
-            target: Vec2::new(20.5, 44.5),
+            target: Vec2::new(anchor.x as f32 - 41.5, anchor.y as f32 - 1.5),
         },
     })
 }
