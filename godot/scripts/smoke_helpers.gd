@@ -114,6 +114,19 @@ static func _ruin_click_clear(main: Node, camera: Camera3D, hud: Node,
 	if site_id > 0 and int(s.get("site_team", -1)) == 1 \
 			and not bool(main.call("_building_complete", site_id)):
 		return false
+	# The context scan only reports enemy/resource/site picks; friendly
+	# units and every building — completed friendly included — never enter
+	# it, yet they still own the real click point. A unit pick turns the
+	# intended unreachable-Move into a select or a different command, and
+	# any building hit means the ground beneath is not the open ruin.
+	var building_hit: Variant = main.call("_building_hit_at", screen, 0)
+	if not (building_hit is Dictionary):
+		return false
+	var hit_dict: Dictionary = building_hit
+	if hit_dict.get("view") != null:
+		return false
+	if main.call("_unit_pick_at", screen, 0, hit_dict) != null:
+		return false
 	var ground: Variant = s.get("ground")
 	if ground == null:
 		return false
