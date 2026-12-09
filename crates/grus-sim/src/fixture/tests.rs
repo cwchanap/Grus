@@ -94,6 +94,9 @@ fn ruins_avoid_every_authored_occupant_and_staging_region() {
             off_limits.insert(GridPos::new(core_anchor.x + dx, core_anchor.y + dy));
         }
     }
+    // The future wall's boundary ring: HPA-1352 owns those cells, so no
+    // ruin may sit on them either.
+    off_limits.extend(future_wall_perimeter());
 
     for (min, max) in RUINS {
         for y in min.y..=max.y {
@@ -206,6 +209,27 @@ fn authored_alien_entry_zones_reach_the_central_research_center() {
     }
 }
 
+/// The future 100×100 wall's boundary ring — the wall-line cells of the
+/// square centered on the map midpoint with inclusive corners at
+/// center−50..=center+49 (x 78..177, y 46..145 on this map). Only the
+/// boundary is reserved for HPA-1352: the interior stays buildable and the
+/// exterior stays open, so this is a perimeter exclusion — not a ring
+/// helper, occupancy rule, or Gate convention.
+fn future_wall_perimeter() -> HashSet<GridPos> {
+    let cx = MAP_WIDTH / 2;
+    let cy = MAP_HEIGHT / 2;
+    let mut cells = HashSet::new();
+    for y in (cy - 50)..=(cy + 49) {
+        cells.insert(GridPos::new(cx - 50, y));
+        cells.insert(GridPos::new(cx + 49, y));
+    }
+    for x in (cx - 50)..=(cx + 49) {
+        cells.insert(GridPos::new(x, cy - 50));
+        cells.insert(GridPos::new(x, cy + 49));
+    }
+    cells
+}
+
 /// Team-kind census over the live `UnitIndex` — counts only.
 fn units_of_kind(world: &World, team: TeamId, kind: UnitKind) -> usize {
     sorted_unit_ids(world, team, |unit| unit.kind == kind).len()
@@ -311,7 +335,7 @@ fn benchmark_workload_uses_the_shared_director_for_150_aliens_and_50_defenders()
     );
 
     // The human Research Center now stands inside a completed fortress;
-    // all 18 sources survive.
+    // all 30 sources survive.
     let buildings_of_kind = |world: &World, kind: BuildingKind| {
         world
             .resource::<BuildingIndex>()
@@ -421,7 +445,7 @@ fn benchmark_workload_uses_the_shared_director_for_150_aliens_and_50_defenders()
     assert_eq!(crate::heat::surface_efficiency(&world), 1.0);
 
     // The authored standalone resources are untouched.
-    assert_eq!(world.resource::<ResourceIndex>().iter().count(), 18);
+    assert_eq!(world.resource::<ResourceIndex>().iter().count(), 30);
 
     // Every added unit stands in bounds on a walkable (non-authored-blocked)
     // cell — staging never parks a unit inside terrain, a Research Center or a
@@ -855,6 +879,55 @@ fn resources_never_overlap_buildings_workers_or_ruins() {
     }
 }
 
+/// No authored deposit sits on the future 100×100 wall's boundary ring —
+/// checked separately from the ruin exclusion above: HPA-1352 owns those
+/// cells, so neither ruins nor resources may claim them.
+#[test]
+fn authored_deposits_keep_the_future_wall_perimeter_clear() {
+    let perimeter = future_wall_perimeter();
+    for spawn in RESOURCES {
+        assert!(
+            !perimeter.contains(&spawn.cell),
+            "resource {:?} sits on the future wall perimeter",
+            spawn.cell
+        );
+    }
+}
+
+/// The inner/outer split the wall perimeter implies: IDs 7–18 are the
+/// inner expansion deposits and must sit strictly inside the walled
+/// square's interior (inside the corner bounds, never on the boundary),
+/// while IDs 19–30 are the exterior clusters and must sit outside the
+/// square entirely. Safe-ring IDs 1–6 stay near the core by their own
+/// membership test.
+#[test]
+fn expansion_deposits_respect_the_wall_interior_and_exterior() {
+    let perimeter = future_wall_perimeter();
+    let min_x = MAP_WIDTH / 2 - 50;
+    let max_x = MAP_WIDTH / 2 + 49;
+    let min_y = MAP_HEIGHT / 2 - 50;
+    let max_y = MAP_HEIGHT / 2 + 49;
+    for spawn in RESOURCES {
+        let inside_square = spawn.cell.x >= min_x
+            && spawn.cell.x <= max_x
+            && spawn.cell.y >= min_y
+            && spawn.cell.y <= max_y;
+        match spawn.id.0 {
+            7..=18 => assert!(
+                inside_square && !perimeter.contains(&spawn.cell),
+                "inner expansion {:?} must sit inside the wall interior",
+                spawn.cell
+            ),
+            19..=30 => assert!(
+                !inside_square,
+                "exterior deposit {:?} must sit outside the wall square",
+                spawn.cell
+            ),
+            _ => {}
+        }
+    }
+}
+
 /// Safe-source membership is authored on the `TeamStart` table — never an
 /// `x < 64` side inference. Each team's six ids must resolve to real
 /// source records, cover all three gatherable kinds, and sit near the
@@ -977,8 +1050,9 @@ fn every_authored_source_and_build_site_keeps_reachable_approaches() {
         }
     }
 
-    // Every non-safe deposit — expansion clusters and the northwest scout —
-    // reachable from the central city's workers.
+    // Every non-safe deposit — inner expansion clusters, the northwest
+    // scout and the four exterior clusters — reachable from the central
+    // city's workers.
     let safe: HashSet<ResourceId> = starts
         .iter()
         .flat_map(|start| MapFixture::safe_source_ids(start.team))
@@ -1109,16 +1183,16 @@ fn survival_seed_creates_one_real_human_core_four_workers_and_economy() {
             && **task == WorkerTask::Idle
     }));
 
-    // Phase A pins the authored census independently of the RESOURCES
-    // table: exactly 18 sources carrying IDs 1..=18 — a removed or
+    // Phase B pins the authored census independently of the RESOURCES
+    // table: exactly 30 sources carrying IDs 1..=30 — a removed or
     // renumbered row cannot pass by agreeing with itself. The per-source
     // checks below still prove the seed copies the table verbatim.
-    assert_eq!(RESOURCES.len(), 18, "Phase A authors 18 sources");
-    let expected_ids: HashSet<ResourceId> = (1..=18).map(ResourceId).collect();
+    assert_eq!(RESOURCES.len(), 30, "Phase B authors 30 sources");
+    let expected_ids: HashSet<ResourceId> = (1..=30).map(ResourceId).collect();
     let table_ids: HashSet<ResourceId> = RESOURCES.iter().map(|spawn| spawn.id).collect();
     assert_eq!(
         table_ids, expected_ids,
-        "the RESOURCES table carries exactly IDs 1..=18"
+        "the RESOURCES table carries exactly IDs 1..=30"
     );
 
     // Every authored finite source: 1×1 blocked footprints, authored
@@ -1126,7 +1200,7 @@ fn survival_seed_creates_one_real_human_core_four_workers_and_economy() {
     // exactly the authored ID set.
     let mut sources = world.query::<(&ResourceSource, &Footprint)>();
     let sources: Vec<_> = sources.iter(&world).collect();
-    assert_eq!(sources.len(), 18, "the seed spawns every authored source");
+    assert_eq!(sources.len(), 30, "the seed spawns every authored source");
     for (source, footprint) in &sources {
         assert_eq!((footprint.width, footprint.height), (1, 1));
         let authored = RESOURCES
@@ -1152,11 +1226,11 @@ fn survival_seed_creates_one_real_human_core_four_workers_and_economy() {
         .collect();
     assert_eq!(
         indexed, expected_ids,
-        "the seeded index registers exactly IDs 1..=18"
+        "the seeded index registers exactly IDs 1..=30"
     );
 
     // Indexes and allocator counters sit above the authored maxima
-    // (4 units, 1 building, resource IDs 1..=18 → next resource 19).
+    // (4 units, 1 building, resource IDs 1..=30 → next resource 31).
     assert_eq!(world.resource::<UnitIndex>().iter().count(), 4);
     assert_eq!(world.resource::<BuildingIndex>().iter().count(), 1);
     assert_eq!(*world.resource::<WaveState>(), WaveState::default());
@@ -1167,7 +1241,7 @@ fn survival_seed_creates_one_real_human_core_four_workers_and_economy() {
             allocator.next_building,
             allocator.next_resource
         ),
-        (5, 2, 19)
+        (5, 2, 31)
     );
 }
 

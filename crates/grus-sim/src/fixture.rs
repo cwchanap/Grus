@@ -25,8 +25,8 @@ use crate::waves::{WaveState, step_waves, wave_deadline};
 
 /// The authored battlefield's cell dimensions — the single size source for
 /// the `GridMap`, fog packing, minimap and every derived layout coordinate.
-pub const MAP_WIDTH: i32 = 128;
-pub const MAP_HEIGHT: i32 = 96;
+pub const MAP_WIDTH: i32 = 256;
+pub const MAP_HEIGHT: i32 = 192;
 
 /// Authored human starting layout: Research Center anchor, four worker
 /// spawn cells, Barracks/Depot build anchors, and six safe resource ids.
@@ -76,15 +76,30 @@ impl EntryZone {
 /// `GridMap::set_blocked_rect`, and the Godot bridge hands the same
 /// rectangles to the presentation layer: nothing may copy the coordinates.
 /// Every rect stays clear of the central construction/gather ring, the
-/// N/E/S/W access lanes, authored occupants, and benchmark staging region.
+/// N/E/S/W access lanes, authored occupants, the benchmark staging region
+/// and the future 100×100 wall perimeter; one rect sits inside the default
+/// city framing so the smoke blocked-destination probe always has a
+/// clickable ruin.
 pub const RUINS: &[(GridPos, GridPos)] = &[
-    (GridPos::new(48, 12), GridPos::new(51, 14)),
-    (GridPos::new(64, 24), GridPos::new(66, 26)),
-    (GridPos::new(78, 10), GridPos::new(81, 12)),
-    (GridPos::new(16, 30), GridPos::new(19, 33)),
-    (GridPos::new(56, 30), GridPos::new(58, 33)),
-    (GridPos::new(34, 82), GridPos::new(37, 85)),
-    (GridPos::new(84, 80), GridPos::new(88, 83)),
+    // North band, west and east of the northern access lane.
+    (GridPos::new(52, 16), GridPos::new(55, 19)),
+    (GridPos::new(96, 12), GridPos::new(99, 15)),
+    (GridPos::new(150, 14), GridPos::new(153, 17)),
+    (GridPos::new(205, 18), GridPos::new(208, 21)),
+    // West strip, clear of the western access lane.
+    (GridPos::new(24, 52), GridPos::new(27, 55)),
+    (GridPos::new(30, 140), GridPos::new(33, 143)),
+    // Inside the default city framing west of the benchmark fortress.
+    (GridPos::new(105, 84), GridPos::new(108, 87)),
+    // East strip, clear of the eastern access lane.
+    (GridPos::new(195, 55), GridPos::new(198, 58)),
+    (GridPos::new(215, 140), GridPos::new(218, 143)),
+    // South band, west and east of the southern access lane.
+    (GridPos::new(48, 160), GridPos::new(51, 163)),
+    (GridPos::new(86, 168), GridPos::new(89, 171)),
+    (GridPos::new(175, 160), GridPos::new(178, 163)),
+    // Interior ruin east of the fortress, beyond the default framing.
+    (GridPos::new(160, 122), GridPos::new(163, 125)),
 ];
 
 /// Authored alien entry anchors in the same order used for zone rotation —
@@ -119,8 +134,8 @@ const fn core_cell(dx: i32, dy: i32) -> GridPos {
 }
 
 /// One authored resource row: the node's `amount` is its kind's catalogue
-/// base scaled by `tier` — the safe ring is ×1, inner expansions ×2 and
-/// exterior clusters ×3 on the larger map. Every Phase-A row is base ×1.
+/// base scaled by `tier` — the safe ring is ×1, the twelve inner expansion
+/// deposits ×2 and the four exterior clusters ×3 on the larger map.
 const fn resource(id: u32, kind: ResourceKind, cell: GridPos, tier: u32) -> ResourceSpawn {
     ResourceSpawn {
         id: ResourceId(id),
@@ -131,10 +146,15 @@ const fn resource(id: u32, kind: ResourceKind, cell: GridPos, tier: u32) -> Reso
 }
 
 /// The complete authored finite-resource table — the only
-/// resource-position source in the codebase. IDs stay deterministic; safe
-/// ring members (IDs 1–6, see `TeamStart::safe_sources`) and the ID-14
-/// northwest scout sit at fixed `core_cell` offsets, the remaining deposits
-/// keep their authored cells.
+/// resource-position source in the codebase. IDs stay deterministic and
+/// contiguous 1–30; safe ring members (IDs 1–6, see
+/// `TeamStart::safe_sources`) and the ID-14 northwest scout sit at fixed
+/// `core_cell` offsets. IDs 7–18 are the inner expansion deposits at 2×
+/// amounts — all strictly inside the future 100×100 wall interior, with
+/// the east cluster compressed inward from its Phase-A offsets so no cell
+/// reaches the x=177 boundary — and IDs 19–30 are four exterior
+/// Food/Scrap/Coal clusters at 3× amounts, one trio per cardinal approach
+/// and clear of the mid-side access lanes.
 pub const RESOURCES: &[ResourceSpawn] = &[
     // Safe ring around the human Research Center.
     resource(1, ResourceKind::Food, core_cell(-4, -4), 1),
@@ -143,21 +163,36 @@ pub const RESOURCES: &[ResourceSpawn] = &[
     resource(4, ResourceKind::Scrap, core_cell(9, 6), 1),
     resource(5, ResourceKind::Scrap, core_cell(2, 9), 1),
     resource(6, ResourceKind::Coal, core_cell(2, -5), 1),
-    // Eastern expansion deposits.
-    resource(7, ResourceKind::Food, GridPos::new(108, 42), 1),
-    resource(8, ResourceKind::Food, GridPos::new(117, 42), 1),
-    resource(9, ResourceKind::Scrap, GridPos::new(107, 52), 1),
-    resource(10, ResourceKind::Scrap, GridPos::new(120, 52), 1),
-    resource(11, ResourceKind::Scrap, GridPos::new(113, 55), 1),
-    resource(12, ResourceKind::Coal, GridPos::new(113, 41), 1),
-    // Northwest expansion cluster; ID 14 is the initially unexplored scout.
-    resource(13, ResourceKind::Coal, GridPos::new(45, 16), 1),
-    resource(14, ResourceKind::Scrap, core_cell(-19, -28), 1),
-    resource(15, ResourceKind::Scrap, GridPos::new(47, 18), 1),
+    // Eastern expansion deposits inside the future wall.
+    resource(7, ResourceKind::Food, GridPos::new(150, 90), 2),
+    resource(8, ResourceKind::Food, GridPos::new(162, 90), 2),
+    resource(9, ResourceKind::Scrap, GridPos::new(148, 100), 2),
+    resource(10, ResourceKind::Scrap, GridPos::new(166, 100), 2),
+    resource(11, ResourceKind::Scrap, GridPos::new(157, 105), 2),
+    resource(12, ResourceKind::Coal, GridPos::new(157, 86), 2),
+    // Northwest expansion cluster; ID 14 is the initially unexplored scout
+    // at its preserved core-relative offset.
+    resource(13, ResourceKind::Coal, GridPos::new(109, 64), 2),
+    resource(14, ResourceKind::Scrap, core_cell(-19, -28), 2),
+    resource(15, ResourceKind::Scrap, GridPos::new(111, 66), 2),
     // Southeast expansion cluster.
-    resource(16, ResourceKind::Coal, GridPos::new(82, 79), 1),
-    resource(17, ResourceKind::Scrap, GridPos::new(84, 77), 1),
-    resource(18, ResourceKind::Scrap, GridPos::new(80, 77), 1),
+    resource(16, ResourceKind::Coal, GridPos::new(146, 127), 2),
+    resource(17, ResourceKind::Scrap, GridPos::new(148, 125), 2),
+    resource(18, ResourceKind::Scrap, GridPos::new(144, 125), 2),
+    // Exterior clusters beyond the future wall — one Food/Scrap/Coal
+    // trio each, north/east/south/west of the city.
+    resource(19, ResourceKind::Food, GridPos::new(108, 34), 3),
+    resource(20, ResourceKind::Scrap, GridPos::new(114, 38), 3),
+    resource(21, ResourceKind::Coal, GridPos::new(104, 40), 3),
+    resource(22, ResourceKind::Food, GridPos::new(196, 112), 3),
+    resource(23, ResourceKind::Scrap, GridPos::new(204, 116), 3),
+    resource(24, ResourceKind::Coal, GridPos::new(192, 120), 3),
+    resource(25, ResourceKind::Food, GridPos::new(104, 158), 3),
+    resource(26, ResourceKind::Scrap, GridPos::new(112, 162), 3),
+    resource(27, ResourceKind::Coal, GridPos::new(100, 166), 3),
+    resource(28, ResourceKind::Food, GridPos::new(52, 110), 3),
+    resource(29, ResourceKind::Scrap, GridPos::new(60, 116), 3),
+    resource(30, ResourceKind::Coal, GridPos::new(48, 120), 3),
 ];
 
 #[derive(Clone, Debug)]
