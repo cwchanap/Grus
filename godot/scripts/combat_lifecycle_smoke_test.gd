@@ -1989,24 +1989,32 @@ func _run() -> void:
 	# the bridge's session phase alone, so the wave smoke's concurrent
 	# presentation probes may run their HUD/input mutations here without
 	# colliding with a real click, drag or key leg.
-	_defeat_wait_open = true
 	if has_method("_verify_warning_presentation"):
-		# Stable-phase handshake: wait until the wave coroutine is parked at
-		# its gate (it is always there by journey end — its live checks ran
-		# minutes ago), then freeze the sim so the core cannot die while the
-		# multi-frame synthetic probes run. Only after _stage5_probes_done
-		# does the real defeat wait resume, so probe mutations can never
-		# overlap the Result asserts below.
+		# Stable-phase handshake, gate stays CLOSED until the freeze is real:
+		# wait for the wave coroutine to park (it is always there by journey
+		# end — its live checks ran minutes ago), pause the sim and confirm
+		# the session actually reads Paused, and only then open
+		# `_defeat_wait_open`. The probes can therefore never touch the HUD
+		# while the match is still Playing or already Result, and the sim
+		# cannot die while the multi-frame synthetic probes run. Only after
+		# _stage5_probes_done does the real defeat wait resume, so probe
+		# mutations can never overlap the Result asserts below.
 		if not await _wait_until(func(): return _stage5_parked, 30.0,
 				"the wave stage-5 coroutine never parked at its probe gate"):
-			_defeat_wait_open = false
 			return
 		GrusBridge.set_paused(true)
+		var paused_confirmed := await _wait_until(func():
+				return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
+				5.0, "the sim never confirmed Paused before the probe gate opened")
+		if not paused_confirmed:
+			GrusBridge.set_paused(false)
+			return
+		_defeat_wait_open = true
 		var probes_done := await _wait_until(func(): return _stage5_probes_done, 30.0,
 				"the wave stage-5 probes never completed inside the paused window")
 		GrusBridge.set_paused(false)
+		_defeat_wait_open = false
 		if not probes_done:
-			_defeat_wait_open = false
 			return
 	var defeat_reached := await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Result", 45.0,
 			"surviving aliens never destroyed the sole Research Center")
