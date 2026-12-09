@@ -27,6 +27,15 @@ var friendly_marker_count := 0
 var enemy_marker_count := 0
 var resource_marker_count := 0
 var incoming_ping_points := PackedVector2Array()
+## Smoke instrumentation: the exact control-local positions and fog texture
+## rect submitted to the renderer on the last _draw — what is actually
+## displayed, not just the map-space marker arrays behind it.
+var debug_marker_draw_points := {
+	"friendly": PackedVector2Array(),
+	"enemy": PackedVector2Array(),
+	"resource": PackedVector2Array(),
+}
+var debug_fog_draw_rect := Rect2()
 
 var _revision := -1
 var _image: Image
@@ -170,18 +179,31 @@ func _point_of(view: Node3D) -> Vector2:
 		clampf(view.global_position.z, 0.0, float(_map_height) - 1.0))
 
 func _draw() -> void:
+	debug_fog_draw_rect = Rect2(Vector2.ZERO, size)
 	if _texture != null:
-		draw_texture_rect(_texture, Rect2(Vector2.ZERO, size), false)
+		draw_texture_rect(_texture, debug_fog_draw_rect, false)
 	# Markers are circles while positions stretch per axis, so the radius
 	# follows the smaller of the two cell scales — a non-4:3 frame can
 	# never draw a dot that spills its cell on the tight axis.
 	var unit := maxf(minf(size.x / float(_map_width), size.y / float(_map_height)), 0.1)
+	var drawn_resource := PackedVector2Array()
 	for point in _resource_points:
-		draw_circle(_cell_to_local(point), 1.5 * unit, RESOURCE_COLOR)
+		var local := _cell_to_local(point)
+		drawn_resource.append(local)
+		draw_circle(local, 1.5 * unit, RESOURCE_COLOR)
+	var drawn_enemy := PackedVector2Array()
 	for point in _enemy_points:
-		draw_circle(_cell_to_local(point), 2.0 * unit, ENEMY_COLOR)
+		var local := _cell_to_local(point)
+		drawn_enemy.append(local)
+		draw_circle(local, 2.0 * unit, ENEMY_COLOR)
+	var drawn_friendly := PackedVector2Array()
 	for point in _friendly_points:
-		draw_circle(_cell_to_local(point), 2.0 * unit, FRIENDLY_COLOR)
+		var local := _cell_to_local(point)
+		drawn_friendly.append(local)
+		draw_circle(local, 2.0 * unit, FRIENDLY_COLOR)
+	debug_marker_draw_points["resource"] = drawn_resource
+	debug_marker_draw_points["enemy"] = drawn_enemy
+	debug_marker_draw_points["friendly"] = drawn_friendly
 	for point in incoming_ping_points:
 		var local := _cell_to_local(point)
 		draw_circle(local, 1.6 * unit, WAVE_PING_COLOR)
