@@ -5,9 +5,9 @@
 use bevy::prelude::World;
 use grus_sim::{
     Building, BuildingId, BuildingIndex, BuildingKind, CARRY_LIMIT, Carry, Dropoff, GridMap,
-    GridPos, MapFixture, PlayerCommand, ResourceId, ResourceIndex, ResourceKind, SIM_STEP_SECONDS,
-    TeamEconomy, TeamId, UnitId, UnitIndex, WorkerTask, apply_player_command, resource_amount,
-    seed_skirmish, step_construction, step_economy, step_movement,
+    GridPos, MapFixture, PlayerCommand, RESOURCES, ResourceId, ResourceIndex, ResourceKind,
+    SIM_STEP_SECONDS, TeamEconomy, TeamId, UnitId, UnitIndex, WorkerTask, apply_player_command,
+    resource_amount, seed_skirmish, step_construction, step_economy, step_movement,
 };
 
 const TEAM: TeamId = TeamId(1);
@@ -85,8 +85,8 @@ fn workers_gather_deposit_and_deplete_through_public_apis() {
             Some(WorkerTask::Gathering { .. })
         )
     });
-    let salvage_cell = MapFixture::starting_resources()
-        .into_iter()
+    let salvage_cell = RESOURCES
+        .iter()
         .find(|spawn| spawn.id == SALVAGE)
         .expect("the authored salvage ruin")
         .cell;

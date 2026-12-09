@@ -5,7 +5,7 @@ use bevy::prelude::World;
 
 use super::*;
 use crate::buildings::{Building, BuildingIndex};
-use crate::catalog::{BuildingKind, UnitKind, unit_spec};
+use crate::catalog::{BuildingKind, UnitKind, building_spec, unit_spec};
 use crate::combat::{AttackCooldown, CombatOrder, CombatTarget, Health, step_combat};
 use crate::commands::{
     PlayerCommand, RejectReason, UnitCommand, UnitCommandKind, UnitIndex, apply_player_command,
@@ -14,7 +14,7 @@ use crate::commands::{
 use crate::economy::{ResourceStockpile, TeamEconomy, WorkerTask};
 use crate::fixture::{MapFixture, seed_skirmish};
 use crate::ids::{BuildingId, ResourceId, TeamId, UnitId};
-use crate::map::{GridMap, GridPos};
+use crate::map::{Footprint, GridMap, GridPos};
 use crate::movement::{MoveOrder, SIM_STEP_SECONDS, SimPosition, step_movement};
 use crate::production::{ProductionJob, ProductionKind, ProductionQueue};
 use crate::tick::step_tick;
@@ -289,11 +289,14 @@ fn same_step_core_destruction_keeps_the_first_result_and_stops_later_combat() {
         phase: MatchPhase::Playing,
     });
 
+    let core_anchor = MapFixture::team_starts()[0].research_center_anchor;
     let raider = spawn_unit(
         &mut world,
         UnitId(10),
         TeamId(2),
-        Vec2::new(61.5, 49.5),
+        // Immediately west of the Research Center's south-west corner cell,
+        // derived from the authored anchor so the raider stays in reach.
+        map.cell_center(GridPos::new(core_anchor.x - 1, core_anchor.y + 3)),
         UnitKind::Guard,
         unit_spec(UnitKind::Guard).speed,
     );
@@ -535,7 +538,15 @@ pub(crate) fn assert_result_freezes_and_locks(
                 issuer,
                 units: vec![worker],
                 kind: UnitCommandKind::Move {
-                    target: Vec2::new(64.5, 48.5),
+                    // Inside the authored Research Center footprint, derived
+                    // from the fixture anchor and catalogue spec (the core
+                    // may be destroyed by the time this helper runs, so read
+                    // the fixture table, not the world).
+                    target: {
+                        let anchor = MapFixture::team_starts()[0].research_center_anchor;
+                        let spec = building_spec(BuildingKind::ResearchCenter);
+                        Footprint::new(anchor, spec.width, spec.height).center() + Vec2::splat(0.5)
+                    },
                 },
             }),
         ),

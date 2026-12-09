@@ -14,11 +14,12 @@ use grus_sim::{
     ANALYZE_COST, ANALYZE_RESEARCH_GAIN, BASE_GATHER_RATE, Building, BuildingId, BuildingIndex,
     BuildingKind, CARRY_LIMIT, Carry, CombatEvent, CombatEventTotal, CombatEvents, CombatTarget,
     CommandResult, EntryZone, Footprint, GridMap, GridPos, Health, HeatState, LastRouteReject,
-    MapFixture, MatchPhase, MatchSession, MoveOrder, PlayerCommand, ProductionJob, ProductionKind,
-    ProductionQueue, RESEARCH_BASE_PER_SECOND, RESEARCH_TARGET_POINTS, RESEARCH_WAVE_BOOST_PERCENT,
-    RUINS, RallyPoint, RejectReason, ResourceId, ResourceIndex, ResourceSource, SIM_STEP_SECONDS,
-    SimPosition, TeamEconomy, TeamId, Underground, Unit, UnitCommand, UnitCommandKind, UnitId,
-    UnitIndex, UnitKind, VisibilityMap, WAVE_INTERVAL_SECONDS, WAVE_PREPARATION_SECONDS, WaveState,
+    MAP_HEIGHT, MAP_WIDTH, MapFixture, MatchPhase, MatchSession, MoveOrder, PlayerCommand,
+    ProductionJob, ProductionKind, ProductionQueue, RESEARCH_BASE_PER_SECOND,
+    RESEARCH_TARGET_POINTS, RESEARCH_WAVE_BOOST_PERCENT, RESOURCES, RUINS, RallyPoint,
+    RejectReason, ResourceId, ResourceIndex, ResourceSource, SIM_STEP_SECONDS, SimPosition,
+    TeamEconomy, TeamId, Underground, Unit, UnitCommand, UnitCommandKind, UnitId, UnitIndex,
+    UnitKind, VisibilityMap, WAVE_INTERVAL_SECONDS, WAVE_PREPARATION_SECONDS, WaveState,
     WorkerTask, active_phase, apply_player_command, benchmark_building_count, builder_counts,
     clear_match_world, explored_by, extend_with_benchmark_workload, gameplay_active,
     idle_worker_ids, live_alien_ids, population_cap, population_used, produces, refresh_visibility,
@@ -696,6 +697,29 @@ impl GrusBridgeNode {
             rects.push(max.y);
         }
         rects
+    }
+
+    /// Static authored map shape for the minimap/world canvas: `width`/
+    /// `height` are the fixture constants the `GridMap`, fog packing and
+    /// entry zones all derive from; `research_center_x`/`research_center_y`
+    /// are the authored Research Center footprint's world-space center;
+    /// `resource_count` is the `RESOURCES` table length the seeded
+    /// `ResourceIndex` must equal. Reads fixture constants only — no world,
+    /// no fixture clone, no fog — so it answers before the first seed and
+    /// identically on every reset.
+    #[func]
+    fn map_layout_snapshot(&self) -> VarDictionary {
+        let layout = map_layout_fields();
+        let mut dict = VarDictionary::new();
+        dict.set("width", i64::from(layout.width));
+        dict.set("height", i64::from(layout.height));
+        dict.set("research_center_x", layout.research_center_x);
+        dict.set("research_center_y", layout.research_center_y);
+        dict.set(
+            "resource_count",
+            i64::try_from(layout.resource_count).unwrap_or(i64::MAX),
+        );
+        dict
     }
 
     #[func]
@@ -2098,6 +2122,35 @@ fn heat_fields(world: &World) -> (u32, u32, f32) {
     (heat.supply, heat.demand, surface_efficiency(world))
 }
 
+/// The static authored map shape behind `map_layout_snapshot`, as plain
+/// data so the shape/live-agreement contract is unit-testable
+/// engine-free: the `MAP_WIDTH`/`MAP_HEIGHT` constants every `GridMap`,
+/// fog pack and entry zone derives from, the authored Research Center
+/// footprint's world-space center (the map midpoint), and the `RESOURCES`
+/// census the seeded index must equal. Reads fixture constants and the
+/// `TeamStart`/catalogue tables only — never a `World` or a cloned
+/// `MapFixture` — so it is valid before the first seed.
+struct MapLayout {
+    width: i32,
+    height: i32,
+    research_center_x: f64,
+    research_center_y: f64,
+    resource_count: usize,
+}
+
+fn map_layout_fields() -> MapLayout {
+    let spec = building_spec(BuildingKind::ResearchCenter);
+    let anchor = MapFixture::team_starts()[0].research_center_anchor;
+    let center = Footprint::new(anchor, spec.width, spec.height).center();
+    MapLayout {
+        width: MAP_WIDTH,
+        height: MAP_HEIGHT,
+        research_center_x: f64::from(center.x),
+        research_center_y: f64::from(center.y),
+        resource_count: RESOURCES.len(),
+    }
+}
+
 /// The catalogue-derived cold condition for one building view: Team 1,
 /// construction complete, nonzero catalogue heat demand, and the live
 /// surface efficiency below 1. Zero-demand kinds (Wall, Gate, Furnace)
@@ -2799,15 +2852,19 @@ mod tests {
         let own_start = MapFixture::team_starts()[0];
         let own_research_center = own_start.research_center_anchor;
         let entry_anchor = EntryZone::North.anchor();
-        let states = world
-            .resource::<VisibilityMap>()
-            .packed_cell_states(TeamId(1), 128, 96);
+        let map = world.resource::<GridMap>();
+        let states = world.resource::<VisibilityMap>().packed_cell_states(
+            TeamId(1),
+            map.width(),
+            map.height(),
+        );
+        let width = map.width();
         assert_eq!(
-            states[(own_research_center.y * 128 + own_research_center.x) as usize],
+            states[(own_research_center.y * width + own_research_center.x) as usize],
             2
         );
         assert_eq!(
-            states[(entry_anchor.y * 128 + entry_anchor.x) as usize],
+            states[(entry_anchor.y * width + entry_anchor.x) as usize],
             0,
             "alien entry anchors must boot Unexplored — runtime is not full-info"
         );
@@ -3520,7 +3577,11 @@ mod tests {
         building_ids.sort_unstable();
         assert_eq!(building_ids, vec![1]);
 
-        assert_eq!(world.resource::<ResourceIndex>().iter().count(), 18);
+        assert_eq!(
+            world.resource::<ResourceIndex>().iter().count(),
+            RESOURCES.len(),
+            "the seeded index covers the whole RESOURCES table"
+        );
         assert_eq!(world.resource::<TeamEconomy>().0.len(), 1);
         let stockpile = &world.resource::<TeamEconomy>().0[&TeamId(1)].stockpile;
         assert_eq!(
@@ -3657,12 +3718,16 @@ mod tests {
             world.resource::<MatchSession>().phase,
             MatchPhase::Start
         ));
-        let states = world
-            .resource::<VisibilityMap>()
-            .packed_cell_states(TeamId(1), 128, 96);
+        let map = world.resource::<GridMap>();
+        let states = world.resource::<VisibilityMap>().packed_cell_states(
+            TeamId(1),
+            map.width(),
+            map.height(),
+        );
+        let width = map.width();
         let alien_entry = EntryZone::East.anchor();
         assert_eq!(
-            states[(alien_entry.y * 128 + alien_entry.x) as usize],
+            states[(alien_entry.y * width + alien_entry.x) as usize],
             0,
             "restart must return used fog to the entry's boot Unexplored state"
         );
@@ -3717,8 +3782,8 @@ mod tests {
         assert_eq!(world.resource::<UnitIndex>().iter().count(), 200);
         assert_eq!(world.resource::<WaveState>().next_wave, 101);
 
-        // One Research Center and all 18 authored sources survive from the
-        // shared seed.
+        // One Research Center and every authored RESOURCES-table source
+        // survive from the shared seed.
         let research_centers = world
             .resource::<BuildingIndex>()
             .iter()
@@ -3729,7 +3794,75 @@ mod tests {
             })
             .count();
         assert_eq!(research_centers, 1);
-        assert_eq!(world.resource::<ResourceIndex>().iter().count(), 18);
+        assert_eq!(
+            world.resource::<ResourceIndex>().iter().count(),
+            RESOURCES.len()
+        );
+    }
+
+    /// The static `map_layout_snapshot` shape agrees with the live seeded
+    /// map and fog pack after boot, fixture reset and the benchmark
+    /// extension alike: the authored dimensions equal the running
+    /// `GridMap`'s own, the packed cell count covers width×height, the
+    /// footprint center matches the seeded Research Center's, and the
+    /// RESOURCES census equals the seeded `ResourceIndex`.
+    #[test]
+    fn map_layout_fields_match_the_live_seeded_map() {
+        let layout = map_layout_fields();
+        assert_eq!((layout.width, layout.height), (MAP_WIDTH, MAP_HEIGHT));
+        // The authored 4×4 footprint centers on the map midpoint.
+        assert_eq!(
+            (layout.research_center_x, layout.research_center_y),
+            (f64::from(MAP_WIDTH) / 2.0, f64::from(MAP_HEIGHT) / 2.0)
+        );
+        assert_eq!(layout.resource_count, RESOURCES.len());
+
+        let mut world = World::new();
+        setup_fixture(&mut world);
+        assert_map_layout_agrees(&world, "boot");
+        reset_fixture_world(&mut world);
+        assert_map_layout_agrees(&world, "reset");
+        reset_benchmark_world(&mut world);
+        assert_map_layout_agrees(&world, "benchmark");
+    }
+
+    /// One seed path's live-agreement proof for `map_layout_fields`: the
+    /// running `GridMap` dimensions, the packed fog payload's cell count,
+    /// the seeded Research Center's footprint center, and the resource
+    /// census all match the static authored shape.
+    fn assert_map_layout_agrees(world: &World, seed: &str) {
+        let layout = map_layout_fields();
+        let map = world.resource::<GridMap>();
+        assert_eq!(
+            (map.width(), map.height()),
+            (layout.width, layout.height),
+            "{seed}: live map shape"
+        );
+        let states = world.resource::<VisibilityMap>().packed_cell_states(
+            TeamId(1),
+            map.width(),
+            map.height(),
+        );
+        assert_eq!(
+            states.len(),
+            (layout.width * layout.height) as usize,
+            "{seed}: fog pack covers the authored shape"
+        );
+        assert_eq!(
+            world.resource::<ResourceIndex>().iter().count(),
+            layout.resource_count,
+            "{seed}: resource census"
+        );
+        let core = world
+            .resource::<BuildingIndex>()
+            .entity(BuildingId(1))
+            .expect("the seeded Research Center");
+        let center = world.get::<Footprint>(core).unwrap().center();
+        assert_eq!(
+            (f64::from(center.x), f64::from(center.y)),
+            (layout.research_center_x, layout.research_center_y),
+            "{seed}: core footprint center"
+        );
     }
 
     /// The bridge drain is Team-1-only: a tick whose sim slot holds both a

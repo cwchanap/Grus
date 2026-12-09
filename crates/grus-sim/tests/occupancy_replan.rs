@@ -1,9 +1,10 @@
 use bevy::math::Vec2;
 use bevy::prelude::World;
 use grus_sim::{
-    GridMap, GridPos, MapFixture, MoveOrder, PlayerCommand, ResourceId, SIM_STEP_SECONDS,
-    SimPosition, TeamId, UnitCommand, UnitCommandKind, UnitId, UnitIndex, UnitKind, WorkerTask,
-    apply_player_command, seed_skirmish, spawn_unit, step_economy, step_movement,
+    GridMap, GridPos, MapFixture, MoveOrder, PlayerCommand, RESOURCES, ResourceId,
+    SIM_STEP_SECONDS, SimPosition, TeamId, UnitCommand, UnitCommandKind, UnitId, UnitIndex,
+    UnitKind, WorkerTask, apply_player_command, seed_skirmish, spawn_unit, step_economy,
+    step_movement,
 };
 
 #[test]
@@ -65,14 +66,21 @@ fn arrived_worker_is_not_idled_by_a_revision_bump() {
     seed_skirmish(&mut world, &mut map, &fixture);
 
     let worker = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
-    let source = ResourceId(3); // salvage at (56,52)
-    let slot = GridPos::new(55, 51);
+    let source = ResourceId(3); // authored salvage on the safe ring
+    let source_cell = RESOURCES
+        .iter()
+        .find(|spawn| spawn.id == source)
+        .expect("the authored salvage source")
+        .cell;
+    let slot = GridPos::new(source_cell.x - 1, source_cell.y - 1);
 
     // The arrival window the defense smoke hit: the worker has crossed the
     // slot-cell boundary while the order's centre waypoint is still pending.
-    world
-        .entity_mut(worker)
-        .insert(SimPosition::new(Vec2::new(55.5, 51.2)));
+    let slot_center = map.cell_center(slot);
+    world.entity_mut(worker).insert(SimPosition::new(Vec2::new(
+        slot_center.x,
+        slot_center.y - 0.3,
+    )));
     world
         .entity_mut(worker)
         .insert(WorkerTask::ToSource { source, slot });
@@ -95,8 +103,10 @@ fn arrived_worker_is_not_idled_by_a_revision_bump() {
     );
 
     // A wall placed elsewhere bumps the map revision; the arrived gatherer
-    // must keep gathering instead of being treated as a failed route.
-    map.set_blocked(GridPos::new(60, 44), true);
+    // must keep gathering instead of being treated as a failed route. The
+    // cell keeps a fixed offset from the authored Research Center anchor.
+    let core_anchor = MapFixture::team_starts()[0].research_center_anchor;
+    map.set_blocked(GridPos::new(core_anchor.x - 2, core_anchor.y - 2), true);
     for _ in 0..4 {
         step_movement(&mut world, &map, SIM_STEP_SECONDS);
         step_economy(&mut world, &mut map, SIM_STEP_SECONDS);

@@ -46,8 +46,9 @@ pub use economy::{
     step_economy,
 };
 pub use fixture::{
-    ENTRY_ZONES, EntryZone, MapFixture, RUINS, ResourceSpawn, TeamStart, benchmark_building_count,
-    clear_match_world, extend_with_benchmark_workload, seed_skirmish,
+    ENTRY_ZONES, EntryZone, MAP_HEIGHT, MAP_WIDTH, MapFixture, RESOURCES, RUINS, ResourceSpawn,
+    TeamStart, benchmark_building_count, clear_match_world, extend_with_benchmark_workload,
+    seed_skirmish,
 };
 pub use heat::{HeatState, step_heat, surface_efficiency};
 pub use ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};

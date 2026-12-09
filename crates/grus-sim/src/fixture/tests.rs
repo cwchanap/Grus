@@ -4,7 +4,7 @@ use bevy::prelude::Entity;
 use std::collections::HashSet;
 
 use crate::buildings::Building;
-use crate::catalog::{FURNACE_COAL_PER_SECOND, resource_amount};
+use crate::catalog::FURNACE_COAL_PER_SECOND;
 use crate::combat::{AttackCooldown, CombatOrder, CombatTarget};
 use crate::commands::{UnitIndex, approach_slots};
 use crate::economy::{ResourceIndex, ResourceSource, TeamEconomy, WorkerTask};
@@ -15,8 +15,9 @@ use crate::session::{MatchPhase, MatchSession};
 use crate::underground::Underground;
 
 /// Team-1's Research Center anchors the authored central city: its 4×4
-/// footprint center must sit on the map midpoint (64, 48), within half a
-/// footprint of slack so a one-cell anchor shift still fails loudly.
+/// footprint center must sit on the map midpoint derived from the map
+/// constants, within half a footprint of slack so a one-cell anchor shift
+/// still fails loudly.
 #[test]
 fn central_research_center_centers_on_the_map_midpoint() {
     let start = MapFixture::team_starts()
@@ -24,10 +25,11 @@ fn central_research_center_centers_on_the_map_midpoint() {
         .find(|start| start.team == TeamId(1))
         .expect("an authored team-1 start");
     let center = Footprint::new(start.research_center_anchor, 4, 4).center();
+    let midpoint = Vec2::new(MAP_WIDTH as f32 / 2.0, MAP_HEIGHT as f32 / 2.0);
 
     assert!(
-        center.distance(Vec2::new(64.0, 48.0)) <= 2.0,
-        "team-1 Research Center center {center:?} is not the map midpoint (64,48)"
+        center.distance(midpoint) <= 2.0,
+        "team-1 Research Center center {center:?} is not the map midpoint {midpoint:?}"
     );
 }
 
@@ -83,10 +85,13 @@ fn ruins_avoid_every_authored_occupant_and_staging_region() {
         }
     }
     // The city's own construction/gather ring: a generous rectangle around
-    // the midpoint that holds the base, its safe sources, and build sites.
-    for y in 38..=58 {
-        for x in 52..=75 {
-            off_limits.insert(GridPos::new(x, y));
+    // the midpoint that holds the base, its safe sources, and build sites —
+    // derived as core-relative offsets (−10..=+13 east, −8..=+12 south of
+    // the Research Center anchor) so it follows the city on any map size.
+    let core_anchor = starts[0].research_center_anchor;
+    for dy in -8..=12 {
+        for dx in -10..=13 {
+            off_limits.insert(GridPos::new(core_anchor.x + dx, core_anchor.y + dy));
         }
     }
 
@@ -126,14 +131,20 @@ fn battlefield_connects_every_entry_lane_to_the_city() {
         .find(|start| start.team == TeamId(1))
         .expect("the central city start");
     // A free west-face cell immediately beside the central Research Center.
-    let city_gate = GridPos::new(city.research_center_anchor.x - 1, 47);
+    let city_gate = GridPos::new(
+        city.research_center_anchor.x - 1,
+        city.research_center_anchor.y + 1,
+    );
     assert!(map.is_walkable(city_gate));
 
+    // Border probes derive from the map dimensions independently of the
+    // ENTRY_ZONES table (the zone anchors get their own reachability test).
+    let east_edge = GridPos::new(MAP_WIDTH - 1, MAP_HEIGHT / 2);
     for (name, border) in [
-        ("west", GridPos::new(0, 48)),
-        ("east", GridPos::new(127, 48)),
-        ("north", GridPos::new(64, 0)),
-        ("south", GridPos::new(64, 95)),
+        ("west", GridPos::new(0, MAP_HEIGHT / 2)),
+        ("east", east_edge),
+        ("north", GridPos::new(MAP_WIDTH / 2, 0)),
+        ("south", GridPos::new(MAP_WIDTH / 2, MAP_HEIGHT - 1)),
     ] {
         assert!(map.is_walkable(border), "{name} border probe is blocked");
         assert!(
@@ -145,13 +156,13 @@ fn battlefield_connects_every_entry_lane_to_the_city() {
     // One blocked cell on the east entry route must leave an alternate
     // route through the open field.
     let route = map
-        .find_path(city.team, city.workers[0], GridPos::new(127, 48))
+        .find_path(city.team, city.workers[0], east_edge)
         .expect("the east entry route exists");
     let interior = route[route.len() / 2];
-    assert!(interior != city.workers[0] && interior != GridPos::new(127, 48));
+    assert!(interior != city.workers[0] && interior != east_edge);
     assert!(map.set_blocked(interior, true));
     let alternate = map
-        .find_path(city.team, city.workers[0], GridPos::new(127, 48))
+        .find_path(city.team, city.workers[0], east_edge)
         .expect("an alternate route must exist");
     assert!(!alternate.contains(&interior));
 }
@@ -783,9 +794,7 @@ fn authored_anchor_accessors_read_the_team_start_table() {
 #[test]
 fn authored_team_and_resource_cells_are_in_bounds() {
     let map = MapFixture::battlefield().map;
-    let resources = MapFixture::starting_resources()
-        .into_iter()
-        .chain(MapFixture::expansion_resources());
+    let resources = RESOURCES.iter().copied();
 
     for start in MapFixture::team_starts() {
         for cell in Footprint::new(start.research_center_anchor, 4, 4).cells() {
@@ -823,9 +832,7 @@ fn resources_never_overlap_buildings_workers_or_ruins() {
             (min.y..=max.y).flat_map(|y| (min.x..=max.x).map(move |x| GridPos::new(x, y)))
         })
         .collect();
-    let resources = MapFixture::starting_resources()
-        .into_iter()
-        .chain(MapFixture::expansion_resources());
+    let resources = RESOURCES.iter().copied();
 
     let mut seen: HashSet<GridPos> = HashSet::new();
     for resource in resources {
@@ -855,11 +862,7 @@ fn resources_never_overlap_buildings_workers_or_ruins() {
 #[test]
 fn safe_source_membership_is_explicit_and_complete() {
     let resources: std::collections::HashMap<ResourceId, ResourceSpawn> =
-        MapFixture::starting_resources()
-            .into_iter()
-            .chain(MapFixture::expansion_resources())
-            .map(|spawn| (spawn.id, spawn))
-            .collect();
+        RESOURCES.iter().map(|spawn| (spawn.id, *spawn)).collect();
 
     for start in MapFixture::team_starts() {
         let resolved: Vec<ResourceSpawn> = MapFixture::safe_source_ids(start.team)
@@ -974,14 +977,23 @@ fn every_authored_source_and_build_site_keeps_reachable_approaches() {
         }
     }
 
-    // Expansions: reachable from the central city's workers.
+    // Every non-safe deposit — expansion clusters and the northwest scout —
+    // reachable from the central city's workers.
+    let safe: HashSet<ResourceId> = starts
+        .iter()
+        .flat_map(|start| MapFixture::safe_source_ids(start.team))
+        .collect();
     let city_worker = starts[0].workers[0];
-    for spawn in MapFixture::expansion_resources() {
+    for spawn in fixture
+        .resources
+        .iter()
+        .filter(|spawn| !safe.contains(&spawn.id))
+    {
         let footprint = Footprint::new(spawn.cell, 1, 1);
         let slots = reachable_slots(TeamId(1), city_worker, footprint);
         assert!(
             slots >= 3,
-            "expansion {:?} keeps only {slots} reachable approach cells",
+            "non-safe source {:?} keeps only {slots} reachable approach cells",
             spawn.cell
         );
     }
@@ -1097,35 +1109,59 @@ fn survival_seed_creates_one_real_human_core_four_workers_and_economy() {
             && **task == WorkerTask::Idle
     }));
 
-    // Eighteen authored finite sources: 1×1 blocked footprints, full
-    // authored amounts, registered in the index.
+    // Every authored finite source in the RESOURCES table: 1×1 blocked
+    // footprints, authored amounts and kinds seeded verbatim, registered in
+    // the index under exactly the authored ID set.
     let mut sources = world.query::<(&ResourceSource, &Footprint)>();
     let sources: Vec<_> = sources.iter(&world).collect();
-    assert_eq!(sources.len(), 18);
+    assert_eq!(sources.len(), RESOURCES.len());
     for (source, footprint) in &sources {
         assert_eq!((footprint.width, footprint.height), (1, 1));
-        assert_eq!(source.remaining, resource_amount(source.kind));
+        let authored = RESOURCES
+            .iter()
+            .find(|spawn| spawn.id == source.id)
+            .expect("every seeded source resolves to a RESOURCES row");
+        assert_eq!(source.kind, authored.kind);
+        assert_eq!(
+            source.remaining, authored.amount,
+            "source {:?} seeds its authored amount",
+            source.id
+        );
         assert!(
             !map.is_walkable(footprint.anchor),
             "source cell {:?} unblocked",
             footprint.anchor
         );
     }
-    assert_eq!(world.resource::<ResourceIndex>().iter().count(), 18);
+    let indexed: HashSet<ResourceId> = world
+        .resource::<ResourceIndex>()
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    let authored: HashSet<ResourceId> = RESOURCES.iter().map(|spawn| spawn.id).collect();
+    assert_eq!(
+        indexed, authored,
+        "the seeded index registers exactly the RESOURCES ID set"
+    );
 
     // Indexes and allocator counters sit above the authored maxima
-    // (4 units, 1 building, resource IDs 1..=18).
+    // (4 units, 1 building, resource IDs 1..=RESOURCES.len()).
     assert_eq!(world.resource::<UnitIndex>().iter().count(), 4);
     assert_eq!(world.resource::<BuildingIndex>().iter().count(), 1);
     assert_eq!(*world.resource::<WaveState>(), WaveState::default());
     let allocator = world.resource::<IdAllocator>();
+    let highest_resource = RESOURCES
+        .iter()
+        .map(|spawn| spawn.id.0)
+        .max()
+        .expect("the fixture authors resources");
     assert_eq!(
         (
             allocator.next_unit,
             allocator.next_building,
             allocator.next_resource
         ),
-        (5, 2, 19)
+        (5, 2, highest_resource + 1)
     );
 }
 
