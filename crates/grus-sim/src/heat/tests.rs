@@ -20,6 +20,14 @@ fn battlefield() -> (World, GridMap) {
     (world, map)
 }
 
+/// A free build spot `dx`/`dy` cells east of the authored Research Center
+/// footprint — the "beside the core" cells every heat fixture shares, kept
+/// core-relative so they follow the anchor.
+fn east_of_core(dx: i32, dy: i32) -> GridPos {
+    let anchor = MapFixture::team_starts()[0].research_center_anchor;
+    GridPos::new(anchor.x + dx, anchor.y + dy)
+}
+
 /// Directly seeds a Team-1 building (completed unless `complete` is false),
 /// blocking its footprint and registering the index — no placement
 /// pipeline, exactly like the combat tests' constructor.
@@ -85,7 +93,7 @@ fn seed_two_furnaces(world: &mut World, map: &mut GridMap) {
         map,
         BuildingId(2),
         BuildingKind::CoalFurnace,
-        GridPos::new(68, 46),
+        east_of_core(6, 0),
         true,
     );
     spawn_building(
@@ -93,7 +101,7 @@ fn seed_two_furnaces(world: &mut World, map: &mut GridMap) {
         map,
         BuildingId(3),
         BuildingKind::CoalFurnace,
-        GridPos::new(68, 49),
+        east_of_core(6, 3),
         true,
     );
 }
@@ -157,7 +165,7 @@ fn completed_buildings_add_demand_but_sites_do_not() {
         &mut map,
         BuildingId(2),
         BuildingKind::Bunkhouse,
-        GridPos::new(68, 46),
+        east_of_core(6, 0),
         true,
     );
     spawn_building(
@@ -165,7 +173,7 @@ fn completed_buildings_add_demand_but_sites_do_not() {
         &mut map,
         BuildingId(3),
         BuildingKind::Bunkhouse,
-        GridPos::new(71, 46),
+        east_of_core(9, 0),
         false,
     );
 
@@ -188,7 +196,7 @@ fn advanced_towers_count_demand_only_after_completion() {
         &mut map,
         BuildingId(2),
         BuildingKind::FlameTower,
-        GridPos::new(68, 46),
+        east_of_core(6, 0),
         false,
     );
     let lance = spawn_building(
@@ -196,7 +204,7 @@ fn advanced_towers_count_demand_only_after_completion() {
         &mut map,
         BuildingId(3),
         BuildingKind::CrystalLance,
-        GridPos::new(71, 46),
+        east_of_core(9, 0),
         false,
     );
 
@@ -388,7 +396,7 @@ fn non_playing_ticks_recompute_the_snapshot_without_burning() {
             &mut map,
             BuildingId(2),
             BuildingKind::CoalFurnace,
-            GridPos::new(68, 46),
+            east_of_core(6, 0),
             true,
         );
         world.insert_resource(MatchSession { phase });
@@ -414,7 +422,7 @@ fn destruction_updates_totals_and_reset_clears_the_remainder() {
         &mut map,
         BuildingId(2),
         BuildingKind::Bunkhouse,
-        GridPos::new(68, 46),
+        east_of_core(6, 0),
         true,
     );
     step_heat(&mut world, SIM_STEP_SECONDS);
@@ -531,7 +539,7 @@ fn a_completed_tap_lifts_a_surface_heat_deficit() {
         &mut map,
         BuildingId(2),
         BuildingKind::Bunkhouse,
-        GridPos::new(68, 46),
+        east_of_core(6, 0),
         true,
     );
 

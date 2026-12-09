@@ -23,6 +23,11 @@ use crate::underground::Underground;
 use crate::visibility::VisibilityMap;
 use crate::waves::{WaveState, step_waves, wave_deadline};
 
+/// The authored battlefield's cell dimensions — the single size source for
+/// the `GridMap`, fog packing, minimap and every derived layout coordinate.
+pub const MAP_WIDTH: i32 = 128;
+pub const MAP_HEIGHT: i32 = 96;
+
 /// Authored human starting layout: Research Center anchor, four worker
 /// spawn cells, Barracks/Depot build anchors, and six safe resource ids.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,28 +87,78 @@ pub const RUINS: &[(GridPos, GridPos)] = &[
     (GridPos::new(84, 80), GridPos::new(88, 83)),
 ];
 
-/// Authored alien entry anchors in the same order used for zone rotation.
+/// Authored alien entry anchors in the same order used for zone rotation —
+/// the cardinal midpoints of the map edges, derived from `MAP_WIDTH` /
+/// `MAP_HEIGHT` so a dimension flip moves them with the border. Valid cell
+/// indices differ from the outer world bounds.
 pub const ENTRY_ZONES: [(EntryZone, GridPos); 4] = [
-    (EntryZone::North, GridPos::new(64, 0)),
-    (EntryZone::East, GridPos::new(127, 48)),
-    (EntryZone::South, GridPos::new(64, 95)),
-    (EntryZone::West, GridPos::new(0, 48)),
+    (EntryZone::North, GridPos::new(MAP_WIDTH / 2, 0)),
+    (EntryZone::East, GridPos::new(MAP_WIDTH - 1, MAP_HEIGHT / 2)),
+    (
+        EntryZone::South,
+        GridPos::new(MAP_WIDTH / 2, MAP_HEIGHT - 1),
+    ),
+    (EntryZone::West, GridPos::new(0, MAP_HEIGHT / 2)),
 ];
 
 /// The human start's Research Center anchor — the one coordinate the whole
-/// authored city layout is placed against: `team_starts` reads it, and the
+/// authored city layout is placed against: `team_starts` reads it, the
 /// benchmark fortress below derives every wall, gate, rally cell and
-/// building anchor from it through `benchmark_cell` so the workload follows
-/// the start if the anchor ever moves.
-const HUMAN_RESEARCH_CENTER_ANCHOR: GridPos = GridPos::new(62, 46);
+/// building anchor from it through `core_cell`, and the resource table
+/// places its safe ring and ID-14 scout at fixed offsets from it, so the
+/// workload follows the start if the anchor ever moves. Derived from the
+/// map midpoint so the 4×4 footprint centers on it: (W/2−2, H/2−2).
+const HUMAN_RESEARCH_CENTER_ANCHOR: GridPos = GridPos::new(MAP_WIDTH / 2 - 2, MAP_HEIGHT / 2 - 2);
 
-/// A fortress cell `dx`/`dy` cells from the Research Center anchor.
-const fn benchmark_cell(dx: i32, dy: i32) -> GridPos {
+/// A city cell `dx`/`dy` cells from the Research Center anchor.
+const fn core_cell(dx: i32, dy: i32) -> GridPos {
     GridPos::new(
         HUMAN_RESEARCH_CENTER_ANCHOR.x + dx,
         HUMAN_RESEARCH_CENTER_ANCHOR.y + dy,
     )
 }
+
+/// One authored resource row: the node's `amount` is its kind's catalogue
+/// base scaled by `tier` — the safe ring is ×1, inner expansions ×2 and
+/// exterior clusters ×3 on the larger map. Every Phase-A row is base ×1.
+const fn resource(id: u32, kind: ResourceKind, cell: GridPos, tier: u32) -> ResourceSpawn {
+    ResourceSpawn {
+        id: ResourceId(id),
+        kind,
+        cell,
+        amount: resource_amount(kind) * tier,
+    }
+}
+
+/// The complete authored finite-resource table — the only
+/// resource-position source in the codebase. IDs stay deterministic; safe
+/// ring members (IDs 1–6, see `TeamStart::safe_sources`) and the ID-14
+/// northwest scout sit at fixed `core_cell` offsets, the remaining deposits
+/// keep their authored cells.
+pub const RESOURCES: &[ResourceSpawn] = &[
+    // Safe ring around the human Research Center.
+    resource(1, ResourceKind::Food, core_cell(-4, -4), 1),
+    resource(2, ResourceKind::Food, core_cell(7, -4), 1),
+    resource(3, ResourceKind::Scrap, core_cell(-6, 6), 1),
+    resource(4, ResourceKind::Scrap, core_cell(9, 6), 1),
+    resource(5, ResourceKind::Scrap, core_cell(2, 9), 1),
+    resource(6, ResourceKind::Coal, core_cell(2, -5), 1),
+    // Eastern expansion deposits.
+    resource(7, ResourceKind::Food, GridPos::new(108, 42), 1),
+    resource(8, ResourceKind::Food, GridPos::new(117, 42), 1),
+    resource(9, ResourceKind::Scrap, GridPos::new(107, 52), 1),
+    resource(10, ResourceKind::Scrap, GridPos::new(120, 52), 1),
+    resource(11, ResourceKind::Scrap, GridPos::new(113, 55), 1),
+    resource(12, ResourceKind::Coal, GridPos::new(113, 41), 1),
+    // Northwest expansion cluster; ID 14 is the initially unexplored scout.
+    resource(13, ResourceKind::Coal, GridPos::new(45, 16), 1),
+    resource(14, ResourceKind::Scrap, core_cell(-19, -28), 1),
+    resource(15, ResourceKind::Scrap, GridPos::new(47, 18), 1),
+    // Southeast expansion cluster.
+    resource(16, ResourceKind::Coal, GridPos::new(82, 79), 1),
+    resource(17, ResourceKind::Scrap, GridPos::new(84, 77), 1),
+    resource(18, ResourceKind::Scrap, GridPos::new(80, 77), 1),
+];
 
 #[derive(Clone, Debug)]
 pub struct MapFixture {
@@ -114,21 +169,22 @@ pub struct MapFixture {
 
 impl MapFixture {
     /// The single authored human start anchors the central city: its
-    /// (62,46) 4×4 footprint centers on the map midpoint, its four workers
-    /// occupy free diagonal-corner cells, and its Barracks/Depot anchors
-    /// hug the safe ring. Aliens enter through `ENTRY_ZONES` instead.
+    /// (W/2−2, H/2−2) 4×4 footprint centers on the map midpoint, its four
+    /// workers occupy free diagonal-corner cells, and its Barracks/Depot
+    /// anchors hug the safe ring — all placed as `core_cell` offsets so the
+    /// city follows the anchor. Aliens enter through `ENTRY_ZONES` instead.
     pub fn team_starts() -> [TeamStart; 1] {
         [TeamStart {
             team: TeamId(1),
             research_center_anchor: HUMAN_RESEARCH_CENTER_ANCHOR,
             workers: [
-                GridPos::new(61, 45),
-                GridPos::new(61, 50),
-                GridPos::new(66, 45),
-                GridPos::new(66, 50),
+                core_cell(-1, -1),
+                core_cell(-1, 4),
+                core_cell(4, -1),
+                core_cell(4, 4),
             ],
-            barracks_anchor: GridPos::new(58, 46),
-            depot_anchor: GridPos::new(63, 51),
+            barracks_anchor: core_cell(-4, 0),
+            depot_anchor: core_cell(1, 5),
             safe_sources: [
                 ResourceId(1),
                 ResourceId(2),
@@ -140,41 +196,8 @@ impl MapFixture {
         }]
     }
 
-    /// The six safe sources ringing the human Research Center, followed by
-    /// six eastern expansion deposits. The only resource-position table in
-    /// the codebase; ids remain deterministic from 1 through 18.
-    pub fn starting_resources() -> Vec<ResourceSpawn> {
-        vec![
-            spawn(ResourceId(1), ResourceKind::Food, 58, 42),
-            spawn(ResourceId(2), ResourceKind::Food, 69, 42),
-            spawn(ResourceId(3), ResourceKind::Scrap, 56, 52),
-            spawn(ResourceId(4), ResourceKind::Scrap, 71, 52),
-            spawn(ResourceId(5), ResourceKind::Scrap, 64, 55),
-            spawn(ResourceId(6), ResourceKind::Coal, 64, 41),
-            spawn(ResourceId(7), ResourceKind::Food, 108, 42),
-            spawn(ResourceId(8), ResourceKind::Food, 117, 42),
-            spawn(ResourceId(9), ResourceKind::Scrap, 107, 52),
-            spawn(ResourceId(10), ResourceKind::Scrap, 120, 52),
-            spawn(ResourceId(11), ResourceKind::Scrap, 113, 55),
-            spawn(ResourceId(12), ResourceKind::Coal, 113, 41),
-        ]
-    }
-
-    /// Northwest and southeast expansion resources; IDs continue after the
-    /// safe sources.
-    pub fn expansion_resources() -> Vec<ResourceSpawn> {
-        vec![
-            spawn(ResourceId(13), ResourceKind::Coal, 45, 16),
-            spawn(ResourceId(14), ResourceKind::Scrap, 43, 18),
-            spawn(ResourceId(15), ResourceKind::Scrap, 47, 18),
-            spawn(ResourceId(16), ResourceKind::Coal, 82, 79),
-            spawn(ResourceId(17), ResourceKind::Scrap, 84, 77),
-            spawn(ResourceId(18), ResourceKind::Scrap, 80, 77),
-        ]
-    }
-
     pub fn battlefield() -> Self {
-        let mut map = GridMap::new(128, 96);
+        let mut map = GridMap::new(MAP_WIDTH, MAP_HEIGHT);
 
         // The authored ruins are the only static blockers.
         for &(min, max) in RUINS {
@@ -183,10 +206,7 @@ impl MapFixture {
 
         Self {
             map,
-            resources: Self::starting_resources()
-                .into_iter()
-                .chain(Self::expansion_resources())
-                .collect(),
+            resources: RESOURCES.to_vec(),
         }
     }
 
@@ -291,8 +311,8 @@ pub fn seed_skirmish(world: &mut World, map: &mut GridMap, fixture: &MapFixture)
         }
     }
 
-    // Authored finite sources (deterministic IDs 1..=18) block their cells
-    // and register in the resource index.
+    // Authored finite sources (deterministic IDs from the RESOURCES table)
+    // block their cells and register in the resource index.
     for resource in &fixture.resources {
         spawn_resource_source(
             world,
@@ -304,7 +324,15 @@ pub fn seed_skirmish(world: &mut World, map: &mut GridMap, fixture: &MapFixture)
         );
     }
 
-    world.insert_resource(IdAllocator::new(unit_counter + 1, 2, 19));
+    // The resource allocator starts above the highest authored id in the
+    // fixture actually being seeded — never a fixed constant.
+    let next_resource = fixture
+        .resources
+        .iter()
+        .map(|resource| resource.id.0)
+        .max()
+        .map_or(1, |max_id| max_id + 1);
+    world.insert_resource(IdAllocator::new(unit_counter + 1, 2, next_resource));
 }
 
 /// The seed's inverse and every reset path's one shared clear: all
@@ -350,98 +378,89 @@ pub fn clear_match_world(world: &mut World) {
     world.remove_resource::<MatchSession>();
 }
 
-fn spawn(id: ResourceId, kind: ResourceKind, x: i32, y: i32) -> ResourceSpawn {
-    ResourceSpawn {
-        id,
-        kind,
-        cell: GridPos::new(x, y),
-        amount: resource_amount(kind),
-    }
-}
-
 const BENCHMARK_REINFORCEMENTS: usize = 46;
 const BENCHMARK_WAVE: u64 = 100;
 
-const BENCHMARK_WALL_MIN: GridPos = benchmark_cell(-10, -9);
-const BENCHMARK_WALL_MAX: GridPos = benchmark_cell(15, 14);
+const BENCHMARK_WALL_MIN: GridPos = core_cell(-10, -9);
+const BENCHMARK_WALL_MAX: GridPos = core_cell(15, 14);
 
 const BENCHMARK_GATES: [GridPos; 4] = [
-    benchmark_cell(2, -9),
-    benchmark_cell(2, 14),
-    benchmark_cell(-10, 2),
-    benchmark_cell(15, 2),
+    core_cell(2, -9),
+    core_cell(2, 14),
+    core_cell(-10, 2),
+    core_cell(15, 2),
 ];
 
 /// Human defenders rally inside the fortress while the shared wave
 /// director sends aliens toward the central Research Center.
 const BENCHMARK_RALLY_CELLS: [GridPos; 4] = [
-    benchmark_cell(2, -8),
-    benchmark_cell(2, 13),
-    benchmark_cell(-9, 2),
-    benchmark_cell(14, 2),
+    core_cell(2, -8),
+    core_cell(2, 13),
+    core_cell(-9, 2),
+    core_cell(14, 2),
 ];
 
 const BENCHMARK_COAL: u32 = 400;
 
 const BENCHMARK_GUN_ANCHORS: [GridPos; 24] = [
-    benchmark_cell(-9, -8),
-    benchmark_cell(-5, -8),
-    benchmark_cell(-1, -8),
-    benchmark_cell(5, -8),
-    benchmark_cell(9, -8),
-    benchmark_cell(11, -8),
-    benchmark_cell(13, -8),
-    benchmark_cell(-9, 12),
-    benchmark_cell(-5, 12),
-    benchmark_cell(-1, 12),
-    benchmark_cell(3, 12),
-    benchmark_cell(7, 12),
-    benchmark_cell(9, 12),
-    benchmark_cell(11, 12),
-    benchmark_cell(13, 12),
-    benchmark_cell(-9, -6),
-    benchmark_cell(-9, -4),
-    benchmark_cell(-9, 0),
-    benchmark_cell(-9, 4),
-    benchmark_cell(13, -6),
-    benchmark_cell(13, -4),
-    benchmark_cell(13, 0),
-    benchmark_cell(13, 4),
-    benchmark_cell(13, 10),
+    core_cell(-9, -8),
+    core_cell(-5, -8),
+    core_cell(-1, -8),
+    core_cell(5, -8),
+    core_cell(9, -8),
+    core_cell(11, -8),
+    core_cell(13, -8),
+    core_cell(-9, 12),
+    core_cell(-5, 12),
+    core_cell(-1, 12),
+    core_cell(3, 12),
+    core_cell(7, 12),
+    core_cell(9, 12),
+    core_cell(11, 12),
+    core_cell(13, 12),
+    core_cell(-9, -6),
+    core_cell(-9, -4),
+    core_cell(-9, 0),
+    core_cell(-9, 4),
+    core_cell(13, -6),
+    core_cell(13, -4),
+    core_cell(13, 0),
+    core_cell(13, 4),
+    core_cell(13, 10),
 ];
 
 const BENCHMARK_FLAME_ANCHORS: [GridPos; 10] = [
-    benchmark_cell(-7, -8),
-    benchmark_cell(-3, -8),
-    benchmark_cell(3, -8),
-    benchmark_cell(7, -8),
-    benchmark_cell(-7, 12),
-    benchmark_cell(5, 12),
-    benchmark_cell(-9, -2),
-    benchmark_cell(-9, 7),
-    benchmark_cell(13, -2),
-    benchmark_cell(13, 7),
+    core_cell(-7, -8),
+    core_cell(-3, -8),
+    core_cell(3, -8),
+    core_cell(7, -8),
+    core_cell(-7, 12),
+    core_cell(5, 12),
+    core_cell(-9, -2),
+    core_cell(-9, 7),
+    core_cell(13, -2),
+    core_cell(13, 7),
 ];
 
 const BENCHMARK_LANCE_ANCHORS: [GridPos; 6] = [
-    benchmark_cell(-7, -5),
-    benchmark_cell(0, -5),
-    benchmark_cell(10, -5),
-    benchmark_cell(-2, 10),
-    benchmark_cell(-6, 3),
-    benchmark_cell(11, -1),
+    core_cell(-7, -5),
+    core_cell(0, -5),
+    core_cell(10, -5),
+    core_cell(-2, 10),
+    core_cell(-6, 3),
+    core_cell(11, -1),
 ];
 
 const BENCHMARK_FURNACE_ANCHORS: [GridPos; 9] = [
-    benchmark_cell(-7, 8),
-    benchmark_cell(-5, 9),
-    benchmark_cell(-2, 8),
-    benchmark_cell(0, 9),
-    benchmark_cell(1, 7),
-    benchmark_cell(5, 7),
-    benchmark_cell(6, 9),
-    benchmark_cell(9, 8),
-    benchmark_cell(11, 9),
+    core_cell(-7, 8),
+    core_cell(-5, 9),
+    core_cell(-2, 8),
+    core_cell(0, 9),
+    core_cell(1, 7),
+    core_cell(5, 7),
+    core_cell(6, 9),
+    core_cell(9, 8),
+    core_cell(11, 9),
 ];
 
 /// The authoritative census the benchmark fortress seeds: the one human

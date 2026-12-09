@@ -5,7 +5,9 @@ use super::*;
 use crate::buildings::ConstructionState;
 use crate::catalog::{BuildingKind, unit_spec};
 use crate::commands::spawn_unit;
-use crate::fixture::{ENTRY_ZONES, MapFixture, ResourceSpawn, seed_skirmish};
+use crate::fixture::{
+    ENTRY_ZONES, MAP_HEIGHT, MAP_WIDTH, MapFixture, RESOURCES, ResourceSpawn, seed_skirmish,
+};
 use crate::ids::{ResourceId, UnitId};
 
 /// The authored skirmish seed with no visibility inserted: pure-sim tests run
@@ -28,7 +30,7 @@ fn lone_unit_world(team: TeamId, cell: GridPos) -> (World, GridMap) {
         crate::catalog::UnitKind::Worker,
         unit_spec(crate::catalog::UnitKind::Worker).speed,
     );
-    (world, GridMap::new(128, 96))
+    (world, GridMap::new(MAP_WIDTH, MAP_HEIGHT))
 }
 
 fn single_unit_entity(world: &mut World) -> Entity {
@@ -75,11 +77,7 @@ fn authored_start_resources_are_explored_and_expansions_are_not() {
     // the midline. The human sees its six safe sources; eastern deposits and
     // every expansion stay Unexplored.
     let resources: std::collections::HashMap<ResourceId, ResourceSpawn> =
-        MapFixture::starting_resources()
-            .into_iter()
-            .chain(MapFixture::expansion_resources())
-            .map(|spawn| (spawn.id, spawn))
-            .collect();
+        RESOURCES.iter().map(|spawn| (spawn.id, *spawn)).collect();
     for start in MapFixture::team_starts() {
         let other = if start.team == TeamId(1) {
             TeamId(2)
@@ -102,10 +100,16 @@ fn authored_start_resources_are_explored_and_expansions_are_not() {
             );
         }
     }
-    for spawn in MapFixture::expansion_resources() {
+    // Every non-safe deposit — eastern expansion plus the northwest and
+    // southeast clusters — stays Unexplored for both teams.
+    let safe: std::collections::HashSet<ResourceId> = MapFixture::team_starts()
+        .iter()
+        .flat_map(|start| MapFixture::safe_source_ids(start.team))
+        .collect();
+    for spawn in RESOURCES.iter().filter(|spawn| !safe.contains(&spawn.id)) {
         assert!(
             !explored_by(&world, TeamId(1), spawn.cell),
-            "expansion resource at {:?} must be unexplored for team 1",
+            "non-safe resource at {:?} must be unexplored for team 1",
             spawn.cell
         );
         assert!(!explored_by(&world, TeamId(2), spawn.cell));
@@ -197,7 +201,7 @@ fn reveal_clips_to_map_bounds() {
 #[test]
 fn construction_site_reveals_nothing_until_complete() {
     let mut world = World::new();
-    let map = GridMap::new(128, 96);
+    let map = GridMap::new(MAP_WIDTH, MAP_HEIGHT);
     let footprint = Footprint::new(GridPos::new(60, 60), 4, 4);
     let entity = world
         .spawn((
@@ -294,11 +298,11 @@ fn packed_cell_states_report_the_row_major_payload_and_revision() {
     let visibility = world.resource::<VisibilityMap>();
 
     let states = visibility.packed_cell_states(TeamId(1), map.width(), map.height());
-    assert_eq!(states.len(), (128 * 96) as usize);
+    assert_eq!(states.len(), (MAP_WIDTH * MAP_HEIGHT) as usize);
     // Row-major indexing: (x, y) reads as y * width + x. The lone unit's
-    // own cell is Visible; the enemy start cell is Unexplored.
-    assert_eq!(states[(20 * 128 + 20) as usize], 2);
-    assert_eq!(states[(46 * 128 + 112) as usize], 0);
+    // own cell is Visible; a far cell is Unexplored.
+    assert_eq!(states[(20 * MAP_WIDTH + 20) as usize], 2);
+    assert_eq!(states[(46 * MAP_WIDTH + 112) as usize], 0);
     assert!(visibility.revision() >= 1);
 
     // A team absent from the map reads as fully Unexplored.
