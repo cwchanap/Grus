@@ -4512,6 +4512,20 @@ func _run() -> void:
 	if ground.material_override.albedo_texture == null:
 		_fail("winter ground has no snow texture")
 		return
+	# The terrain box is built from the layout snapshot in battlefield.gd:
+	# its mesh extents and center must equal the live W×H shape, not any
+	# scene-file literal, or a stale bound would pass this texture check.
+	var terrain_layout: Dictionary = GrusBridge.map_layout_snapshot()
+	var terrain_w := float(terrain_layout.get("width", 0))
+	var terrain_h := float(terrain_layout.get("height", 0))
+	var ground_mesh := ground.mesh as BoxMesh
+	if ground_mesh == null \
+			or not ground_mesh.size.is_equal_approx(Vector3(terrain_w, 0.2, terrain_h)) \
+			or not ground.position.is_equal_approx(Vector3(terrain_w * 0.5, -0.1, terrain_h * 0.5)):
+		_fail("terrain box does not match the live %sx%s layout: mesh=%s position=%s" % [
+			terrain_w, terrain_h,
+			"missing" if ground_mesh == null else ground_mesh.size, ground.position])
+		return
 	var resource_models := {"Food": "ration_cache.glb", "Scrap": "scrap_ruin.glb", "Coal": "coal_seam.glb"}
 	for resource in get_tree().get_nodes_in_group("resource_views"):
 		var model := resource.get_node_or_null("Model") as Node3D
@@ -7422,6 +7436,18 @@ func _run() -> void:
 			or absf(minimap.size.x / minimap.size.y - 128.0 / 96.0) > 0.01:
 		_fail("minimap is not the readable 4:3 framed map: %s" % minimap.size)
 		return
+	# The framed control says nothing about the fog bitmap underneath it:
+	# the image must be exactly the live layout's W×H pixels.
+	var minimap_image: Image = minimap.get("_image")
+	var bitmap_dims := SmokeHelpers.map_dims()
+	if minimap_image == null \
+			or minimap_image.get_width() != bitmap_dims.x \
+			or minimap_image.get_height() != bitmap_dims.y:
+		_fail("minimap fog bitmap is not the live %dx%d layout: %s" % [
+			bitmap_dims.x, bitmap_dims.y,
+			"missing" if minimap_image == null
+				else "%dx%d" % [minimap_image.get_width(), minimap_image.get_height()]])
+		return
 
 	# The expansion target derives from its live view so the choreography
 	# tracks the authored layout instead of a copied coordinate list.
@@ -7539,6 +7565,28 @@ func _run() -> void:
 	if not Vector2(ground_hit.x, ground_hit.z).is_equal_approx(Vector2(20.5, 80.5)):
 		_fail("minimap click did not center the clicked ground cell: %s" % [ground_hit])
 		return
+	# Independent normalized-frame probes: raw fractions of the visible
+	# minimap rect, never routed through cell_to_global, so a scaling error
+	# shared by the forward helper and the inverse _gui_input cannot round
+	# trip unnoticed. Each fraction must center the cell that fraction
+	# names under the live layout dims — center and a near-corner both.
+	var probe_dims := SmokeHelpers.map_dims()
+	var mm_rect := minimap.get_global_rect()
+	for probe in [["center", Vector2(0.5, 0.5)], ["corner", Vector2(0.02, 0.98)]]:
+		var norm: Vector2 = probe[1]
+		SmokeHelpers.push_mouse_click(get_tree(),
+			mm_rect.position + norm * mm_rect.size, MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var probe_forward := -camera.global_transform.basis.z.normalized()
+		var probe_hit := camera.global_position + probe_forward * (-camera.global_position.y / probe_forward.y)
+		var want_cell := Vector2(
+			floori(norm.x * float(probe_dims.x)) + 0.5,
+			floori(norm.y * float(probe_dims.y)) + 0.5)
+		if not Vector2(probe_hit.x, probe_hit.z).is_equal_approx(want_cell):
+			_fail("minimap %s click at normalized %s centered %s, expected %s" % [
+				probe[0], norm, Vector2(probe_hit.x, probe_hit.z), want_cell])
+			return
 	if int(GrusBridge.command_feedback_revision()) != feedback_revision:
 		_fail("minimap click leaked a gameplay command")
 		return

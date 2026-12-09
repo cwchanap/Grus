@@ -73,8 +73,11 @@ func clear_pings() -> void:
 
 func _process(_delta: float) -> void:
 	var revision := int(GrusBridge.visibility_revision())
-	if revision != _revision:
-		_apply_visibility(revision)
+	# A rejected payload skips this frame's marker/redraw work too: in
+	# builds without assertions the push_error is the only signal, so the
+	# stale bitmap must not keep presenting as current.
+	if revision != _revision and not _apply_visibility(revision):
+		return
 	_refresh_markers()
 	queue_redraw()
 
@@ -82,14 +85,15 @@ func _process(_delta: float) -> void:
 ## must carry this revision on the cached map shape — width, height and the
 ## packed state count — before any pixel write or `_revision` record, so a
 ## stale or foreign snapshot stays unconsumed and the next frame retries
-## instead of acknowledging a revision the bitmap never drew.
-func _apply_visibility(revision: int) -> void:
+## instead of acknowledging a revision the bitmap never drew. Returns
+## false on validation mismatch so the caller skips this frame's draws.
+func _apply_visibility(revision: int) -> bool:
 	if revision < 0:
 		# No visibility state (visibility-free benchmark): plain terrain.
 		_image.fill(COLOR_VISIBLE)
 		_texture.update(_image)
 		_revision = revision
-		return
+		return true
 	var snap: Dictionary = GrusBridge.visibility_snapshot()
 	var snap_revision := int(snap.get("revision", -1))
 	var width := int(snap.get("width", -1))
@@ -101,9 +105,10 @@ func _apply_visibility(revision: int) -> void:
 			revision, _map_width, _map_height, _map_width * _map_height,
 			snap_revision, width, height, states.size()])
 		assert(false, "minimap visibility payload does not match the cached map layout")
-		return
+		return false
 	_paint_states(states)
 	_revision = revision
+	return true
 
 func _paint_states(states: PackedInt32Array) -> void:
 	var x := 0
@@ -202,9 +207,11 @@ func _cell_to_local(point: Vector2) -> Vector2:
 
 ## A map-space point (world x/z, i.e. cell coordinates) in this control's
 ## global canvas coordinates — the same normalized mapping _cell_to_local
-## uses, exposed for real-input click probes.
+## uses, exposed for real-input click probes. The Control's global
+## transform carries any canvas scale/rotation the rect-origin shortcut
+## would drop.
 func cell_to_global(cell: Vector2) -> Vector2:
-	return get_global_rect().position + _cell_to_local(cell)
+	return get_global_transform() * _cell_to_local(cell)
 
 ## The camera frustum's intersection with the ground plane, minimap-space.
 func _camera_ground_corners() -> PackedVector2Array:

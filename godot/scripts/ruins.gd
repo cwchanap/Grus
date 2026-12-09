@@ -68,11 +68,14 @@ func _process(_delta: float) -> void:
 				int(snap.get("revision", -1)), width, height, states.size()])
 			assert(false, "ruins visibility payload does not match the cached map layout")
 			return
-	_revision = revision
 	for index in _ruin_rects.size():
 		var ruin := get_child(index) as Node3D
 		# No visibility state (visibility-free benchmark): everything shows.
 		ruin.visible = revision < 0 or _any_explored(states, width, _ruin_rects[index])
+	# Acknowledge only after every ruin visibility write landed: a failure
+	# mid-loop must leave the revision unconsumed so the next frame retries
+	# instead of marking stale visuals current.
+	_revision = revision
 
 func _any_explored(states: PackedInt32Array, width: int, rect: Rect2i) -> bool:
 	for y in range(rect.position.y, rect.end.y):
