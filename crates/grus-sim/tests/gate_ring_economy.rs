@@ -4,10 +4,10 @@
 use bevy::prelude::World;
 use grus_sim::catalog::{building_spec, unit_spec};
 use grus_sim::{
-    BuildingKind, Carry, GatherProgress, GridMap, GridPos, MapFixture, MoveOrder, PlayerCommand,
-    ResourceId, SIM_STEP_SECONDS, SimPosition, TeamEconomy, TeamId, UnitId, UnitIndex, UnitKind,
-    WorkerTask, apply_player_command, seed_skirmish, spawn_unit, step_construction, step_economy,
-    step_movement,
+    BuildingKind, Carry, Footprint, GatherProgress, GridMap, GridPos, MapFixture, MoveOrder,
+    PlayerCommand, ResourceId, SIM_STEP_SECONDS, SimPosition, TeamEconomy, TeamId, UnitId,
+    UnitIndex, UnitKind, WorkerTask, apply_player_command, seed_skirmish, spawn_unit,
+    step_construction, step_economy, step_movement,
 };
 
 const TEAM: TeamId = TeamId(1);
@@ -25,19 +25,20 @@ fn drive(world: &mut World, map: &mut GridMap, ticks: usize) {
     }
 }
 
-/// The source the worker is gathering or will resume gathering: a
-/// construction task conscripted mid-loop keeps its source in `resume`, so
-/// borrowing the gatherer for a ring wall does not break its loop.
+/// The source the worker is actively gathering or bound for: a worker
+/// conscripted onto a construction site is NOT gathering, so `resume`
+/// sources on `ToConstruction`/`Constructing` deliberately do not count —
+/// the per-placement assertion below fails loudly if staffing ever pulls
+/// the gatherer.
 fn gathering_source(world: &World, worker: UnitId) -> Option<ResourceId> {
     let entity = world.resource::<UnitIndex>().entity(worker)?;
     match world.get::<WorkerTask>(entity)? {
         WorkerTask::ToSource { source, .. }
         | WorkerTask::Gathering { source }
         | WorkerTask::ToDropoff { source, .. } => Some(*source),
-        WorkerTask::ToConstruction { resume, .. } | WorkerTask::Constructing { resume, .. } => {
-            *resume
+        WorkerTask::Idle | WorkerTask::ToConstruction { .. } | WorkerTask::Constructing { .. } => {
+            None
         }
-        WorkerTask::Idle => None,
     }
 }
 
@@ -143,6 +144,39 @@ fn gatherer_deposits_through_gate_after_ring_closes() {
         } else {
             BuildingKind::Wall
         };
+
+        // The gatherer's live loop must also keep its reservations off the
+        // new site's approach ring: seed_assignment_reservations charges its
+        // current cell and MoveOrder goal, and on a tight ring one such
+        // reservation can leave the four-builder cap open for the nearest
+        // gatherer — conscripting worker 1 mid-loop. Wait, bounded, for both
+        // to clear the site's immediate perimeter AND its own cell (the
+        // driving below can walk it back on); its gather loop is never
+        // reset or redirected.
+        let site_spec = building_spec(kind);
+        let mut approach_ring =
+            Footprint::new(*cell, site_spec.width, site_spec.height).perimeter_cells();
+        approach_ring.push(*cell);
+        let mut ring_clearance_ticks = 0;
+        loop {
+            let cell_clear = world
+                .get::<SimPosition>(gatherer_entity)
+                .is_none_or(|position| {
+                    !approach_ring.contains(&map.world_to_cell(position.current))
+                });
+            let goal_clear = world
+                .get::<MoveOrder>(gatherer_entity)
+                .is_none_or(|order| !approach_ring.contains(&order.goal));
+            if cell_clear && goal_clear {
+                break;
+            }
+            ring_clearance_ticks += 1;
+            assert!(
+                ring_clearance_ticks <= 2400,
+                "gatherer never cleared the approach ring of ring cell {cell:?}"
+            );
+            drive(&mut world, &mut map, 1);
+        }
         ring_cost += i64::from(building_spec(kind).cost.scrap);
         let outcome = apply_player_command(
             &mut world,
