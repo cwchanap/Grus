@@ -409,11 +409,20 @@ func _unit_pick_preflight(camera: Camera3D, controller: Node, candidate: Node3D)
 		get_viewport().get_visible_rect().size).has_point(point)
 	var under_hud := SmokeHelpers.hud_rects(get_node("Main/HUD")).any(
 		func(rect: Rect2) -> bool: return rect.has_point(point))
+	# Proven occlusion only: the same _building_beats_unit arbitration the
+	# pick path applies must name a real building hit in front of this
+	# candidate's body — anything else (off-view, HUD, wrong pick, sprite
+	# miss) is a picking problem, not a world state to stage around.
+	var ray_origin := camera.project_ray_origin(point)
+	var ray_direction := camera.project_ray_normal(point)
+	var occluded := bool(controller.call("_building_beats_unit",
+		building_hit, candidate, ray_origin, ray_direction))
 	return {
 		"point": point,
 		"pick": pick,
 		"in_viewport": in_viewport,
 		"under_hud": under_hud,
+		"occluded": occluded,
 		"pickable": (pick.get("view") as Node3D) == candidate and in_viewport and not under_hud,
 	}
 
@@ -426,9 +435,16 @@ func _unit_pick_preflight(camera: Camera3D, controller: Node, candidate: Node3D)
 func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 		minimap: Control, candidate_ids: Array[int], skip_id: int) -> Dictionary:
 	var report := PackedStringArray()
+	# Whole-call budget: the smoke's CI timeout is 90 s, so candidate scans,
+	# stillness waits and relocation staging share one bound — a pathological
+	# crew fails loudly inside it instead of drifting past the job limit.
+	var pick_deadline := Time.get_ticks_msec() + 30000
 	for unit_id in candidate_ids:
 		if unit_id == skip_id:
 			continue
+		if Time.get_ticks_msec() > pick_deadline:
+			report.append("pick budget exhausted before id=%d" % unit_id)
+			break
 		var candidate := _unit_view(unit_id)
 		if candidate == null:
 			continue
@@ -443,7 +459,7 @@ func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 			var stable := false
 			var last_pos := Vector2(INF, INF)
 			var stable_ticks := 0
-			var still_deadline := Time.get_ticks_msec() + 20000
+			var still_deadline := mini(Time.get_ticks_msec() + 12000, pick_deadline)
 			while Time.get_ticks_msec() < still_deadline:
 				var task: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
 				var pos := Vector2(float(task.get("pos_x", 0.0)), float(task.get("pos_y", 0.0)))
@@ -461,6 +477,7 @@ func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 				break
 			# One recenter can still land between the still sample and the
 			# preflight; retry the real path a few times before rejecting.
+			var proven_occluded := false
 			for _attempt in range(3):
 				SmokeHelpers.push_mouse_click(get_tree(),
 					_minimap_click_point(minimap,
@@ -475,25 +492,37 @@ func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 				var under_hud := bool(preflight.get("under_hud", true))
 				var pick_view: Node3D = pick.get("view")
 				var pick_id := int(pick_view.get_meta("unit_id", -1)) if pick_view != null else -1
-				report.append("id=%d pos=%s point=%s pick_id=%d in_vp=%s hud=%s" % [
+				report.append("id=%d pos=%s point=%s pick_id=%d in_vp=%s hud=%s occl=%s" % [
 					unit_id, str(candidate.global_position), str(point), pick_id,
-					in_viewport, under_hud])
+					in_viewport, under_hud, str(preflight.get("occluded", false))])
+				if bool(preflight.get("occluded", false)):
+					proven_occluded = true
 				if bool(preflight.get("pickable", false)):
 					return {"view": candidate, "point": point, "unit_id": unit_id,
 						"report": "; ".join(report)}
-			if round_i == 0 and not await _move_worker_to_open_cell(unit_id):
-				report.append("id=%d found no open relocation cell" % unit_id)
-				break
+			# Relocation staging is only legitimate when the preflight proved
+			# a real building sits in front of the worker on the pick ray —
+			# the same world state a player would face. Any other unpickable
+			# case (off-viewport, HUD-covered, wrong pick, sprite miss) is a
+			# picking problem and must fail loudly, not be staged around.
+			if round_i == 0:
+				if not proven_occluded:
+					report.append("id=%d unpickable without proven building occlusion" % unit_id)
+					break
+				if not await _move_worker_to_open_cell(unit_id, pick_deadline):
+					report.append("id=%d found no open relocation cell" % unit_id)
+					break
 	return {"view": null, "point": Vector2.ZERO, "unit_id": -1,
 		"report": "; ".join(report)}
 
 ## Staging for a batch-resume candidate the city has boxed in: a real player
-## cannot click an occluded body either, so when every pick attempt fails
-## the smoke walks the worker toward open ground through the same sim
-## command path the combat scout uses, and the caller's still wait covers
-## the march. Returns true once a move order is live; never fails the
-## smoke itself — an unpickable candidate just moves on to the next id.
-func _move_worker_to_open_cell(unit_id: int) -> bool:
+## cannot click an occluded body either, so when every pick attempt proves
+## building occlusion the smoke walks the worker toward open ground through
+## the same sim command path the combat scout uses, and the caller's still
+## wait covers the march. Returns true once a move order is live; never
+## fails the smoke itself — an unpickable candidate just moves on to the
+## next id.
+func _move_worker_to_open_cell(unit_id: int, deadline_msec: int) -> bool:
 	var view := _unit_view(unit_id)
 	if view == null:
 		return false
@@ -501,10 +530,23 @@ func _move_worker_to_open_cell(unit_id: int) -> bool:
 	for offset in [Vector2(4.0, 0.0), Vector2(-4.0, 0.0), Vector2(0.0, 4.0), Vector2(0.0, -4.0),
 			Vector2(4.0, 4.0), Vector2(-4.0, -4.0), Vector2(4.0, -4.0), Vector2(-4.0, 4.0),
 			Vector2(7.0, 0.0), Vector2(-7.0, 0.0), Vector2(0.0, 7.0), Vector2(0.0, -7.0)]:
+		if Time.get_ticks_msec() > deadline_msec:
+			return false
 		var target := Vector2(home.x + offset.x, home.z + offset.y)
 		if not GrusBridge.move_units(PackedInt32Array([unit_id]), target):
 			continue
-		var order_deadline := Time.get_ticks_msec() + 3000
+		# The verdict for a queued move publishes at the next fixed step:
+		# drain a few ticks and read the real feedback so a rejected
+		# destination (Occupied/OutOfBounds) fails this offset immediately
+		# instead of polling move_goal for seconds per candidate.
+		var revision := int(GrusBridge.command_feedback_revision())
+		var tick0 := int(GrusBridge.sim_tick())
+		if not await _wait_sim_ticks(tick0, 3, 5.0):
+			continue
+		if int(GrusBridge.command_feedback_revision()) > revision \
+				and str(GrusBridge.command_feedback()).begins_with("Command rejected"):
+			continue
+		var order_deadline := mini(Time.get_ticks_msec() + 2000, deadline_msec)
 		while Time.get_ticks_msec() < order_deadline:
 			var task: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
 			if int(task.get("move_goal_x", -1)) >= 0:
@@ -1139,6 +1181,98 @@ func _assert_fog_overlay(where: String, snap: Dictionary) -> bool:
 	var error := SmokeHelpers.fog_overlay_error(where, get_node("Main/Battlefield/FogOfWar"), snap)
 	if not error.is_empty():
 		_fail(error)
+		return false
+	return true
+
+## One live view's expected minimap point, recomputed from world position
+## the way the minimap documents it (map x/z -> minimap x/y, clamped to the
+## bitmap) — independent of the minimap's own _point_of so a wrong axis,
+## clamp or stale array cannot round-trip unnoticed.
+func _expected_minimap_point(view: Node3D, dims: Vector2i) -> Vector2:
+	return Vector2(
+		clampf(view.global_position.x, 0.0, float(dims.x) - 1.0),
+		clampf(view.global_position.z, 0.0, float(dims.y) - 1.0))
+
+## Counts a marker array into a {point: count} map so co-located views stay
+## distinguishable — a plain set would silently dedupe them.
+func _marker_counts(points: PackedVector2Array) -> Dictionary:
+	var counts := {}
+	for point in points:
+		counts[point] = int(counts.get(point, 0)) + 1
+	return counts
+
+## Rendered-state contract for the minimap: the fog bitmap's pixels must
+## match the authoritative states at a representative cell of EVERY palette
+## entry, and each marker array must equal the points independently
+## recomputed from the live views — bridge-array equality alone cannot see
+## a stale _image or a marker at the wrong cell. Call while the sim is
+## paused so moving contributors cannot straddle the read.
+func _assert_minimap_rendered_state(where: String, minimap: Control, snap: Dictionary) -> bool:
+	var image: Image = minimap.get("_image")
+	var dims := SmokeHelpers.map_dims()
+	if image == null or image.get_width() != dims.x or image.get_height() != dims.y:
+		_fail("%s: minimap fog image is missing or not the live %dx%d layout" % [
+			where, dims.x, dims.y])
+		return false
+	var consts: Dictionary = (minimap.get_script() as Script).get_script_constant_map()
+	var palette := {
+		0: consts.get("COLOR_UNEXPLORED", Color(0, 0, 0)),
+		1: consts.get("COLOR_EXPLORED", Color(0, 0, 0)),
+		2: consts.get("COLOR_VISIBLE", Color(0, 0, 0)),
+	}
+	# One representative cell per fog state present in the snapshot; every
+	# palette entry must appear or the check would silently skip a state.
+	var reps := {}
+	for y in dims.y:
+		for x in dims.x:
+			var state := _cell_state(snap, Vector2i(x, y))
+			if state >= 0 and state <= 2 and not reps.has(state):
+				reps[state] = Vector2i(x, y)
+	for state in [0, 1, 2]:
+		if not reps.has(state):
+			_fail("%s: snapshot has no state-%d cell to check rendered fog against" % [where, state])
+			return false
+		var cell: Vector2i = reps[state]
+		var pixel := image.get_pixel(cell.x, cell.y)
+		var want: Color = palette[state]
+		# RGB8 quantization moves each channel by at most ~0.002.
+		if absf(pixel.r - want.r) > 0.01 or absf(pixel.g - want.g) > 0.01 \
+				or absf(pixel.b - want.b) > 0.01:
+			_fail("%s: minimap fog pixel at %s is %s but state %d wants %s" % [
+				where, cell, pixel, state, want])
+			return false
+	# Friendly markers: every team-1 unit/building view must mark exactly
+	# once at its recomputed point, and nothing else may mark.
+	var want_friendly := {}
+	for group in ["unit_views", "building_views"]:
+		for node in get_tree().get_nodes_in_group(group):
+			var view := node as Node3D
+			if view == null or int(node.get_meta("team_id", -1)) != 1:
+				continue
+			var point := _expected_minimap_point(view, dims)
+			want_friendly[point] = int(want_friendly.get(point, 0)) + 1
+	var friendly_points: PackedVector2Array = minimap.get("_friendly_points")
+	if _marker_counts(friendly_points) != want_friendly:
+		_fail("%s: minimap friendly markers %s do not match live team-1 views %s" % [
+			where, str(_marker_counts(friendly_points)), str(want_friendly)])
+		return false
+	# Enemy markers stay empty before wave 1 — a hidden enemy view must
+	# never leak onto the minimap.
+	var enemy_points: PackedVector2Array = minimap.get("_enemy_points")
+	if not enemy_points.is_empty():
+		_fail("%s: minimap drew %d enemy markers before wave 1" % [where, enemy_points.size()])
+		return false
+	# Resource markers: exactly the currently-visible resource views.
+	var want_resources := {}
+	for node in get_tree().get_nodes_in_group("resource_views"):
+		var view := node as Node3D
+		if view != null and view.is_visible_in_tree():
+			var point := _expected_minimap_point(view, dims)
+			want_resources[point] = int(want_resources.get(point, 0)) + 1
+	var resource_points: PackedVector2Array = minimap.get("_resource_points")
+	if _marker_counts(resource_points) != want_resources:
+		_fail("%s: minimap resource markers %s do not match visible resource views %s" % [
+			where, str(_marker_counts(resource_points)), str(want_resources)])
 		return false
 	return true
 
@@ -4107,11 +4241,25 @@ func _run() -> void:
 		# covers. Recenter near the real west edge through the live minimap
 		# path first so the same drag carries the ground edge into frame.
 		var edge_minimap := get_node("Main/HUD/Minimap") as Control
+		var edge_target := Vector2(4.0, SmokeHelpers.map_dims().y * 0.5)
 		SmokeHelpers.push_mouse_click(get_tree(),
-			_minimap_click_point(edge_minimap, Vector2(4.0, SmokeHelpers.map_dims().y * 0.5)),
+			_minimap_click_point(edge_minimap, edge_target),
 			MOUSE_BUTTON_LEFT)
 		if not await SmokeHelpers.camera_settled(get_tree(), camera):
 			_fail("the map-edge capture's minimap recenter never settled the camera")
+			return
+		# camera_settled can pass on a no-op click: prove the jump centered
+		# the clicked ground cell and that the west edge already projects
+		# inside the viewport, or the 600 px drag cannot carry it into frame.
+		var edge_forward := -camera.global_transform.basis.z.normalized()
+		var edge_hit := camera.global_position + edge_forward * (-camera.global_position.y / edge_forward.y)
+		if Vector2(edge_hit.x, edge_hit.z).distance_to(edge_target) > 1.0:
+			_fail("map-edge capture's minimap click did not center %s: ground=%s" % [
+				edge_target, Vector2(edge_hit.x, edge_hit.z)])
+			return
+		var west_probe := camera.unproject_position(Vector3(1.0, 0.0, edge_target.y))
+		if not Rect2(Vector2.ZERO, viewport_size).has_point(west_probe):
+			_fail("map-edge capture's recenter left the west edge off-screen: %s" % west_probe)
 			return
 		var edge_pan_home := camera.position
 		_mouse_drag(Vector2(200.0, 300.0), Vector2(800.0, 300.0), MOUSE_BUTTON_MIDDLE)
@@ -5424,10 +5572,11 @@ func _run() -> void:
 	await get_tree().process_frame
 	# The press-target move can finish before a single late snapshot reads
 	# it: poll the task until either the live MoveOrder names the press
-	# cell or the completed march settles on it. goal == press_cell can only
-	# come from this click's press-time pick — press and release cells were
-	# proven distinct above — so either observation is the same verdict
-	# without the completion race.
+	# cell or the completed march stands inside it. goal == press_cell can
+	# only come from this click's press-time pick — press and release cells
+	# were proven distinct above — and a finished worker must be standing
+	# IN the press cell: a radius around its center can overlap the adjacent
+	# release cell and let a release-targeted move pass.
 	var pan_task_box := {"task": {}}
 	var pan_ok := await _wait_until(func():
 			pan_task_box["task"] = GrusBridge.unit_task_snapshot(drag_unit_id)
@@ -5437,9 +5586,9 @@ func _run() -> void:
 			if gx == pan_press_cell.x and gy == pan_press_cell.y:
 				return true
 			if gx < 0:
-				var dx := float(pan_task.get("pos_x", 0.0)) - (float(pan_press_cell.x) + 0.5)
-				var dy := float(pan_task.get("pos_y", 0.0)) - (float(pan_press_cell.y) + 0.5)
-				return dx * dx + dy * dy < 4.0
+				return Vector2i(
+						int(floorf(float(pan_task.get("pos_x", 0.0)))),
+						int(floorf(float(pan_task.get("pos_y", 0.0))))) == pan_press_cell
 			return false,
 			15.0, "the panned right-click's press-time move never reached the worker task",
 			func(): return "task=%s press=%s release=%s" % [str(pan_task_box["task"]), str(pan_press_cell), str(pan_release_cell)])
@@ -7724,6 +7873,34 @@ func _run() -> void:
 	if not _shown(_resource_view(EXPANSION_SALVAGE_ID)):
 		_fail("explored expansion salvage lost its persistent view after the scout left")
 		return
+	# The return wait above proves the explored state persisted, not that the
+	# scout arrived: `_move_scout` only waits for command acceptance, and a
+	# still-moving vision contributor rewrites fog states every tick — every
+	# fog comparison below would race it. Require the scout's move order to
+	# clear AND its authoritative position to hold across physics frames
+	# before touching the payload. Every living unit is a vision origin, but
+	# vision is a union: once the scout rejoins the base blob the remaining
+	# contributors sit inside already-visible coverage, so their gather
+	# cycles cannot flip a state.
+	var scout_last := Vector2(INF, INF)
+	var scout_still := 0
+	var scout_settled := false
+	var scout_deadline := Time.get_ticks_msec() + 60000
+	while Time.get_ticks_msec() < scout_deadline:
+		var scout_task: Dictionary = GrusBridge.unit_task_snapshot(4)
+		var scout_pos := Vector2(float(scout_task.get("pos_x", 0.0)), float(scout_task.get("pos_y", 0.0)))
+		if int(scout_task.get("move_goal_x", -1)) < 0 and scout_pos == scout_last:
+			scout_still += 1
+			if scout_still >= 4:
+				scout_settled = true
+				break
+		else:
+			scout_still = 0
+		scout_last = scout_pos
+		await get_tree().physics_frame
+	if not scout_settled:
+		_fail("the return scout never settled at home: %s" % str(GrusBridge.unit_task_snapshot(4)))
+		return
 	for _frame in 2:
 		await get_tree().process_frame
 	if int(minimap.enemy_marker_count) != 0:
@@ -7744,6 +7921,22 @@ func _run() -> void:
 	# buffer contract on the other side of the reveal.
 	var fog_snap_hidden := await _settled_fog_snapshot("hidden")
 	if fog_snap_hidden.is_empty() or not _assert_fog_overlay("hidden", fog_snap_hidden):
+		return
+
+	# Rendered-state contract: bridge-array equality cannot see a stale
+	# `_image` or a marker at the wrong cell, and at 20x a gathering
+	# worker's position legitimately moves between the minimap's per-frame
+	# marker refresh and the test's read. Freeze the sim so the fog bitmap,
+	# marker arrays and authoritative snapshot describe one instant, then
+	# compare rendered pixels and independently recomputed marker points.
+	GrusBridge.set_paused(true)
+	for _frame in 3:
+		await get_tree().process_frame
+	var rendered_snap: Dictionary = await _settled_fog_snapshot("rendered")
+	var rendered_ok := not rendered_snap.is_empty() \
+		and _assert_minimap_rendered_state("post-scout", minimap, rendered_snap)
+	GrusBridge.set_paused(false)
+	if not rendered_ok:
 		return
 
 	# Minimap click recenters the camera and never queues a command.
