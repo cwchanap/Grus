@@ -30,6 +30,15 @@ class RetryBuildingView extends "res://scripts/building_view.gd":
 			return false
 		return super._attach_model()
 
+## Smoke-wide remaining-time budget, measured from scene construction (one
+## frame before _run). The CI job kills this scene at 90 s, so EVERY bounded
+## wait in the journey derives from this ONE deadline — a leg gets its
+## requested allowance or whatever remains of the envelope, never a fresh
+## per-leg budget the journey does not have. The constant only has to
+## exceed the slowest legitimate local run (this aarch64 host runs ~4-5x CI
+## speed); on CI hardware the external timeout binds first regardless.
+var _smoke_deadline_msec := Time.get_ticks_msec() + 600000
+
 func _ready() -> void:
 	call_deferred("_run")
 
@@ -209,7 +218,7 @@ func _fresh_march_snapshot(unit_id: int, viewport_size: Vector2) -> Dictionary:
 		var revision := int(GrusBridge.command_feedback_revision())
 		_push_right_press(screen)
 		_push_right_release(screen + Vector2(5.0, 0.0))
-		var deadline := Time.get_ticks_msec() + 5000
+		var deadline := mini(Time.get_ticks_msec() + 5000, _smoke_deadline_msec)
 		while Time.get_ticks_msec() < deadline:
 			var now: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
 			var now_goal := Vector2i(
@@ -430,11 +439,13 @@ func _unit_pick_preflight(camera: Camera3D, controller: Node, candidate: Node3D)
 ## the minimap on each candidate through the same real path a player uses,
 ## then accept it only when its projected point is in the viewport, outside
 ## the HUD and the real pick path resolves it to itself. Does not change the
-## selection. Returns {"view", "point", "unit_id", "report"}; view is null
+## selection. `allow_staging` false makes an occluded candidate fail instead
+## of box-selecting — required once a selection exists that staging would
+## wipe. Returns {"view", "point", "unit_id", "report"}; view is null
 ## when no candidate qualifies.
 func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 		minimap: Control, candidate_ids: Array[int], skip_id: int,
-		deadline_msec: int) -> Dictionary:
+		deadline_msec: int, allow_staging := true) -> Dictionary:
 	var report := PackedStringArray()
 	# Shared CI budget: the caller hands both crew picks ONE deadline — the
 	# smoke's CI timeout is 90 s, so candidate scans, stillness waits and
@@ -510,6 +521,9 @@ func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 			# same way. Anything the real path cannot select or move fails
 			# loudly — it is genuinely unselectable, not a staging problem.
 			if round_i == 0:
+				if not allow_staging:
+					report.append("id=%d occluded and this pass does not stage" % unit_id)
+					break
 				if not proven_occluded:
 					report.append("id=%d unpickable without proven building occlusion" % unit_id)
 					break
@@ -543,14 +557,19 @@ func _stage_worker_via_real_input(unit_id: int, camera: Camera3D, controller: No
 	_mouse_drag(feet - Vector2(8.0, 8.0), feet + Vector2(8.0, 8.0), MOUSE_BUTTON_LEFT)
 	for _frame in 3:
 		await get_tree().process_frame
+	# Exactly the intended selection: a box that also caught neighbours
+	# would move them too, so extras fail the staging rather than silently
+	# widening the order.
 	var selected: Array = controller.get("selected_ids")
-	if not selected.has(unit_id):
+	if selected.size() != 1 or int(selected[0]) != unit_id:
 		return false
 	# Real right-click move: try open cells on a ring around the worker until
 	# the sim accepts one. The verdict publishes at the next fixed step, so a
 	# rejected destination ("Destination unreachable", "Command rejected",
 	# "Command: 0 accepted", ...) fails the offset in ~3 ticks — prompt, not
-	# a seconds-long poll.
+	# a seconds-long poll. Every candidate must scan as entity-free ground —
+	# a resource/site/enemy under the point would issue Gather/Resume/attack
+	# instead of the Move this staging exists to deliver.
 	var home := view.global_position
 	for offset in [Vector2(4.0, 0.0), Vector2(-4.0, 0.0), Vector2(0.0, 4.0), Vector2(0.0, -4.0),
 			Vector2(4.0, 4.0), Vector2(-4.0, -4.0), Vector2(4.0, -4.0), Vector2(-4.0, 4.0),
@@ -565,10 +584,17 @@ func _stage_worker_via_real_input(unit_id: int, camera: Camera3D, controller: No
 			func(rect: Rect2) -> bool: return rect.has_point(point))
 		if under_hud:
 			continue
+		var scan: Dictionary = controller.call("_scan_context_click", point)
+		if int(scan.get("resource_id", -1)) > 0 or int(scan.get("site_id", -1)) > 0 \
+				or int(scan.get("enemy_id", -1)) > 0:
+			continue
 		var revision := int(GrusBridge.command_feedback_revision())
 		var tick0 := int(GrusBridge.sim_tick())
 		_push_sync_mouse_click(point, MOUSE_BUTTON_RIGHT)
-		if not await _wait_sim_ticks(tick0, 3, 5.0):
+		# The nested tick wait shares the pick deadline — it must not overrun
+		# the budget the caller already committed.
+		if not await _wait_sim_ticks(tick0, 3,
+				mini(5.0, maxf(0.2, _budget_left_s(deadline_msec)))):
 			continue
 		if int(GrusBridge.command_feedback_revision()) > revision:
 			var feedback := str(GrusBridge.command_feedback())
@@ -576,10 +602,15 @@ func _stage_worker_via_real_input(unit_id: int, camera: Camera3D, controller: No
 				or (feedback.begins_with("Command:") and not feedback.begins_with("Command: 0 accepted"))
 			if not accepted:
 				continue
+		var want_cell := Vector2i(floori(target.x), floori(target.z))
 		var order_deadline := mini(Time.get_ticks_msec() + 2000, deadline_msec)
 		while Time.get_ticks_msec() < order_deadline:
 			var task: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
-			if int(task.get("move_goal_x", -1)) >= 0:
+			var goal := Vector2i(int(task.get("move_goal_x", -1)), int(task.get("move_goal_y", -1)))
+			# The accepted goal must name the clicked cell (or its immediate
+			# walkable neighbour for edge snapping) — any other live order is
+			# not the move this staging ordered.
+			if goal.x >= 0 and maxi(absi(goal.x - want_cell.x), absi(goal.y - want_cell.y)) <= 1:
 				return true
 			await get_tree().physics_frame
 	return false
@@ -618,21 +649,31 @@ func _foreign_nodes(root: Node) -> PackedStringArray:
 	return found
 
 func _wait_until(condition: Callable, timeout_s: float, message: String, details := Callable()) -> bool:
-	var frame_budget := int(ceilf(timeout_s * Engine.physics_ticks_per_second))
+	# The leg's own allowance or whatever remains of the smoke-wide envelope,
+	# whichever is smaller — waits can never collectively outspend the budget.
+	var budgeted_s := mini(timeout_s, _budget_left_s(_smoke_deadline_msec))
+	var frame_budget := int(ceilf(budgeted_s * Engine.physics_ticks_per_second))
 	for _frame in frame_budget:
 		if condition.call():
 			return true
 		await get_tree().physics_frame
 	var suffix := "" if not details.is_valid() else ": %s" % details.call()
-	_fail("%s (waited %.0fs)%s" % [message, timeout_s, suffix])
+	_fail("%s (waited %.0fs)%s" % [message, budgeted_s, suffix])
 	return false
+
+## Seconds left on a deadline — the shared-budget primitive every bounded
+## wait clamps to so no leg can spend a fresh allowance the journey does
+## not have.
+func _budget_left_s(deadline_msec: int) -> float:
+	return maxf(0.0, float(deadline_msec - Time.get_ticks_msec()) / 1000.0)
 
 ## Drain barrier: true once the sim has stepped `ticks` fixed ticks past
 ## `from_tick`; false when the same frame budget as _wait_until runs out.
 ## Never fails on its own, so a probe can restore its camera (and speed)
 ## BEFORE it reports the timeout.
 func _wait_sim_ticks(from_tick: int, ticks: int, timeout_s: float) -> bool:
-	var frame_budget := int(ceilf(timeout_s * Engine.physics_ticks_per_second))
+	var budgeted_s := mini(timeout_s, _budget_left_s(_smoke_deadline_msec))
+	var frame_budget := int(ceilf(budgeted_s * Engine.physics_ticks_per_second))
 	for _frame in frame_budget:
 		if int(GrusBridge.sim_tick()) >= from_tick + ticks:
 			return true
@@ -1233,11 +1274,25 @@ func _marker_counts(points: PackedVector2Array) -> Dictionary:
 
 ## Rendered-state contract for the minimap: the fog bitmap's pixels must
 ## match the authoritative states at a representative cell of EVERY palette
-## entry, and each marker array must equal the points independently
-## recomputed from the live views — bridge-array equality alone cannot see
-## a stale _image or a marker at the wrong cell. Call while the sim is
-## paused so moving contributors cannot straddle the read.
+## entry — in the CPU _image, in the _texture handed to the renderer, and in
+## the framebuffer pixels the display actually presents — and each marker
+## array must equal the points independently recomputed from the live views
+## at the positions _draw submitted. Call while the sim is paused so moving
+## contributors cannot straddle the read.
 func _assert_minimap_rendered_state(where: String, minimap: Control, snap: Dictionary) -> bool:
+	# Opt in to the draw telemetry the marker/rect asserts below read; the
+	# flag stays on for the rest of the smoke — this scene IS the consumer.
+	# The redraw flush is unconditional: it guarantees a _draw ran with the
+	# flag on before any telemetry read. frame_post_draw never fires under
+	# --headless, so headless flushes through process frames instead — the
+	# canvas draw pass still runs every frame there.
+	minimap.set("debug_draw_telemetry", true)
+	minimap.queue_redraw()
+	if DisplayServer.get_name() == "headless":
+		for _frame in 3:
+			await get_tree().process_frame
+	else:
+		await RenderingServer.frame_post_draw
 	var image: Image = minimap.get("_image")
 	var dims := SmokeHelpers.map_dims()
 	if image == null or image.get_width() != dims.x or image.get_height() != dims.y:
@@ -1271,6 +1326,51 @@ func _assert_minimap_rendered_state(where: String, minimap: Control, snap: Dicti
 			_fail("%s: minimap fog pixel at %s is %s but state %d wants %s" % [
 				where, cell, pixel, state, want])
 			return false
+	# Displayed-fog submission: the last _draw must have handed THIS live
+	# texture to draw_texture_rect across the whole control — ImageTexture
+	# offers no CPU readback of post-update pixels (get_image() returns the
+	# creation-time image even after update(), verified), so the chain is
+	# proven by the submitted RID plus, where a real renderer exists, the
+	# framebuffer samples below.
+	var texture: Texture2D = minimap.get("_texture")
+	if texture == null:
+		_fail("%s: minimap has no fog texture to display" % where)
+		return false
+	# Rendered pixels: sample the actual framebuffer inside the minimap's
+	# screen rect — the only check that sees what the GPU presented, not
+	# what the CPU staged. Cell-centre samples avoid filter bleed; the
+	# framebuffer's sRGB round-trip widens the tolerance vs the CPU reads.
+	# Headless has no readable pixels (same limit as the rendered-focus
+	# probe), so the skip is explicit; the texture-image check above still
+	# proves what the renderer was handed on every run.
+	if DisplayServer.get_name() == "headless":
+		print("MINIMAP_RENDERED_PIXELS_SKIP %s (headless viewport has no readable pixels)" % where)
+	else:
+		var vp_image := get_viewport().get_texture().get_image()
+		if vp_image == null or vp_image.is_empty():
+			_fail("%s: rendered minimap check could not read the viewport image" % where)
+			return false
+		var xform := get_tree().root.get_stretch_transform()
+		var fog_mm_rect := minimap.get_global_rect()
+		for state in [0, 1, 2]:
+			var cell: Vector2i = reps[state]
+			var local := Vector2(
+				(float(cell.x) + 0.5) / float(dims.x) * fog_mm_rect.size.x,
+				(float(cell.y) + 0.5) / float(dims.y) * fog_mm_rect.size.y)
+			var backing: Vector2 = xform * (fog_mm_rect.position + local)
+			var ix := int(backing.x)
+			var iy := int(backing.y)
+			if ix < 0 or iy < 0 or ix >= vp_image.get_width() or iy >= vp_image.get_height():
+				_fail("%s: rendered sample for state %d cell %s lands outside the framebuffer: %s" % [
+					where, state, cell, backing])
+				return false
+			var px := vp_image.get_pixel(ix, iy)
+			var want_px: Color = palette[state]
+			if absf(px.r - want_px.r) > 0.08 or absf(px.g - want_px.g) > 0.08 \
+					or absf(px.b - want_px.b) > 0.08:
+				_fail("%s: rendered minimap pixel for state %d cell %s is %s, want %s" % [
+					where, state, cell, px, want_px])
+				return false
 	# Friendly markers: every team-1 unit/building view must mark exactly
 	# once at its recomputed point, and nothing else may mark.
 	var want_friendly := {}
@@ -1324,9 +1424,16 @@ func _assert_minimap_rendered_state(where: String, minimap: Control, snap: Dicti
 			_fail("%s: minimap %s markers were drawn at %s, expected %s" % [
 				where, kind, str(_marker_counts(drawn)), str(want_local)])
 			return false
-	# Displayed fog: the texture must have been submitted across the whole
-	# control — together with the per-cell pixel checks above this is the
-	# end-to-end displayed-fog mapping (image cell -> texture -> screen).
+	# Displayed fog: the last _draw must have submitted THIS live texture
+	# across the whole control — the RID proves the drawn texture is the
+	# minimap's own _texture (never a null or foreign one), and the rect
+	# proves it covered the control. Together with the per-cell image
+	# pixels above and the framebuffer samples where a renderer exists,
+	# this is the end-to-end displayed-fog mapping.
+	if minimap.get("debug_fog_draw_texture_rid") != texture.get_rid():
+		_fail("%s: minimap fog draw submitted texture %s, expected the live minimap texture %s" % [
+			where, str(minimap.get("debug_fog_draw_texture_rid")), str(texture.get_rid())])
+		return false
 	if minimap.get("debug_fog_draw_rect") != Rect2(Vector2.ZERO, mm_size):
 		_fail("%s: minimap fog texture was not drawn across the full control: %s" % [
 			where, str(minimap.get("debug_fog_draw_rect"))])
@@ -3694,6 +3801,10 @@ func _run() -> void:
 	if viewport_size != Vector2(TEST_VIEWPORT_SIZE):
 		_fail("smoke viewport did not resize to project baseline: %s" % viewport_size)
 		return
+	# Every bounded wait below derives from the smoke-wide deadline declared
+	# at the top of this script — remaining time, never a fresh per-leg
+	# allowance (see _smoke_deadline_msec).
+	var smoke_deadline := _smoke_deadline_msec
 	if not _assert_frostline_assets():
 		return
 	if not _assert_action_icon_paths(get_node("Main") as Node3D):
@@ -4365,7 +4476,7 @@ func _run() -> void:
 		var pinned := false
 		var still := 0
 		var last_pan := Vector3(INF, INF, INF)
-		var pan_deadline := Time.get_ticks_msec() + 30000
+		var pan_deadline := mini(Time.get_ticks_msec() + 30000, _smoke_deadline_msec)
 		while Time.get_ticks_msec() < pan_deadline:
 			await get_tree().process_frame
 			if camera.position.is_equal_approx(last_pan):
@@ -7942,7 +8053,7 @@ func _run() -> void:
 	var scout_last := Vector2(INF, INF)
 	var scout_still := 0
 	var scout_settled := false
-	var scout_deadline := Time.get_ticks_msec() + 30000
+	var scout_deadline := mini(Time.get_ticks_msec() + 30000, smoke_deadline)
 	while Time.get_ticks_msec() < scout_deadline:
 		var scout_task: Dictionary = GrusBridge.unit_task_snapshot(4)
 		var scout_pos := Vector2(float(scout_task.get("pos_x", 0.0)), float(scout_task.get("pos_y", 0.0)))
@@ -7980,24 +8091,29 @@ func _run() -> void:
 	if fog_snap_hidden.is_empty() or not _assert_fog_overlay("hidden", fog_snap_hidden):
 		return
 
-	# Freeze for the whole rendered-state + click-probe span: at 20x every
+	# Window A — Paused settle for the rendered-state contract: at 20x every
 	# living unit is a vision origin and gather cycles keep workers moving,
 	# so ANY unpaused frame lets legitimate vision churn rewrite fog states
 	# and marker positions mid-comparison. Pausing settles every contributor
-	# at once — the camera asserts below are presentation-only and still
-	# run — and the command-leak check moves to Playing phase after resume:
-	# a click that leaked a command applies on the first post-unpause ticks
-	# and bumps the feedback revision, so the check stays meaningful.
-	var feedback_revision := int(GrusBridge.command_feedback_revision())
-	var leak_tick0 := int(GrusBridge.sim_tick())
+	# at once for the pixel/marker/drawn-position asserts.
 	GrusBridge.set_paused(true)
 	for _frame in 3:
 		await get_tree().process_frame
 	var rendered_snap: Dictionary = await _settled_fog_snapshot("rendered")
-	var rendered_ok := not rendered_snap.is_empty() \
-		and _assert_minimap_rendered_state("post-scout", minimap, rendered_snap)
+	var rendered_ok := false
+	if not rendered_snap.is_empty():
+		rendered_ok = await _assert_minimap_rendered_state("post-scout", minimap, rendered_snap)
+	GrusBridge.set_paused(false)
+	if not rendered_ok:
+		return
 
-	# Minimap click recenters the camera and never queues a command.
+	# Window B — Playing: the honest input-coverage half. The controller
+	# suppresses gameplay dispatch outside Playing, so these clicks MUST
+	# run unpaused — delivered while Paused they could never leak a command
+	# and the verdict below would be vacuous. A real leaked command applies
+	# on the drained ticks and bumps the feedback revision. The camera
+	# asserts are presentation-only and unaffected by contributor motion.
+	var feedback_revision := int(GrusBridge.command_feedback_revision())
 	var click_at := _minimap_click_point(minimap, Vector2(20, 80))
 	var press := InputEventMouseButton.new()
 	press.button_index = MOUSE_BUTTON_LEFT
@@ -8029,9 +8145,6 @@ func _run() -> void:
 	# names under the live layout dims — center and a near-corner both.
 	var probe_dims := SmokeHelpers.map_dims()
 	var mm_rect := minimap.get_global_rect()
-	# A minimap click is camera-only: the live fog payload must be bit-identical
-	# across every probe — no reveal, no marker drift.
-	var probe_fog: PackedInt32Array = GrusBridge.visibility_snapshot().get("states", PackedInt32Array())
 	for probe in [["center", Vector2(0.5, 0.5)], ["corner", Vector2(0.02, 0.98)]]:
 		var norm: Vector2 = probe[1]
 		SmokeHelpers.push_mouse_click(get_tree(),
@@ -8047,23 +8160,37 @@ func _run() -> void:
 			_fail("minimap %s click at normalized %s centered %s, expected %s" % [
 				probe[0], norm, Vector2(probe_hit.x, probe_hit.z), want_cell])
 			return
-	var probe_fog_after: PackedInt32Array = GrusBridge.visibility_snapshot().get("states", PackedInt32Array())
-	# Resume before judging: the frozen-window fog compare below can only
-	# prove the payload stayed consistent, so the real anti-leak verdict
-	# runs in Playing phase — any command a click queued applies on the
-	# first post-unpause ticks and bumps the feedback revision.
-	GrusBridge.set_paused(false)
-	if not rendered_ok:
-		return
-	if probe_fog_after != probe_fog:
-		_fail("minimap camera clicks changed the fog payload")
-		return
+	# Post-click verdict: the baseline is captured HERE — after the clicks,
+	# in Playing — because SimTick advances during Paused as well as Playing
+	# (advance_sim increments before step_tick's phase gate), so a baseline
+	# taken before Window A could already be satisfied the moment the sim
+	# resumes and the drain would prove nothing. Ten genuinely post-click
+	# ticks must then leave the feedback revision untouched.
+	var leak_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_sim_ticks(leak_tick0, 10, 10.0):
 		_fail("the sim never drained after the minimap probes")
 		return
 	if int(GrusBridge.command_feedback_revision()) != feedback_revision:
 		_fail("minimap click leaked a gameplay command")
 		return
+
+	# Window C — Paused settle for the post-input rendered-state assert.
+	# Bit-equality of the fog payload across the unpaused click window
+	# cannot distinguish click-caused drift from legitimate vision churn
+	# (every living unit is a vision origin), but re-running the full
+	# rendered contract after real input proves the fog/marker pipeline is
+	# still end-to-end consistent — pixels, texture, drawn positions.
+	GrusBridge.set_paused(true)
+	for _frame in 3:
+		await get_tree().process_frame
+	var rendered_snap_after: Dictionary = await _settled_fog_snapshot("post-click")
+	var rendered_after_ok := false
+	if not rendered_snap_after.is_empty():
+		rendered_after_ok = await _assert_minimap_rendered_state("post-click", minimap, rendered_snap_after)
+	GrusBridge.set_paused(false)
+	if not rendered_after_ok:
+		return
+
 	# The corner probe just landed the camera on a distant edge sector —
 	# fog-hidden terrain included — so the opt-in real-render capture takes
 	# its evidence here, after resume so it records Playing presentation.
@@ -9021,10 +9148,14 @@ func _run() -> void:
 	# path resolves to itself. The staging clicks use the synchronous
 	# Window->Viewport push path so a buffered click cannot lag a moving
 	# worker's feet by a rendered frame; the single-select and additive-select
-	# waits below still assert the actual clicks. Both crew picks share ONE
-	# CI-compatible budget — candidate scans, stillness waits and real-input
-	# relocation staging cannot each spend their own allowance.
-	var crew_pick_deadline := Time.get_ticks_msec() + 45000
+	# waits below still assert the actual clicks. Both crew picks AND any
+	# relocation staging share ONE remaining-time budget drawn from the
+	# smoke-wide deadline — candidate scans, stillness waits and real-input
+	# staging cannot each spend their own allowance, and the final selection
+	# clicks below only run after BOTH workers are staged: a staging
+	# box-select replaces the selection, so selecting first here would let
+	# the second staging discard it before the Shift-click pair is built.
+	var crew_pick_deadline := mini(Time.get_ticks_msec() + 45000, smoke_deadline)
 	var first_pick: Dictionary = await _pick_verified_batch_worker(
 		camera, controller, minimap, batch_workers, -1, crew_pick_deadline)
 	if (first_pick.get("view") as Node3D) == null:
@@ -9032,9 +9163,31 @@ func _run() -> void:
 			str(first_pick.get("report"))])
 		return
 	var first_batch_worker := first_pick.get("view") as Node3D
-	var first_batch_point: Vector2 = first_pick.get("point")
 	batch_crew[0] = int(first_pick.get("unit_id"))
-	_push_sync_mouse_click(first_batch_point, MOUSE_BUTTON_LEFT)
+	var second_pick: Dictionary = await _pick_verified_batch_worker(
+		camera, controller, minimap, batch_workers, batch_crew[0], crew_pick_deadline)
+	if (second_pick.get("view") as Node3D) == null:
+		_fail("no physically pickable second batch-resume worker is available: %s" % [
+			str(second_pick.get("report"))])
+		return
+	batch_crew[1] = int(second_pick.get("unit_id"))
+	# Staging is complete — but the points the picks verified are already
+	# stale (the second pick's scans and any relocation staging gave the
+	# first worker time to march), and a staging box-select would discard
+	# an earlier selection anyway. Each crew member gets a FRESH verified
+	# point immediately before its own click — the preflight point is only
+	# valid under the camera that produced it, so verify and click must
+	# interleave per worker. Staging stays off for these passes: a box-select
+	# would wipe the first worker's selection, and a worker that cannot be
+	# picked without relocation fails loudly instead.
+	var first_only: Array[int] = [batch_crew[0]]
+	var first_fresh: Dictionary = await _pick_verified_batch_worker(
+		camera, controller, minimap, first_only, -1, crew_pick_deadline, false)
+	if (first_fresh.get("view") as Node3D) == null:
+		_fail("the first batch-resume worker moved out of real-input reach after staging: %s" % [
+			str(first_fresh.get("report"))])
+		return
+	_push_sync_mouse_click(first_fresh.get("point"), MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			return (main.selected_ids as Array) == [batch_crew[0]],
 			5.0, "real click did not select the first batch-resume worker",
@@ -9049,21 +9202,21 @@ func _run() -> void:
 					batch_hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(click_point)),
 					str(pick.get("view")), str(camera.position)]):
 		return
-	var second_pick: Dictionary = await _pick_verified_batch_worker(
-		camera, controller, minimap, batch_workers, batch_crew[0], crew_pick_deadline)
-	if (second_pick.get("view") as Node3D) == null:
-		_fail("no physically pickable second batch-resume worker is available: %s" % [
-			str(second_pick.get("report"))])
+	var second_only: Array[int] = [batch_crew[1]]
+	var second_fresh: Dictionary = await _pick_verified_batch_worker(
+		camera, controller, minimap, second_only, -1, crew_pick_deadline, false)
+	if (second_fresh.get("view") as Node3D) == null:
+		_fail("the second batch-resume worker moved out of real-input reach after staging: %s" % [
+			str(second_fresh.get("report"))])
 		return
-	var second_batch_point: Vector2 = second_pick.get("point")
-	batch_crew[1] = int(second_pick.get("unit_id"))
-	_push_sync_mouse_click(second_batch_point, MOUSE_BUTTON_LEFT, true)
+	var second_point: Vector2 = second_fresh.get("point")
+	_push_sync_mouse_click(second_point, MOUSE_BUTTON_LEFT, true)
 	if not await _wait_until(func():
 			return _selected_crew_matches(main.selected_ids, batch_crew),
 			5.0, "real Shift-click did not add the second batch-resume worker",
 			func():
 				return "selection=%s crew=%s click=%s" % [
-					str(main.selected_ids), str(batch_crew), str(second_batch_point)]):
+					str(main.selected_ids), str(batch_crew), str(second_point)]):
 		return
 	# Regression: the controller rebuilds selected_ids in live-view order, so
 	# clicking [second, first] can return [first, second]. Pin the set
@@ -10116,7 +10269,7 @@ func _run() -> void:
 	if not GrusBridge.set_sim_speed(0.05):
 		_fail("could not slow the sim for the beam-overlap transit")
 		return
-	var beam_deadline := Time.get_ticks_msec() + 15000
+	var beam_deadline := mini(Time.get_ticks_msec() + 15000, _smoke_deadline_msec)
 	for beam_goal in [Vector2(gate_center.x, gate_center.y - 2.0),
 			Vector2(gate_center.x, gate_center.y + 2.0)]:
 		if beam_verdict or Time.get_ticks_msec() >= beam_deadline:
