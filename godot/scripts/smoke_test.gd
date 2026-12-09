@@ -1032,13 +1032,16 @@ func _move_scout(unit_id: int, target: Vector2, what: String) -> bool:
 			"%s: move was not accepted by the sim" % what)
 
 ## One fog cell's state out of a visibility snapshot dict: row stride is the
-## snapshot's own width and out-of-range cells read -1 so every equality
-## check below fails loudly instead of indexing past the packed payload.
+## snapshot's own width, the declared height bounds the row, and the packed
+## payload must cover width*height — out-of-range cells read -1 so every
+## equality check below fails loudly instead of indexing past the payload.
 func _cell_state(snap: Dictionary, cell: Vector2i) -> int:
 	var width := int(snap.get("width", 0))
+	var height := int(snap.get("height", 0))
 	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
-	if width <= 0 or cell.x < 0 or cell.y < 0 \
-			or cell.x >= width or cell.y >= states.size() / width:
+	if width <= 0 or height <= 0 or cell.x < 0 or cell.y < 0 \
+			or cell.x >= width or cell.y >= height \
+			or states.size() < width * height:
 		return -1
 	return states[cell.y * width + cell.x]
 
