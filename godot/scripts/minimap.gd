@@ -1,15 +1,12 @@
 extends Control
 
-## Minimap: a 128x96 ImageTexture of the Team-1 fog states (1 px per cell),
+## Minimap: a W×H ImageTexture of the Team-1 fog states (1 px per cell),
 ## refreshed from the bridge only when the sim visibility revision changes.
 ## Overlay drawing reads the live scene views: friendly unit/building
 ## markers always, enemy markers only while their view is visible in tree,
 ## explored standalone resource markers, plus the camera viewport. Clicks
 ## recenter the existing camera; they never issue gameplay commands and the
 ## minimap owns no gameplay state.
-
-const MAP_WIDTH := 128
-const MAP_HEIGHT := 96
 
 const COLOR_UNEXPLORED := Color(0.05, 0.06, 0.09)
 const COLOR_EXPLORED := Color(0.17, 0.2, 0.27)
@@ -34,6 +31,10 @@ var incoming_ping_points := PackedVector2Array()
 var _revision := -1
 var _image: Image
 var _texture: ImageTexture
+## Cached authored map shape from the static layout snapshot — every
+## pixel/cell mapping below derives from it, read once at ready.
+var _map_width := 0
+var _map_height := 0
 var _friendly_points := PackedVector2Array()
 var _enemy_points := PackedVector2Array()
 var _resource_points := PackedVector2Array()
@@ -43,7 +44,12 @@ var _hit_pings: Array[Dictionary] = []
 @onready var _camera: Camera3D = get_node("../../Camera3D")
 
 func _ready() -> void:
-	_image = Image.create(MAP_WIDTH, MAP_HEIGHT, false, Image.FORMAT_RGB8)
+	var layout: Dictionary = GrusBridge.map_layout_snapshot()
+	_map_width = int(layout.get("width", 0))
+	_map_height = int(layout.get("height", 0))
+	assert(_map_width > 0 and _map_height > 0,
+		"map_layout_snapshot must carry positive dimensions")
+	_image = Image.create(_map_width, _map_height, false, Image.FORMAT_RGB8)
 	_texture = ImageTexture.create_from_image(_image)
 
 ## The battlefield controller pushes the same wave_snapshot it renders on
@@ -68,24 +74,38 @@ func clear_pings() -> void:
 func _process(_delta: float) -> void:
 	var revision := int(GrusBridge.visibility_revision())
 	if revision != _revision:
-		_revision = revision
-		_refresh_base(revision)
+		_apply_visibility(revision)
 	_refresh_markers()
 	queue_redraw()
 
-func _refresh_base(revision: int) -> void:
+## Applies one visibility revision to the fog bitmap. A nonnegative payload
+## must carry this revision on the cached map shape — width, height and the
+## packed state count — before any pixel write or `_revision` record, so a
+## stale or foreign snapshot stays unconsumed and the next frame retries
+## instead of acknowledging a revision the bitmap never drew.
+func _apply_visibility(revision: int) -> void:
 	if revision < 0:
 		# No visibility state (visibility-free benchmark): plain terrain.
 		_image.fill(COLOR_VISIBLE)
 		_texture.update(_image)
+		_revision = revision
 		return
 	var snap: Dictionary = GrusBridge.visibility_snapshot()
-	if int(snap.get("revision", -1)) != revision:
-		return
-	var width := int(snap.get("width", 0))
+	var snap_revision := int(snap.get("revision", -1))
+	var width := int(snap.get("width", -1))
+	var height := int(snap.get("height", -1))
 	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
-	if width != MAP_WIDTH or states.size() != MAP_WIDTH * MAP_HEIGHT:
+	if snap_revision != revision or width != _map_width or height != _map_height \
+			or states.size() != _map_width * _map_height:
+		push_error("minimap visibility payload mismatch: expected revision %d on a %dx%d map (%d states); got revision %d on %dx%d (%d states)" % [
+			revision, _map_width, _map_height, _map_width * _map_height,
+			snap_revision, width, height, states.size()])
+		assert(false, "minimap visibility payload does not match the cached map layout")
 		return
+	_paint_states(states)
+	_revision = revision
+
+func _paint_states(states: PackedInt32Array) -> void:
 	var x := 0
 	var y := 0
 	for value in states:
@@ -97,7 +117,7 @@ func _refresh_base(revision: int) -> void:
 			_:
 				_image.set_pixel(x, y, COLOR_UNEXPLORED)
 		x += 1
-		if x >= width:
+		if x >= _map_width:
 			x = 0
 			y += 1
 	_texture.update(_image)
@@ -141,8 +161,8 @@ func _add_marker(node: Node) -> void:
 
 func _point_of(view: Node3D) -> Vector2:
 	return Vector2(
-		clampf(view.global_position.x, 0.0, MAP_WIDTH - 1.0),
-		clampf(view.global_position.z, 0.0, MAP_HEIGHT - 1.0))
+		clampf(view.global_position.x, 0.0, float(_map_width) - 1.0),
+		clampf(view.global_position.z, 0.0, float(_map_height) - 1.0))
 
 func _draw() -> void:
 	if _texture != null:
@@ -150,7 +170,7 @@ func _draw() -> void:
 	# Markers are circles while positions stretch per axis, so the radius
 	# follows the smaller of the two cell scales — a non-4:3 frame can
 	# never draw a dot that spills its cell on the tight axis.
-	var unit := maxf(minf(size.x / float(MAP_WIDTH), size.y / float(MAP_HEIGHT)), 0.1)
+	var unit := maxf(minf(size.x / float(_map_width), size.y / float(_map_height)), 0.1)
 	for point in _resource_points:
 		draw_circle(_cell_to_local(point), 1.5 * unit, RESOURCE_COLOR)
 	for point in _enemy_points:
@@ -174,11 +194,17 @@ func _draw() -> void:
 			local_corners.append(_cell_to_local(corner))
 		draw_polyline(local_corners + PackedVector2Array([local_corners[0]]), CAMERA_COLOR, 1.0)
 
-## The 128x96 world bitmap is stretched across the whole control; tests and
+## The W×H world bitmap is stretched across the whole control; tests and
 ## clicks convert cells with the same normalized scale, preserving the
-## original one-bitmap-pixel-per-cell mapping at any framed size.
+## one-bitmap-pixel-per-cell mapping at any framed size.
 func _cell_to_local(point: Vector2) -> Vector2:
-	return Vector2(point.x / MAP_WIDTH * size.x, point.y / MAP_HEIGHT * size.y)
+	return Vector2(point.x / _map_width * size.x, point.y / _map_height * size.y)
+
+## A map-space point (world x/z, i.e. cell coordinates) in this control's
+## global canvas coordinates — the same normalized mapping _cell_to_local
+## uses, exposed for real-input click probes.
+func cell_to_global(cell: Vector2) -> Vector2:
+	return get_global_rect().position + _cell_to_local(cell)
 
 ## The camera frustum's intersection with the ground plane, minimap-space.
 func _camera_ground_corners() -> PackedVector2Array:
@@ -194,8 +220,8 @@ func _camera_ground_corners() -> PackedVector2Array:
 			continue
 		var hit := origin + direction * distance
 		corners.append(Vector2(
-			clampf(hit.x, 0.0, MAP_WIDTH - 1.0),
-			clampf(hit.z, 0.0, MAP_HEIGHT - 1.0)))
+			clampf(hit.x, 0.0, float(_map_width) - 1.0),
+			clampf(hit.z, 0.0, float(_map_height) - 1.0)))
 	return corners
 
 func _gui_input(event: InputEvent) -> void:
@@ -204,8 +230,8 @@ func _gui_input(event: InputEvent) -> void:
 		return
 	var map_size := size.max(Vector2.ONE)
 	var cell := Vector2i(
-		clampi(int(click.position.x / map_size.x * MAP_WIDTH), 0, MAP_WIDTH - 1),
-		clampi(int(click.position.y / map_size.y * MAP_HEIGHT), 0, MAP_HEIGHT - 1))
+		clampi(int(click.position.x / map_size.x * _map_width), 0, _map_width - 1),
+		clampi(int(click.position.y / map_size.y * _map_height), 0, _map_height - 1))
 	# The camera is pitched down, so its position is not its viewed ground
 	# point: shift the camera by the difference between the clicked cell and
 	# where the viewport-center ray currently hits the ground. The center

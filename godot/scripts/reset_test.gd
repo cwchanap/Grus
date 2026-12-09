@@ -91,19 +91,26 @@ func _assert_runtime_visibility(where: String) -> bool:
 	# — and stay explicitly non-interpolated: setup/reset/reveal/hide
 	# rebuilds all run in _process while the project enables physics
 	# interpolation globally, so inherited interpolation would lerp
-	# reassigned tile indices and warn on the outside-physics writes.
+	# reassigned tile indices and warn on the outside-physics writes. All
+	# three visibility consumers — fog, ruins and minimap — must have
+	# consumed the live revision, each recording `_revision` only after
+	# validating and applying the payload.
 	var fog := get_node("Main/Battlefield/FogOfWar")
+	var ruins := get_node("Main/Battlefield/Ruins")
+	var minimap := get_node("Main/HUD/Minimap")
 	var synced := false
 	for _frame in range(30):
 		var revision_now := int(GrusBridge.visibility_revision())
 		snap = GrusBridge.visibility_snapshot()
 		if int(snap.get("revision", -1)) == revision_now \
-				and int(fog.get("_revision")) == revision_now:
+				and int(fog.get("_revision")) == revision_now \
+				and int(ruins.get("_revision")) == revision_now \
+				and int(minimap.get("_revision")) == revision_now:
 			synced = true
 			break
 		await get_tree().process_frame
 	if not synced:
-		_fail("%s: fog overlay never consumed the bridge visibility revision" % where)
+		_fail("%s: visibility consumers never consumed the bridge revision" % where)
 		return false
 	# The buffer-layout contract lives in SmokeHelpers.fog_overlay_error —
 	# shared with smoke_test's fog legs.

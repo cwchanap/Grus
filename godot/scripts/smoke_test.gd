@@ -16,9 +16,6 @@ const PRIOR_CAMERA_SIZE := 72.0
 const HudHelpers := preload("res://scripts/hud_helpers.gd")
 const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
 const StoryIntro := preload("res://scripts/story_intro.gd")
-## Map bounds for ground-cell validity checks (the controller clamps with
-## the same constants; never copy the numbers).
-const MinimapView := preload("res://scripts/minimap.gd")
 ## RejectReason discriminant values (declaration order in
 ## crates/grus-sim/src/commands.rs); the bridge reports "no rejection" as -1.
 const REJECT_UNREACHABLE := 3
@@ -255,8 +252,8 @@ func _push_right_release(position: Vector2) -> void:
 	get_tree().root.push_input(release)
 
 func _on_map_cell(cell: Vector2i) -> bool:
-	return cell.x >= 0 and cell.y >= 0 \
-			and cell.x < MinimapView.MAP_WIDTH and cell.y < MinimapView.MAP_HEIGHT
+	var dims := SmokeHelpers.map_dims()
+	return cell.x >= 0 and cell.y >= 0 and cell.x < dims.x and cell.y < dims.y
 
 ## The floor of a pixel's live ground projection, or (-1, -1) when the ray
 ## never reaches walkable map terrain.
@@ -395,11 +392,11 @@ func _find_unit(units: Array[Node], id: int) -> Node3D:
 func _ring(unit: Node3D) -> MeshInstance3D:
 	return unit.get_node("SelectionRing") as MeshInstance3D
 
-## The minimap draws the 128x96 world bitmap across its scaled control rect;
-## tests convert a world cell into the real click point the same way a player
-## clicking the visible map would.
+## The minimap draws the W×H world bitmap across its scaled control rect;
+## tests convert a world cell into the real click point through the same
+## normalized mapping a player clicking the visible map would use.
 func _minimap_click_point(minimap: Control, cell: Vector2) -> Vector2:
-	return minimap.get_global_rect().position + cell * (minimap.size / Vector2(128.0, 96.0))
+	return minimap.call("cell_to_global", cell)
 
 ## A worker click point is physically usable only when it is inside the
 ## viewport, outside every HUD mouse-stop surface, and the controller's real
@@ -1037,18 +1034,25 @@ func _move_scout(unit_id: int, target: Vector2, what: String) -> bool:
 func _cell_state(states: PackedInt32Array, cell: Vector2i) -> int:
 	return states[cell.y * 128 + cell.x]
 
-## Fog overlay buffers are authoritative only once the overlay's _process
-## consumed the same visibility revision the bridge reports; a marching
-## scout keeps the revision ticking ahead of it. Returns the snapshot the
-## overlay actually rendered, or {} after a loud failure.
+## Fog overlay buffers are authoritative only once every visibility
+## consumer — the fog overlay, the ruins reveal and the minimap bitmap —
+## has consumed the same live visibility revision; each records `_revision`
+## only after validating and applying the payload. A marching scout keeps
+## the revision ticking ahead of them. Returns the snapshot the consumers
+## actually rendered, or {} after a loud failure.
 func _settled_fog_snapshot(where: String) -> Dictionary:
 	var fog := get_node("Main/Battlefield/FogOfWar")
+	var ruins := get_node("Main/Battlefield/Ruins")
+	var minimap := get_node("Main/HUD/Minimap")
 	for _attempt in range(8):
 		var synced := func() -> bool:
 			var revision := int(GrusBridge.visibility_revision())
-			return revision >= 0 and int(fog.get("_revision")) == revision
+			return revision >= 0 \
+					and int(fog.get("_revision")) == revision \
+					and int(ruins.get("_revision")) == revision \
+					and int(minimap.get("_revision")) == revision
 		if not await _wait_until(synced, 30.0,
-				"%s: fog overlay never consumed the bridge visibility revision" % where):
+				"%s: visibility consumers never consumed the bridge revision" % where):
 			return {}
 		var snap: Dictionary = GrusBridge.visibility_snapshot()
 		if int(snap.get("revision", -1)) == int(fog.get("_revision")):
@@ -5516,10 +5520,11 @@ func _run() -> void:
 			camera.position, clamped_edge_camera])
 		return
 	var clamped_center = gesture_controller.call("_ground_target", viewport_size * 0.5)
+	var clamped_dims := SmokeHelpers.map_dims()
 	_push_right_release(gesture_ground + Vector2(3100.0, 0.0))
 	if clamped_center == null \
-			or clamped_center.x < 0.0 or clamped_center.x > float(MinimapView.MAP_WIDTH) \
-			or clamped_center.y < 0.0 or clamped_center.y > float(MinimapView.MAP_HEIGHT):
+			or clamped_center.x < 0.0 or clamped_center.x > float(clamped_dims.x) \
+			or clamped_center.y < 0.0 or clamped_center.y > float(clamped_dims.y):
 		_fail("a right drag panned the viewport center off the map: %s" % [clamped_center])
 		return
 	camera.position = clamp_home

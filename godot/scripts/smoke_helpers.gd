@@ -25,6 +25,13 @@ static func footprint_anchor(view: Node3D) -> Vector2i:
 		int(view.global_position.x - view.scale.x * 0.5),
 		int(view.global_position.z - view.scale.z * 0.5))
 
+## The authored map shape (width, height) from the bridge's static layout
+## snapshot — fixture constants, identical pre-seed and after every reset,
+## so dimension-coupled checks derive from it instead of copying numbers.
+static func map_dims() -> Vector2i:
+	var layout: Dictionary = GrusBridge.map_layout_snapshot()
+	return Vector2i(int(layout.get("width", 0)), int(layout.get("height", 0)))
+
 ## Pre-wave Playing smokes must finish before the first 300 simulated-second
 ## preparation countdown expires. A launched wave means the fixture choreo-
 ## graphy ran long enough for alien combat to intrude, which is a smoke
