@@ -6340,9 +6340,14 @@ func _run() -> void:
 
 	var start := unit_one.global_position
 	# Open ground west of the core, RC-relative so the probe target tracks
-	# the authored layout at any map size.
+	# the authored layout at any map size. The migrated target must still
+	# project to open clickable ground at the restored framing — a bare
+	# unproject click would silently land on HUD or off-viewport ground.
 	var move_rc := SmokeHelpers.research_center()
 	var target := Vector3(move_rc.x - 33.5, 0.0, move_rc.y + 0.5)
+	if SmokeHelpers.default_view_clearance(camera, get_node("Main/HUD"), target) < 0.0:
+		_fail("the unit-1 move probe target is not clickable at the restored framing")
+		return
 	_mouse_click(camera.unproject_position(target), MOUSE_BUTTON_RIGHT)
 
 	for _frame in range(80):

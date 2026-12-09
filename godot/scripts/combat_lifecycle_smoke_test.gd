@@ -1321,11 +1321,14 @@ func _run() -> void:
 	# Re-verify the clickable projection on the settled camera right before
 	# the armed press: the menu navigation and sim waits since the recenter
 	# cannot have moved it, but a covered projection here would dispatch
-	# nothing — fail loudly instead of pressing into HUD.
-	var defender_screen := defender_click
+	# nothing — fail loudly instead of pressing into HUD. The screen point
+	# is reprojected from the live world target at press time: `defender_click`
+	# was sampled before the menu navigation and sim waits, so a moved
+	# camera would leave it stale.
 	if SmokeHelpers.default_view_clearance(_main.camera, _main.get_node("HUD"), defender_world) < 0.0:
 		_fail("the defender attack-move destination lost its clickable projection before the armed press")
 		return
+	var defender_screen: Vector2 = _main.camera.unproject_position(defender_world)
 	# The armed press must queue nothing: only a drained tick makes that
 	# provable, because a queued leak publishes its feedback batch at the
 	# start of the next fixed step. The release dispatches the armed
@@ -1560,29 +1563,32 @@ func _run() -> void:
 	# cases default_view_clearance reports. Any of them sends the real
 	# minimap jump — its click snaps the camera — then the projection is
 	# re-verified before the right-click: at most two recenters, every
-	# settle required to finish, and a freed target re-picked, so an
-	# unfixable framing or dead target fails loudly instead of clicking
-	# through HUD or reading a freed node.
+	# settle required to finish, and a freed or fog-hidden target re-picked,
+	# so an unfixable framing or dead target fails loudly instead of
+	# clicking through HUD or reading a freed node.
 	var target_screen := Vector2.ZERO
 	var click_ready := false
 	for _recenter in range(3):
-		if not is_instance_valid(target):
+		if not is_instance_valid(target) or not target.is_visible_in_tree():
 			# The recentering waits are enough for the defense to kill the
-			# scouted alien — its view frees with the sim entity — so
-			# re-pick the revealed target with a bounded retry rather than
-			# read a freed node.
+			# scouted alien — its view frees with the sim entity — and fog
+			# can hide a survivor the scout's vision no longer covers while
+			# its view stays valid. Re-pick the revealed target with a
+			# bounded retry rather than read a freed node or click ground
+			# the fog-gated pick path can never resolve.
 			for _pick in range(6):
 				await get_tree().process_frame
 				if _visible_alien(target_box):
 					target = target_box["view"]
 					break
-		if is_instance_valid(target) \
+		if is_instance_valid(target) and target.is_visible_in_tree() \
 				and SmokeHelpers.default_view_clearance(attack_camera, attack_hud,
 						target.global_position) >= 0.0:
 			target_screen = attack_camera.unproject_position(target.global_position)
 			click_ready = true
 			break
-		if _recenter == 2 or not is_instance_valid(target):
+		if _recenter == 2 or not is_instance_valid(target) \
+				or not target.is_visible_in_tree():
 			break
 		SmokeHelpers.push_mouse_click(get_tree(),
 			_minimap.call("cell_to_global",
