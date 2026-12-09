@@ -24,6 +24,11 @@ var _fx: Node3D
 var _actions_before_journey := 0
 var _saw_attack_pose := false
 var _minimap: Control
+## Wave-smoke stage-5 gate: true only while this journey sits in the
+## bridge-only defeat wait below — the one stretch that polls session phase
+## without touching the HUD or injecting input, so the concurrent
+## presentation probes may mutate presentation state there safely.
+var _defeat_wait_open := false
 ## Summed _process delta: the WASD regression's frame clock. The controller
 ## pans with the same per-frame delta, so displacement / Σdelta over exactly
 ## the held frames is the pan speed at any host load or sim speed.
@@ -1250,7 +1255,13 @@ func _run() -> void:
 		_fail("failed to set a readable speed for the warning/combat window")
 		return
 	var scout := _find_view("unit_views", "unit_id", 4)
-	var scout_target := Vector2(anchor.x, anchor.y + 22.0)
+	# The scout holds ten cells north of the defender line — the same
+	# RC-relative staging the defenders use below — so its reveal bubble
+	# overlaps theirs at any authored map size. entry+22 only coincided with
+	# that on the 128x96 layout; on 256x192 it sat ~48 cells outside their
+	# 10-cell vision and the attack orders dropped the tick targets left
+	# team sight.
+	var scout_target := Vector2(anchor.x, SmokeHelpers.research_center().y - 26.0)
 	var scout_revision := int(GrusBridge.command_feedback_revision())
 	if not GrusBridge.move_units(PackedInt32Array([4]), scout_target):
 		_fail("scout move toward the announced entry was not queued")
@@ -1333,26 +1344,47 @@ func _run() -> void:
 	# provable, because a queued leak publishes its feedback batch at the
 	# start of the next fixed step. The release dispatches the armed
 	# attack-move at the press point.
-	var guard_arm_revision := int(GrusBridge.command_feedback_revision())
-	var guard_arm_tick0 := int(GrusBridge.sim_tick())
-	_main.command_status.text = "<no command issued>"
-	_push_right_press(defender_screen)
-	# The press is still held here, so its timeout must release it before
-	# reporting (R17: nothing injected stays held past a failure report).
-	if not await _wait_sim_ticks(guard_arm_tick0, 2, 10.0):
+	# The wave smoke's concurrent presentation probes can transiently swallow
+	# one release — a HUD modal or a mask-less motion drops the held gesture
+	# while the armed order survives. Re-press through the same real path
+	# (bounded) instead of weakening the queued-status contract; every
+	# attempt still proves press queues nothing and release queues the move.
+	var guard_arm_revision := 0
+	var attack_move_queued := false
+	for _attempt in range(3):
+		if str(_main._armed_order) != "attack_move":
+			_fail("the Guard attack-move arming was lost before press attempt %d" % _attempt)
+			return
+		if bool(_main.get("_right_pressed")):
+			# A swallowed release can leave the gesture latched: clear it
+			# through the real release path before re-pressing.
+			_push_right_release(defender_screen)
+			await get_tree().process_frame
+		guard_arm_revision = int(GrusBridge.command_feedback_revision())
+		var guard_arm_tick0 := int(GrusBridge.sim_tick())
+		_main.command_status.text = "<no command issued>"
+		_push_right_press(defender_screen)
+		# The press is still held here, so its timeout must release it before
+		# reporting (R17: nothing injected stays held past a failure report).
+		if not await _wait_sim_ticks(guard_arm_tick0, 2, 10.0):
+			_push_right_release(defender_screen)
+			_fail("the Guard attack-move press's sim never drained past the press (waited 10s)")
+			return
+		if str(_main.command_status.text) != "<no command issued>" \
+					or int(GrusBridge.command_feedback_revision()) != guard_arm_revision:
+			_push_right_release(defender_screen)
+			_fail("the armed right press dispatched a command: %s" % _main.command_status.text)
+			return
+		# The "queued" text is a synchronous transient written inside the input
+		# dispatch itself; _process later mirrors the real verdict over it. Read
+		# it before any frame await — under fps throttling several physics ticks
+		# (and the verdict) can land before the next render pass.
 		_push_right_release(defender_screen)
-		_fail("the Guard attack-move press's sim never drained past the press (waited 10s)")
-		return
-	if str(_main.command_status.text) != "<no command issued>" \
-				or int(GrusBridge.command_feedback_revision()) != guard_arm_revision:
-		_fail("the armed right press dispatched a command: %s" % _main.command_status.text)
-		return
-	# The "queued" text is a synchronous transient written inside the input
-	# dispatch itself; _process later mirrors the real verdict over it. Read
-	# it before any frame await — under fps throttling several physics ticks
-	# (and the verdict) can land before the next render pass.
-	_push_right_release(defender_screen)
-	if str(_main.command_status.text) != "Attack-move queued":
+		if str(_main.command_status.text) == "Attack-move queued":
+			attack_move_queued = true
+			break
+		await get_tree().process_frame
+	if not attack_move_queued:
 		_fail("controller ground right-click did not queue the announced-entry attack-move: %s" % [_main.command_status.text])
 		return
 	if not await _wait_until(
@@ -1519,11 +1551,13 @@ func _run() -> void:
 	# windowed renderer's ~4.5 FPS: the metadata-stamp pass that first makes
 	# alien views countable can lag the spawn by ~2 wall-s, and at 5x (or even
 	# 1x) the swarm uses that window to march several cells toward the scout.
-	# The scout therefore waits beyond the whole slot spread (anchor+22 keeps
-	# every spawn slot >=2.5 cells outside its 10-cell vision), and 0.25x (the
-	# smoke_test gate-corridor precedent for render-paced sampling) pins the
-	# remaining drift under ~2 cells. The 5x combat march resumes right after
-	# the check.
+	# The scout therefore waits on its RC-relative staging ten cells north of
+	# the defender line — the same core-relative post the defenders use, so
+	# the scout↔defender vision overlap holds at any authored map size — and
+	# 0.25x (the smoke_test gate-corridor precedent for render-paced sampling)
+	# pins the remaining drift under ~2 cells. The hidden-aliens census below
+	# is the guard that the spawn-slot band still sits outside its vision.
+	# The 5x combat march resumes right after the check.
 	GrusBridge.set_sim_speed(0.25)
 	if not await _wait_until(func(): return _alien_views().size() >= 10, 5.0,
 			"live wave aliens never reached the Godot view tree"):
@@ -1550,8 +1584,27 @@ func _run() -> void:
 
 	# An ordinary direct-attack command lets the trained defender kill an
 	# actual Swarmer; its real catalogue reward must reach the shared stockpile.
+	# Pick the revealed alien nearest the defender line: first-in-group
+	# order is arbitrary and can name a scout-bubble straggler the guards
+	# cannot reach before the strike deadline, while the nearest revealed
+	# alien is the one the attack-move fight is already on. The pick and
+	# the click run at 1x — at 5x an advancing alien outruns the projected
+	# point between unproject and the pushed click, so the order can land
+	# on a different alien and never strike the picked id.
+	if not GrusBridge.set_sim_speed(1.0):
+		_fail("failed to slow the sim for the alien pick/click window")
+		return
 	var target_box := {"view": null}
-	if not _visible_alien(target_box):
+	var nearest_d := INF
+	for alien in _alien_views():
+		if not alien.is_visible_in_tree():
+			continue
+		var d := alien.global_position.distance_to(
+			Vector3(defender_target.x, 0.0, defender_target.y))
+		if d < nearest_d:
+			nearest_d = d
+			target_box["view"] = alien
+	if target_box["view"] == null:
 		_fail("no visible live alien target after the scout reveal")
 		return
 	var target: Node3D = target_box["view"]
@@ -1625,6 +1678,9 @@ func _run() -> void:
 			func(): return int(GrusBridge.command_feedback_revision()) > attack_revision \
 					and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
 			10.0, "simulation rejected the live-alien attack"):
+		return
+	if not GrusBridge.set_sim_speed(5.0):
+		_fail("failed to restore the combat march speed after the alien attack")
 		return
 	if not await _wait_until(func(): return bool(strike["seen"]) or bool(strike["done"]),
 			20.0, "the strike observer never finished"):
@@ -1897,7 +1953,24 @@ func _run() -> void:
 		return
 	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
-	var ghost_anchor := SmokeHelpers.ring_anchor("Bunkhouse", _building_view(1),
+	# The combat legs leave the camera on the fight lane; the Bunkhouse ring
+	# probe only validates candidates whose projection clears the HUD, so
+	# jump the camera onto the Research Center cell through the real minimap
+	# path first — on the wider map the ring's far cells sit outside the
+	# lane framing. The minimap owns its click (camera shift + accept_event),
+	# so the armed placement survives it.
+	var rc_view := _building_view(1)
+	var rc_center := Vector3(rc_view.global_position.x, 0.0, rc_view.global_position.z)
+	SmokeHelpers.push_mouse_click(get_tree(),
+		_minimap.call("cell_to_global", Vector2(rc_center.x, rc_center.z)),
+		MOUSE_BUTTON_LEFT)
+	if not await SmokeHelpers.camera_settled(get_tree(), _main.camera):
+		_fail("the armed-Result probe's minimap recenter never settled the camera")
+		return
+	if SmokeHelpers.default_view_clearance(_main.camera, _main.get_node("HUD"), rc_center) < 0.0:
+		_fail("the Research Center never re-projected clear of the HUD for the armed-Result probe")
+		return
+	var ghost_anchor := SmokeHelpers.ring_anchor("Bunkhouse", rc_view,
 		_main.camera, _main.get_node("HUD"))
 	if ghost_anchor.x < 0:
 		_fail("no valid visible Bunkhouse cell outside the HUD for the armed-Result probe")
@@ -1920,8 +1993,15 @@ func _run() -> void:
 	if not GrusBridge.set_sim_speed(armed_probe_march):
 		_fail("failed to restore the combat march after the armed-Result probe")
 		return
-	if not await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Result", 45.0,
-			"surviving aliens never destroyed the sole Research Center"):
+	# The only input-free Playing window left in the journey: this wait polls
+	# the bridge's session phase alone, so the wave smoke's concurrent
+	# presentation probes may run their HUD/input mutations here without
+	# colliding with a real click, drag or key leg.
+	_defeat_wait_open = true
+	var defeat_reached := await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Result", 45.0,
+			"surviving aliens never destroyed the sole Research Center")
+	_defeat_wait_open = false
+	if not defeat_reached:
 		return
 	if not await _wait_until(func():
 			return str(_main.get("_menu")) == "root" \
