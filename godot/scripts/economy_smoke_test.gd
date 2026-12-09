@@ -1076,10 +1076,14 @@ func _select_unit(unit_id: int, gated := false) -> bool:
 			unit_id, attempt, _camera.unproject_position(view_position))
 		_mouse_click(screen, MOUSE_BUTTON_LEFT)
 		# Test-only vanish probe: free the isolated island UnitView between the
-		# click await and the result check. No real gameplay unit is touched.
+		# click dispatch and the result check — only once the click has
+		# provably selected it. Dispatch is synchronous, so selection state is
+		# final on return: an unconfirmed click retries like any other attempt
+		# instead of diagnosing a vanish it never caused.
 		if _staging_vanish_probe and unit_id == 99901:
 			var doomed := _unit_view(unit_id)
-			if doomed != null:
+			var picked := _selected_ids()
+			if doomed != null and picked.size() == 1 and int(picked[0]) == unit_id:
 				doomed.free()
 		await get_tree().process_frame
 		var selected := _selected_ids()
@@ -1259,18 +1263,10 @@ func _staging_arrival_details(unit_id: int, start: Vector3) -> String:
 	var moved := -1.0 if live == null else start.distance_to(live.global_position)
 	return "from=%s moved=%.2f; %s" % [start, moved, _staging_details(unit_id)]
 
-## Clears selection through a real left click on the first open ground cell
-## that holds no unit or building view and no HUD overlay, then proves the
-## selection is empty — the one worker-independent placement prerequisite.
-func _clear_selection_for_placement() -> bool:
-	var main := get_node("Main")
-	var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
-	var viewport_rect := get_viewport().get_visible_rect()
-	# The five authored candidates first; when the live camera framing or an
-	# open panel leaves every one off-screen or covered, scan the same
-	# open-ground apron at a coarse stride — the deselect only needs a real
-	# click on empty world, never a specific cell, and every candidate must
-	# actually project inside the viewport clear of picks and HUD.
+## Open-ground click candidates: the five authored deselect cells first,
+## then the same apron scan at a coarse stride for when the live camera
+## framing or an open panel leaves every one off-screen or covered.
+func _open_ground_candidates() -> Array[Vector2i]:
 	var candidates: Array[Vector2i] = []
 	for cell in _deselect_cells:
 		if cell.x >= 0:
@@ -1282,7 +1278,19 @@ func _clear_selection_for_placement() -> bool:
 			var cell := Vector2i(x, y)
 			if not candidates.has(cell):
 				candidates.append(cell)
-	for cell in candidates:
+	return candidates
+
+## Clears selection through a real left click on the first open ground cell
+## that holds no unit or building view and no HUD overlay, then proves the
+## selection is empty — the one worker-independent placement prerequisite.
+func _clear_selection_for_placement() -> bool:
+	var main := get_node("Main")
+	var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+	var viewport_rect := get_viewport().get_visible_rect()
+	# The deselect only needs a real click on empty world, never a specific
+	# cell, and every candidate must actually project inside the viewport
+	# clear of picks and HUD.
+	for cell in _open_ground_candidates():
 		var screen := _camera.unproject_position(Vector3(cell.x + 0.5, 0.0, cell.y + 0.5))
 		if not viewport_rect.has_point(screen) \
 				or (main.call("_nearest_view", "unit_views", screen, 0) as Node3D) != null \
@@ -2585,9 +2593,15 @@ func _run() -> void:
 		return
 
 	# Isolated presentation-only regression: one synthetic UnitView in
-	# `unit_views` is selected by a real click and freed between the selection
-	# click's awaits. No gameplay unit, command or selection is written
-	# directly; the helper must diagnose the vanished stable id and fail.
+	# `unit_views` is selected by a real click and freed between the
+	# selection click's awaits. No gameplay unit, command or selection is
+	# written directly; the helper must diagnose the vanished stable id and
+	# fail. The probe only counts if the click really selected it first:
+	# the controller's friendly-view index rebuilds once per rendered frame
+	# (an unindexed id would be pruned by _apply_selection before the free),
+	# and the view needs a real clickable projection — the same verified
+	# open-ground scan the deselect leg uses, taken while the probe is
+	# still parked off-view so it cannot contaminate the pick checks.
 	if _staging_vanish_probe:
 		var probe := (load("res://scenes/unit_view.tscn") as PackedScene).instantiate() as Node3D
 		probe.set_meta("unit_id", 99901)
@@ -2595,8 +2609,31 @@ func _run() -> void:
 		probe.visible = true
 		add_child(probe)
 		probe.global_position = Vector3(_staging_cell.x + 0.5, 0.0, _staging_cell.y + 0.5)
+		var probe_main := get_node("Main")
+		if not await _wait_until_at_1x(
+				func(): return (probe_main.call("_friendly_units") as Array).has(probe),
+				5.0, "vanish probe view never entered the controller's friendly index"):
+			return
+		var probe_hud := get_node("Main/HUD")
+		var probe_cell := Vector2i(-1, -1)
+		for cell in _open_ground_candidates():
+			var world := Vector3(cell.x + 0.5, 0.0, cell.y + 0.5)
+			var screen := _camera.unproject_position(world)
+			if SmokeHelpers.default_view_clearance(_camera, probe_hud, world) < 0.0 \
+					or (probe_main.call("_nearest_view", "unit_views", screen, 0) as Node3D) != null \
+					or (probe_main.call("_building_at", screen, 0) as Node3D) != null:
+				continue
+			probe_cell = cell
+			break
+		if probe_cell.x < 0:
+			_fail("vanish probe found no clickable open-ground cell under the authored framing")
+			return
+		probe.global_position = Vector3(probe_cell.x + 0.5, 0.0, probe_cell.y + 0.5)
 		if not await _select_unit(99901):
-			print("GRUS_ECONOMY_STAGING_VANISH_DIAGNOSED")
+			if _unit_view(99901) != null:
+				_fail("vanish probe click never selected unit 99901 — the vanish scenario never ran")
+			else:
+				print("GRUS_ECONOMY_STAGING_VANISH_DIAGNOSED")
 		else:
 			_fail("vanish probe unexpectedly treated a freed unit as selected")
 		if is_instance_valid(probe):
