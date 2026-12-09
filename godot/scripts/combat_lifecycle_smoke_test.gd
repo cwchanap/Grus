@@ -24,11 +24,15 @@ var _fx: Node3D
 var _actions_before_journey := 0
 var _saw_attack_pose := false
 var _minimap: Control
-## Wave-smoke stage-5 gate: true only while this journey sits in the
-## bridge-only defeat wait below — the one stretch that polls session phase
-## without touching the HUD or injecting input, so the concurrent
-## presentation probes may mutate presentation state there safely.
+## Wave-smoke stage-5 handshake: `_defeat_wait_open` marks the window where
+## the concurrent presentation probes may mutate HUD/input state; the wave
+## coroutine raises `_stage5_parked` when it reaches its gate and
+## `_stage5_probes_done` when its copied-snapshot probes have fully
+## returned — the completion handshake that lets this journey freeze the
+## sim for exactly that span so the core cannot die mid-probe.
 var _defeat_wait_open := false
+var _stage5_parked := false
+var _stage5_probes_done := false
 ## Summed _process delta: the WASD regression's frame clock. The controller
 ## pans with the same per-frame delta, so displacement / Σdelta over exactly
 ## the held frames is the pan speed at any host load or sim speed.
@@ -1343,48 +1347,36 @@ func _run() -> void:
 	# The armed press must queue nothing: only a drained tick makes that
 	# provable, because a queued leak publishes its feedback batch at the
 	# start of the next fixed step. The release dispatches the armed
-	# attack-move at the press point.
-	# The wave smoke's concurrent presentation probes can transiently swallow
-	# one release — a HUD modal or a mask-less motion drops the held gesture
-	# while the armed order survives. Re-press through the same real path
-	# (bounded) instead of weakening the queued-status contract; every
-	# attempt still proves press queues nothing and release queues the move.
-	var guard_arm_revision := 0
-	var attack_move_queued := false
-	for _attempt in range(3):
-		if str(_main._armed_order) != "attack_move":
-			_fail("the Guard attack-move arming was lost before press attempt %d" % _attempt)
-			return
-		if bool(_main.get("_right_pressed")):
-			# A swallowed release can leave the gesture latched: clear it
-			# through the real release path before re-pressing.
-			_push_right_release(defender_screen)
-			await get_tree().process_frame
-		guard_arm_revision = int(GrusBridge.command_feedback_revision())
-		var guard_arm_tick0 := int(GrusBridge.sim_tick())
-		_main.command_status.text = "<no command issued>"
-		_push_right_press(defender_screen)
-		# The press is still held here, so its timeout must release it before
-		# reporting (R17: nothing injected stays held past a failure report).
-		if not await _wait_sim_ticks(guard_arm_tick0, 2, 10.0):
-			_push_right_release(defender_screen)
-			_fail("the Guard attack-move press's sim never drained past the press (waited 10s)")
-			return
-		if str(_main.command_status.text) != "<no command issued>" \
-					or int(GrusBridge.command_feedback_revision()) != guard_arm_revision:
-			_push_right_release(defender_screen)
-			_fail("the armed right press dispatched a command: %s" % _main.command_status.text)
-			return
-		# The "queued" text is a synchronous transient written inside the input
-		# dispatch itself; _process later mirrors the real verdict over it. Read
-		# it before any frame await — under fps throttling several physics ticks
-		# (and the verdict) can land before the next render pass.
+	# attack-move at the press point. The wave smoke's stage-5 probes are
+	# serialized into the parent's paused defeat window now, so no
+	# concurrent input can swallow the gesture: settle any latched press
+	# through the real release path, then the FIRST real press/release
+	# must succeed — a retry would let an intermittent dropped player
+	# gesture pass.
+	if bool(_main.get("_right_pressed")):
 		_push_right_release(defender_screen)
-		if str(_main.command_status.text) == "Attack-move queued":
-			attack_move_queued = true
-			break
 		await get_tree().process_frame
-	if not attack_move_queued:
+	var guard_arm_revision := int(GrusBridge.command_feedback_revision())
+	var guard_arm_tick0 := int(GrusBridge.sim_tick())
+	_main.command_status.text = "<no command issued>"
+	_push_right_press(defender_screen)
+	# The press is still held here, so its timeout must release it before
+	# reporting (R17: nothing injected stays held past a failure report).
+	if not await _wait_sim_ticks(guard_arm_tick0, 2, 10.0):
+		_push_right_release(defender_screen)
+		_fail("the Guard attack-move press's sim never drained past the press (waited 10s)")
+		return
+	if str(_main.command_status.text) != "<no command issued>" \
+			or int(GrusBridge.command_feedback_revision()) != guard_arm_revision:
+		_push_right_release(defender_screen)
+		_fail("the armed right press dispatched a command: %s" % _main.command_status.text)
+		return
+	# The "queued" text is a synchronous transient written inside the input
+	# dispatch itself; _process later mirrors the real verdict over it. Read
+	# it before any frame await — under fps throttling several physics ticks
+	# (and the verdict) can land before the next render pass.
+	_push_right_release(defender_screen)
+	if str(_main.command_status.text) != "Attack-move queued":
 		_fail("controller ground right-click did not queue the announced-entry attack-move: %s" % [_main.command_status.text])
 		return
 	if not await _wait_until(
@@ -1998,6 +1990,24 @@ func _run() -> void:
 	# presentation probes may run their HUD/input mutations here without
 	# colliding with a real click, drag or key leg.
 	_defeat_wait_open = true
+	if has_method("_verify_warning_presentation"):
+		# Stable-phase handshake: wait until the wave coroutine is parked at
+		# its gate (it is always there by journey end — its live checks ran
+		# minutes ago), then freeze the sim so the core cannot die while the
+		# multi-frame synthetic probes run. Only after _stage5_probes_done
+		# does the real defeat wait resume, so probe mutations can never
+		# overlap the Result asserts below.
+		if not await _wait_until(func(): return _stage5_parked, 30.0,
+				"the wave stage-5 coroutine never parked at its probe gate"):
+			_defeat_wait_open = false
+			return
+		GrusBridge.set_paused(true)
+		var probes_done := await _wait_until(func(): return _stage5_probes_done, 30.0,
+				"the wave stage-5 probes never completed inside the paused window")
+		GrusBridge.set_paused(false)
+		if not probes_done:
+			_defeat_wait_open = false
+			return
 	var defeat_reached := await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Result", 45.0,
 			"surviving aliens never destroyed the sole Research Center")
 	_defeat_wait_open = false

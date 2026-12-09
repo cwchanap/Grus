@@ -538,6 +538,9 @@ func _verify_warning_presentation(main: Node3D) -> void:
 					and not snapshot.get("incoming_zones", []).is_empty(),
 			6.0, "wave border ping never expired inside its warning window"):
 		_stage5_passed = false
+		# No mutating probes will ever run: release the parent's handshake
+		# wait immediately instead of making it poll out its timeout.
+		_stage5_probes_done = true
 		return
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -551,27 +554,33 @@ func _verify_warning_presentation(main: Node3D) -> void:
 	if not bool(_wave_ring.warning) or not _ring_matches(still_warning) or not bool(_glow_visibility()["North"]):
 		_stage5_fail("amber ring/edge glow dropped while incoming_zones still announced North: %s" % [still_warning])
 		return
+	# Real-render evidence of the live North warning while it is still the
+	# authoritative display: after the first wave launches this snapshot is
+	# stale, so the capture must happen here, before the gate.
+	var warning_capture := await SmokeHelpers.capture_frame(get_tree(), "wave-warning")
+	if not warning_capture.is_empty():
+		_stage5_fail(warning_capture)
+		return
 
 	# Everything below mutates presentation state or injects a pointer event.
 	# It may only run while the parent journey sits in its bridge-only defeat
 	# wait — the stretch that polls session phase and never touches the HUD
 	# or real input — or it can swallow a held gesture / cover a live click
 	# exactly like a player input would. The parent opens that window around
-	# its 45 s Result wait; if defeat lands first this fails loudly instead
-	# of corrupting the parent's Result asserts.
-	# The parent's defeat wait opens near the end of its multi-minute
-	# journey, so the gate budget must cover that whole span; if the window
-	# never opens the parent's own empty-marker quit(1) reports first.
-	var quiet_deadline := Time.get_ticks_msec() + 400000
+	# its Result wait, parks this coroutine on `_stage5_parked`, freezes the
+	# sim, and resumes only after `_stage5_probes_done` — a stable-phase
+	# handshake, so the probes can never overlap the parent's Result asserts.
+	# No deadline: every parent await is bounded, so the parent's own
+	# CI-sized journey is the budget — if the window never opens the
+	# parent's empty-marker quit(1) reports first.
+	_stage5_parked = true
 	while not _defeat_wait_open:
-		# Paused is a normal mid-journey state (the parent's real pause legs);
-		# only Start/Result mean the defeat window can never open.
+		# Paused is a normal mid-journey state (the parent's real pause legs
+		# and its probe-window freeze); only Start/Result mean the defeat
+		# window can never open.
 		var phase := str(GrusBridge.session_snapshot().get("phase", ""))
 		if phase != "Playing" and phase != "Paused":
 			_stage5_fail("the stage-5 probe window never opened: session left the match (%s)" % phase)
-			return
-		if Time.get_ticks_msec() > quiet_deadline:
-			_stage5_fail("the stage-5 probe window never opened inside the defeat wait")
 			return
 		await get_tree().physics_frame
 
@@ -669,12 +678,6 @@ func _verify_warning_presentation(main: Node3D) -> void:
 	if not session_errors.is_empty():
 		_stage5_fail(session_errors[0])
 		return
-	# Real-render evidence of the compact card's warning state; writes nothing
-	# unless GRUS_CAPTURE_DIR names a directory.
-	var warning_capture := await SmokeHelpers.capture_frame(get_tree(), "wave-warning")
-	if not warning_capture.is_empty():
-		_stage5_fail(warning_capture)
-		return
 	# HPA-698 access follow-up: the card clears the northwest corridor to its
 	# right at the authored framing; its static tooltip must still answer the
 	# real pointer, not just exist as a property string.
@@ -690,6 +693,9 @@ func _verify_warning_presentation(main: Node3D) -> void:
 	if not _defeat_wait_open:
 		_stage5_fail("the defeat window closed before the stage-5 probes finished")
 		return
+	# Handshake completion: every mutating probe has returned, so the parent
+	# may unpause and let the core die without overlap.
+	_stage5_probes_done = true
 	_stage5_passed = true
 
 func _success_marker() -> String:
