@@ -55,12 +55,23 @@ func _wave_text_fits(control: Control) -> bool:
 	return rich_label.get_content_width() <= rich_label.size.x + 0.5 \
 			and rich_label.get_content_height() <= rich_label.size.y + 0.5
 
-## Plausible minimap anchors for copied warning probes; the live fixture's own
-## anchors are asserted separately below.
-const ZONE_ANCHORS := {
-	"North": Vector2i(64, 0), "East": Vector2i(128, 48),
-	"South": Vector2i(64, 96), "West": Vector2i(0, 48),
-}
+## Cardinal edge-midpoint anchor for a copied warning probe, derived from
+## the live layout dims — the same convention the sim's ENTRY_ZONES table
+## authors (North (w/2,0), East (w-1,h/2), South (w/2,h-1), West (0,h/2)),
+## so the probes track the map at any size. The live fixture's own anchors
+## are asserted separately below.
+func _zone_anchor(zone_name: String) -> Vector2i:
+	var dims := SmokeHelpers.map_dims()
+	match zone_name:
+		"North":
+			return Vector2i(dims.x / 2, 0)
+		"East":
+			return Vector2i(dims.x - 1, dims.y / 2)
+		"South":
+			return Vector2i(dims.x / 2, dims.y - 1)
+		"West":
+			return Vector2i(0, dims.y / 2)
+	return Vector2i(-1, -1)
 
 ## A copied warning snapshot that matches the wave director's own rotation: the
 ## authored wave 20 is three zones and the regular interval is 100 s, so the
@@ -76,7 +87,7 @@ func _wave_warning_probe(snapshot: Dictionary, wave: int, next_wave: int,
 	probe["live_aliens"] = 0
 	var zones: Array = []
 	for zone_name in zone_names:
-		var anchor: Vector2i = ZONE_ANCHORS[zone_name]
+		var anchor := _zone_anchor(zone_name)
 		zones.append({"name": zone_name, "anchor_x": anchor.x, "anchor_y": anchor.y})
 	probe["incoming_zones"] = zones
 	return probe

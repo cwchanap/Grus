@@ -31,7 +31,8 @@ func _pending_ticket_probe(main: Node3D) -> bool:
 	return requests.size() == 1 and str(requests[0].get("kind", "")) == "Bunkhouse"
 
 ## Normal gameplay must actually carry visibility state: a revision >= 1
-## (initial refresh ran), a 128x96 packed payload, the own Research Center
+## (initial refresh ran), a packed payload covering the live layout dims,
+## the own Research Center
 ## cell (stable BuildingId 1) Visible and the far bulk of the map still
 ## Unexplored — the remote-cell probe the removed enemy-base check gave.
 ## Authored entry anchors stay pinned in the sim's visibility tests;
@@ -53,17 +54,21 @@ func _assert_runtime_visibility(where: String) -> bool:
 	if revision < 1:
 		_fail("%s: runtime visibility state absent (revision %d) — runtime must not run full-info" % [where, revision])
 		return false
+	var dims := SmokeHelpers.map_dims()
 	var snap: Dictionary = GrusBridge.visibility_snapshot()
 	if int(snap.get("revision", -1)) != revision \
-			or int(snap.get("width", -1)) != 128 or int(snap.get("height", -1)) != 96:
+			or int(snap.get("width", -1)) != dims.x or int(snap.get("height", -1)) != dims.y:
 		_fail("%s: visibility snapshot metadata mismatch: %s" % [where, snap.keys()])
 		return false
 	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
-	if states.size() != 128 * 96:
-		_fail("%s: visibility snapshot payload is not 128x96: %d" % [where, states.size()])
+	if states.size() != dims.x * dims.y:
+		_fail("%s: visibility snapshot payload is not the live %dx%d layout: %d" % [where, dims.x, dims.y, states.size()])
 		return false
 	var own_cell := SmokeHelpers.cell_of(own)
-	if states[own_cell.y * 128 + own_cell.x] != 2:
+	var stride := int(snap.get("width", 0))
+	if stride <= 0 or own_cell.x < 0 or own_cell.y < 0 \
+			or own_cell.x >= stride or own_cell.y >= states.size() / stride \
+			or states[own_cell.y * stride + own_cell.x] != 2:
 		_fail("%s: own Research Center cell %s is not Visible" % [where, own_cell])
 		return false
 	# The radius-10 reveal covers only the human core, so nearly all of the
@@ -191,12 +196,14 @@ func _run() -> void:
 		# Group membership lands at instantiation; the `building_id` meta is
 		# stamped one bridge Update later — wait for the actual views the
 		# fog assertions below look up, not just the count.
-		if units.size() == 4 and buildings.size() == 1 and resources.size() == 18 \
+		if units.size() == 4 and buildings.size() == 1 \
+				and resources.size() == SmokeHelpers.resource_count() \
 				and _building_view(1) != null:
 			break
 
-	if units.size() != 4 or buildings.size() != 1 or resources.size() != 18:
-		_fail("skirmish startup expected 4 units, 1 building, 18 resources; found %d/%d/%d" % [units.size(), buildings.size(), resources.size()])
+	if units.size() != 4 or buildings.size() != 1 \
+			or resources.size() != SmokeHelpers.resource_count():
+		_fail("skirmish startup expected 4 units, 1 building, %d resources; found %d/%d/%d" % [SmokeHelpers.resource_count(), units.size(), buildings.size(), resources.size()])
 		return
 	if not GrusBridge.has_method("reset_fixture"):
 		_fail("fixture reset bridge is missing")
@@ -341,7 +348,8 @@ func _run() -> void:
 				resource_ids[id] = true
 		if units.size() == 4 and unique_ids.size() == 4 \
 				and buildings.size() == 1 and building_ids.size() == 1 \
-				and resources.size() == 18 and resource_ids.size() == 18:
+				and resources.size() == SmokeHelpers.resource_count() \
+				and resource_ids.size() == SmokeHelpers.resource_count():
 			break
 
 	if units.size() != 4 or unique_ids.size() != 4:
@@ -350,8 +358,9 @@ func _run() -> void:
 	if buildings.size() != 1 or building_ids.size() != 1:
 		_fail("fixture reset expected 1 unique building view: nodes=%d unique_ids=%d" % [buildings.size(), building_ids.size()])
 		return
-	if resources.size() != 18 or resource_ids.size() != 18:
-		_fail("fixture reset expected 18 unique resource views: nodes=%d unique_ids=%d" % [resources.size(), resource_ids.size()])
+	if resources.size() != SmokeHelpers.resource_count() \
+			or resource_ids.size() != SmokeHelpers.resource_count():
+		_fail("fixture reset expected %d unique resource views: nodes=%d unique_ids=%d" % [SmokeHelpers.resource_count(), resources.size(), resource_ids.size()])
 		return
 	for _frame in range(60):
 		if str(main.get("_menu")) == "root" \
@@ -382,7 +391,7 @@ func _run() -> void:
 	if not building_ids.has(1):
 		_fail("fixture reset lost stable BuildingId 1")
 		return
-	for id in range(1, 19):
+	for id in range(1, SmokeHelpers.resource_count() + 1):
 		if not resource_ids.has(id):
 			_fail("fixture reset lost stable ResourceId %d" % id)
 			return
@@ -414,7 +423,7 @@ func _run() -> void:
 		_fail("restarted Research Center fails the catalogue geometry contract: %s" % restarted_error)
 		return
 	# Post-reset fog rides the settled view tree: the fresh fixture must
-	# boot the same 128x96 visibility payload as the first setup.
+	# boot the same live-layout visibility payload as the first setup.
 	if not await _assert_runtime_visibility("restart"):
 		return
 	if not _assert_map_layout("restart", resources.size()):
@@ -487,5 +496,7 @@ func _run() -> void:
 		_fail(wave_error)
 		return
 
-	print("GRUS_RESET_SMOKE_OK units=4 buildings=1 resources=18 stockpile=200/300/150/0 population=4/10 fog=128x96 pre_wave=true heat=15/10/100%")
+	var marker_dims := SmokeHelpers.map_dims()
+	print("GRUS_RESET_SMOKE_OK units=4 buildings=1 resources=%d stockpile=200/300/150/0 population=4/10 fog=%dx%d pre_wave=true heat=15/10/100%%" % [
+		SmokeHelpers.resource_count(), marker_dims.x, marker_dims.y])
 	get_tree().quit(0)

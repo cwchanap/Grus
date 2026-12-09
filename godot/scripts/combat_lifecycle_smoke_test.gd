@@ -489,11 +489,18 @@ func _select_guards(guards: Array[Node3D], guard_ids: PackedInt32Array) -> bool:
 			return false
 	return true
 
+## Open ground west of the core for parked builders and rejected-move
+## probes: the RC footprint center plus the authored (-34,-4) offset,
+## reproducing the original 128x96 cell at any map size.
+func _probe_move_goal() -> Vector2:
+	return SmokeHelpers.research_center() + Vector2(-34.0, -4.0)
+
 func _fixture_views_settled() -> bool:
 	var units := get_tree().get_nodes_in_group("unit_views")
 	var buildings := get_tree().get_nodes_in_group("building_views")
 	var resources := get_tree().get_nodes_in_group("resource_views")
-	if units.size() != 4 or buildings.size() != 1 or resources.size() != 18:
+	if units.size() != 4 or buildings.size() != 1 \
+			or resources.size() != SmokeHelpers.resource_count():
 		return false
 	for id in range(1, 5):
 		if _find_view("unit_views", "unit_id", id) == null:
@@ -980,7 +987,7 @@ func _snapshot_has_safe_surface(snapshot: Dictionary) -> bool:
 	return true
 
 func _success_marker() -> String:
-	return "GRUS_COMBAT_LIFECYCLE_SMOKE_OK stage=restart-fresh fixture=4/1/18 warning=North live_aliens=true fog=hidden_then_revealed markers=visibility_gated controller_attack_move=accepted controller_visible_alien_right_click=accepted right_click_target=guard_event_readback crystal_reward=1 pause_frozen=true result=alien_defeat result_reject=session_locked restart_wave_reset=true research_boundary=analyze_reject8_zero_crystal research_progress=20x_advancing restart_research=zero blip_cue=counted_throttled_cleared"
+	return "GRUS_COMBAT_LIFECYCLE_SMOKE_OK stage=restart-fresh fixture=4/1/%d warning=North live_aliens=true fog=hidden_then_revealed markers=visibility_gated controller_attack_move=accepted controller_visible_alien_right_click=accepted right_click_target=guard_event_readback crystal_reward=1 pause_frozen=true result=alien_defeat result_reject=session_locked restart_wave_reset=true research_boundary=analyze_reject8_zero_crystal research_progress=20x_advancing restart_research=zero blip_cue=counted_throttled_cleared" % SmokeHelpers.resource_count()
 
 func _run() -> void:
 	var window := get_window()
@@ -1000,7 +1007,7 @@ func _run() -> void:
 		_fail("failed to accelerate the sim")
 		return
 	if not await _wait_until(_fixture_views_settled, 20.0,
-			"one-base fixture never settled to 4 units / 1 building / 18 resources"):
+			"one-base fixture never settled to 4 units / 1 building / %d resources" % SmokeHelpers.resource_count()):
 		return
 
 	var initial_wave: Dictionary = GrusBridge.wave_snapshot()
@@ -1024,7 +1031,7 @@ func _run() -> void:
 				and not _button("HUD/SessionPanel/QuitButton").visible):
 		_fail("Start overlay is not up during the Start phase")
 		return
-	if not GrusBridge.move_units(PackedInt32Array([1]), Vector2(30, 44)):
+	if not GrusBridge.move_units(PackedInt32Array([1]), _probe_move_goal()):
 		_fail("bridge refused to queue the Start-phase probe command")
 		return
 	if not await _wait_until(
@@ -1170,7 +1177,7 @@ func _run() -> void:
 	# Automatic staffing leaves the Barracks builders on its perimeter, where
 	# the Guards' drag rectangle around the new producer would capture them.
 	# Park them on open ground first so the drag selects exactly the Guards.
-	if not GrusBridge.move_units(PackedInt32Array([1, 2, 3]), Vector2(30, 44)):
+	if not GrusBridge.move_units(PackedInt32Array([1, 2, 3]), _probe_move_goal()):
 		_fail("Barracks builders could not be parked clear of the defender drag box")
 		return
 	for _guard in 3:
@@ -1233,10 +1240,10 @@ func _run() -> void:
 			func(): return scout.global_position.distance_to(Vector3(scout_target.x, 0.0, scout_target.y)) < 2.0,
 			15.0, "scout never reached its warning-derived position"):
 		return
-	# North-of-the-city staging point, far enough south that its projection
-	# clears the re-laid-out top research card: a click aimed under a HUD
-	# STOP surface would be swallowed rather than exercising the order.
-	var defender_target := Vector2(anchor.x, anchor.y + 32.0)
+	# Defender staging: 16 cells north of the core on the announced north
+	# lane's x — core-centered like the scout reveal target, not entry+32,
+	# so the same relative post holds at any authored map size.
+	var defender_target := Vector2(anchor.x, SmokeHelpers.research_center().y - 16.0)
 	if not await _select_guards(guards, guard_ids):
 		return
 	# Keyboard Attack-move must also leave an active build placement; these are
@@ -1503,28 +1510,55 @@ func _run() -> void:
 		_fail("no visible live alien target after the scout reveal")
 		return
 	var target: Node3D = target_box["view"]
-	# The approved layout's research card covers the northern approach at the
-	# default framing. Recenter through the minimap's own real click path when
-	# the alien projects under a HUD surface; the click then lands on open
-	# world center where a player could actually attack it.
-	var target_screen: Vector2 = _main.camera.unproject_position(target.global_position)
-	if SmokeHelpers.hud_rects(_main.get_node("HUD")).any(func(rect: Rect2) -> bool: return rect.has_point(target_screen)):
+	var attack_camera: Camera3D = _main.camera
+	var attack_hud: Node = _main.get_node("HUD")
+	var attack_viewport := Rect2(Vector2.ZERO,
+		attack_camera.get_viewport().get_visible_rect().size)
+	# The attack click must land on open world: a behind-camera, off-screen
+	# or HUD-covered projection is just as unclickable as the approved
+	# layout's research card over the northern approach. Any of the three
+	# sends the real minimap jump — its click snaps the camera — then the
+	# projection is re-verified before the right-click, bounded to two
+	# recenters so an unfixable framing fails loudly instead of clicking
+	# through HUD.
+	var target_screen := Vector2.ZERO
+	var click_ready := false
+	for _attempt in range(2):
+		if is_instance_valid(target) and not attack_camera.is_position_behind(target.global_position):
+			target_screen = attack_camera.unproject_position(target.global_position)
+			var covered := not attack_viewport.has_point(target_screen) \
+				or SmokeHelpers.hud_rects(attack_hud).any(
+					func(rect: Rect2) -> bool: return rect.has_point(target_screen))
+			if not covered:
+				click_ready = true
+				break
+		if _attempt == 1 or not is_instance_valid(target):
+			break
 		var minimap := _main.get_node("HUD/Minimap") as Control
 		SmokeHelpers.push_mouse_click(get_tree(),
 			minimap.call("cell_to_global",
 				Vector2(target.global_position.x, target.global_position.z)),
 			MOUSE_BUTTON_LEFT)
-		await get_tree().process_frame
-		await get_tree().process_frame
-		if not is_instance_valid(target):
-			# The recentering click's frame wait is enough for the defense to
-			# kill the scouted alien — its view frees with the sim entity, so
-			# re-pick the revealed target rather than read a freed node.
-			if not _visible_alien(target_box):
-				_fail("the revealed alien died before the attack could be clicked")
-				return
-			target = target_box["view"]
-		target_screen = _main.camera.unproject_position(target.global_position)
+		# The jump snaps the camera and resets physics interpolation; wait
+		# for the rendered transform to settle so the reprojected point is
+		# the one the next click will hit.
+		for _frame in range(30):
+			await get_tree().process_frame
+			if attack_camera.get_global_transform_interpolated().is_equal_approx(attack_camera.global_transform):
+				break
+		# The recentering click's frame wait is enough for the defense to
+		# kill the scouted alien — its view frees with the sim entity, so
+		# re-pick the revealed target with a bounded retry rather than read
+		# a freed node.
+		for _pick in range(6):
+			if is_instance_valid(target):
+				break
+			await get_tree().process_frame
+			if _visible_alien(target_box):
+				target = target_box["view"]
+	if not click_ready or not is_instance_valid(target):
+		_fail("the revealed alien never projected to an open clickable point")
+		return
 	var target_id := int(target.get_meta("unit_id", -1))
 	var crystals_before := int(GrusBridge.economy_snapshot().get("crystals", -1))
 	var attack_revision := int(GrusBridge.command_feedback_revision())
@@ -2193,7 +2227,7 @@ func _run() -> void:
 		return
 	var actual_result: Dictionary = GrusBridge.session_snapshot()
 	hud.call("refresh_session", str(actual_result.get("phase", "")), int(actual_result.get("winner_team", -1)))
-	if not GrusBridge.move_units(PackedInt32Array([1]), Vector2(30, 44)):
+	if not GrusBridge.move_units(PackedInt32Array([1]), _probe_move_goal()):
 		_fail("bridge refused to queue the Result-phase probe command")
 		return
 	if not await _wait_until(
@@ -2248,7 +2282,7 @@ func _run() -> void:
 			"restart never re-settled to the exact fresh 4-unit fixture"):
 		return
 	if get_tree().get_nodes_in_group("building_views").size() != 1 \
-			or get_tree().get_nodes_in_group("resource_views").size() != 18:
+			or get_tree().get_nodes_in_group("resource_views").size() != SmokeHelpers.resource_count():
 		_fail("restart left a stale building/resource view")
 		return
 	for unit in get_tree().get_nodes_in_group("unit_views"):
