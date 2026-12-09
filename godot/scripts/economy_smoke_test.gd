@@ -256,6 +256,10 @@ func _journey_viewport_size() -> Vector2i:
 func _click_view(view: Node3D, button: int, fog_settle := false) -> void:
 	var march := _slow_for_input()
 	_mouse_click(_camera.unproject_position(view.global_position), button)
+	# A physics frame is the dispatch boundary: rendered frames can outpace
+	# physics ticks, so the settle reads below must not run while the
+	# buffered press is still in flight.
+	await get_tree().physics_frame
 	await get_tree().process_frame
 	await get_tree().process_frame
 	# Extra frame only for fog-gated targets whose view was recently
@@ -267,6 +271,9 @@ func _click_view(view: Node3D, button: int, fog_settle := false) -> void:
 func _click_world(point: Vector2, button: int) -> void:
 	var march := _slow_for_input()
 	_mouse_click(_camera.unproject_position(Vector3(point.x + 0.25, 0.0, point.y + 0.25)), button)
+	# Same dispatch boundary as _click_view: the physics frame flushes the
+	# buffered press before the settle reads.
+	await get_tree().physics_frame
 	await get_tree().process_frame
 	await get_tree().process_frame
 	_restore_march(march)
@@ -385,19 +392,30 @@ func _right_drag_pan(press_pos: Vector2, pointer_delta: Vector2) -> void:
 ## must see the post-jump camera); false fails loudly without clicking.
 func _click_world_visible(point: Vector2, button: int, in_cell_offset := 0.25,
 		pre_dispatch := Callable()) -> void:
+	# The whole drain/recenter/verify/click/restore sequence rides input
+	# speed: at the 20x march each awaited frame burns several sim-seconds
+	# on a slow renderer — the same overrun the buffered-input drain itself
+	# guards against. March resumes only after the framing is home.
+	var march := _slow_for_input()
 	var screen := await _world_click_screen_visible(point, in_cell_offset)
 	if screen == Vector2.INF:
+		_restore_march(march)
 		_fail("the world click %s never projected to an open clickable point" % point)
 		return
 	if pre_dispatch.is_valid() and not pre_dispatch.call():
+		_restore_march(march)
 		_fail("the world click %s failed its pre-dispatch check" % point)
 		return
-	var march := _slow_for_input()
 	_mouse_click(screen, button)
-	await get_tree().process_frame
-	await get_tree().process_frame
+	# Physics frames are the dispatch boundary: rendered frames can outpace
+	# physics ticks, so the press/release must flush while the camera still
+	# holds the verified framing — a late flush under the restored view
+	# would scan different ground.
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	var restored := await _restore_view_framing(screen)
 	_restore_march(march)
-	if not await _restore_view_framing(screen):
+	if not restored:
 		_fail("the world click's framing restore never settled")
 
 ## The far northwest expansion salvage boots behind the top bar at the
@@ -882,7 +900,12 @@ func _select_unoccluded_unit(unit_id: int, timeout_s: float) -> bool:
 				# would misjudge the attempt and burn another gather cycle
 				# waiting for the next stationary window. At 1x these confirm
 				# frames cost ~0.2 sim-s each; the march speed resumes as soon
-				# as the id resolves either way.
+				# as the id resolves either way. The physics-frame await first
+				# guarantees the buffered press actually dispatched: rendered
+				# frames can outpace physics ticks, so a process-frame read
+				# can still see pre-click selection and leave the press in
+				# flight to land under a later camera framing.
+				await get_tree().physics_frame
 				var confirmed := false
 				for _confirm in 8:
 					await get_tree().process_frame
@@ -984,20 +1007,30 @@ func _clear_selection_for_miss_probe(unit_id: int) -> bool:
 	# The staging apron sits off the authored framing: take the same
 	# visibility-honest path as the staging Move — real minimap recenter,
 	# verified projection, deselect click, framing restored — then prove the
-	# post-jump point still picks no unit or building.
+	# post-jump point still picks no unit or building. The whole
+	# drain/jump/click/restore sequence rides input speed: at march speed
+	# each awaited frame burns sim-seconds the pre-wave budget cannot
+	# spare.
+	var march := _slow_for_input()
 	var screen := await _world_click_screen_visible(Vector2(_staging_cell), 0.5)
 	if screen == Vector2.INF:
+		_restore_march(march)
 		_fail("miss probe clear point never projected to an open clickable view")
 		return false
 	if (main.call("_nearest_view", "unit_views", screen, 0) as Node3D) != null \
 			or (main.call("_building_at", screen, 0) as Node3D) != null:
+		_restore_march(march)
 		_fail("miss probe clear point %s is not open ground for unit %d" % [
 			screen, unit_id])
 		return false
 	_mouse_click(screen, MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if not await _restore_view_framing(screen):
+	# Physics frames are the dispatch boundary for the buffered press;
+	# rendered frames can outpace physics ticks.
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	var restored := await _restore_view_framing(screen)
+	_restore_march(march)
+	if not restored:
 		_fail("miss probe framing restore never settled")
 		return false
 	var selected := _selected_ids()
@@ -1036,7 +1069,11 @@ func _select_unit(unit_id: int, gated := false) -> bool:
 		var screen := _staging_click_point(
 			unit_id, attempt, _camera.unproject_position(view_position))
 		_mouse_click(screen, MOUSE_BUTTON_LEFT)
-		await get_tree().process_frame
+		# A physics frame is the dispatch boundary: rendered frames can
+		# outpace physics ticks, so process-frame waits can read selection
+		# before the buffered press lands and leave it in flight to select
+		# (or deselect) under a later camera framing.
+		await get_tree().physics_frame
 		# Test-only vanish probe: free the isolated island UnitView between the
 		# click await and the result check. No real gameplay unit is touched.
 		if _staging_vanish_probe and unit_id == 99901:
@@ -1083,6 +1120,10 @@ func _stop_unit(unit_id: int, gated := false) -> bool:
 		return false
 	var stop_march := _slow_for_input()
 	_key_tap(KEY_E)
+	# Physics frame is the buffered-input dispatch boundary: rendered
+	# frames can outpace physics ticks, so the Stop must flush before the
+	# Idle poll starts or it can land inside a later leg.
+	await get_tree().physics_frame
 	await get_tree().process_frame
 	_restore_march(stop_march)
 	# Correlated Stop result: a worker (non-empty task snapshot) must be Idle,
@@ -1156,8 +1197,14 @@ func _park_at_staging(unit_id: int, gated := false) -> bool:
 	var staging := Vector3(_staging_cell.x + 0.5, 0.0, _staging_cell.y + 0.5)
 	# The staging apron sits at the map's west edge — off the authored
 	# framing — so the Move click takes the visibility-honest path: real
-	# minimap recenter, verified projection, click, framing restored.
-	await _click_world_visible(Vector2(_staging_cell), MOUSE_BUTTON_RIGHT)
+	# minimap recenter, verified projection, click, framing restored. The
+	# pre_dispatch slot re-verifies the intended selection after the
+	# buffered-input drain: a stale press flushing under the jump could
+	# have deselected the unit the Move depends on.
+	await _click_world_visible(Vector2(_staging_cell), MOUSE_BUTTON_RIGHT, 0.25,
+		func() -> bool:
+			var selected := _selected_ids()
+			return selected.size() == 1 and int(selected[0]) == unit_id)
 	# Test-only interleave: after the staging Move is dispatched and before its
 	# result is read, issue a real rejected Move for another stable unit (the
 	# builder) into a bridge-reported ruin. Its route rejection overwrites the
@@ -1178,10 +1225,14 @@ func _park_at_staging(unit_id: int, gated := false) -> bool:
 			return false
 		# The selection await can move picks or HUD across the chosen cell:
 		# re-validate the real pick path at the actual click coordinate on the
-		# post-jump camera immediately before dispatch.
+		# post-jump camera immediately before dispatch, and re-verify the
+		# builder's selection survived the drain the same way.
 		await _click_world_visible(Vector2(blocked_cell), MOUSE_BUTTON_RIGHT, 0.25,
-			SmokeHelpers.blocked_click_clear.bind(
-				get_node("Main"), _camera, get_node("Main/HUD"), blocked_cell, 0.25))
+			func() -> bool:
+				var selected := _selected_ids()
+				return selected.size() == 1 and int(selected[0]) == 4 \
+					and SmokeHelpers.blocked_click_clear(
+						get_node("Main"), _camera, get_node("Main/HUD"), blocked_cell, 0.25))
 		await get_tree().process_frame
 		await get_tree().process_frame
 		var injected_reject := int(GrusBridge.last_reject_code())
@@ -1294,13 +1345,19 @@ func _place_building(builder: Node3D, button: Button, anchor: Vector2i, select_b
 		# the authored framing: recentre through the real minimap path until
 		# the anchor's click point is proven clickable, so the hover preview
 		# and the dispatch click below run on the same honest projection.
+		# The drain/jump inside rides input speed like the click itself.
+		var projection_march := _slow_for_input()
 		var screen_point := await _world_click_screen_visible(
 			Vector2(anchor.x, anchor.y))
+		_restore_march(projection_march)
 		if screen_point == Vector2.INF:
 			_fail("placement anchor %s never projected to an open clickable point" % anchor)
 			return
 		var motion_march := _slow_for_input()
 		_mouse_motion(screen_point)
+		# Physics frame is the buffered-input dispatch boundary: the ghost
+		# preview below only tracks the anchor once the motion lands.
+		await get_tree().physics_frame
 		await get_tree().process_frame
 		_restore_march(motion_march)
 		var preview := get_node("Main/PlacementPreview") as MeshInstance3D
@@ -1560,6 +1617,9 @@ func _shift_click_view(view: Node3D) -> void:
 func _hover_world(cell: Vector2i) -> void:
 	var march := _slow_for_input()
 	_mouse_motion(_camera.unproject_position(Vector3(cell.x + 0.25, 0.0, cell.y + 0.25)))
+	# Physics frame is the buffered-input dispatch boundary: the preview
+	# ghost the caller reads next only moves once the motion event lands.
+	await get_tree().physics_frame
 	await get_tree().process_frame
 	await get_tree().process_frame
 	_restore_march(march)
@@ -1604,8 +1664,12 @@ func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := C
 		return null
 	# Same honest-framing rule as _place_building: recentre until the anchor's
 	# click point is proven clickable so the ghost hover and dispatch click
-	# share one real projection; the restore rides the click below.
-	if await _world_click_screen_visible(Vector2(anchor.x, anchor.y)) == Vector2.INF:
+	# share one real projection; the restore rides the click below. The
+	# drain/jump inside rides input speed like the click itself.
+	var projection_march := _slow_for_input()
+	var projected := await _world_click_screen_visible(Vector2(anchor.x, anchor.y))
+	_restore_march(projection_march)
+	if projected == Vector2.INF:
 		_fail("%s anchor %s never projected to an open clickable point" % [kind, anchor])
 		return null
 	await _hover_world(anchor)
@@ -1621,9 +1685,15 @@ func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := C
 		return null
 	var generation := int(main.get("_placement_generation"))
 	var before := _placement_view_ids(kind)
-	if pre_commit.is_valid():
-		pre_commit.call()
-	await _click_world_visible(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT)
+	# pre_commit snapshots run inside the click's pre_dispatch — after the
+	# buffered-input drain and recenter, immediately before dispatch — so no
+	# frame can separate the snapshot from the click it describes. The same
+	# slot re-verifies the empty selection the armed placement requires.
+	var pre_dispatch := func() -> bool:
+		if pre_commit.is_valid():
+			pre_commit.call()
+		return _selected_ids().is_empty() and int(main.get("selected_building_id")) <= 0
+	await _click_world_visible(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT, 0.25, pre_dispatch)
 	if not await _wait_until(func():
 			var verdict: Dictionary = main.get("_last_placement_verdict")
 			return int(verdict.get("generation", -1)) == generation \
@@ -3096,7 +3166,12 @@ func _run() -> void:
 			return
 	print("GRUS_ECONOMY_OPENING_CLEARANCE %s" % " ".join(opening_clearances))
 	await _click_view(builder, MOUSE_BUTTON_LEFT)
-	await _click_world_visible(Vector2(_scout_cell), MOUSE_BUTTON_RIGHT)
+	# The scout order depends on the builder's selection surviving the
+	# click path's buffered-input drain and recenter.
+	await _click_world_visible(Vector2(_scout_cell), MOUSE_BUTTON_RIGHT, 0.25,
+		func() -> bool:
+			var selected := _selected_ids()
+			return selected.size() == 1 and int(selected[0]) == int(builder.get_meta("unit_id", -1)))
 	if not await _wait_until(
 			func(): return _resource_view(FAR_SALVAGE_ID) != null \
 					and (_resource_view(FAR_SALVAGE_ID) as Node3D).is_visible_in_tree(),
@@ -3142,6 +3217,9 @@ func _run() -> void:
 	if not await _select_unoccluded_unit(1, 30.0):
 		return
 	_key_tap(KEY_E)
+	# Same buffered-input dispatch boundary as _stop_unit: the Stop must
+	# flush before the Idle poll or it can land inside a later leg.
+	await get_tree().physics_frame
 	await get_tree().process_frame
 	if not await _wait_until(
 			func(): return str(GrusBridge.unit_task_snapshot(1).get("task", "")) == "Idle",
@@ -3218,7 +3296,11 @@ func _run() -> void:
 		return
 	# The rally apron sits at the map's west edge like the staging apron:
 	# the right-click takes the visibility-honest recenter/restore path.
-	await _click_world_visible(Vector2(_rally_cell), MOUSE_BUTTON_RIGHT)
+	# The armed rally order needs the Research Center still selected after
+	# the click path's buffered-input drain.
+	await _click_world_visible(Vector2(_rally_cell), MOUSE_BUTTON_RIGHT, 0.25,
+		func() -> bool:
+			return int(get_node("Main").get("selected_building_id")) == research_center_id)
 	if not await _wait_until(_rally_stored.bind(research_center_id), 10.0,
 			"Research Center rally point was never stored"):
 		return
@@ -3465,12 +3547,19 @@ func _run() -> void:
 	var heat_wall_id := int(heat_wall.get_meta("building_id"))
 	var wall_esc_march := _slow_for_input()
 	_key_tap(KEY_ESCAPE)
+	# The sticky Wall tool stays armed after its accepted placement, so the
+	# Esc must actually dispatch before the state read: a physics frame is
+	# the buffered-input boundary — a process-frame read can still see the
+	# armed tool and fail (or worse, let Esc land inside the Gate leg).
+	await get_tree().physics_frame
 	await get_tree().process_frame
 	_restore_march(wall_esc_march)
 	if str(get_node("Main").get("_menu")) != "defense" \
 			or str(get_node("Main").get("_placement_kind")) != "" \
 			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("Wall Esc left placement/Defense open or paused the match")
+		_fail("Wall Esc left placement/Defense open or paused the match: menu=%s placement=%s phase=%s" % [
+			str(get_node("Main").get("_menu")), str(get_node("Main").get("_placement_kind")),
+			str(GrusBridge.session_snapshot().get("phase", ""))])
 		return
 	if not await _wait_until(_building_complete_at.bind(heat_wall_id), 15.0, "heat-leg Wall never completed"):
 		return
@@ -3486,12 +3575,16 @@ func _run() -> void:
 	var heat_gate_id := int(heat_gate.get_meta("building_id"))
 	var gate_esc_march := _slow_for_input()
 	_key_tap(KEY_ESCAPE)
+	# Same buffered-input dispatch boundary as the Wall Esc above.
+	await get_tree().physics_frame
 	await get_tree().process_frame
 	_restore_march(gate_esc_march)
 	if str(get_node("Main").get("_menu")) != "defense" \
 			or str(get_node("Main").get("_placement_kind")) != "" \
 			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("Gate Esc left placement/Defense open or paused the match")
+		_fail("Gate Esc left placement/Defense open or paused the match: menu=%s placement=%s phase=%s" % [
+			str(get_node("Main").get("_menu")), str(get_node("Main").get("_placement_kind")),
+			str(GrusBridge.session_snapshot().get("phase", ""))])
 		return
 	if not await _wait_until(_building_complete_at.bind(heat_gate_id), 15.0, "heat-leg Gate never completed"):
 		return
@@ -3729,7 +3822,13 @@ func _run() -> void:
 		_fail("the live training row did not return after the hostile Barracks probe")
 		return
 	# HPA-698 modal Rally: the tile arms rally, the next real right-click
-	# dispatches set_rally and consumes the order once.
+	# dispatches set_rally and consumes the order once. The rally apron is
+	# off the authored framing like the staging apron, so the click takes
+	# the same verified recenter path — but dispatches synchronously through
+	# push_input: "Rally point queued" is a transient the next _process
+	# mirrors over with the bridge verdict, so it must be read before any
+	# awaited frame. The pre-dispatch slot re-verifies the armed order and
+	# the Barracks selection after the buffered-input drain.
 	var barracks_status := barracks_main.get_node("HUD/CommandStatus") as Label
 	var rally_tile := barracks_main.get_node("HUD/CommandPanel/OrderGrid/RallyButton") as Button
 	await _click_button(rally_tile)
@@ -3737,11 +3836,30 @@ func _run() -> void:
 		_fail("Rally tile did not arm the modal rally on the selected Barracks")
 		return
 	var rally_revision := int(GrusBridge.command_feedback_revision())
-	SmokeHelpers.push_mouse_click(get_tree(), _camera.unproject_position(
-		Vector3(_rally_cell.x + 0.25, 0.0, _rally_cell.y + 0.25)), MOUSE_BUTTON_RIGHT)
-	if str(barracks_status.text) != "Rally point queued" \
-			or str(barracks_main.get("_armed_order")) != "":
-		_fail("armed Rally did not consume into set_rally: %s" % barracks_status.text)
+	var rally_march := _slow_for_input()
+	var rally_screen := await _world_click_screen_visible(Vector2(_rally_cell), 0.25)
+	if rally_screen == Vector2.INF:
+		_restore_march(rally_march)
+		_fail("the armed Rally click point never projected to an open clickable view")
+		return
+	if str(barracks_main.get("_armed_order")) != "rally" \
+			or int(barracks_main.get("selected_building_id")) != barracks_id:
+		_restore_march(rally_march)
+		_fail("the armed Barracks Rally lost its order or selection before dispatch")
+		return
+	SmokeHelpers.push_mouse_click(get_tree(), rally_screen, MOUSE_BUTTON_RIGHT)
+	# Capture the transient and the consumed order before the framing
+	# restore's awaited frames let _process mirror the bridge verdict over
+	# the status text.
+	var rally_status := barracks_status.text
+	var rally_consumed := str(barracks_main.get("_armed_order")) == ""
+	var rally_restored := await _restore_view_framing(rally_screen)
+	_restore_march(rally_march)
+	if not rally_restored:
+		_fail("the armed Rally framing restore never settled")
+		return
+	if rally_status != "Rally point queued" or not rally_consumed:
+		_fail("armed Rally did not consume into set_rally: %s" % rally_status)
 		return
 	if not await _wait_until(_rally_stored.bind(barracks_id), 10.0,
 			"armed Rally did not store the Barracks rally point"):
