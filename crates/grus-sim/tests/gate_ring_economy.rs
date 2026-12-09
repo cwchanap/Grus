@@ -11,7 +11,7 @@ use grus_sim::{
 };
 
 const TEAM: TeamId = TeamId(1);
-const SCRAP: ResourceId = ResourceId(3); // (56,52)
+const SCRAP: ResourceId = ResourceId(3); // core_cell(-6, 6) -> (120,100)
 
 fn scrap(world: &World) -> u32 {
     world.resource::<TeamEconomy>().0[&TEAM].stockpile.scrap
@@ -25,15 +25,19 @@ fn drive(world: &mut World, map: &mut GridMap, ticks: usize) {
     }
 }
 
+/// The source the worker is gathering or will resume gathering: a
+/// construction task conscripted mid-loop keeps its source in `resume`, so
+/// borrowing the gatherer for a ring wall does not break its loop.
 fn gathering_source(world: &World, worker: UnitId) -> Option<ResourceId> {
     let entity = world.resource::<UnitIndex>().entity(worker)?;
     match world.get::<WorkerTask>(entity)? {
         WorkerTask::ToSource { source, .. }
         | WorkerTask::Gathering { source }
         | WorkerTask::ToDropoff { source, .. } => Some(*source),
-        WorkerTask::Idle | WorkerTask::ToConstruction { .. } | WorkerTask::Constructing { .. } => {
-            None
+        WorkerTask::ToConstruction { resume, .. } | WorkerTask::Constructing { resume, .. } => {
+            *resume
         }
+        WorkerTask::Idle => None,
     }
 }
 

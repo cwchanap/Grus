@@ -74,8 +74,8 @@ fn authored_start_resources_are_explored_and_expansions_are_not() {
 
     // Safe-source ownership is the authored TeamStart membership — never an
     // x<64 side inference: the central human city's safe ring may straddle
-    // the midline. The human sees its six safe sources; eastern deposits and
-    // every expansion stay Unexplored.
+    // the midline. The human sees its six safe sources; every expansion and
+    // exterior deposit stays Unexplored.
     let resources: std::collections::HashMap<ResourceId, ResourceSpawn> =
         RESOURCES.iter().map(|spawn| (spawn.id, *spawn)).collect();
     for start in MapFixture::team_starts() {
@@ -100,8 +100,9 @@ fn authored_start_resources_are_explored_and_expansions_are_not() {
             );
         }
     }
-    // Every non-safe deposit — eastern expansion plus the northwest and
-    // southeast clusters — stays Unexplored for both teams.
+    // Every non-safe deposit — the inner expansion clusters, the northwest
+    // scout and the four exterior clusters — stays Unexplored for both
+    // teams.
     let safe: std::collections::HashSet<ResourceId> = MapFixture::team_starts()
         .iter()
         .flat_map(|start| MapFixture::safe_source_ids(start.team))
