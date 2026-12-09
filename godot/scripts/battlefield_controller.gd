@@ -5,7 +5,6 @@ const HudHelpers := preload("res://scripts/hud_helpers.gd")
 ## art-geometry predicate — the one cache used by both health-bar seating
 ## and camera-ray silhouette picking.
 const BuildingView := preload("res://scripts/building_view.gd")
-const MinimapView := preload("res://scripts/minimap.gd")
 const StoryIntro := preload("res://scripts/story_intro.gd")
 
 const CLICK_RADIUS := 20.0
@@ -68,6 +67,10 @@ var selected_ids: Array[int] = []
 var selected_building_id := -1
 var _control_groups: Dictionary = {}
 var _feedback_revision := -1
+## Cached authored map shape from the static layout snapshot — the center-ray
+## clamp's outer ground bounds, read once at ready like every scene consumer.
+var _map_width := 0.0
+var _map_height := 0.0
 var _left_press_position := Vector2.ZERO
 var _left_pressed := false
 ## Controller-local right-button gesture: acquired on a world press,
@@ -158,6 +161,18 @@ func _ready() -> void:
 	var tree := get_tree()
 	_previous_auto_accept_quit = tree.auto_accept_quit
 	tree.auto_accept_quit = false
+	# main.tscn stores the camera as a core-relative offset so the Phase B
+	# core move never edits the scene; resolve it once against the authored
+	# core center. A reset reseeds the same fixture in place — the offset
+	# must never be applied twice, and there is no restart recentering.
+	var layout: Dictionary = GrusBridge.map_layout_snapshot()
+	_map_width = float(layout.get("width", 0))
+	_map_height = float(layout.get("height", 0))
+	assert(_map_width > 0.0 and _map_height > 0.0,
+		"map_layout_snapshot must carry positive dimensions")
+	camera.position.x += float(layout.get("research_center_x", 0.0))
+	camera.position.z += float(layout.get("research_center_y", 0.0))
+	camera.reset_physics_interpolation()
 	var catalogue: Dictionary = GrusBridge.catalogue_snapshot()
 	var units: Dictionary = catalogue.get("units", {})
 	_producer_kinds = HudHelpers.producer_kinds(units)
@@ -737,8 +752,8 @@ func _clamp_camera_to_map() -> void:
 	if absf(forward.y) < 0.0001:
 		return
 	var hit := camera.global_position + forward * (-camera.global_position.y / forward.y)
-	camera.position.x += clampf(hit.x, 0.0, float(MinimapView.MAP_WIDTH)) - hit.x
-	camera.position.z += clampf(hit.z, 0.0, float(MinimapView.MAP_HEIGHT)) - hit.z
+	camera.position.x += clampf(hit.x, 0.0, _map_width) - hit.x
+	camera.position.z += clampf(hit.z, 0.0, _map_height) - hit.z
 
 func _edge_direction(mouse: Vector2) -> Vector2:
 	var rect := get_viewport().get_visible_rect()

@@ -1,22 +1,18 @@
-[gd_scene load_steps=6 format=3]
+[gd_scene load_steps=5 format=3]
 
 [ext_resource type="Script" path="res://scripts/fog_of_war.gd" id="1_fog"]
 [ext_resource type="Script" path="res://scripts/ruins.gd" id="2_ruins"]
 [ext_resource type="Texture2D" path="res://assets/winter/snow_albedo.png" id="3_snow"]
+[ext_resource type="Script" path="res://scripts/battlefield.gd" id="4_battlefield"]
 
 [sub_resource type="StandardMaterial3D" id="Material_ground"]
 albedo_texture = ExtResource("3_snow")
 roughness = 0.95
-uv1_scale = Vector3(48, 24, 1)
-
-[sub_resource type="BoxMesh" id="BoxMesh_ground"]
-size = Vector3(128, 0.2, 96)
 
 [node name="Battlefield" type="Node3D"]
+script = ExtResource("4_battlefield")
 
 [node name="Ground" type="MeshInstance3D" parent="."]
-position = Vector3(64, -0.1, 48)
-mesh = SubResource("BoxMesh_ground")
 material_override = SubResource("Material_ground")
 
 [node name="Ruins" type="Node3D" parent="."]
