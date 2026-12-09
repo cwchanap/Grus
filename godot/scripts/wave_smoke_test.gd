@@ -566,13 +566,14 @@ func _verify_warning_presentation(main: Node3D) -> void:
 	# It may only run while the parent journey sits in its bridge-only defeat
 	# wait — the stretch that polls session phase and never touches the HUD
 	# or real input — or it can swallow a held gesture / cover a live click
-	# exactly like a player input would. The parent opens that window around
-	# its Result wait, parks this coroutine on `_stage5_parked`, freezes the
-	# sim, and resumes only after `_stage5_probes_done` — a stable-phase
-	# handshake, so the probes can never overlap the parent's Result asserts.
-	# No deadline: every parent await is bounded, so the parent's own
-	# CI-sized journey is the budget — if the window never opens the
-	# parent's empty-marker quit(1) reports first.
+	# exactly like a player input would. The parent waits for this coroutine
+	# to park with the gate still CLOSED, freezes the sim, confirms the
+	# session reads Paused, and only then opens `_defeat_wait_open`; it
+	# resumes the defeat wait after `_stage5_probes_done` — a stable-phase
+	# handshake, so the probes can never overlap Playing/Result or the
+	# parent's Result asserts. No deadline: every parent await is bounded,
+	# so the parent's own CI-sized journey is the budget — if the window
+	# never opens the parent's empty-marker quit(1) reports first.
 	_stage5_parked = true
 	while not _defeat_wait_open:
 		# Paused is a normal mid-journey state (the parent's real pause legs
@@ -614,12 +615,26 @@ func _verify_warning_presentation(main: Node3D) -> void:
 		if not probe_error.is_empty():
 			probe_errors.append(probe_error)
 		# Opt-in evidence of the authored wave-20 three-zone readout; synthetic
-		# copied snapshot, never a real wave 20.
+		# copied snapshot, never a real wave 20. The probe window runs with
+		# the sim paused, so the HUD still wears the real Paused dim/card —
+		# a Playing warning never shows that. Establish the intended Playing
+		# presentation for this shot, assert the dim stayed down, capture,
+		# then restore Paused for the remaining probes.
 		if str(probe[0]) == "wave-20 three-zone warning":
-			var probe_capture := await SmokeHelpers.capture_frame(get_tree(),
-				"wave-warning-three-zone-probe")
-			if not probe_capture.is_empty():
-				probe_errors.append(probe_capture)
+			var capture_hud := main.get_node("HUD") as Node
+			capture_hud.call("refresh_session", "Playing", -1)
+			await get_tree().process_frame
+			await get_tree().process_frame
+			var capture_dim := main.get_node("HUD/SessionBackdrop/Dim") as ColorRect
+			if capture_dim == null or capture_dim.visible:
+				probe_errors.append("wave-20 probe capture did not establish Playing presentation (dim=%s)" % [
+					str(capture_dim)])
+			else:
+				var probe_capture := await SmokeHelpers.capture_frame(get_tree(),
+					"wave-warning-three-zone-probe")
+				if not probe_capture.is_empty():
+					probe_errors.append(probe_capture)
+			capture_hud.call("refresh_session", "Paused", -1)
 	(main.get_node("HUD") as Node).call("refresh_wave", warning)
 	main.set_process(true)
 	await get_tree().process_frame
