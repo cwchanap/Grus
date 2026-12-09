@@ -113,6 +113,56 @@ func _assert_runtime_visibility(where: String) -> bool:
 		return false
 	return true
 
+## The static `map_layout_snapshot` payload must be exactly the five ruled
+## keys — width/height/resource_count as ints, research_center_x/y as
+## floats — describing the live world: its dimensions equal the running
+## visibility payload's, the packed fog covers width*height cells, the
+## census equals the live resource views, and the Research Center center
+## sits on the map midpoint. The payload is static fixture data, so the
+## same assertions hold on setup and every reset; dimension literals are
+## never re-typed — everything compares against live bridge state or the
+## midpoint relationship that survives the Phase B flip.
+func _assert_map_layout(where: String, live_resources: int) -> bool:
+	if not GrusBridge.has_method("map_layout_snapshot"):
+		_fail("%s: map layout bridge method is missing" % where)
+		return false
+	var layout: Dictionary = GrusBridge.map_layout_snapshot()
+	if layout.size() != 5:
+		_fail("%s: map layout payload is not five keys: %s" % [where, layout.keys()])
+		return false
+	for key in ["width", "height", "research_center_x", "research_center_y", "resource_count"]:
+		if not layout.has(key):
+			_fail("%s: map layout payload missing key %s: %s" % [where, key, layout.keys()])
+			return false
+	if typeof(layout["width"]) != TYPE_INT or typeof(layout["height"]) != TYPE_INT \
+			or typeof(layout["resource_count"]) != TYPE_INT:
+		_fail("%s: map layout dimensions/census are not ints: %s" % [where, layout])
+		return false
+	if typeof(layout["research_center_x"]) != TYPE_FLOAT \
+			or typeof(layout["research_center_y"]) != TYPE_FLOAT:
+		_fail("%s: map layout core center is not float: %s" % [where, layout])
+		return false
+	var snap: Dictionary = GrusBridge.visibility_snapshot()
+	if int(layout["width"]) != int(snap.get("width", -1)) \
+			or int(layout["height"]) != int(snap.get("height", -1)):
+		_fail("%s: map layout disagrees with live fog dimensions: %s vs %s" % [where, layout, snap])
+		return false
+	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
+	var cells := int(layout["width"]) * int(layout["height"])
+	if states.size() != cells:
+		_fail("%s: fog pack does not cover the layout shape: %d cells vs %d" % [where, states.size(), cells])
+		return false
+	if int(layout["resource_count"]) != live_resources:
+		_fail("%s: map layout census disagrees with live resources: %d vs %d" % [where, int(layout["resource_count"]), live_resources])
+		return false
+	# The authored 4x4 Research Center footprint centers on the map midpoint
+	# — the static relationship that holds on any map size.
+	if absf(float(layout["research_center_x"]) - float(layout["width"]) / 2.0) > 0.001 \
+			or absf(float(layout["research_center_y"]) - float(layout["height"]) / 2.0) > 0.001:
+		_fail("%s: Research Center center is not the map midpoint: %s" % [where, layout])
+		return false
+	return true
+
 func _run() -> void:
 	# The reset journey now drives real build-menu clicks, so it needs the
 	# same 1280x720 logical viewport every other real-input smoke uses.
@@ -150,6 +200,8 @@ func _run() -> void:
 		_fail("seeded Research Center fails the catalogue geometry contract: %s" % seeded_art_error)
 		return
 	if not await _assert_runtime_visibility("setup"):
+		return
+	if not _assert_map_layout("setup", resources.size()):
 		return
 	var wave_error := SmokeHelpers.no_launched_wave_error("reset smoke before reset")
 	if not wave_error.is_empty():
@@ -320,6 +372,8 @@ func _run() -> void:
 	# Post-reset fog rides the settled view tree: the fresh fixture must
 	# boot the same 128x96 visibility payload as the first setup.
 	if not await _assert_runtime_visibility("restart"):
+		return
+	if not _assert_map_layout("restart", resources.size()):
 		return
 
 	# The regression probe deliberately hid the Start edge with a synchronous
