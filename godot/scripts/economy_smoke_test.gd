@@ -57,8 +57,9 @@ var _scout_cell := Vector2i(-1, -1)
 ## Real-click deselection candidates: open cells clear of every pick.
 var _deselect_cells: Array[Vector2i] = []
 ## Selection is a real click whose projected point goes stale while the
-## buffered input waits at 20x. Each attempt re-projects from the live view;
-## the attempt count is a small fixed bound, not an extended timeout.
+## click's confirm reads wait at 20x. Each attempt re-projects from the
+## live view; the attempt count is a small fixed bound, not an extended
+## timeout.
 const STAGING_SELECT_ATTEMPTS := 4
 ## Far outside the controller's 20 px pick radius: an injected miss cannot
 ## accidentally select the intended unit.
@@ -131,7 +132,7 @@ func _fail(message: String) -> void:
 
 ## The pre-wave economy journey is authored against the 300 simulated-second
 ## wave preparation, and every wait budget is authored in simulated
-## seconds. On a real renderer, buffered input and view-sync waits burn
+## seconds. On a real renderer, input-dispatch and view-sync waits burn
 ## match time at 20x (each awaited frame ≈ 4 match-seconds under llvmpipe),
 ## which is how the click-heavy legs overran the preparation boundary while
 ## every assertion stayed green headless — so the windowed march rides 1x
@@ -162,36 +163,49 @@ func _gather_wait_details(elapsed_seconds: float) -> String:
 		GrusBridge.command_feedback_revision(), GrusBridge.command_feedback()]
 	return summary
 
+## One input event through Viewport.push_input: the same Window->Viewport
+## GUI/_input/_unhandled_input routing a real OS event takes, dispatched
+## synchronously — when this returns, every handler has already run, so
+## selection, orders and UI state are final and safe to read. This is the
+## only dispatch guarantee Godot 4.7 offers: Input.parse_input_event only
+## buffers (Input.flush_buffered_events does not flush to the viewport),
+## and physics_frame signals batch several steps inside one rendered
+## frame, so neither is a dispatch boundary. Input singleton button/key
+## state is unaffected — every helper here sends press+release pairs whose
+## net state is identical either way.
+func _push_input(event: InputEvent) -> void:
+	get_tree().root.push_input(event)
+
 func _mouse_click(position: Vector2, button: int) -> void:
 	var press := InputEventMouseButton.new()
 	press.button_index = button
 	press.position = position
 	press.pressed = true
-	Input.parse_input_event(press)
+	_push_input(press)
 
 	var release := InputEventMouseButton.new()
 	release.button_index = button
 	release.position = position
 	release.pressed = false
-	Input.parse_input_event(release)
+	_push_input(release)
 
 func _mouse_motion(position: Vector2) -> void:
 	var motion := InputEventMouseMotion.new()
 	motion.position = position
-	Input.parse_input_event(motion)
+	_push_input(motion)
 
 func _key_tap(keycode: int) -> void:
 	var press := InputEventKey.new()
 	press.keycode = keycode
 	press.physical_keycode = keycode
 	press.pressed = true
-	Input.parse_input_event(press)
+	_push_input(press)
 
 	var release := InputEventKey.new()
 	release.keycode = keycode
 	release.physical_keycode = keycode
 	release.pressed = false
-	Input.parse_input_event(release)
+	_push_input(release)
 
 ## Buffered-input speed. The construction journey halves it on slow
 ## renderers so the site's build window outlasts the click machinery; every
@@ -209,13 +223,13 @@ var _input_speed := 1.0
 func _slow_for_input() -> float:
 	var march := Engine.time_scale
 	if not is_equal_approx(march, _input_speed) and not GrusBridge.set_sim_speed(_input_speed):
-		_fail("could not slow the sim for a buffered input await")
+		_fail("could not slow the sim for an input await")
 	return march
 
 func _restore_march(march: float) -> void:
 	if not is_equal_approx(Engine.time_scale, march) \
 			and not GrusBridge.set_sim_speed(march):
-		_fail("could not restore the march speed after a buffered input await")
+		_fail("could not restore the march speed after an input await")
 
 ## Waits whose condition is pushed by a rendered frame (view-state/model
 ## swaps, capture frames) must not poll at 20x under the windowed renderer:
@@ -256,10 +270,8 @@ func _journey_viewport_size() -> Vector2i:
 func _click_view(view: Node3D, button: int, fog_settle := false) -> void:
 	var march := _slow_for_input()
 	_mouse_click(_camera.unproject_position(view.global_position), button)
-	# A physics frame is the dispatch boundary: rendered frames can outpace
-	# physics ticks, so the settle reads below must not run while the
-	# buffered press is still in flight.
-	await get_tree().physics_frame
+	# _mouse_click dispatches synchronously; the process frames only sync
+	# the view/selection state the click produced.
 	await get_tree().process_frame
 	await get_tree().process_frame
 	# Extra frame only for fog-gated targets whose view was recently
@@ -271,9 +283,8 @@ func _click_view(view: Node3D, button: int, fog_settle := false) -> void:
 func _click_world(point: Vector2, button: int) -> void:
 	var march := _slow_for_input()
 	_mouse_click(_camera.unproject_position(Vector3(point.x + 0.25, 0.0, point.y + 0.25)), button)
-	# Same dispatch boundary as _click_view: the physics frame flushes the
-	# buffered press before the settle reads.
-	await get_tree().physics_frame
+	# _mouse_click dispatches synchronously; the process frames only sync
+	# the view/selection state the click produced.
 	await get_tree().process_frame
 	await get_tree().process_frame
 	_restore_march(march)
@@ -294,10 +305,10 @@ func _viewed_ground_point() -> Vector2:
 ## _restore_view_framing can return the authored framing through the same
 ## real route; no jump leaves _view_jumped false and the restore a no-op.
 func _world_click_screen_visible(cell: Vector2, in_cell_offset := 0.25) -> Vector2:
-	# Buffered parse_input_event clicks can still be in flight when a caller
-	# reaches this point — a selection probe whose confirm read pre-existing
-	# selection may not have flushed its press yet. Let them dispatch under
-	# the current framing first: a stale press landing after the recenter
+	# Defensive settle before measuring or jumping: every smoke helper now
+	# dispatches synchronously through push_input, but any residual buffered
+	# input (engine-internal or a future parse_input_event use) must land
+	# under the current framing — a stale press arriving after the recenter
 	# would project onto different world ground and silently deselect.
 	await get_tree().process_frame
 	await get_tree().physics_frame
@@ -371,17 +382,17 @@ func _right_drag_pan(press_pos: Vector2, pointer_delta: Vector2) -> void:
 	press.button_index = MOUSE_BUTTON_RIGHT
 	press.position = press_pos
 	press.pressed = true
-	Input.parse_input_event(press)
+	_push_input(press)
 	var motion := InputEventMouseMotion.new()
 	motion.position = press_pos + pointer_delta
 	motion.relative = pointer_delta
 	motion.button_mask = MOUSE_BUTTON_MASK_RIGHT
-	Input.parse_input_event(motion)
+	_push_input(motion)
 	var release := InputEventMouseButton.new()
 	release.button_index = MOUSE_BUTTON_RIGHT
 	release.position = press_pos
 	release.pressed = false
-	Input.parse_input_event(release)
+	_push_input(release)
 
 ## `_click_world` whose actual click coordinate — the cell's in-cell
 ## convention — is proven clickable before dispatch: off-frame targets take
@@ -394,8 +405,9 @@ func _click_world_visible(point: Vector2, button: int, in_cell_offset := 0.25,
 		pre_dispatch := Callable()) -> void:
 	# The whole drain/recenter/verify/click/restore sequence rides input
 	# speed: at the 20x march each awaited frame burns several sim-seconds
-	# on a slow renderer — the same overrun the buffered-input drain itself
-	# guards against. March resumes only after the framing is home.
+	# on a slow renderer — the same overrun the settle drain in
+	# _world_click_screen_visible guards against. March resumes only after
+	# the framing is home.
 	var march := _slow_for_input()
 	var screen := await _world_click_screen_visible(point, in_cell_offset)
 	if screen == Vector2.INF:
@@ -407,12 +419,10 @@ func _click_world_visible(point: Vector2, button: int, in_cell_offset := 0.25,
 		_fail("the world click %s failed its pre-dispatch check" % point)
 		return
 	_mouse_click(screen, button)
-	# Physics frames are the dispatch boundary: rendered frames can outpace
-	# physics ticks, so the press/release must flush while the camera still
-	# holds the verified framing — a late flush under the restored view
-	# would scan different ground.
-	await get_tree().physics_frame
-	await get_tree().physics_frame
+	# _mouse_click dispatched synchronously while the camera still held the
+	# verified framing; the process frames only sync the produced state.
+	await get_tree().process_frame
+	await get_tree().process_frame
 	var restored := await _restore_view_framing(screen)
 	_restore_march(march)
 	if not restored:
@@ -894,18 +904,15 @@ func _select_unoccluded_unit(unit_id: int, timeout_s: float) -> bool:
 					_fail("could not slow the sim for the clear-sample click")
 					return false
 				_mouse_click(screen, MOUSE_BUTTON_LEFT)
-				# Confirm across rendered frames: at the windowed renderer's
-				# frame pacing the click's selection result syncs a rendered
-				# frame or two after the input flush, so one immediate read
-				# would misjudge the attempt and burn another gather cycle
-				# waiting for the next stationary window. At 1x these confirm
-				# frames cost ~0.2 sim-s each; the march speed resumes as soon
-				# as the id resolves either way. The physics-frame await first
-				# guarantees the buffered press actually dispatched: rendered
-				# frames can outpace physics ticks, so a process-frame read
-				# can still see pre-click selection and leave the press in
-				# flight to land under a later camera framing.
-				await get_tree().physics_frame
+				# _mouse_click dispatched synchronously, so selection state
+				# is already final; the confirm frames only wait out view
+				# sync. Confirm across rendered frames: at the windowed
+				# renderer's frame pacing the click's selection result syncs
+				# a rendered frame or two after the input dispatch, so one
+				# immediate read would misjudge the attempt and burn another
+				# gather cycle waiting for the next stationary window. At 1x
+				# these confirm frames cost ~0.2 sim-s each; the march speed
+				# resumes as soon as the id resolves either way.
 				var confirmed := false
 				for _confirm in 8:
 					await get_tree().process_frame
@@ -1024,10 +1031,9 @@ func _clear_selection_for_miss_probe(unit_id: int) -> bool:
 			screen, unit_id])
 		return false
 	_mouse_click(screen, MOUSE_BUTTON_LEFT)
-	# Physics frames are the dispatch boundary for the buffered press;
-	# rendered frames can outpace physics ticks.
-	await get_tree().physics_frame
-	await get_tree().physics_frame
+	# _mouse_click dispatched synchronously; the frames only sync view state.
+	await get_tree().process_frame
+	await get_tree().process_frame
 	var restored := await _restore_view_framing(screen)
 	_restore_march(march)
 	if not restored:
@@ -1069,11 +1075,6 @@ func _select_unit(unit_id: int, gated := false) -> bool:
 		var screen := _staging_click_point(
 			unit_id, attempt, _camera.unproject_position(view_position))
 		_mouse_click(screen, MOUSE_BUTTON_LEFT)
-		# A physics frame is the dispatch boundary: rendered frames can
-		# outpace physics ticks, so process-frame waits can read selection
-		# before the buffered press lands and leave it in flight to select
-		# (or deselect) under a later camera framing.
-		await get_tree().physics_frame
 		# Test-only vanish probe: free the isolated island UnitView between the
 		# click await and the result check. No real gameplay unit is touched.
 		if _staging_vanish_probe and unit_id == 99901:
@@ -1120,10 +1121,7 @@ func _stop_unit(unit_id: int, gated := false) -> bool:
 		return false
 	var stop_march := _slow_for_input()
 	_key_tap(KEY_E)
-	# Physics frame is the buffered-input dispatch boundary: rendered
-	# frames can outpace physics ticks, so the Stop must flush before the
-	# Idle poll starts or it can land inside a later leg.
-	await get_tree().physics_frame
+	# _key_tap dispatched synchronously; the frame only syncs view state.
 	await get_tree().process_frame
 	_restore_march(stop_march)
 	# Correlated Stop result: a worker (non-empty task snapshot) must be Idle,
@@ -1355,9 +1353,8 @@ func _place_building(builder: Node3D, button: Button, anchor: Vector2i, select_b
 			return
 		var motion_march := _slow_for_input()
 		_mouse_motion(screen_point)
-		# Physics frame is the buffered-input dispatch boundary: the ghost
-		# preview below only tracks the anchor once the motion lands.
-		await get_tree().physics_frame
+		# _mouse_motion dispatched synchronously; the frame only syncs the
+		# ghost preview's rendered state.
 		await get_tree().process_frame
 		_restore_march(motion_march)
 		var preview := get_node("Main/PlacementPreview") as MeshInstance3D
@@ -1607,7 +1604,7 @@ func _shift_click_view(view: Node3D) -> void:
 		event.position = position
 		event.pressed = pressed
 		event.shift_pressed = true
-		Input.parse_input_event(event)
+		_push_input(event)
 	await get_tree().process_frame
 	await get_tree().process_frame
 	_restore_march(march)
@@ -1617,9 +1614,8 @@ func _shift_click_view(view: Node3D) -> void:
 func _hover_world(cell: Vector2i) -> void:
 	var march := _slow_for_input()
 	_mouse_motion(_camera.unproject_position(Vector3(cell.x + 0.25, 0.0, cell.y + 0.25)))
-	# Physics frame is the buffered-input dispatch boundary: the preview
-	# ghost the caller reads next only moves once the motion event lands.
-	await get_tree().physics_frame
+	# _mouse_motion dispatched synchronously; the frames only sync the
+	# ghost preview's rendered state.
 	await get_tree().process_frame
 	await get_tree().process_frame
 	_restore_march(march)
@@ -3217,9 +3213,7 @@ func _run() -> void:
 	if not await _select_unoccluded_unit(1, 30.0):
 		return
 	_key_tap(KEY_E)
-	# Same buffered-input dispatch boundary as _stop_unit: the Stop must
-	# flush before the Idle poll or it can land inside a later leg.
-	await get_tree().physics_frame
+	# _key_tap dispatched synchronously; the frame only syncs view state.
 	await get_tree().process_frame
 	if not await _wait_until(
 			func(): return str(GrusBridge.unit_task_snapshot(1).get("task", "")) == "Idle",
@@ -3547,11 +3541,8 @@ func _run() -> void:
 	var heat_wall_id := int(heat_wall.get_meta("building_id"))
 	var wall_esc_march := _slow_for_input()
 	_key_tap(KEY_ESCAPE)
-	# The sticky Wall tool stays armed after its accepted placement, so the
-	# Esc must actually dispatch before the state read: a physics frame is
-	# the buffered-input boundary — a process-frame read can still see the
-	# armed tool and fail (or worse, let Esc land inside the Gate leg).
-	await get_tree().physics_frame
+	# _key_tap dispatched synchronously, so the sticky Wall tool's cancel
+	# already ran; the frame only syncs view state before the read.
 	await get_tree().process_frame
 	_restore_march(wall_esc_march)
 	if str(get_node("Main").get("_menu")) != "defense" \
@@ -3575,8 +3566,7 @@ func _run() -> void:
 	var heat_gate_id := int(heat_gate.get_meta("building_id"))
 	var gate_esc_march := _slow_for_input()
 	_key_tap(KEY_ESCAPE)
-	# Same buffered-input dispatch boundary as the Wall Esc above.
-	await get_tree().physics_frame
+	# _key_tap dispatched synchronously; the frame only syncs view state.
 	await get_tree().process_frame
 	_restore_march(gate_esc_march)
 	if str(get_node("Main").get("_menu")) != "defense" \
