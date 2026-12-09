@@ -47,16 +47,18 @@ static func research_center() -> Vector2:
 	return Vector2(float(layout.get("research_center_x", 0.0)),
 		float(layout.get("research_center_y", 0.0)))
 
-## A genuinely blocked map cell whose center projects to an open, clickable
-## world point: inside a bridge-reported ruin rectangle, in front of the
-## camera, inside the viewport, clear of every HUD surface, and picking no
-## unit, building or resource — the blocked-destination right-click probe
-## the real-input smokes share. The click's own ground pick must also land
-## inside a reported ruin, so a projected center that drifts onto open
-## ground cannot queue a real Move instead of the unreachable reject.
-## Returns (-1,-1) when no reported cell qualifies so the caller fails
-## loudly instead of silently skipping the probe.
-static func blocked_ruin_cell(camera: Camera3D, hud: Node, main: Node) -> Vector2i:
+## A genuinely blocked map cell whose in-cell click point projects to an
+## open, clickable world point: inside a bridge-reported ruin rectangle, in
+## front of the camera, inside the viewport, clear of every HUD surface, and
+## resolving through the controller's own `_scan_context_click` pick path to
+## an unreachable Move — no enemy/unit silhouette pick, no resource, no
+## resumable site, and a ground hit inside a reported ruin. `in_cell_offset`
+## is the caller's real click convention (0.5 cell-center, 0.25 quarter), so
+## the validated point is the point actually dispatched. Returns (-1,-1)
+## when no reported cell qualifies so the caller fails loudly instead of
+## silently skipping the probe.
+static func blocked_ruin_cell(camera: Camera3D, hud: Node, main: Node,
+		in_cell_offset := 0.5) -> Vector2i:
 	var rects: PackedInt32Array = GrusBridge.obstacle_rects()
 	if rects.is_empty() or rects.size() % 4 != 0:
 		return Vector2i(-1, -1)
@@ -64,25 +66,75 @@ static func blocked_ruin_cell(camera: Camera3D, hud: Node, main: Node) -> Vector
 		for y in range(rects[i + 1], rects[i + 3] + 1):
 			for x in range(rects[i], rects[i + 2] + 1):
 				var cell := Vector2i(x, y)
-				var point := Vector3(cell.x + 0.5, 0.0, cell.y + 0.5)
-				if default_view_clearance(camera, hud, point) <= 0.0:
-					continue
-				var screen := camera.unproject_position(point)
 				if main == null:
+					var point := Vector3(cell.x + in_cell_offset, 0.0,
+						cell.y + in_cell_offset)
+					if default_view_clearance(camera, hud, point) > 0.0:
+						return cell
+					continue
+				if _ruin_click_clear(main, camera, hud, cell, in_cell_offset, rects):
 					return cell
-				if (main.call("_nearest_view", "unit_views", screen, 0) as Node3D) != null \
-						or (main.call("_building_at", screen, 0) as Node3D) != null \
-						or (main.call("_resource_at", screen) as Node3D) != null:
-					continue
-				var ground: Variant = main.call("_ground_target", screen)
-				if ground == null:
-					continue
-				var hit := ground as Vector2
-				if not _cell_in_obstacle_rects(
-						Vector2i(floori(hit.x), floori(hit.y)), rects):
-					continue
-				return cell
 	return Vector2i(-1, -1)
+
+## Dispatch-time re-validation for a cell `blocked_ruin_cell` already chose:
+## the same real pick-path check at the caller's actual in-cell click
+## offset, meant to run after any intervening selection awaits — unit,
+## building, resource and HUD picks can all have moved since the picker
+## scanned. False means the click would not reach the unreachable-Move
+## path; callers fail loudly rather than send a command that proves nothing.
+static func blocked_click_clear(main: Node, camera: Camera3D, hud: Node,
+		cell: Vector2i, in_cell_offset: float) -> bool:
+	if cell.x < 0 or main == null:
+		return false
+	var rects: PackedInt32Array = GrusBridge.obstacle_rects()
+	if rects.is_empty() or rects.size() % 4 != 0:
+		return false
+	return _ruin_click_clear(main, camera, hud, cell, in_cell_offset, rects)
+
+## One cell's full clickability check: view clearance on the actual click
+## point, then the controller's own `_scan_context_click` — the same scan a
+## real right-click dispatches from — must yield no enemy pick, no resource,
+## no resumable friendly site, and a ground hit inside a reported ruin.
+static func _ruin_click_clear(main: Node, camera: Camera3D, hud: Node,
+		cell: Vector2i, in_cell_offset: float, rects: PackedInt32Array) -> bool:
+	var point := Vector3(cell.x + in_cell_offset, 0.0, cell.y + in_cell_offset)
+	if default_view_clearance(camera, hud, point) <= 0.0:
+		return false
+	var screen := camera.unproject_position(point)
+	var scan: Variant = main.call("_scan_context_click", screen)
+	if not (scan is Dictionary):
+		return false
+	var s: Dictionary = scan
+	# A real right-click attacks any enemy pick, gathers a resource, or
+	# resumes an unfinished friendly site before it ever reaches Move —
+	# only an empty pick context produces the unreachable verdict.
+	if int(s.get("enemy_id", -1)) > 0 or int(s.get("resource_id", -1)) > 0:
+		return false
+	var site_id := int(s.get("site_id", -1))
+	if site_id > 0 and int(s.get("site_team", -1)) == 1 \
+			and not bool(main.call("_building_complete", site_id)):
+		return false
+	var ground: Variant = s.get("ground")
+	if ground == null:
+		return false
+	var hit := ground as Vector2
+	return hit != null and _cell_in_obstacle_rects(
+		Vector2i(floori(hit.x), floori(hit.y)), rects)
+
+## Waits until the camera's rendered (physics-interpolated) transform matches
+## its logical transform — the settled state a minimap jump's snapped
+## position reaches. At least two process frames are awaited so a
+## just-pushed click gets its dispatch frame before the comparison can pass
+## trivially on an unmoved camera, then up to `frames` total. False on
+## timeout: callers must fail rather than project or click on a camera
+## whose rendered and logical transforms still disagree.
+static func camera_settled(tree: SceneTree, camera: Camera3D, frames := 30) -> bool:
+	for _frame in range(frames):
+		await tree.process_frame
+		if _frame >= 1 and camera.get_global_transform_interpolated() \
+				.is_equal_approx(camera.global_transform):
+			return true
+	return false
 
 static func _cell_in_obstacle_rects(cell: Vector2i, rects: PackedInt32Array) -> bool:
 	for i in range(0, rects.size(), 4):

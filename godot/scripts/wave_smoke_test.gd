@@ -512,6 +512,17 @@ func _verify_warning_presentation(main: Node3D) -> void:
 		return
 	for index in zones.size():
 		var zone: Dictionary = zones[index]
+		# The live fixture's announced anchor must reproduce the same
+		# cardinal edge-midpoint convention _zone_anchor derives from the
+		# map dims — agreeing with the snapshot alone would not catch an
+		# authored anchor drifting off the edge midpoint.
+		var expected := _zone_anchor(str(zone.get("name", "")))
+		if expected.x < 0 \
+				or int(zone.get("anchor_x", -1)) != expected.x \
+				or int(zone.get("anchor_y", -1)) != expected.y:
+			_stage5_fail("live %s zone anchor is not the map-derived edge midpoint: %s" % [
+				str(zone.get("name", "")), zone])
+			return
 		var anchor := Vector2(float(zone.get("anchor_x", -1)), float(zone.get("anchor_y", -1)))
 		if not pings[index].is_equal_approx(anchor):
 			_stage5_fail("minimap ping did not use the fixture anchor: got=%s expected=%s" % [pings[index], anchor])
