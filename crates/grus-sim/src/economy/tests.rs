@@ -8,7 +8,7 @@ use crate::catalog::unit_spec;
 use crate::commands::{
     PlayerCommand, UnitCommand, UnitCommandKind, apply_player_command, spawn_unit,
 };
-use crate::fixture::{MapFixture, seed_skirmish};
+use crate::fixture::{MapFixture, RESOURCES, seed_skirmish};
 use crate::heat::HeatState;
 use crate::ids::IdAllocator;
 use crate::movement::{SIM_STEP_SECONDS, step_movement};
@@ -329,8 +329,8 @@ fn gather_while_holding_deposits_first_then_gathers_the_requested_source() {
     match world.get::<WorkerTask>(worker).unwrap() {
         WorkerTask::ToSource { source, slot } => {
             assert_eq!(*source, ResourceId(1));
-            let source_cell = MapFixture::starting_resources()
-                .into_iter()
+            let source_cell = RESOURCES
+                .iter()
                 .find(|spawn| spawn.id == ResourceId(1))
                 .expect("the authored ration cache")
                 .cell;
@@ -349,8 +349,8 @@ fn ten_gather_ticks_transfer_one_whole_food() {
 
     let worker = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
     // Park the worker next to the authored 600-Food ration cache.
-    let food_cell = MapFixture::starting_resources()
-        .into_iter()
+    let food_cell = RESOURCES
+        .iter()
         .find(|spawn| spawn.id == ResourceId(1))
         .expect("the authored ration cache")
         .cell;
@@ -959,8 +959,14 @@ fn gather_rejects_foreign_and_non_worker_workers_without_touching_them() {
 fn gather_rejects_an_unexplored_standalone_source() {
     let (mut world, mut map) = skirmish_world();
     reveal(&mut world, &map);
+    // The northwest expansion coal (RESOURCES id 13) starts unexplored.
+    let coal_cell = RESOURCES
+        .iter()
+        .find(|spawn| spawn.id == ResourceId(13))
+        .expect("the authored expansion coal")
+        .cell;
     assert!(
-        !explored_by(&world, TeamId(1), GridPos::new(45, 16)),
+        !explored_by(&world, TeamId(1), coal_cell),
         "the northern expansion coal starts unexplored"
     );
 
@@ -982,18 +988,26 @@ fn explored_source_stays_gatherable_after_vision_is_lost() {
     reveal(&mut world, &map);
 
     // Scout the northern expansion coal, then return home: the source stays
-    // known but falls out of current vision.
+    // known but falls out of current vision. Scout/home cells keep fixed
+    // offsets from the authored source cell so the fog geometry follows it.
+    let coal_cell = RESOURCES
+        .iter()
+        .find(|spawn| spawn.id == ResourceId(13))
+        .expect("the authored expansion coal")
+        .cell;
+    let scout_cell = GridPos::new(coal_cell.x, coal_cell.y + 3);
+    let home_cell = GridPos::new(coal_cell.x - 25, coal_cell.y + 3);
     let worker = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
     world
         .entity_mut(worker)
-        .insert(SimPosition::new(map.cell_center(GridPos::new(45, 19))));
+        .insert(SimPosition::new(map.cell_center(scout_cell)));
     refresh_visibility(&mut world, &map);
     world
         .entity_mut(worker)
-        .insert(SimPosition::new(map.cell_center(GridPos::new(20, 19))));
+        .insert(SimPosition::new(map.cell_center(home_cell)));
     refresh_visibility(&mut world, &map);
-    assert!(explored_by(&world, TeamId(1), GridPos::new(45, 16)));
-    assert!(!visible_to(&world, TeamId(1), GridPos::new(45, 16)));
+    assert!(explored_by(&world, TeamId(1), coal_cell));
+    assert!(!visible_to(&world, TeamId(1), coal_cell));
 
     let outcome = apply_player_command(
         &mut world,
@@ -1381,8 +1395,14 @@ fn displaced_gatherer_walks_back_instead_of_gathering_from_afar() {
         "premise: the worker reached Gathering"
     );
 
-    // Teleport it six cells off the source's perimeter.
-    let away = map.cell_center(GridPos::new(30, 48));
+    // Teleport it far off the source's perimeter — the offset keeps the
+    // same displacement if the authored ration cache moves.
+    let ration_cell = RESOURCES
+        .iter()
+        .find(|spawn| spawn.id == ResourceId(1))
+        .expect("the authored ration cache")
+        .cell;
+    let away = map.cell_center(GridPos::new(ration_cell.x - 28, ration_cell.y + 6));
     world.entity_mut(worker).insert(SimPosition::new(away));
     step_economy(&mut world, &mut map, SIM_STEP_SECONDS);
     assert!(
@@ -1527,8 +1547,8 @@ fn cold_surface_efficiency_does_not_slow_gathering() {
     let (mut world, mut map) = skirmish_world();
 
     // Park the worker beside the authored ration cache and task it directly.
-    let food_cell = MapFixture::starting_resources()
-        .into_iter()
+    let food_cell = RESOURCES
+        .iter()
         .find(|spawn| spawn.id == ResourceId(1))
         .expect("the authored ration cache")
         .cell;

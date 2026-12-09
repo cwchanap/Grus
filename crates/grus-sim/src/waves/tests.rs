@@ -6,7 +6,7 @@ use crate::buildings::ConstructionState;
 use crate::catalog::{BuildingKind, MAX_LIVE_ALIENS, building_spec, unit_spec};
 use crate::combat::{CombatOrder, CombatTarget, Health, destroy_building, step_combat};
 use crate::commands::{UnitIndex, spawn_unit};
-use crate::fixture::{MapFixture, seed_skirmish};
+use crate::fixture::{EntryZone, MAP_HEIGHT, MAP_WIDTH, MapFixture, seed_skirmish};
 use crate::ids::{BuildingId, IdAllocator, TeamId, UnitId};
 use crate::map::{Footprint, GridMap, GridPos};
 use crate::movement::{MoveOrder, SIM_STEP_SECONDS, SimPosition, Unit, step_movement};
@@ -172,9 +172,14 @@ fn wave_spawn_slides_off_a_blocked_entry_anchor_to_the_nearest_free_cell() {
     // A building placed over the North anchor — wave 1's only zone — must
     // not swallow the spawn: the anchor is offered first by
     // destination_slots, so a walkability gap there would drop the alien
-    // inside the footprint where no route can ever start.
-    map.set_blocked_rect(GridPos::new(63, 0), GridPos::new(65, 2));
-    assert!(!map.is_walkable(EntryZone::North.anchor()));
+    // inside the footprint where no route can ever start. The 3×3 rect
+    // keeps fixed offsets from the derived zone anchor.
+    let north = EntryZone::North.anchor();
+    map.set_blocked_rect(
+        GridPos::new(north.x - 1, north.y),
+        GridPos::new(north.x + 1, north.y + 2),
+    );
+    assert!(!map.is_walkable(north));
     world.insert_resource(WaveState {
         elapsed: 299.95,
         next_wave: 1,
@@ -1228,24 +1233,29 @@ fn retry_retasks_a_fallback_waiter_parked_outside_acquisition_range() {
 fn launch_rejected_core_attack_moves_fall_back_to_a_reachable_wall() {
     let mut world = World::new();
     world.insert_resource(IdAllocator::new(1, 100, 1));
-    let mut map = GridMap::new(128, 96);
+    let mut map = GridMap::new(MAP_WIDTH, MAP_HEIGHT);
+    // The authored human Research Center anchor; the wall ring below keeps
+    // fixed offsets from it so the fortress follows the city.
+    let core_anchor = MapFixture::team_starts()[0].research_center_anchor;
     add_team_one_building(
         &mut world,
         &mut map,
         BuildingId(1),
         BuildingKind::ResearchCenter,
-        GridPos::new(62, 46),
+        core_anchor,
         true,
     );
     let mut next_id = 2;
     let mut wall_footprints = Vec::new();
-    for y in 44..52 {
-        for x in 60..68 {
-            if x != 60 && x != 67 && y != 44 && y != 51 {
+    // An 8×8 ring of border cells around the 4×4 core, gate on the north
+    // edge — anchor+(-2,-2) through anchor+(5,5) inclusive.
+    for dy in -2..6 {
+        for dx in -2..6 {
+            if dx != -2 && dx != 5 && dy != -2 && dy != 5 {
                 continue;
             }
-            let cell = GridPos::new(x, y);
-            let kind = if cell == GridPos::new(63, 44) {
+            let cell = GridPos::new(core_anchor.x + dx, core_anchor.y + dy);
+            let kind = if cell == GridPos::new(core_anchor.x + 1, core_anchor.y - 2) {
                 BuildingKind::Gate
             } else {
                 BuildingKind::Wall
@@ -1300,13 +1310,17 @@ fn launch_rejected_core_attack_moves_fall_back_to_a_reachable_wall() {
 fn launch_uses_distance_ranked_fallback_when_core_has_no_approach_slots() {
     let mut world = World::new();
     world.insert_resource(IdAllocator::new(1, 100, 1));
-    let mut map = GridMap::new(128, 96);
+    let mut map = GridMap::new(MAP_WIDTH, MAP_HEIGHT);
+    // The authored human Research Center anchor; the far wall keeps a
+    // fixed core-relative offset while the near wall keeps its near-entry
+    // role off the north zone anchor, preserving the distance ranking.
+    let core_anchor = MapFixture::team_starts()[0].research_center_anchor;
     let core = add_team_one_building(
         &mut world,
         &mut map,
         BuildingId(1),
         BuildingKind::ResearchCenter,
-        GridPos::new(62, 46),
+        core_anchor,
         true,
     );
     let far_low_id = add_team_one_building(
@@ -1314,15 +1328,16 @@ fn launch_uses_distance_ranked_fallback_when_core_has_no_approach_slots() {
         &mut map,
         BuildingId(2),
         BuildingKind::Wall,
-        GridPos::new(18, 70),
+        GridPos::new(core_anchor.x - 44, core_anchor.y + 24),
         true,
     );
+    let north = EntryZone::North.anchor();
     let near_high_id = add_team_one_building(
         &mut world,
         &mut map,
         BuildingId(99),
         BuildingKind::Wall,
-        GridPos::new(62, 9),
+        GridPos::new(north.x - 2, north.y + 9),
         true,
     );
     let core_footprint = *world.get::<Footprint>(core).unwrap();

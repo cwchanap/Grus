@@ -21,13 +21,13 @@ use grus_sim::{
     GridPos, Health, HeatState, MIN_SURFACE_EFFICIENCY, MapFixture, MatchPhase, MatchResult,
     MatchSession, MoveOrder, PlayerCommand, ProductionJob, ProductionKind, ProductionQueue,
     RESEARCH_BASE_PER_SECOND, RESEARCH_TARGET_POINTS, RESEARCH_WAVE_BOOST_DENOMINATOR,
-    RESEARCH_WAVE_BOOST_NUMERATOR, RESEARCH_WAVE_BOOST_PERCENT, ResearchState, ResourceId,
-    ResourceKind, Room, RoomKind, SIM_STEP_SECONDS, SimPosition, TeamEconomy, TeamId, Underground,
-    UndergroundLevel, UnitCommand, UnitCommandKind, UnitId, UnitIndex, UnitKind, VisibilityMap,
-    WaveState, WorkerTask, apply_player_command, explored_by, live_alien_ids, plan_roster,
-    population_used, refresh_visibility, research_rate, room_spec, seed_skirmish, spawn_unit,
-    step_combat, step_construction, step_production, step_tick, step_waves, unlock_points,
-    visible_to, wave_budget,
+    RESEARCH_WAVE_BOOST_NUMERATOR, RESEARCH_WAVE_BOOST_PERCENT, RESOURCES, ResearchState,
+    ResourceId, ResourceKind, Room, RoomKind, SIM_STEP_SECONDS, SimPosition, TeamEconomy, TeamId,
+    Underground, UndergroundLevel, UnitCommand, UnitCommandKind, UnitId, UnitIndex, UnitKind,
+    VisibilityMap, WaveState, WorkerTask, apply_player_command, explored_by, live_alien_ids,
+    plan_roster, population_used, refresh_visibility, research_rate, room_spec, seed_skirmish,
+    spawn_unit, step_combat, step_construction, step_production, step_tick, step_waves,
+    unlock_points, visible_to, wave_budget,
 };
 
 const TEAM: TeamId = TeamId(1);
@@ -52,8 +52,8 @@ fn production_completion_spawns_after_movement_so_the_rallied_unit_marches_next_
 
     // Gatherer A parks beside the authored safe ration cache; worker 2 stays
     // home as the builder for the authored Barracks slot.
-    let rations_cell = MapFixture::starting_resources()
-        .into_iter()
+    let rations_cell = RESOURCES
+        .iter()
         .find(|spawn| spawn.id == RATIONS)
         .expect("the authored ration cache")
         .cell;
@@ -65,8 +65,9 @@ fn production_completion_spawns_after_movement_so_the_rallied_unit_marches_next_
 
     // A Research Center rally point on open ground south-east of the
     // footprint: the spawn must march to it, but only after its completion
-    // tick.
-    let rally = GridPos::new(70, 58);
+    // tick. The offset keeps it on open ground if the authored anchor moves.
+    let core_anchor = MapFixture::team_starts()[0].research_center_anchor;
+    let rally = GridPos::new(core_anchor.x + 8, core_anchor.y + 12);
 
     // Commands queued ahead of the chain; the helper drains whatever is
     // queued through the public dispatcher before each tick's systems run.
@@ -242,10 +243,8 @@ fn combat_destroys_the_dropoff_before_economy_deposits_at_it() {
 
     // Carrying worker parked exactly at its Research Center drop-off slot —
     // a free cell on the west face of the central city's footprint.
-    let dropoff_slot = GridPos::new(
-        MapFixture::team_starts()[0].research_center_anchor.x - 1,
-        47,
-    );
+    let core_anchor = MapFixture::team_starts()[0].research_center_anchor;
+    let dropoff_slot = GridPos::new(core_anchor.x - 1, core_anchor.y + 1);
     let worker = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
     world.entity_mut(worker).insert((
         SimPosition::new(map.cell_center(dropoff_slot)),
@@ -267,7 +266,7 @@ fn combat_destroys_the_dropoff_before_economy_deposits_at_it() {
         &mut world,
         UnitId(100),
         TeamId(2),
-        map.cell_center(GridPos::new(dropoff_slot.x, 49)),
+        map.cell_center(GridPos::new(dropoff_slot.x, dropoff_slot.y + 2)),
         UnitKind::Guard,
         unit_spec(UnitKind::Guard).speed,
     );
@@ -397,16 +396,20 @@ fn incomplete_site_grants_no_vision_and_completion_grants_it() {
     refresh_visibility(&mut world, &map);
 
     // Scout the future site, then walk home: the ground stays explored but
-    // falls out of current vision.
-    let site = Footprint::new(GridPos::new(30, 46), 2, 2); // Depot 2×2
+    // falls out of current vision. Both cells keep fixed offsets from the
+    // authored Research Center anchor so the scout geometry follows the city.
+    let core_anchor = MapFixture::team_starts()[0].research_center_anchor;
+    let site_anchor = GridPos::new(core_anchor.x - 32, core_anchor.y);
+    let home_cell = GridPos::new(core_anchor.x - 45, core_anchor.y + 6);
+    let site = Footprint::new(site_anchor, 2, 2); // Depot 2×2
     let builder = world.resource::<UnitIndex>().entity(UnitId(2)).unwrap();
     world
         .entity_mut(builder)
-        .insert(SimPosition::new(map.cell_center(GridPos::new(30, 46))));
+        .insert(SimPosition::new(map.cell_center(site_anchor)));
     refresh_visibility(&mut world, &map);
     world
         .entity_mut(builder)
-        .insert(SimPosition::new(map.cell_center(GridPos::new(17, 52))));
+        .insert(SimPosition::new(map.cell_center(home_cell)));
     refresh_visibility(&mut world, &map);
     assert!(explored_by(&world, TEAM, site));
     assert!(
@@ -422,7 +425,7 @@ fn incomplete_site_grants_no_vision_and_completion_grants_it() {
         PlayerCommand::PlaceBuilding {
             issuer: TEAM,
             kind: BuildingKind::Depot,
-            anchor: GridPos::new(30, 46),
+            anchor: site_anchor,
         },
     );
     assert_eq!(placed.reject, None, "placement on explored ground rejected");
@@ -830,8 +833,8 @@ fn movement_arrival_is_visible_to_construction_and_economy_in_the_same_tick() {
     // Gatherer one movement leg outside an immediate-perimeter slot of the
     // authored ration cache: the arrival must land ON the perimeter, or the
     // same tick's adjacency gate reroutes instead of gathering.
-    let ration_cell = MapFixture::starting_resources()
-        .into_iter()
+    let ration_cell = RESOURCES
+        .iter()
         .find(|spawn| spawn.id == RATIONS)
         .expect("the authored ration cache")
         .cell;
