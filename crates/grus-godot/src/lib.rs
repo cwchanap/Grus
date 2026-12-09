@@ -709,17 +709,7 @@ impl GrusBridgeNode {
     /// identically on every reset.
     #[func]
     fn map_layout_snapshot(&self) -> VarDictionary {
-        let layout = map_layout_fields();
-        let mut dict = VarDictionary::new();
-        dict.set("width", i64::from(layout.width));
-        dict.set("height", i64::from(layout.height));
-        dict.set("research_center_x", layout.research_center_x);
-        dict.set("research_center_y", layout.research_center_y);
-        dict.set(
-            "resource_count",
-            i64::try_from(layout.resource_count).unwrap_or(i64::MAX),
-        );
-        dict
+        map_layout_snapshot_dict()
     }
 
     #[func]
@@ -2149,6 +2139,71 @@ fn map_layout_fields() -> MapLayout {
         research_center_y: f64::from(center.y),
         resource_count: RESOURCES.len(),
     }
+}
+
+/// One `map_layout_snapshot` payload entry as engine-free typed data:
+/// the ruled key plus its value and Variant type — `Int` serializes as a
+/// Godot `int`, `Float` as a `float` — so the boundary test can enumerate
+/// the exact payload contract without a running engine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LayoutScalar {
+    Int(i64),
+    Float(f64),
+}
+
+#[cfg(test)]
+impl LayoutScalar {
+    fn int(self) -> i64 {
+        match self {
+            Self::Int(value) => value,
+            Self::Float(_) => panic!("layout scalar is not an int"),
+        }
+    }
+
+    fn float(self) -> f64 {
+        match self {
+            Self::Int(_) => panic!("layout scalar is not a float"),
+            Self::Float(value) => value,
+        }
+    }
+}
+
+/// The `map_layout_snapshot` payload as plain typed entries — exactly the
+/// five ruled keys with their Variant types and values — the single
+/// source `map_layout_snapshot_dict` serializes into the dictionary, so
+/// the boundary test verifies the same list the `#[func]` returns.
+fn map_layout_snapshot_entries() -> [(&'static str, LayoutScalar); 5] {
+    let layout = map_layout_fields();
+    [
+        ("width", LayoutScalar::Int(i64::from(layout.width))),
+        ("height", LayoutScalar::Int(i64::from(layout.height))),
+        (
+            "research_center_x",
+            LayoutScalar::Float(layout.research_center_x),
+        ),
+        (
+            "research_center_y",
+            LayoutScalar::Float(layout.research_center_y),
+        ),
+        (
+            "resource_count",
+            LayoutScalar::Int(i64::try_from(layout.resource_count).unwrap_or(i64::MAX)),
+        ),
+    ]
+}
+
+/// The exact `map_layout_snapshot` payload — the five ruled keys as
+/// `Variant` entries — serialized in one place so the `#[func]` wrapper
+/// and its boundary test share the same entries.
+fn map_layout_snapshot_dict() -> VarDictionary {
+    let mut dict = VarDictionary::new();
+    for (key, value) in map_layout_snapshot_entries() {
+        match value {
+            LayoutScalar::Int(value) => dict.set(key, value),
+            LayoutScalar::Float(value) => dict.set(key, value),
+        }
+    }
+    dict
 }
 
 /// The catalogue-derived cold condition for one building view: Team 1,
@@ -3861,6 +3916,93 @@ mod tests {
         assert_eq!(
             (f64::from(center.x), f64::from(center.y)),
             (layout.research_center_x, layout.research_center_y),
+            "{seed}: core footprint center"
+        );
+    }
+
+    /// Boundary contract for the actual `map_layout_snapshot` payload —
+    /// the five entries `GrusBridgeNode::map_layout_snapshot` serializes
+    /// into its dictionary via `map_layout_snapshot_entries`: exactly the
+    /// ruled keys, each with its Variant type (`Int`/`Float`) and Phase A
+    /// value, answered before any seed exists, and agreeing with the live
+    /// seeded map and fog pack on boot, reset and benchmark alike. A
+    /// missing, renamed, extra or mistyped entry fails here.
+    #[test]
+    fn map_layout_snapshot_payload_is_the_exact_five_key_contract() {
+        // Pre-seed: the payload is static fixture data — no world exists.
+        assert_eq!(
+            map_layout_snapshot_entries(),
+            [
+                ("width", LayoutScalar::Int(i64::from(MAP_WIDTH))),
+                ("height", LayoutScalar::Int(i64::from(MAP_HEIGHT))),
+                (
+                    "research_center_x",
+                    LayoutScalar::Float(f64::from(MAP_WIDTH) / 2.0)
+                ),
+                (
+                    "research_center_y",
+                    LayoutScalar::Float(f64::from(MAP_HEIGHT) / 2.0)
+                ),
+                (
+                    "resource_count",
+                    LayoutScalar::Int(i64::try_from(RESOURCES.len()).unwrap())
+                ),
+            ],
+            "exactly the five ruled keys, typed and valued"
+        );
+
+        // Live agreement: the same payload describes the seeded world.
+        let mut world = World::new();
+        setup_fixture(&mut world);
+        assert_layout_entries_agree(&world, "boot");
+        reset_fixture_world(&mut world);
+        assert_layout_entries_agree(&world, "reset");
+        reset_benchmark_world(&mut world);
+        assert_layout_entries_agree(&world, "benchmark");
+    }
+
+    /// Live-agreement proof for the `map_layout_snapshot` payload
+    /// entries: the running `GridMap` dimensions, the packed fog
+    /// payload's cell count, the seeded Research Center's footprint
+    /// center, and the resource census all match the entries the
+    /// dictionary serializes.
+    fn assert_layout_entries_agree(world: &World, seed: &str) {
+        let [
+            (_, width),
+            (_, height),
+            (_, center_x),
+            (_, center_y),
+            (_, count),
+        ] = map_layout_snapshot_entries();
+        let map = world.resource::<GridMap>();
+        assert_eq!(
+            (width.int(), height.int()),
+            (i64::from(map.width()), i64::from(map.height())),
+            "{seed}: live map shape"
+        );
+        let states = world.resource::<VisibilityMap>().packed_cell_states(
+            TeamId(1),
+            map.width(),
+            map.height(),
+        );
+        assert_eq!(
+            states.len() as i64,
+            width.int() * height.int(),
+            "{seed}: fog pack covers the authored shape"
+        );
+        assert_eq!(
+            world.resource::<ResourceIndex>().iter().count() as i64,
+            count.int(),
+            "{seed}: resource census"
+        );
+        let core = world
+            .resource::<BuildingIndex>()
+            .entity(BuildingId(1))
+            .expect("the seeded Research Center");
+        let center = world.get::<Footprint>(core).unwrap().center();
+        assert_eq!(
+            (f64::from(center.x), f64::from(center.y)),
+            (center_x.float(), center_y.float()),
             "{seed}: core footprint center"
         );
     }

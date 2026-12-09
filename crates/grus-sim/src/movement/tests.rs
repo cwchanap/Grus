@@ -464,24 +464,27 @@ fn hundred_unit_group_finishes_representative_battlefield_route() {
     let mut world = World::new();
     let mut ids = Vec::new();
 
+    // The march destination derives from the authored east alien entry
+    // anchor, not a duplicated coordinate; the spawn block keeps its
+    // authored displacement west of that entry so the 600-tick route
+    // budget scales with the map instead of shrinking relative to it.
+    let east_goal = ENTRY_ZONES[1].1;
     for row in 0..10 {
         for column in 0..10 {
             let id = UnitId((row * 10 + column + 1) as u32);
             ids.push(id);
+            let spawn_cell = GridPos::new(east_goal.x - 117 + column, east_goal.y - 5 + row);
             spawn_unit(
                 &mut world,
                 id,
                 TeamId(1),
-                Vec2::new(10.5 + column as f32, 43.5 + row as f32),
+                fixture.map.cell_center(spawn_cell),
                 UnitKind::Worker,
                 12.0,
             );
         }
     }
 
-    // The march destination derives from the authored east alien entry
-    // anchor, not a duplicated coordinate.
-    let east_goal = ENTRY_ZONES[1].1;
     let target = fixture.map.cell_center(east_goal);
     let outcome = apply_player_command(
         &mut world,
