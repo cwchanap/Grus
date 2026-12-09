@@ -1320,8 +1320,11 @@ func _unit_kind(unit_id: int) -> String:
 
 func _unit_view(unit_id: int) -> Node3D:
 	if _views_indexed:
-		var cached := _unit_views.get(unit_id, null) as Node3D
-		return cached if is_instance_valid(cached) else null
+		# Same freed-view race as _building_view: validity before the cast.
+		var cached: Variant = _unit_views.get(unit_id, null)
+		if not is_instance_valid(cached):
+			return null
+		return cached as Node3D
 	for node in get_tree().get_nodes_in_group("unit_views"):
 		if int(node.get_meta("unit_id", -1)) == unit_id:
 			return node as Node3D
@@ -1329,8 +1332,13 @@ func _unit_view(unit_id: int) -> Node3D:
 
 func _building_view(building_id: int) -> Node3D:
 	if _views_indexed:
-		var cached := _building_views.get(building_id, null) as Node3D
-		return cached if is_instance_valid(cached) else null
+		# The index snapshots live views once per refresh: a view freed since
+		# then must fail validity BEFORE the `as` cast, which itself errors
+		# on a freed object.
+		var cached: Variant = _building_views.get(building_id, null)
+		if not is_instance_valid(cached):
+			return null
+		return cached as Node3D
 	for node in get_tree().get_nodes_in_group("building_views"):
 		if int(node.get_meta("building_id", -1)) == building_id:
 			return node as Node3D

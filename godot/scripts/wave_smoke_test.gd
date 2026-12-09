@@ -530,6 +530,51 @@ func _verify_warning_presentation(main: Node3D) -> void:
 	if int(warning.get("live_aliens", -1)) != 0 or int(minimap.get("enemy_marker_count")) != 0:
 		_stage5_fail("public zone ping was conflated with individual enemy markers: snapshot=%s" % [warning])
 		return
+	# Live ping expiry, still inside the warning window and still read-only:
+	# the border ping must age out while the authoritative HUD warning stays.
+	if not await _wait_until(func():
+			var snapshot: Dictionary = GrusBridge.wave_snapshot()
+			return float(snapshot.get("seconds_remaining", 30.0)) < 24.0 \
+					and not snapshot.get("incoming_zones", []).is_empty(),
+			6.0, "wave border ping never expired inside its warning window"):
+		_stage5_passed = false
+		return
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var expired_pings: PackedVector2Array = minimap.get("incoming_ping_points")
+	if not expired_pings.is_empty() \
+			or not _visible_text(wave_warning).contains("North") \
+			or not _rich_text_has_icon(wave_warning, "res://assets/ui/icons/status/incoming_zone.png"):
+		_stage5_fail("short-lived border ping did not expire while the authoritative HUD warning remained")
+		return
+	var still_warning: Dictionary = GrusBridge.wave_snapshot()
+	if not bool(_wave_ring.warning) or not _ring_matches(still_warning) or not bool(_glow_visibility()["North"]):
+		_stage5_fail("amber ring/edge glow dropped while incoming_zones still announced North: %s" % [still_warning])
+		return
+
+	# Everything below mutates presentation state or injects a pointer event.
+	# It may only run while the parent journey sits in its bridge-only defeat
+	# wait — the stretch that polls session phase and never touches the HUD
+	# or real input — or it can swallow a held gesture / cover a live click
+	# exactly like a player input would. The parent opens that window around
+	# its 45 s Result wait; if defeat lands first this fails loudly instead
+	# of corrupting the parent's Result asserts.
+	# The parent's defeat wait opens near the end of its multi-minute
+	# journey, so the gate budget must cover that whole span; if the window
+	# never opens the parent's own empty-marker quit(1) reports first.
+	var quiet_deadline := Time.get_ticks_msec() + 400000
+	while not _defeat_wait_open:
+		# Paused is a normal mid-journey state (the parent's real pause legs);
+		# only Start/Result mean the defeat window can never open.
+		var phase := str(GrusBridge.session_snapshot().get("phase", ""))
+		if phase != "Playing" and phase != "Paused":
+			_stage5_fail("the stage-5 probe window never opened: session left the match (%s)" % phase)
+			return
+		if Time.get_ticks_msec() > quiet_deadline:
+			_stage5_fail("the stage-5 probe window never opened inside the defeat wait")
+			return
+		await get_tree().physics_frame
+
 	# Presentation-only copied snapshots: wave 20's authored three-zone
 	# rotation, its cleared state, a realistic three-digit wave, the display
 	# fallback boundary and the i64 index bound. The controller's per-frame
@@ -642,24 +687,8 @@ func _verify_warning_presentation(main: Node3D) -> void:
 		_stage5_fail("wave card tooltip surface is not the real hover target: %s" % [
 			get_viewport().gui_get_hovered_control()])
 		return
-	if not await _wait_until(func():
-			var snapshot: Dictionary = GrusBridge.wave_snapshot()
-			return float(snapshot.get("seconds_remaining", 30.0)) < 24.0 \
-					and not snapshot.get("incoming_zones", []).is_empty(),
-			6.0, "wave border ping never expired inside its warning window"):
-		_stage5_passed = false
-		return
-	await get_tree().process_frame
-	await get_tree().process_frame
-	var expired_pings: PackedVector2Array = minimap.get("incoming_ping_points")
-	if not expired_pings.is_empty() \
-			or not _visible_text(wave_warning).contains("North") \
-			or not _rich_text_has_icon(wave_warning, "res://assets/ui/icons/status/incoming_zone.png"):
-		_stage5_fail("short-lived border ping did not expire while the authoritative HUD warning remained")
-		return
-	var still_warning: Dictionary = GrusBridge.wave_snapshot()
-	if not bool(_wave_ring.warning) or not _ring_matches(still_warning) or not bool(_glow_visibility()["North"]):
-		_stage5_fail("amber ring/edge glow dropped while incoming_zones still announced North: %s" % [still_warning])
+	if not _defeat_wait_open:
+		_stage5_fail("the defeat window closed before the stage-5 probes finished")
 		return
 	_stage5_passed = true
 
