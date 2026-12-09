@@ -3,8 +3,9 @@
 Branch `hpa-1350-camera-controls`, PR https://github.com/cwchanap/Grus/pull/42. Design:
 [spec](../../specs/2026-12-05-hpa-1350-camera-controls-design.md),
 [plan](../../plans/2026-12-05-hpa-1350-camera-controls.md). No captures or logs are committed; the
-green-run 1920×1080 Board A capture at camera size 27 is attached to Linear issue HPA-1350 as
-**HPA-1350 opening view — MCP acceptance Board A at camera size 27, 1920×1080**.
+final green-run 1920×1080 Board A capture is in the GitHub Actions artifact cited below; the earlier
+`e042c21` capture remains attached to Linear issue HPA-1350 as **HPA-1350 opening view — MCP
+acceptance Board A at camera size 27, 1920×1080**.
 
 ## Historical acceptance on head `e042c21` (docs-only successor to code head `1bc7ecd`)
 
@@ -19,32 +20,34 @@ green-run 1920×1080 Board A capture at camera size 27 is attached to Linear iss
 | Whole-branch review | two independent reviewers (GPT-6.2, Claude Opus): spec compliant, merge-ready apart from the formerly open renderer/MCP items | PR body |
 | Visual comparison vs Linear boards D and A | pass: the Board A capture at 27 is the 2× closer framing of board D's proposed half; Q/E/Esc badges match board A; west map edge visible in `smoke-map-edge` | same reviewers plus the green-run capture attached to HPA-1350 |
 
-## Current post-review revision
+## Final acceptance on post-review head `b2687b2`
 
-The table above is historical: `fccfaa7` changed the controller and smoke scripts after `e042c21`, and this
-revision applies the second review batch on top of it. Do not treat the `e042c21` renderer/MCP record as
-certifying the current head. `fccfaa7` itself did have green hosted CI at
-https://github.com/cwchanap/Grus/actions/runs/48003335424.
+`8ca02007ac11273ce1e3acd5be8b0f561a6eb413` (`8ca0200`) is the final production-code commit. `b2687b2484d7e2bef2f51b0f9fda5119fbb33853` (`b2687b2`) is test-only: it removes an obsolete precheck so the existing A/S probe liveness recovery can re-issue a long move when the prior march expires under load. Runtime production files are unchanged. This evidence document is a docs-only successor.
 
-Current-revision validation before commit, on Linux aarch64 with the pinned Godot
-`4.7.1.stable.official.a13da4feb`:
+| Gate | Result | Evidence |
+| --- | --- | --- |
+| Hosted CI on `b2687b2` | green | https://github.com/cwchanap/Grus/actions/runs/48135410209 completed successfully at 2026-12-08T19:05:02Z; `unit-tests`, `rust-build-lint`, `survival-balance` and `e2e` all green |
+| CI Godot matrix | green | all seven headless smoke markers, the packaged smoke's `GRUS_GODOT_SMOKE_OK`, and `GRUS_BENCHMARK_200 start_units=200` in the `e2e` logs |
+| Exported Linux x86_64 process E2E | non-skipped pass | `test boot_ready_and_fixture_markers ... ok`; `1 passed; 0 failed; 0 ignored`, 17.09 s |
+| Local pinned-Godot headless matrix on `b2687b2` | green | Linux aarch64, Godot `4.7.1.stable.official.a13da4feb`; main/reset/economy/combat/wave/defenses/shutdown all exit 0 with their sentinels |
+| Underground timing sensitivity | transparent rerun | the first local underground attempt failed its purchase budget at wave elapsed 283.95/300 under host load; an unchanged rerun passed with `GRUS_UNDERGROUND_SMOKE_OK ... margin_s=23.70 elapsed_ms=16161`. No threshold was relaxed |
+| Renderer-backed MCP main smoke on `b2687b2` | green, exit 0 | current renderer/MCP record below |
+| Visual board evidence | pass | green-run Boards A/B captured at camera size 27 in both 1280×720 and 1920×1080; Board A 1920×1080 was inspected as the 2× closer opening view with the Q/E/Esc badges visible |
 
-- headless main smoke: exit 0, `GRUS_GODOT_SMOKE_OK` and `SMOKE_STRUCTURE_AUDIT source_bytes=editor`;
-- short 200-unit benchmark (`GRUS_BENCHMARK_SECONDS=0.1`): exit 0, `GRUS_BENCHMARK_200`, with the benchmark
-  camera pinned back to legacy size 54;
-- renderer-backed Xvfb/llvmpipe main smoke with captures: attempted on this aarch64 host; it reached the
-  gameplay legs and all opening captures without key-label or script errors, then failed the pre-existing
-  short-click-march liveness guard because llvmpipe could not sustain the run. That matches the environment-bound
-  failure mode documented below and is not a renderer acceptance pass.
+The second review batch's intentional exceptions remain explicit: wheel zoom and middle-drag pan keep their legacy every-phase behavior (including behind Start/Result), while WASD/edge pan and the new right-drag gesture remain phase-gated. The press-time right-click scan remains intentional: it is the fix for camera movement retargeting a held click, so its cost cannot be removed without weakening that contract, and an attack whose target disappears before release remains an attack rejection rather than being silently converted into a move.
 
-The second review batch's intentional exceptions are also explicit now: wheel zoom and middle-drag pan keep
-their legacy every-phase behavior (including behind Start/Result), while WASD/edge pan and the new right-drag
-gesture remain phase-gated. The press-time right-click scan remains intentional: it is the fix for camera
-movement retargeting a held click, so its cost cannot be removed without weakening that contract, and an attack
-whose target disappears before release remains an attack rejection rather than being silently converted into a
-move.
+## Current renderer/MCP acceptance record on `b2687b2`
 
-## Final renderer/MCP acceptance record
+- Revision verified: `b2687b2484d7e2bef2f51b0f9fda5119fbb33853`; runtime production code identical to `8ca0200` as described above.
+- Harness: temporary branch `hpa-1350-renderer-verify-x86` at `cd08123ba5017cbed2ff08b6a895545ad61f77a1`, used only to host `.github/workflows/renderer-acceptance-tmp.yml`. The workflow explicitly checked out `b2687b2` and its first step verified `git rev-parse HEAD` was exactly that commit before building.
+- Run: https://github.com/cwchanap/Grus/actions/runs/48205468580, attempt 2, job `renderer-mcp` green. Attempt 1 reached Boards A/B and the structure audit, then hit the one-frame sub-threshold placement-ghost race; attempt 2 was an unchanged rerun and passed. No test or threshold was changed for the rerun.
+- Host/runtime: GitHub Actions `ubuntu-latest` x86_64, Xvfb `:99` at 1920×1080, Mesa llvmpipe, pinned Godot `4.7.1.stable.official.a13da4feb`, Rust 1.95.0. The OS pointer was parked at `(960,540)`.
+- MCP execution: `@cwchanap/godot-plugin` 0.1.5 over stdio MCP, 32 tools, `run_project` with `projectPath` = the checked-out `godot/` and `scene` = `res://scenes/smoke_test.tscn`; the client validated `MCP_GODOT_VERSION 4.7.1.stable.official.a13da4feb`.
+- Exit status/markers: the MCP server logged `Godot process exited with code 0`; the durable log contains `MCP_ACCEPTANCE_PASS`, `MCP_ACCEPTANCE_MARKERS ok=True audit=True exit_line=True exit_zero=True captures=25`, `GRUS_GODOT_SMOKE_OK ... framing=27_wide54_zoomout72 ... cadence=20hz interpolation=worst_excess_0.000 ...`, and `SMOKE_STRUCTURE_AUDIT source_bytes=editor`.
+- Cadence line: `GRUS_CADENCE_MOTION frames=14 changes=13 mean_frame_s=0.0717 worst_excess=0.000 max_subtick_step=0.000 worst_snap_step=0.000`.
+- Captures: 25 images, including `hpa-1349-board-a-root-1280x720.png`, `hpa-1349-board-a-root-1920x1080.png` (sha256 `065fe2ef60d55410058b00bc8713b3d90f0309aa571f9b0cd9341d2ebb4f70cf`), `hpa-1349-board-b-defense-armed-1280x720.png`, `hpa-1349-board-b-defense-armed-1920x1080.png`, the command-tile, framing, map-edge, construction, overlap and gate captures, and the intro/story captures. Artifact: `hpa-1350-renderer-mcp-acceptance` id `16237952908` from the run above.
+
+## Historical x86_64 renderer/MCP acceptance record on `e042c21`
 
 - Revision: `e042c210af9f3bb7a0cd402be434e55432eabdc8` (`e042c21`). The runtime code is unchanged
   from `1bc7ecd94056142f6c3eccb0e01fa7d305539c06`; `e042c21` adds this evidence document only.
@@ -135,9 +138,11 @@ MCP execution — either:
 
 ## Follow-ups found by the final review
 
-- AZERTY-style layouts: addressed after the acceptance run on this branch. `Q`/`E` now read the
-  same physical key space as WASD panning, and the main smoke proves that logical `Q` at the
-  physical `A` position does not arm attack-move.
+- AZERTY-style layouts: addressed and covered on the final head. `Q`/`E` read the same physical
+  key space as WASD panning, the shared HUD/smoke key-hint helper validates every Q/E/W/A/S/D
+  label as exactly one character with an all-or-nothing QWERTY fallback, and the main smoke proves
+  that logical `Q` at the physical `A` position does not arm attack-move. Real non-QWERTY hardware
+  was not manually tested; the layout behavior is covered through injected labels/events.
 - `benchmark_200` now pins the inherited camera back to legacy size 54 before sampling, preserving the
   README baseline comparability while the player-facing match opens at 27.
 - Canceling an armed placement leaves the stale `Placing …` status line (`_cancel_placement()` writes
