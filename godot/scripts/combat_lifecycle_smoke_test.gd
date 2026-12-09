@@ -495,6 +495,30 @@ func _select_guards(guards: Array[Node3D], guard_ids: PackedInt32Array) -> bool:
 func _probe_move_goal() -> Vector2:
 	return SmokeHelpers.research_center() + Vector2(-34.0, -4.0)
 
+## Recenters through the real minimap jump until `world_point` projects to
+## an open clickable point — in front of the camera, inside the viewport
+## and clear of every HUD surface — and returns that screen point for the
+## caller to dispatch, or Vector2.INF. Up to `recenters` real minimap
+## jumps, each required to settle (rendered transform == logical) before
+## the next projection is read; an unfinished settle fails the run rather
+## than click on a moving camera.
+func _recenter_world_clickable(world_point: Vector3, recenters := 2) -> Vector2:
+	var camera: Camera3D = _main.camera
+	var hud: Node = _main.get_node("HUD")
+	for attempt in range(recenters + 1):
+		if SmokeHelpers.default_view_clearance(camera, hud, world_point) >= 0.0:
+			return camera.unproject_position(world_point)
+		if attempt == recenters:
+			break
+		SmokeHelpers.push_mouse_click(get_tree(),
+			_minimap.call("cell_to_global",
+				Vector2(world_point.x, world_point.z)),
+			MOUSE_BUTTON_LEFT)
+		if not await SmokeHelpers.camera_settled(get_tree(), camera):
+			_fail("the minimap recenter never settled the camera transform")
+			return Vector2.INF
+	return Vector2.INF
+
 func _fixture_views_settled() -> bool:
 	var units := get_tree().get_nodes_in_group("unit_views")
 	var buildings := get_tree().get_nodes_in_group("building_views")
@@ -1246,6 +1270,17 @@ func _run() -> void:
 	var defender_target := Vector2(anchor.x, SmokeHelpers.research_center().y - 16.0)
 	if not await _select_guards(guards, guard_ids):
 		return
+	# The armed attack-move press/release must land on open world: the wave
+	# smoke's interleaved warning presentation can keep a HUD card over the
+	# staged destination's projection, where a pushed right press is
+	# consumed by the GUI before _unhandled_input ever sees it. Recenter
+	# through the real minimap path until the destination clears — before
+	# the Q arm — and re-verify the projection immediately before the press.
+	var defender_world := Vector3(defender_target.x, 0.0, defender_target.y)
+	var defender_click := await _recenter_world_clickable(defender_world)
+	if defender_click == Vector2.INF:
+		_fail("the defender attack-move destination never projected to an open clickable point")
+		return
 	# Keyboard Attack-move must also leave an active build placement; these are
 	# Guards, so the subsequent real right-click is an accepted command and is
 	# awaited authoritatively below.
@@ -1283,7 +1318,14 @@ func _run() -> void:
 		_fail("Q-key moved GUI focus away from the focused build tile")
 		return
 	bunkhouse_tile.release_focus()
-	var defender_screen: Vector2 = _main.camera.unproject_position(Vector3(defender_target.x, 0.0, defender_target.y))
+	# Re-verify the clickable projection on the settled camera right before
+	# the armed press: the menu navigation and sim waits since the recenter
+	# cannot have moved it, but a covered projection here would dispatch
+	# nothing — fail loudly instead of pressing into HUD.
+	var defender_screen := defender_click
+	if SmokeHelpers.default_view_clearance(_main.camera, _main.get_node("HUD"), defender_world) < 0.0:
+		_fail("the defender attack-move destination lost its clickable projection before the armed press")
+		return
 	# The armed press must queue nothing: only a drained tick makes that
 	# provable, because a queued leak publishes its feedback batch at the
 	# start of the next fixed step. The release dispatches the armed
@@ -1512,50 +1554,43 @@ func _run() -> void:
 	var target: Node3D = target_box["view"]
 	var attack_camera: Camera3D = _main.camera
 	var attack_hud: Node = _main.get_node("HUD")
-	var attack_viewport := Rect2(Vector2.ZERO,
-		attack_camera.get_viewport().get_visible_rect().size)
 	# The attack click must land on open world: a behind-camera, off-screen
 	# or HUD-covered projection is just as unclickable as the approved
-	# layout's research card over the northern approach. Any of the three
-	# sends the real minimap jump — its click snaps the camera — then the
-	# projection is re-verified before the right-click, bounded to two
-	# recenters so an unfixable framing fails loudly instead of clicking
-	# through HUD.
+	# layout's research card over the northern approach — the same three
+	# cases default_view_clearance reports. Any of them sends the real
+	# minimap jump — its click snaps the camera — then the projection is
+	# re-verified before the right-click: at most two recenters, every
+	# settle required to finish, and a freed target re-picked, so an
+	# unfixable framing or dead target fails loudly instead of clicking
+	# through HUD or reading a freed node.
 	var target_screen := Vector2.ZERO
 	var click_ready := false
-	for _attempt in range(2):
-		if is_instance_valid(target) and not attack_camera.is_position_behind(target.global_position):
+	for _recenter in range(3):
+		if not is_instance_valid(target):
+			# The recentering waits are enough for the defense to kill the
+			# scouted alien — its view frees with the sim entity — so
+			# re-pick the revealed target with a bounded retry rather than
+			# read a freed node.
+			for _pick in range(6):
+				await get_tree().process_frame
+				if _visible_alien(target_box):
+					target = target_box["view"]
+					break
+		if is_instance_valid(target) \
+				and SmokeHelpers.default_view_clearance(attack_camera, attack_hud,
+						target.global_position) >= 0.0:
 			target_screen = attack_camera.unproject_position(target.global_position)
-			var covered := not attack_viewport.has_point(target_screen) \
-				or SmokeHelpers.hud_rects(attack_hud).any(
-					func(rect: Rect2) -> bool: return rect.has_point(target_screen))
-			if not covered:
-				click_ready = true
-				break
-		if _attempt == 1 or not is_instance_valid(target):
+			click_ready = true
 			break
-		var minimap := _main.get_node("HUD/Minimap") as Control
+		if _recenter == 2 or not is_instance_valid(target):
+			break
 		SmokeHelpers.push_mouse_click(get_tree(),
-			minimap.call("cell_to_global",
+			_minimap.call("cell_to_global",
 				Vector2(target.global_position.x, target.global_position.z)),
 			MOUSE_BUTTON_LEFT)
-		# The jump snaps the camera and resets physics interpolation; wait
-		# for the rendered transform to settle so the reprojected point is
-		# the one the next click will hit.
-		for _frame in range(30):
-			await get_tree().process_frame
-			if attack_camera.get_global_transform_interpolated().is_equal_approx(attack_camera.global_transform):
-				break
-		# The recentering click's frame wait is enough for the defense to
-		# kill the scouted alien — its view frees with the sim entity, so
-		# re-pick the revealed target with a bounded retry rather than read
-		# a freed node.
-		for _pick in range(6):
-			if is_instance_valid(target):
-				break
-			await get_tree().process_frame
-			if _visible_alien(target_box):
-				target = target_box["view"]
+		if not await SmokeHelpers.camera_settled(get_tree(), attack_camera):
+			_fail("the alien recenter's camera never settled")
+			return
 	if not click_ready or not is_instance_valid(target):
 		_fail("the revealed alien never projected to an open clickable point")
 		return

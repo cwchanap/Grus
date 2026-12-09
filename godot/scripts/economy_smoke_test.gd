@@ -93,6 +93,12 @@ var _staging_click_miss_all := false
 var _staging_miss_selection_cleared := false
 var _staging_vanish_probe := false
 var _staging_reject_interleave_remaining := 0
+## Framing restore state for _world_click_screen_visible's real minimap
+## jumps: the pre-jump view center and transform and whether a jump is
+## outstanding.
+var _view_jumped := false
+var _view_jump_home := Vector2.ZERO
+var _view_jump_saved := Transform3D()
 
 ## Fills the runtime layout anchors once per run: the snapshot's
 ## research_center_x/y is the footprint center in world units, which on the
@@ -264,6 +270,135 @@ func _click_world(point: Vector2, button: int) -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	_restore_march(march)
+
+## The world point under the camera's view axis at ground level — the cell
+## a minimap recenter restores when a leg's framing must return to where it
+## was. Same forward-ray math the minimap's own jump uses.
+func _viewed_ground_point() -> Vector2:
+	var forward := -_camera.global_transform.basis.z.normalized()
+	var hit := _camera.global_position + forward * (-_camera.global_position.y / forward.y)
+	return Vector2(hit.x, hit.z)
+
+## Ensures `cell`'s `in_cell_offset` world point projects to an open
+## clickable view — in front of the camera, inside the viewport and clear
+## of every HUD surface — recentring through the real minimap jump when it
+## does not, then returns the screen point to dispatch or Vector2.INF.
+## A jump records the pre-jump view center in _view_jump_home so
+## _restore_view_framing can return the authored framing through the same
+## real route; no jump leaves _view_jumped false and the restore a no-op.
+func _world_click_screen_visible(cell: Vector2, in_cell_offset := 0.25) -> Vector2:
+	# Buffered parse_input_event clicks can still be in flight when a caller
+	# reaches this point — a selection probe whose confirm read pre-existing
+	# selection may not have flushed its press yet. Let them dispatch under
+	# the current framing first: a stale press landing after the recenter
+	# would project onto different world ground and silently deselect.
+	await get_tree().process_frame
+	await get_tree().physics_frame
+	await get_tree().process_frame
+	var world := Vector3(cell.x + in_cell_offset, 0.0, cell.y + in_cell_offset)
+	var hud := get_node("Main/HUD")
+	if SmokeHelpers.default_view_clearance(_camera, hud, world) >= 0.0:
+		return _camera.unproject_position(world)
+	_view_jump_home = _viewed_ground_point()
+	_view_jump_saved = _camera.global_transform
+	var minimap := hud.get_node("Minimap") as Control
+	SmokeHelpers.push_mouse_click(get_tree(),
+		minimap.call("cell_to_global", Vector2(world.x, world.z)), MOUSE_BUTTON_LEFT)
+	if not await SmokeHelpers.camera_settled(get_tree(), _camera):
+		return Vector2.INF
+	if SmokeHelpers.default_view_clearance(_camera, hud, world) < 0.0:
+		return Vector2.INF
+	_view_jumped = true
+	return _camera.unproject_position(world)
+
+## Returns the camera to the framing recorded before the last
+## _world_click_screen_visible jump, through real input only: the minimap
+## click brings the view center back to the saved cell, then right-drag
+## pans — the controller's `_input`-stage gesture, which still runs while
+## a placement is armed — trim the sub-cell residual the cell snap leaves
+## behind. `pointer_pos` is the verified world-clear screen point the
+## click used, reused as each drag's press position so the press reaches
+## `_unhandled_input`. The loop repeats until the rendered transform
+## matches the saved one; false on settle failure or a restore that never
+## converges — callers fail rather than continue on unverified framing.
+func _restore_view_framing(pointer_pos: Vector2) -> bool:
+	if not _view_jumped:
+		return true
+	_view_jumped = false
+	var minimap := get_node("Main/HUD/Minimap") as Control
+	SmokeHelpers.push_mouse_click(get_tree(),
+		minimap.call("cell_to_global", _view_jump_home), MOUSE_BUTTON_LEFT)
+	if not await SmokeHelpers.camera_settled(get_tree(), _camera):
+		return false
+	for _attempt in 4:
+		if _camera.global_transform.is_equal_approx(_view_jump_saved):
+			return true
+		var residual := _view_jump_home - _viewed_ground_point()
+		if residual.length() < 0.0001:
+			break
+		var world_per_pixel := _camera.size \
+			/ maxf(get_viewport().get_visible_rect().size.y, 1.0)
+		_pan_pointer_pixels(Vector2(-residual.x / world_per_pixel,
+			-residual.y / world_per_pixel), pointer_pos)
+		if not await SmokeHelpers.camera_settled(get_tree(), _camera):
+			return false
+	return _camera.global_transform.is_equal_approx(_view_jump_saved)
+
+## Real right-drags whose pointer deltas sum to `delta` pixels of travel.
+## The controller latches a drag only past DRAG_THRESHOLD, so each leg is
+## padded past it along the net direction and cancelled by an equal
+## opposite leg — both latch as pure pans and the paired releases can
+## never dispatch the press-time scan as a command.
+func _pan_pointer_pixels(delta: Vector2, press_pos: Vector2) -> void:
+	if delta == Vector2.ZERO:
+		return
+	var axis := delta.normalized()
+	_right_drag_pan(press_pos, delta + axis * 8.0)
+	_right_drag_pan(press_pos, -axis * 8.0)
+
+## One press-motion-release right drag. The release lands on the press
+## point — inside the drag threshold — so only the latched-pan path (never
+## the click dispatch) can consume it; the gesture state clears normally.
+func _right_drag_pan(press_pos: Vector2, pointer_delta: Vector2) -> void:
+	var press := InputEventMouseButton.new()
+	press.button_index = MOUSE_BUTTON_RIGHT
+	press.position = press_pos
+	press.pressed = true
+	Input.parse_input_event(press)
+	var motion := InputEventMouseMotion.new()
+	motion.position = press_pos + pointer_delta
+	motion.relative = pointer_delta
+	motion.button_mask = MOUSE_BUTTON_MASK_RIGHT
+	Input.parse_input_event(motion)
+	var release := InputEventMouseButton.new()
+	release.button_index = MOUSE_BUTTON_RIGHT
+	release.position = press_pos
+	release.pressed = false
+	Input.parse_input_event(release)
+
+## `_click_world` whose actual click coordinate — the cell's in-cell
+## convention — is proven clickable before dispatch: off-frame targets take
+## the real minimap recenter, the same clearance is re-verified, the click
+## dispatches through the usual march-wrapped path, and the pre-jump
+## framing is restored afterwards. `pre_dispatch`, when given, runs between
+## the verified projection and the click (e.g. a pick-path re-check that
+## must see the post-jump camera); false fails loudly without clicking.
+func _click_world_visible(point: Vector2, button: int, in_cell_offset := 0.25,
+		pre_dispatch := Callable()) -> void:
+	var screen := await _world_click_screen_visible(point, in_cell_offset)
+	if screen == Vector2.INF:
+		_fail("the world click %s never projected to an open clickable point" % point)
+		return
+	if pre_dispatch.is_valid() and not pre_dispatch.call():
+		_fail("the world click %s failed its pre-dispatch check" % point)
+		return
+	var march := _slow_for_input()
+	_mouse_click(screen, button)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_restore_march(march)
+	if not await _restore_view_framing(screen):
+		_fail("the world click's framing restore never settled")
 
 ## The far northwest expansion salvage boots behind the top bar at the
 ## authored framing. This real wheel zoom-out restores the former coverage
@@ -845,21 +980,26 @@ func _staging_click_point(unit_id: int, attempt: int, screen: Vector2) -> Vector
 ## a deliberately missed probe click. A pre-existing selection must never make
 ## an injected miss look like a successful selection.
 func _clear_selection_for_miss_probe(unit_id: int) -> bool:
-	var screen := _camera.unproject_position(
-		Vector3(_staging_cell.x + 0.5, 0.0, _staging_cell.y + 0.5))
 	var main := get_node("Main")
+	# The staging apron sits off the authored framing: take the same
+	# visibility-honest path as the staging Move — real minimap recenter,
+	# verified projection, deselect click, framing restored — then prove the
+	# post-jump point still picks no unit or building.
+	var screen := await _world_click_screen_visible(Vector2(_staging_cell), 0.5)
+	if screen == Vector2.INF:
+		_fail("miss probe clear point never projected to an open clickable view")
+		return false
 	if (main.call("_nearest_view", "unit_views", screen, 0) as Node3D) != null \
 			or (main.call("_building_at", screen, 0) as Node3D) != null:
 		_fail("miss probe clear point %s is not open ground for unit %d" % [
 			screen, unit_id])
 		return false
-	for rect in SmokeHelpers.hud_rects(get_node("Main/HUD")):
-		if rect.has_point(screen):
-			_fail("miss probe clear point %s is under HUD %s" % [screen, rect])
-			return false
 	_mouse_click(screen, MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 	await get_tree().process_frame
+	if not await _restore_view_framing(screen):
+		_fail("miss probe framing restore never settled")
+		return false
 	var selected := _selected_ids()
 	if not selected.is_empty():
 		_fail("miss probe could not clear selection before unit %d: %s; %s" % [
@@ -1014,7 +1154,10 @@ func _park_at_staging(unit_id: int, gated := false) -> bool:
 		return false
 	var start_position := view.global_position
 	var staging := Vector3(_staging_cell.x + 0.5, 0.0, _staging_cell.y + 0.5)
-	await _click_world(Vector2(_staging_cell), MOUSE_BUTTON_RIGHT)
+	# The staging apron sits at the map's west edge — off the authored
+	# framing — so the Move click takes the visibility-honest path: real
+	# minimap recenter, verified projection, click, framing restored.
+	await _click_world_visible(Vector2(_staging_cell), MOUSE_BUTTON_RIGHT)
 	# Test-only interleave: after the staging Move is dispatched and before its
 	# result is read, issue a real rejected Move for another stable unit (the
 	# builder) into a bridge-reported ruin. Its route rejection overwrites the
@@ -1022,18 +1165,23 @@ func _park_at_staging(unit_id: int, gated := false) -> bool:
 	# the intended unit's arrival does.
 	if _staging_reject_interleave_remaining > 0:
 		_staging_reject_interleave_remaining -= 1
-		# The interleave needs a genuinely blocked, clickable cell: the
-		# shared picker verifies the projection lands inside a reported
-		# ruin and on no unit/building/resource, and fails loudly when the
-		# live layout offers none.
+		# The interleave needs a genuinely blocked, clickable cell at THIS
+		# caller's +0.25 click convention; the shared picker verifies the
+		# projection through the controller's own pick path and fails loudly
+		# when the live layout offers none.
 		var blocked_cell := SmokeHelpers.blocked_ruin_cell(
-			_camera, get_node("Main/HUD"), get_node("Main"))
+			_camera, get_node("Main/HUD"), get_node("Main"), 0.25)
 		if blocked_cell.x < 0:
 			_fail("unrelated rejection injection found no clickable ruin cell")
 			return false
 		if not await _select_unit(4):
 			return false
-		await _click_world(Vector2(blocked_cell), MOUSE_BUTTON_RIGHT)
+		# The selection await can move picks or HUD across the chosen cell:
+		# re-validate the real pick path at the actual click coordinate on the
+		# post-jump camera immediately before dispatch.
+		await _click_world_visible(Vector2(blocked_cell), MOUSE_BUTTON_RIGHT, 0.25,
+			SmokeHelpers.blocked_click_clear.bind(
+				get_node("Main"), _camera, get_node("Main/HUD"), blocked_cell, 0.25))
 		await get_tree().process_frame
 		await get_tree().process_frame
 		var injected_reject := int(GrusBridge.last_reject_code())
@@ -1142,7 +1290,15 @@ func _place_building(builder: Node3D, button: Button, anchor: Vector2i, select_b
 		if select_builder and (selected.size() != 1 or int(selected[0]) != builder_id):
 			await _click_view(builder, MOUSE_BUTTON_LEFT)
 		await _click_button(button)
-		var screen_point := _camera.unproject_position(Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25))
+		# The placement anchors derive from the live layout and can sit off
+		# the authored framing: recentre through the real minimap path until
+		# the anchor's click point is proven clickable, so the hover preview
+		# and the dispatch click below run on the same honest projection.
+		var screen_point := await _world_click_screen_visible(
+			Vector2(anchor.x, anchor.y))
+		if screen_point == Vector2.INF:
+			_fail("placement anchor %s never projected to an open clickable point" % anchor)
+			return
 		var motion_march := _slow_for_input()
 		_mouse_motion(screen_point)
 		await get_tree().process_frame
@@ -1157,7 +1313,7 @@ func _place_building(builder: Node3D, button: Button, anchor: Vector2i, select_b
 		# request ticket carries exactly that generation, so the watch reads
 		# this attempt's dispatch alone.
 		var armed_generation := int(get_node("Main").get("_placement_generation"))
-		await _click_world(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT)
+		await _click_world_visible(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT)
 		# Watch at 1x: the verdict lands within a couple of sim ticks and the
 		# view sync/disarm ride rendered frames, so a fixed-frame watch must
 		# not burn march seconds (each 20x frame is ~4 match-seconds).
@@ -1446,6 +1602,12 @@ func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := C
 	if not bool(preview.get("valid", false)):
 		_fail("%s anchor %s is not a valid explored footprint: %s" % [kind, anchor, preview])
 		return null
+	# Same honest-framing rule as _place_building: recentre until the anchor's
+	# click point is proven clickable so the ghost hover and dispatch click
+	# share one real projection; the restore rides the click below.
+	if await _world_click_screen_visible(Vector2(anchor.x, anchor.y)) == Vector2.INF:
+		_fail("%s anchor %s never projected to an open clickable point" % [kind, anchor])
+		return null
 	await _hover_world(anchor)
 	var material := preview_box.material_override as StandardMaterial3D
 	if preview_box == null or not preview_box.visible or material == null \
@@ -1461,7 +1623,7 @@ func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := C
 	var before := _placement_view_ids(kind)
 	if pre_commit.is_valid():
 		pre_commit.call()
-	await _click_world(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT)
+	await _click_world_visible(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			var verdict: Dictionary = main.get("_last_placement_verdict")
 			return int(verdict.get("generation", -1)) == generation \
@@ -1693,7 +1855,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	if not (material.albedo_color.r > 0.8 and material.albedo_color.g < 0.5):
 		_fail("occupied hover ghost is not red: %s" % material.albedo_color)
 		return false
-	await _click_world(Vector2(occupied.x, occupied.y), MOUSE_BUTTON_LEFT)
+	await _click_world_visible(Vector2(occupied.x, occupied.y), MOUSE_BUTTON_LEFT)
 	if not _controller_status_text().begins_with("Placement blocked"):
 		_fail("invalid placement click did not refuse before dispatch: \"%s\"" % _controller_status_text())
 		return false
@@ -1705,7 +1867,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	# --- a right-click cancels the armed placement without placing ------
 	await _hover_world(_bunkhouse_anchor)
 	var cancel_revision := int(GrusBridge.command_feedback_revision())
-	await _click_world(Vector2(_bunkhouse_anchor.x, _bunkhouse_anchor.y), MOUSE_BUTTON_RIGHT)
+	await _click_world_visible(Vector2(_bunkhouse_anchor.x, _bunkhouse_anchor.y), MOUSE_BUTTON_RIGHT)
 	if str(main.get("_placement_kind")) != "" or preview_box.visible:
 		_fail("right-click did not cancel the armed placement")
 		return false
@@ -2934,7 +3096,7 @@ func _run() -> void:
 			return
 	print("GRUS_ECONOMY_OPENING_CLEARANCE %s" % " ".join(opening_clearances))
 	await _click_view(builder, MOUSE_BUTTON_LEFT)
-	await _click_world(Vector2(_scout_cell), MOUSE_BUTTON_RIGHT)
+	await _click_world_visible(Vector2(_scout_cell), MOUSE_BUTTON_RIGHT)
 	if not await _wait_until(
 			func(): return _resource_view(FAR_SALVAGE_ID) != null \
 					and (_resource_view(FAR_SALVAGE_ID) as Node3D).is_visible_in_tree(),
@@ -3054,7 +3216,9 @@ func _run() -> void:
 				str(filter_guard_button.is_visible_in_tree()),
 				str(filter_rifleman_button.is_visible_in_tree())]):
 		return
-	await _click_world(Vector2(_rally_cell), MOUSE_BUTTON_RIGHT)
+	# The rally apron sits at the map's west edge like the staging apron:
+	# the right-click takes the visibility-honest recenter/restore path.
+	await _click_world_visible(Vector2(_rally_cell), MOUSE_BUTTON_RIGHT)
 	if not await _wait_until(_rally_stored.bind(research_center_id), 10.0,
 			"Research Center rally point was never stored"):
 		return
