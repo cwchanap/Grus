@@ -1109,12 +1109,24 @@ fn survival_seed_creates_one_real_human_core_four_workers_and_economy() {
             && **task == WorkerTask::Idle
     }));
 
-    // Every authored finite source in the RESOURCES table: 1×1 blocked
-    // footprints, authored amounts and kinds seeded verbatim, registered in
-    // the index under exactly the authored ID set.
+    // Phase A pins the authored census independently of the RESOURCES
+    // table: exactly 18 sources carrying IDs 1..=18 — a removed or
+    // renumbered row cannot pass by agreeing with itself. The per-source
+    // checks below still prove the seed copies the table verbatim.
+    assert_eq!(RESOURCES.len(), 18, "Phase A authors 18 sources");
+    let expected_ids: HashSet<ResourceId> = (1..=18).map(ResourceId).collect();
+    let table_ids: HashSet<ResourceId> = RESOURCES.iter().map(|spawn| spawn.id).collect();
+    assert_eq!(
+        table_ids, expected_ids,
+        "the RESOURCES table carries exactly IDs 1..=18"
+    );
+
+    // Every authored finite source: 1×1 blocked footprints, authored
+    // amounts and kinds seeded verbatim, registered in the index under
+    // exactly the authored ID set.
     let mut sources = world.query::<(&ResourceSource, &Footprint)>();
     let sources: Vec<_> = sources.iter(&world).collect();
-    assert_eq!(sources.len(), RESOURCES.len());
+    assert_eq!(sources.len(), 18, "the seed spawns every authored source");
     for (source, footprint) in &sources {
         assert_eq!((footprint.width, footprint.height), (1, 1));
         let authored = RESOURCES
@@ -1138,30 +1150,85 @@ fn survival_seed_creates_one_real_human_core_four_workers_and_economy() {
         .iter()
         .map(|(id, _)| *id)
         .collect();
-    let authored: HashSet<ResourceId> = RESOURCES.iter().map(|spawn| spawn.id).collect();
     assert_eq!(
-        indexed, authored,
-        "the seeded index registers exactly the RESOURCES ID set"
+        indexed, expected_ids,
+        "the seeded index registers exactly IDs 1..=18"
     );
 
     // Indexes and allocator counters sit above the authored maxima
-    // (4 units, 1 building, resource IDs 1..=RESOURCES.len()).
+    // (4 units, 1 building, resource IDs 1..=18 → next resource 19).
     assert_eq!(world.resource::<UnitIndex>().iter().count(), 4);
     assert_eq!(world.resource::<BuildingIndex>().iter().count(), 1);
     assert_eq!(*world.resource::<WaveState>(), WaveState::default());
     let allocator = world.resource::<IdAllocator>();
-    let highest_resource = RESOURCES
-        .iter()
-        .map(|spawn| spawn.id.0)
-        .max()
-        .expect("the fixture authors resources");
     assert_eq!(
         (
             allocator.next_unit,
             allocator.next_building,
             allocator.next_resource
         ),
-        (5, 2, highest_resource + 1)
+        (5, 2, 19)
+    );
+}
+
+/// The seed's resource allocator derives `next_resource` from the highest
+/// ID in the fixture actually being seeded — sparse and empty tables prove
+/// it is neither a row count nor a fixed constant.
+#[test]
+fn seed_resource_allocator_follows_the_highest_fixture_id() {
+    // Sparse IDs {3, 42}: next_resource is 43 — max + 1, not len-based.
+    let sparse = MapFixture {
+        map: GridMap::new(MAP_WIDTH, MAP_HEIGHT),
+        resources: vec![
+            ResourceSpawn {
+                id: ResourceId(3),
+                kind: ResourceKind::Food,
+                cell: GridPos::new(10, 10),
+                amount: 5,
+            },
+            ResourceSpawn {
+                id: ResourceId(42),
+                kind: ResourceKind::Scrap,
+                cell: GridPos::new(20, 20),
+                amount: 7,
+            },
+        ],
+    };
+    let mut map = sparse.map.clone();
+    let mut world = World::new();
+    seed_skirmish(&mut world, &mut map, &sparse);
+    let allocator = world.resource::<IdAllocator>();
+    assert_eq!(
+        (
+            allocator.next_unit,
+            allocator.next_building,
+            allocator.next_resource
+        ),
+        (5, 2, 43),
+        "sparse fixture: next_resource is the highest seeded ID + 1"
+    );
+    assert_eq!(world.resource::<ResourceIndex>().iter().count(), 2);
+
+    // Empty table: next_resource starts at 1.
+    let empty = MapFixture {
+        map: GridMap::new(MAP_WIDTH, MAP_HEIGHT),
+        resources: Vec::new(),
+    };
+    let mut map = empty.map.clone();
+    let mut world = World::new();
+    seed_skirmish(&mut world, &mut map, &empty);
+    assert_eq!(
+        world.resource::<IdAllocator>().next_resource,
+        1,
+        "empty fixture: next_resource starts at 1"
+    );
+    // `ResourceIndex` only materializes with the first spawned source.
+    assert_eq!(
+        world
+            .get_resource::<ResourceIndex>()
+            .map_or(0, |index| index.iter().count()),
+        0,
+        "empty fixture seeds no sources"
     );
 }
 

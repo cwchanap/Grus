@@ -59,6 +59,14 @@ fn skirmish_world() -> (World, GridMap) {
     (world, map)
 }
 
+/// The authored human Research Center anchor — the public `TeamStart`
+/// table's copy of the point `fixture::core_cell` offsets derive from —
+/// for tests that park synthetic actors at fixed displacements from the
+/// city so their route lengths survive a map-size change.
+fn core_anchor() -> GridPos {
+    MapFixture::team_starts()[0].research_center_anchor
+}
+
 /// Winter spending contract: `can_afford` is an immutable all-four-field
 /// check; `try_spend` compares every field first and deducts all-or-nothing.
 /// A failure on ANY currency leaves every field — not just the gated one —
@@ -274,10 +282,12 @@ fn gather_while_holding_deposits_first_then_gathers_the_requested_source() {
 
     let worker = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
     // Park the worker away from both the ration cache and the Research
-    // Center so the deposit leg is a real walk.
-    world
-        .entity_mut(worker)
-        .insert(SimPosition::new(Vec2::new(20.5, 42.5)));
+    // Center so the deposit leg is a real walk — the anchor-relative
+    // offset keeps that authored displacement on any map size.
+    let anchor = core_anchor();
+    world.entity_mut(worker).insert(SimPosition::new(
+        map.cell_center(GridPos::new(anchor.x - 42, anchor.y - 4)),
+    ));
     world.entity_mut(worker).insert(Carry::Holding {
         kind: ResourceKind::Scrap,
         amount: NonZeroU32::new(6).unwrap(),
@@ -436,18 +446,24 @@ fn depleted_source_despawns_unblocks_and_the_worker_deposits_then_moves_on() {
     let (mut world, mut map) = skirmish_world();
 
     let worker = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
-    // A tiny finite scrap source next to the worker's parked spot.
+    // A tiny finite scrap source next to the worker's parked spot. Both
+    // cells derive from the city anchor — the deposit walk to the
+    // dropoff keeps its authored length inside the 400-tick budget on any
+    // map size.
+    let anchor = core_anchor();
+    let source_cell = GridPos::new(anchor.x - 49, anchor.y - 3);
+    let park_cell = GridPos::new(anchor.x - 49, anchor.y - 4);
     let source = spawn_resource_source(
         &mut world,
         &mut map,
         ResourceId(50),
         ResourceKind::Scrap,
-        GridPos::new(13, 43),
+        source_cell,
         2,
     );
     world
         .entity_mut(worker)
-        .insert(SimPosition::new(map.cell_center(GridPos::new(13, 42))));
+        .insert(SimPosition::new(map.cell_center(park_cell)));
 
     let outcome = apply_player_command(
         &mut world,
@@ -483,7 +499,7 @@ fn depleted_source_despawns_unblocks_and_the_worker_deposits_then_moves_on() {
         world.get::<ResourceSource>(source).is_none(),
         "entity despawned"
     );
-    assert!(map.is_walkable(GridPos::new(13, 43)), "footprint unblocked");
+    assert!(map.is_walkable(source_cell), "footprint unblocked");
     assert_eq!(
         world.get::<Carry>(worker),
         Some(&Carry::Holding {
@@ -553,17 +569,22 @@ fn worker_idles_when_no_other_source_of_the_kind_remains() {
         world.despawn(entity);
     }
     let worker = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
+    // The surviving node keeps the same city-relative displacement as the
+    // depleted-source test so its harvest-and-deposit loop fits the tick
+    // budget on any map size.
+    let anchor = core_anchor();
+    let source_cell = GridPos::new(anchor.x - 49, anchor.y - 3);
     spawn_resource_source(
         &mut world,
         &mut map,
         ResourceId(50),
         ResourceKind::Scrap,
-        GridPos::new(13, 43),
+        source_cell,
         2,
     );
-    world
-        .entity_mut(worker)
-        .insert(SimPosition::new(map.cell_center(GridPos::new(13, 42))));
+    world.entity_mut(worker).insert(SimPosition::new(
+        map.cell_center(GridPos::new(anchor.x - 49, anchor.y - 4)),
+    ));
     let outcome = apply_player_command(
         &mut world,
         &mut map,
@@ -1103,9 +1124,12 @@ fn deposits_bank_into_the_matching_stockpile_arm() {
     let (mut world, mut map) = skirmish_world();
 
     let worker = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
-    world
-        .entity_mut(worker)
-        .insert(SimPosition::new(Vec2::new(20.5, 42.5)));
+    // Same city-relative park-away displacement as the holding-deposit
+    // test: the deposit leg stays a real walk of authored length.
+    let anchor = core_anchor();
+    world.entity_mut(worker).insert(SimPosition::new(
+        map.cell_center(GridPos::new(anchor.x - 42, anchor.y - 4)),
+    ));
     world.entity_mut(worker).insert(Carry::Holding {
         kind: ResourceKind::Coal,
         amount: NonZeroU32::new(7).unwrap(),
@@ -1242,11 +1266,16 @@ fn vanished_source_idles_empty_workers_and_routes_full_ones_to_the_dropoff() {
         .resource::<ResourceIndex>()
         .entity(ResourceId(1))
         .expect("the fixture's ration cache");
+    // Read the live footprint before despawning: the unblocked cells and
+    // the gatherers' parked spots both derive from the source's real
+    // anchor, never a duplicated coordinate.
+    let source_footprint = *world.get::<Footprint>(source_entity).unwrap();
+    let source_cell = source_footprint.anchor;
     let empty = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
     let full = world.resource::<UnitIndex>().entity(UnitId(2)).unwrap();
-    world
-        .entity_mut(empty)
-        .insert(SimPosition::new(map.cell_center(GridPos::new(21, 42))));
+    world.entity_mut(empty).insert(SimPosition::new(
+        map.cell_center(GridPos::new(source_cell.x - 37, source_cell.y)),
+    ));
     world.entity_mut(empty).insert((
         WorkerTask::Gathering {
             source: ResourceId(1),
@@ -1254,9 +1283,9 @@ fn vanished_source_idles_empty_workers_and_routes_full_ones_to_the_dropoff() {
         Carry::Empty,
         GatherProgress::default(),
     ));
-    world
-        .entity_mut(full)
-        .insert(SimPosition::new(map.cell_center(GridPos::new(21, 41))));
+    world.entity_mut(full).insert(SimPosition::new(
+        map.cell_center(GridPos::new(source_cell.x - 37, source_cell.y - 1)),
+    ));
     world.entity_mut(full).insert((
         WorkerTask::Gathering {
             source: ResourceId(1),
@@ -1270,7 +1299,7 @@ fn vanished_source_idles_empty_workers_and_routes_full_ones_to_the_dropoff() {
 
     // The source depletes away under both gatherers.
     world.resource_mut::<ResourceIndex>().remove(ResourceId(1));
-    for cell in Footprint::new(GridPos::new(22, 42), 1, 1).cells() {
+    for cell in source_footprint.cells() {
         map.set_blocked(cell, false);
     }
     world.despawn(source_entity);
