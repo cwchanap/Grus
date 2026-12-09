@@ -193,27 +193,39 @@ func _draw() -> void:
 	# follows the smaller of the two cell scales — a non-4:3 frame can
 	# never draw a dot that spills its cell on the tight axis.
 	var unit := maxf(minf(size.x / float(_map_width), size.y / float(_map_height)), 0.1)
+	# Opt-in telemetry only: each draw call records the exact local value it
+	# submitted, so the recorded positions ARE the displayed ones — a
+	# separate recompute pass could drift from what was drawn. Production
+	# redraws skip the recording entirely.
+	var record := debug_draw_telemetry
+	var drawn_resource := PackedVector2Array()
+	var drawn_enemy := PackedVector2Array()
+	var drawn_friendly := PackedVector2Array()
 	for point in _resource_points:
-		draw_circle(_cell_to_local(point), 1.5 * unit, RESOURCE_COLOR)
+		var local := _cell_to_local(point)
+		if record:
+			drawn_resource.append(local)
+		draw_circle(local, 1.5 * unit, RESOURCE_COLOR)
 	for point in _enemy_points:
-		draw_circle(_cell_to_local(point), 2.0 * unit, ENEMY_COLOR)
+		var local := _cell_to_local(point)
+		if record:
+			drawn_enemy.append(local)
+		draw_circle(local, 2.0 * unit, ENEMY_COLOR)
 	for point in _friendly_points:
-		draw_circle(_cell_to_local(point), 2.0 * unit, FRIENDLY_COLOR)
-	# Opt-in telemetry only: a record pass over the same pure _cell_to_local
-	# mapping the draw calls just used, so the recorded positions are exactly
-	# what was submitted — and the fog rect/RID record what draw_texture_rect
-	# was actually handed (nothing when _texture is null). Production
-	# redraws skip it entirely.
-	if debug_draw_telemetry:
+		var local := _cell_to_local(point)
+		if record:
+			drawn_friendly.append(local)
+		draw_circle(local, 2.0 * unit, FRIENDLY_COLOR)
+	if record:
 		if _texture != null:
 			debug_fog_draw_texture_rid = _texture.get_rid()
 			debug_fog_draw_rect = fog_rect
 		else:
 			debug_fog_draw_texture_rid = RID()
 			debug_fog_draw_rect = Rect2()
-		debug_marker_draw_points["resource"] = _marker_locals(_resource_points)
-		debug_marker_draw_points["enemy"] = _marker_locals(_enemy_points)
-		debug_marker_draw_points["friendly"] = _marker_locals(_friendly_points)
+		debug_marker_draw_points["resource"] = drawn_resource
+		debug_marker_draw_points["enemy"] = drawn_enemy
+		debug_marker_draw_points["friendly"] = drawn_friendly
 	for point in incoming_ping_points:
 		var local := _cell_to_local(point)
 		draw_circle(local, 1.6 * unit, WAVE_PING_COLOR)
@@ -236,15 +248,6 @@ func _draw() -> void:
 ## one-bitmap-pixel-per-cell mapping at any framed size.
 func _cell_to_local(point: Vector2) -> Vector2:
 	return Vector2(point.x / _map_width * size.x, point.y / _map_height * size.y)
-
-## Control-local positions for a marker set — the telemetry record pass,
-## identical to what the draw loops submit through _cell_to_local.
-func _marker_locals(points: PackedVector2Array) -> PackedVector2Array:
-	var locals := PackedVector2Array()
-	locals.resize(points.size())
-	for i in points.size():
-		locals[i] = _cell_to_local(points[i])
-	return locals
 
 ## A map-space point (world x/z, i.e. cell coordinates) in this control's
 ## global canvas coordinates — the same normalized mapping _cell_to_local
