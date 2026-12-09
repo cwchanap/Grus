@@ -156,9 +156,12 @@ func _assert_map_layout(where: String, live_resources: int) -> bool:
 		_fail("%s: map layout census disagrees with live resources: %d vs %d" % [where, int(layout["resource_count"]), live_resources])
 		return false
 	# The authored 4x4 Research Center footprint centers on the map midpoint
-	# — the static relationship that holds on any map size.
-	if absf(float(layout["research_center_x"]) - float(layout["width"]) / 2.0) > 0.001 \
-			or absf(float(layout["research_center_y"]) - float(layout["height"]) / 2.0) > 0.001:
+	# — the static relationship that holds on any map size. Exact compare:
+	# the serialized center is `width/2`/`height/2` bit-for-bit (both are
+	# small dyadic values), and `!=` also rejects NaN where a tolerance
+	# check would fail open.
+	if float(layout["research_center_x"]) != float(layout["width"]) / 2.0 \
+			or float(layout["research_center_y"]) != float(layout["height"]) / 2.0:
 		_fail("%s: Research Center center is not the map midpoint: %s" % [where, layout])
 		return false
 	return true
