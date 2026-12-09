@@ -1518,9 +1518,11 @@ fn hidden_units_do_not_reserve_gather_approach_cells() {
     ));
     refresh_visibility(&mut world, &map);
     assert!(explored_by(&world, TeamId(1), footprint));
-    world
-        .entity_mut(scout)
-        .insert(SimPosition::new(map.cell_center(GridPos::new(20, 44))));
+    // "Home" keeps its authored displacement west of the city anchor so
+    // the fog geometry stays comparable on any map size.
+    world.entity_mut(scout).insert(SimPosition::new(
+        map.cell_center(GridPos::new(core_anchor().x - 42, core_anchor().y - 2)),
+    ));
     refresh_visibility(&mut world, &map);
     assert!(!visible_to(&world, TeamId(1), free));
 
@@ -2012,9 +2014,11 @@ fn automatic_return_ignores_hidden_foreign_occupancy() {
     ));
     refresh_visibility(&mut world, &map);
     assert!(explored_by(&world, TeamId(1), footprint));
-    world
-        .entity_mut(scout)
-        .insert(SimPosition::new(map.cell_center(GridPos::new(20, 44))));
+    // "Home" keeps its authored displacement west of the city anchor so
+    // the fog geometry stays comparable on any map size.
+    world.entity_mut(scout).insert(SimPosition::new(
+        map.cell_center(GridPos::new(core_anchor().x - 42, core_anchor().y - 2)),
+    ));
     refresh_visibility(&mut world, &map);
     assert!(!visible_to(&world, TeamId(1), free));
 
@@ -2028,10 +2032,13 @@ fn automatic_return_ignores_hidden_foreign_occupancy() {
     refresh_visibility(&mut world, &map);
     assert!(!visible_to(&world, TeamId(1), free));
 
+    // The released worker keeps its own authored displacement east of the
+    // scout's home cell so its return route stays comparable on any map
+    // size.
     let released = spawn_worker(
         &mut world,
         UnitId(90),
-        map.cell_center(GridPos::new(30, 44)),
+        map.cell_center(GridPos::new(core_anchor().x - 32, core_anchor().y - 2)),
     );
     let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
     assert!(!used.contains_key(&free));
