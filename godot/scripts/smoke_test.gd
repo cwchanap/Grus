@@ -432,25 +432,85 @@ func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 		var candidate := _unit_view(unit_id)
 		if candidate == null:
 			continue
-		SmokeHelpers.push_mouse_click(get_tree(),
-			_minimap_click_point(minimap,
-				Vector2(candidate.global_position.x, candidate.global_position.z)),
-			MOUSE_BUTTON_LEFT)
-		await get_tree().process_frame
-		await get_tree().process_frame
-		var preflight := _unit_pick_preflight(camera, controller, candidate)
-		var point: Vector2 = preflight.get("point")
-		var pick: Dictionary = preflight.get("pick")
-		var in_viewport := bool(preflight.get("in_viewport", false))
-		var under_hud := bool(preflight.get("under_hud", true))
-		report.append("id=%d point=%s pick=%s in_vp=%s hud=%s" % [
-			unit_id, str(point), str(pick.get("view")), in_viewport, under_hud])
-		if not bool(preflight.get("pickable", false)):
-			continue
-		return {"view": candidate, "point": point, "unit_id": unit_id,
-			"report": "; ".join(report)}
+		# Round 0 judges the worker where the journey left it; round 1 runs
+		# only after a relocation staging put it on open ground.
+		for round_i in range(2):
+			# A marching worker's projection is stale the moment the recenter
+			# lands, and a gather cycle keeps alternating still and carry legs:
+			# require a live snapshot with no move order AND an unchanged
+			# authoritative position across three physics ticks before judging
+			# pickability, bounded so a permanently busy crew fails loudly.
+			var stable := false
+			var last_pos := Vector2(INF, INF)
+			var stable_ticks := 0
+			var still_deadline := Time.get_ticks_msec() + 20000
+			while Time.get_ticks_msec() < still_deadline:
+				var task: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
+				var pos := Vector2(float(task.get("pos_x", 0.0)), float(task.get("pos_y", 0.0)))
+				if int(task.get("move_goal_x", -1)) < 0 and pos == last_pos:
+					stable_ticks += 1
+					if stable_ticks >= 3:
+						stable = true
+						break
+				else:
+					stable_ticks = 0
+				last_pos = pos
+				await get_tree().physics_frame
+			if not stable:
+				report.append("id=%d never stood still for the pick" % unit_id)
+				break
+			# One recenter can still land between the still sample and the
+			# preflight; retry the real path a few times before rejecting.
+			for _attempt in range(3):
+				SmokeHelpers.push_mouse_click(get_tree(),
+					_minimap_click_point(minimap,
+						Vector2(candidate.global_position.x, candidate.global_position.z)),
+					MOUSE_BUTTON_LEFT)
+				await get_tree().process_frame
+				await get_tree().process_frame
+				var preflight := _unit_pick_preflight(camera, controller, candidate)
+				var point: Vector2 = preflight.get("point")
+				var pick: Dictionary = preflight.get("pick")
+				var in_viewport := bool(preflight.get("in_viewport", false))
+				var under_hud := bool(preflight.get("under_hud", true))
+				var pick_view: Node3D = pick.get("view")
+				var pick_id := int(pick_view.get_meta("unit_id", -1)) if pick_view != null else -1
+				report.append("id=%d pos=%s point=%s pick_id=%d in_vp=%s hud=%s" % [
+					unit_id, str(candidate.global_position), str(point), pick_id,
+					in_viewport, under_hud])
+				if bool(preflight.get("pickable", false)):
+					return {"view": candidate, "point": point, "unit_id": unit_id,
+						"report": "; ".join(report)}
+			if round_i == 0 and not await _move_worker_to_open_cell(unit_id):
+				report.append("id=%d found no open relocation cell" % unit_id)
+				break
 	return {"view": null, "point": Vector2.ZERO, "unit_id": -1,
 		"report": "; ".join(report)}
+
+## Staging for a batch-resume candidate the city has boxed in: a real player
+## cannot click an occluded body either, so when every pick attempt fails
+## the smoke walks the worker toward open ground through the same sim
+## command path the combat scout uses, and the caller's still wait covers
+## the march. Returns true once a move order is live; never fails the
+## smoke itself — an unpickable candidate just moves on to the next id.
+func _move_worker_to_open_cell(unit_id: int) -> bool:
+	var view := _unit_view(unit_id)
+	if view == null:
+		return false
+	var home := view.global_position
+	for offset in [Vector2(4.0, 0.0), Vector2(-4.0, 0.0), Vector2(0.0, 4.0), Vector2(0.0, -4.0),
+			Vector2(4.0, 4.0), Vector2(-4.0, -4.0), Vector2(4.0, -4.0), Vector2(-4.0, 4.0),
+			Vector2(7.0, 0.0), Vector2(-7.0, 0.0), Vector2(0.0, 7.0), Vector2(0.0, -7.0)]:
+		var target := Vector2(home.x + offset.x, home.z + offset.y)
+		if not GrusBridge.move_units(PackedInt32Array([unit_id]), target):
+			continue
+		var order_deadline := Time.get_ticks_msec() + 3000
+		while Time.get_ticks_msec() < order_deadline:
+			var task: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
+			if int(task.get("move_goal_x", -1)) >= 0:
+				return true
+			await get_tree().physics_frame
+	return false
 
 ## A Shift-click result is a set, not click order: the controller rebuilds
 ## selected_ids in live-view order, so a correct [second, first] click can
@@ -4010,6 +4070,23 @@ func _run() -> void:
 		_fail("reaching the wide legacy framing moved the authored camera transform: %s" % camera.global_transform)
 		return
 
+	# Safe-ring coverage at the wide framing: all six authored safe sources
+	# must project inside the viewport above the HUD — the points a real
+	# gather click would land on — with their fog views shown.
+	var hud_for_safe := get_node("Main/HUD")
+	for safe_id in [1, 2, 3, 4, 5, 6]:
+		var safe_view := _resource_view(safe_id)
+		if not _shown(safe_view):
+			_fail("safe source %d lost its shown view at the wide framing" % safe_id)
+			return
+		var safe_screen := camera.unproject_position(safe_view.global_position)
+		if camera.is_position_behind(safe_view.global_position) \
+				or not Rect2(Vector2.ZERO, viewport_size).has_point(safe_screen) \
+				or SmokeHelpers.hud_rects(hud_for_safe).any(
+						func(rect: Rect2) -> bool: return rect.has_point(safe_screen)):
+			_fail("safe source %d is not clickable at the wide framing: %s" % [safe_id, safe_screen])
+			return
+
 	# HPA-1350 map-edge provenance: only an opt-in real-render capture pans
 	# west past the authored ground edge, through the real middle-drag path,
 	# and restores the exact framing the rest of the journey projects through.
@@ -4025,9 +4102,21 @@ func _run() -> void:
 	var edge_probe_point := unit_one.global_position
 	var edge_probe_screen := camera.unproject_position(edge_probe_point)
 	if SmokeHelpers.capture_enabled():
+		# On the 256x192 layout the west edge sits ~128 world units from the
+		# opening frame — far beyond the ~45 units this 600 px middle drag
+		# covers. Recenter near the real west edge through the live minimap
+		# path first so the same drag carries the ground edge into frame.
+		var edge_minimap := get_node("Main/HUD/Minimap") as Control
+		SmokeHelpers.push_mouse_click(get_tree(),
+			_minimap_click_point(edge_minimap, Vector2(4.0, SmokeHelpers.map_dims().y * 0.5)),
+			MOUSE_BUTTON_LEFT)
+		if not await SmokeHelpers.camera_settled(get_tree(), camera):
+			_fail("the map-edge capture's minimap recenter never settled the camera")
+			return
+		var edge_pan_home := camera.position
 		_mouse_drag(Vector2(200.0, 300.0), Vector2(800.0, 300.0), MOUSE_BUTTON_MIDDLE)
 		await get_tree().process_frame
-		if camera.position.is_equal_approx(edge_camera_position):
+		if camera.position.is_equal_approx(edge_pan_home):
 			_fail("map-edge capture pan did not move the camera")
 			return
 		var edge_capture := await SmokeHelpers.capture_frame(get_tree(), "smoke-map-edge")
@@ -4050,6 +4139,59 @@ func _run() -> void:
 					camera.global_transform, camera.get_global_transform_interpolated(),
 					camera.unproject_position(edge_probe_point), edge_probe_screen]):
 		return
+
+	# New-layout pan bounds: held WASD pans through _scroll_camera, which
+	# clamps the ground point under the viewport center to the live W×H
+	# map. Hold each direction until the camera pins — the east and south
+	# clamps sit beyond the retired 128x96 edges, so reaching them proves
+	# the controller reads the new bounds — then verify the resting ground
+	# point sits exactly on that edge. Wall-clock bounded: headless process
+	# frames run uncapped, so a frame count cannot price the pan distance.
+	var pan_clamp_home := camera.position
+	var pan_dims := SmokeHelpers.map_dims()
+	for leg in [["east", KEY_D, "x", float(pan_dims.x)], ["south", KEY_S, "z", float(pan_dims.y)],
+			["west", KEY_A, "x", 0.0], ["north", KEY_W, "z", 0.0]]:
+		var pan_press := InputEventKey.new()
+		pan_press.keycode = leg[1]
+		pan_press.physical_keycode = leg[1]
+		pan_press.pressed = true
+		Input.parse_input_event(pan_press)
+		await get_tree().process_frame
+		var pinned := false
+		var still := 0
+		var last_pan := Vector3(INF, INF, INF)
+		var pan_deadline := Time.get_ticks_msec() + 30000
+		while Time.get_ticks_msec() < pan_deadline:
+			await get_tree().process_frame
+			if camera.position.is_equal_approx(last_pan):
+				still += 1
+				if still >= 3:
+					pinned = true
+					break
+			else:
+				still = 0
+				last_pan = camera.position
+		var pan_release := InputEventKey.new()
+		pan_release.keycode = leg[1]
+		pan_release.physical_keycode = leg[1]
+		pan_release.pressed = false
+		Input.parse_input_event(pan_release)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if not pinned:
+			_fail("held %s never pinned the camera at the new map edge" % str(leg[0]))
+			return
+		var pan_forward := -camera.global_transform.basis.z.normalized()
+		var pan_hit := camera.global_position + pan_forward * (-camera.global_position.y / pan_forward.y)
+		var pan_axis: float = pan_hit.x if leg[2] == "x" else pan_hit.z
+		if absf(pan_axis - float(leg[3])) > 0.01:
+			_fail("%s pan rested at ground %.3f on %s, expected the %.3f map edge: hit=%s" % [
+				str(leg[0]), pan_axis, str(leg[2]), float(leg[3]), str(pan_hit)])
+			return
+	camera.position = pan_clamp_home
+	camera.reset_physics_interpolation()
+	await get_tree().process_frame
+	await get_tree().process_frame
 
 	# HPA-188 research HUD: geometry, catalogue binding, live lock state and
 	# the Analyze button's real input dispatch — all during real Playing.
@@ -5277,16 +5419,31 @@ func _run() -> void:
 	if not await _wait_until(_accepted_since.bind(pan_revision), 10.0,
 			"the panned right-click move was not accepted by the sim"):
 		return
-	var pan_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 	camera.position = pan_home
 	camera.reset_physics_interpolation()
 	await get_tree().process_frame
-	if int(pan_task.get("move_goal_x", -1)) != pan_press_cell.x \
-			or int(pan_task.get("move_goal_y", -1)) != pan_press_cell.y \
-			or (int(pan_task.get("move_goal_x", -1)) == pan_release_cell.x \
-				and int(pan_task.get("move_goal_y", -1)) == pan_release_cell.y):
-		_fail("the panned right-click did not keep its press-time target: task=%s press=%s release=%s" % [
-			str(pan_task), str(pan_press_cell), str(pan_release_cell)])
+	# The press-target move can finish before a single late snapshot reads
+	# it: poll the task until either the live MoveOrder names the press
+	# cell or the completed march settles on it. goal == press_cell can only
+	# come from this click's press-time pick — press and release cells were
+	# proven distinct above — so either observation is the same verdict
+	# without the completion race.
+	var pan_task_box := {"task": {}}
+	var pan_ok := await _wait_until(func():
+			pan_task_box["task"] = GrusBridge.unit_task_snapshot(drag_unit_id)
+			var pan_task: Dictionary = pan_task_box["task"]
+			var gx := int(pan_task.get("move_goal_x", -1))
+			var gy := int(pan_task.get("move_goal_y", -1))
+			if gx == pan_press_cell.x and gy == pan_press_cell.y:
+				return true
+			if gx < 0:
+				var dx := float(pan_task.get("pos_x", 0.0)) - (float(pan_press_cell.x) + 0.5)
+				var dy := float(pan_task.get("pos_y", 0.0)) - (float(pan_press_cell.y) + 0.5)
+				return dx * dx + dy * dy < 4.0
+			return false,
+			15.0, "the panned right-click's press-time move never reached the worker task",
+			func(): return "task=%s press=%s release=%s" % [str(pan_task_box["task"]), str(pan_press_cell), str(pan_release_cell)])
+	if not pan_ok:
 		return
 
 	# HPA-1350 worker no-order legs: with worker 1 selected and marching, the
@@ -6020,7 +6177,21 @@ func _run() -> void:
 	camera.reset_physics_interpolation()
 	await get_tree().process_frame
 
-	_mouse_click(camera.unproject_position(unit_one.global_position), MOUSE_BUTTON_LEFT)
+	# The select click projects the worker's live view position, and the
+	# A/S no-order probes deliberately preserve its fresh long march: a
+	# buffered click aimed at where the worker was lands where it is not.
+	# Wait for the authoritative march to finish, let the view interpolation
+	# settle, then click through the synchronous path so the pick and the
+	# projection share a frame — the same primitive batch staging uses for
+	# moving feet.
+	var select_uid := int(unit_one.get_meta("unit_id", -1))
+	if not await _wait_until(func():
+			return int(GrusBridge.unit_task_snapshot(select_uid).get("move_goal_x", -1)) < 0,
+			30.0, "worker 1's preserved march never finished before the select click"):
+		return
+	for _settle in 3:
+		await get_tree().physics_frame
+	_push_sync_mouse_click(camera.unproject_position(unit_one.global_position), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 
 	if not _ring(unit_one).visible:
@@ -7608,6 +7779,9 @@ func _run() -> void:
 	# names under the live layout dims — center and a near-corner both.
 	var probe_dims := SmokeHelpers.map_dims()
 	var mm_rect := minimap.get_global_rect()
+	# A minimap click is camera-only: the live fog payload must be bit-identical
+	# across every probe — no reveal, no marker drift.
+	var probe_fog: PackedInt32Array = GrusBridge.visibility_snapshot().get("states", PackedInt32Array())
 	for probe in [["center", Vector2(0.5, 0.5)], ["corner", Vector2(0.02, 0.98)]]:
 		var norm: Vector2 = probe[1]
 		SmokeHelpers.push_mouse_click(get_tree(),
@@ -7623,6 +7797,18 @@ func _run() -> void:
 			_fail("minimap %s click at normalized %s centered %s, expected %s" % [
 				probe[0], norm, Vector2(probe_hit.x, probe_hit.z), want_cell])
 			return
+	# The corner probe just landed the camera on a distant edge sector —
+	# fog-hidden terrain included — so the opt-in real-render capture takes
+	# its evidence here before the defense leg recenters on the base.
+	if SmokeHelpers.capture_enabled():
+		var sector_capture := await SmokeHelpers.capture_frame(get_tree(), "smoke-minimap-edge-sector")
+		if not sector_capture.is_empty():
+			_fail(sector_capture)
+			return
+	var probe_fog_after: PackedInt32Array = GrusBridge.visibility_snapshot().get("states", PackedInt32Array())
+	if probe_fog_after != probe_fog:
+		_fail("minimap camera clicks changed the fog payload")
+		return
 	if int(GrusBridge.command_feedback_revision()) != feedback_revision:
 		_fail("minimap click leaked a gameplay command")
 		return
