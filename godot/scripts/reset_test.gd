@@ -234,6 +234,40 @@ func _run() -> void:
 	if not playing:
 		_fail("bridge Start never reached Playing for the armed-reset probe")
 		return
+	# Advance the live visibility revision before the armed-reset probe and
+	# the reset below: a reseeded VisibilityMap restarts at revision 1, so
+	# if the consumers' last consumed revision already equals the post-reset
+	# live one the restart check would pass without anyone consuming the
+	# reset snapshot. One accepted Move churns the visible set — crossing
+	# a cell boundary bumps the change-driven revision — and waiting for
+	# every consumer to consume it leaves them holding a revision the
+	# reset's reseed cannot reproduce.
+	var fog_unit: Node3D = null
+	for unit_node in get_tree().get_nodes_in_group("unit_views"):
+		if int(unit_node.get_meta("unit_id", -1)) == 4:
+			fog_unit = unit_node as Node3D
+			break
+	if fog_unit == null:
+		_fail("no worker view for the pre-reset fog advance")
+		return
+	var fog_baseline := int(GrusBridge.visibility_revision())
+	if not GrusBridge.move_units(PackedInt32Array([4]),
+			Vector2(fog_unit.global_position.x + 2.5, fog_unit.global_position.z)):
+		_fail("pre-reset fog advance move was not queued")
+		return
+	var fog_advanced := false
+	for _frame in range(600):
+		await get_tree().physics_frame
+		var revision_now := int(GrusBridge.visibility_revision())
+		if revision_now > fog_baseline \
+				and int(get_node("Main/Battlefield/FogOfWar").get("_revision")) == revision_now \
+				and int(get_node("Main/Battlefield/Ruins").get("_revision")) == revision_now \
+				and int(get_node("Main/HUD/Minimap").get("_revision")) == revision_now:
+			fog_advanced = true
+			break
+	if not fog_advanced:
+		_fail("pre-reset fog advance never reached a consumer-synced revision past %d" % fog_baseline)
+		return
 	var bunkhouse := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
 	var menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), bunkhouse)
 	if not menu_error.is_empty():
