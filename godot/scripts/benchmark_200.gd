@@ -192,9 +192,9 @@ func _run() -> void:
 	# Start shape: exactly 50 human defenders plus 150 real Team-2 aliens
 	# (200 unique unit views); the authored fortress census — read from the
 	# bridge so the Rust fixture stays the single count source — with the
-	# one Research Center inside; at least the authored 18 resource
-	# sources. The workload itself was already accepted during the
-	# benchmark reset — there is no separate start call.
+	# one Research Center inside; at least the authored resource census
+	# from the same layout snapshot. The workload itself was already
+	# accepted during the benchmark reset — there is no separate start call.
 	var expected_building_views := int(GrusBridge.benchmark_building_count())
 	var units: Array[Node] = []
 	var unique_ids: Dictionary = {}
@@ -215,7 +215,7 @@ func _run() -> void:
 		if units.size() == 200 and unique_ids.size() == 200 \
 				and team_counts[1] == 50 and team_counts[2] == 150 \
 				and get_tree().get_nodes_in_group("building_views").size() == expected_building_views \
-				and get_tree().get_nodes_in_group("resource_views").size() >= 18:
+				and get_tree().get_nodes_in_group("resource_views").size() >= SmokeHelpers.resource_count():
 			break
 	if units.size() != 200 or unique_ids.size() != 200:
 		_fail("expected 200 unique unit views, found %d nodes / %d ids" % [units.size(), unique_ids.size()])
@@ -232,8 +232,8 @@ func _run() -> void:
 			or int(research_centers[0].get_meta("team_id", -1)) != 1:
 		_fail("benchmark fixture must show exactly the one human Research Center, found %d" % research_centers.size())
 		return
-	if get_tree().get_nodes_in_group("resource_views").size() < 18:
-		_fail("benchmark fixture must show at least 18 resource views, found %d" % get_tree().get_nodes_in_group("resource_views").size())
+	if get_tree().get_nodes_in_group("resource_views").size() < SmokeHelpers.resource_count():
+		_fail("benchmark fixture must show at least %d resource views, found %d" % [SmokeHelpers.resource_count(), get_tree().get_nodes_in_group("resource_views").size()])
 		return
 	_progress("unit_views")
 

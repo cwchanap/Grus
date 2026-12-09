@@ -38,18 +38,24 @@ const TARGET_COAL := 160
 ## untouched 150 stockpile, leaving fuel for the Furnace burn proof.
 const HEAT_FUNDING_SCRAP := 345
 
-## Free anchors: a Bunkhouse slot beside the central city's south-east
-## worker corner and a Depot beside the scouted northwest expansion salvage.
-## The Barracks slot and the Occupied probe cell come from the live Research
-## Center view at run time (SmokeHelpers) — never a copied fixture cell.
-const BUNKHOUSE_ANCHOR := Vector2i(66, 52)
-const DEPOT_ANCHOR := Vector2i(40, 20)
-
+## Runtime-computed layout anchors (HPA-1351): one value per semantic
+## target, derived in _compute_layout_anchors from the bridge's static
+## layout snapshot — the Research Center footprint center plus the
+## authored offsets that preserve the original 128x96 relative positions —
+## so every caller and expected check shares the same cell at any map
+## size. The Barracks slot and the Occupied probe cell still come from the
+## live Research Center view at run time (SmokeHelpers).
+var _bunkhouse_anchor := Vector2i(-1, -1)
+var _depot_anchor := Vector2i(-1, -1)
 ## Open ground west of the city; workers parked here stay well outside the
 ## 20 px unit-priority click radius of every building origin.
-const STAGING_CELL := Vector2i(5, 47)
+var _staging_cell := Vector2i(-1, -1)
 ## Research Center rally cell for the rally-point proof.
-const RALLY_CELL := Vector2i(20, 58)
+var _rally_cell := Vector2i(-1, -1)
+## Northwest corridor scout cell for the fog-retarget leg.
+var _scout_cell := Vector2i(-1, -1)
+## Real-click deselection candidates: open cells clear of every pick.
+var _deselect_cells: Array[Vector2i] = []
 ## Selection is a real click whose projected point goes stale while the
 ## buffered input waits at 20x. Each attempt re-projects from the live view;
 ## the attempt count is a small fixed bound, not an extended timeout.
@@ -87,6 +93,26 @@ var _staging_click_miss_all := false
 var _staging_miss_selection_cleared := false
 var _staging_vanish_probe := false
 var _staging_reject_interleave_remaining := 0
+
+## Fills the runtime layout anchors once per run: the snapshot's
+## research_center_x/y is the footprint center in world units, which on the
+## integer lattice doubles as the core cell the authored offsets were
+## measured from. Bunkhouse (+2,+4), Depot (-24,-28), staging (-59,-1),
+## rally (-44,+10), scout corridor (-26,-24) and the five deselection
+## offsets all reproduce the original 128x96 cells exactly.
+func _compute_layout_anchors() -> void:
+	var rc := Vector2i(int(SmokeHelpers.research_center().x),
+		int(SmokeHelpers.research_center().y))
+	_bunkhouse_anchor = rc + Vector2i(2, 4)
+	_depot_anchor = rc + Vector2i(-24, -28)
+	_staging_cell = rc + Vector2i(-59, -1)
+	_rally_cell = rc + Vector2i(-44, 10)
+	_scout_cell = rc + Vector2i(-26, -24)
+	_deselect_cells = [
+		rc + Vector2i(-24, -42), rc + Vector2i(-58, -42),
+		rc + Vector2i(-24, -1), rc + Vector2i(-59, -1),
+		rc + Vector2i(-34, 10),
+	]
 
 func _ready() -> void:
 	call_deferred("_run")
@@ -573,7 +599,8 @@ func _fixture_views_settled() -> bool:
 	var units := get_tree().get_nodes_in_group("unit_views")
 	var buildings := get_tree().get_nodes_in_group("building_views")
 	var resources := get_tree().get_nodes_in_group("resource_views")
-	if units.size() != 4 or buildings.size() != 1 or resources.size() != 18:
+	if units.size() != 4 or buildings.size() != 1 \
+			or resources.size() != SmokeHelpers.resource_count():
 		return false
 	for unit in units:
 		if int(unit.get_meta("unit_id", -1)) <= 0:
@@ -819,7 +846,7 @@ func _staging_click_point(unit_id: int, attempt: int, screen: Vector2) -> Vector
 ## an injected miss look like a successful selection.
 func _clear_selection_for_miss_probe(unit_id: int) -> bool:
 	var screen := _camera.unproject_position(
-		Vector3(STAGING_CELL.x + 0.5, 0.0, STAGING_CELL.y + 0.5))
+		Vector3(_staging_cell.x + 0.5, 0.0, _staging_cell.y + 0.5))
 	var main := get_node("Main")
 	if (main.call("_nearest_view", "unit_views", screen, 0) as Node3D) != null \
 			or (main.call("_building_at", screen, 0) as Node3D) != null:
@@ -986,8 +1013,8 @@ func _park_at_staging(unit_id: int, gated := false) -> bool:
 		_fail("staging target %d was freed before the Move: %s" % [unit_id, _staging_details(unit_id)])
 		return false
 	var start_position := view.global_position
-	var staging := Vector3(STAGING_CELL.x + 0.5, 0.0, STAGING_CELL.y + 0.5)
-	await _click_world(Vector2(STAGING_CELL), MOUSE_BUTTON_RIGHT)
+	var staging := Vector3(_staging_cell.x + 0.5, 0.0, _staging_cell.y + 0.5)
+	await _click_world(Vector2(_staging_cell), MOUSE_BUTTON_RIGHT)
 	# Test-only interleave: after the staging Move is dispatched and before its
 	# result is read, issue a real rejected Move for another stable unit (the
 	# builder) into a bridge-reported ruin. Its route rejection overwrites the
@@ -995,18 +1022,18 @@ func _park_at_staging(unit_id: int, gated := false) -> bool:
 	# the intended unit's arrival does.
 	if _staging_reject_interleave_remaining > 0:
 		_staging_reject_interleave_remaining -= 1
-		var rects: PackedInt32Array = GrusBridge.obstacle_rects()
-		if rects.size() < 20:
-			_fail("unrelated rejection injection has no ruin quad 4: %s" % [rects])
+		# The interleave needs a genuinely blocked, clickable cell: the
+		# shared picker verifies the projection lands inside a reported
+		# ruin and on no unit/building/resource, and fails loudly when the
+		# live layout offers none.
+		var blocked_cell := SmokeHelpers.blocked_ruin_cell(
+			_camera, get_node("Main/HUD"), get_node("Main"))
+		if blocked_cell.x < 0:
+			_fail("unrelated rejection injection found no clickable ruin cell")
 			return false
-		var ruin_min := Vector2i(rects[16], rects[17])
-		var ruin_max := Vector2i(rects[18], rects[19])
-		var ruin_cells := ruin_max - ruin_min + Vector2i.ONE
-		var blocked := Vector2(
-			ruin_min.x + ruin_cells.x * 0.5, ruin_min.y + ruin_cells.y * 0.5)
 		if not await _select_unit(4):
 			return false
-		await _click_world(blocked, MOUSE_BUTTON_RIGHT)
+		await _click_world(Vector2(blocked_cell), MOUSE_BUTTON_RIGHT)
 		await get_tree().process_frame
 		await get_tree().process_frame
 		var injected_reject := int(GrusBridge.last_reject_code())
@@ -1041,12 +1068,27 @@ func _staging_arrival_details(unit_id: int, start: Vector3) -> String:
 func _clear_selection_for_placement() -> bool:
 	var main := get_node("Main")
 	var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
-	for cell in [
-		Vector2i(40, 6), Vector2i(6, 6), Vector2i(40, 47),
-		Vector2i(5, 47), Vector2i(30, 58),
-	]:
+	var viewport_rect := get_viewport().get_visible_rect()
+	# The five authored candidates first; when the live camera framing or an
+	# open panel leaves every one off-screen or covered, scan the same
+	# open-ground apron at a coarse stride — the deselect only needs a real
+	# click on empty world, never a specific cell, and every candidate must
+	# actually project inside the viewport clear of picks and HUD.
+	var candidates: Array[Vector2i] = []
+	for cell in _deselect_cells:
+		if cell.x >= 0:
+			candidates.append(cell)
+	var rc := Vector2i(int(SmokeHelpers.research_center().x),
+		int(SmokeHelpers.research_center().y))
+	for y in range(rc.y - 44, rc.y + 12, 4):
+		for x in range(rc.x - 62, rc.x - 20, 4):
+			var cell := Vector2i(x, y)
+			if not candidates.has(cell):
+				candidates.append(cell)
+	for cell in candidates:
 		var screen := _camera.unproject_position(Vector3(cell.x + 0.5, 0.0, cell.y + 0.5))
-		if (main.call("_nearest_view", "unit_views", screen, 0) as Node3D) != null \
+		if not viewport_rect.has_point(screen) \
+				or (main.call("_nearest_view", "unit_views", screen, 0) as Node3D) != null \
 				or (main.call("_building_at", screen, 0) as Node3D) != null \
 				or hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(screen)):
 			continue
@@ -1275,7 +1317,7 @@ func _placement_watch_action(watch: String) -> String:
 
 func _rally_stored(building_id: int) -> bool:
 	var snap: Dictionary = GrusBridge.building_snapshot(building_id)
-	return int(snap.get("rally_x", -1)) == RALLY_CELL.x and int(snap.get("rally_y", -1)) == RALLY_CELL.y
+	return int(snap.get("rally_x", -1)) == _rally_cell.x and int(snap.get("rally_y", -1)) == _rally_cell.y
 
 ## Exactly one friendly unit ringed, and its id is a live idle_worker_ids
 ## member — the idle navigation contract.
@@ -1617,11 +1659,11 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		_fail("Bunkhouse build tile did not arm placement with nothing selected")
 		return false
 	var valid_preview: Dictionary = GrusBridge.placement_preview(
-		"Bunkhouse", BUNKHOUSE_ANCHOR.x, BUNKHOUSE_ANCHOR.y)
+		"Bunkhouse", _bunkhouse_anchor.x, _bunkhouse_anchor.y)
 	if not bool(valid_preview.get("valid", false)):
 		_fail("the authored Bunkhouse anchor is not a valid explored footprint: %s" % [valid_preview])
 		return false
-	await _hover_world(BUNKHOUSE_ANCHOR)
+	await _hover_world(_bunkhouse_anchor)
 	var material := preview_box.material_override as StandardMaterial3D
 	if preview_box == null or not preview_box.visible or material == null \
 			or not (material.albedo_color.g > 0.7 and material.albedo_color.r < 0.5):
@@ -1661,9 +1703,9 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		return false
 
 	# --- a right-click cancels the armed placement without placing ------
-	await _hover_world(BUNKHOUSE_ANCHOR)
+	await _hover_world(_bunkhouse_anchor)
 	var cancel_revision := int(GrusBridge.command_feedback_revision())
-	await _click_world(Vector2(BUNKHOUSE_ANCHOR.x, BUNKHOUSE_ANCHOR.y), MOUSE_BUTTON_RIGHT)
+	await _click_world(Vector2(_bunkhouse_anchor.x, _bunkhouse_anchor.y), MOUSE_BUTTON_RIGHT)
 	if str(main.get("_placement_kind")) != "" or preview_box.visible:
 		_fail("right-click did not cancel the armed placement")
 		return false
@@ -1719,7 +1761,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	# the player sees, and four automatically dispatched gathering builders.
 	var scrap_before_site := int(GrusBridge.economy_snapshot().get("scrap", -1))
 	var bunkhouses_before := _placement_view_ids("Bunkhouse").size()
-	var site_a := await _place_once(bunkhouse_button, BUNKHOUSE_ANCHOR, "Bunkhouse", record_staged_precommit)
+	var site_a := await _place_once(bunkhouse_button, _bunkhouse_anchor, "Bunkhouse", record_staged_precommit)
 	if site_a == null:
 		return false
 	var site_a_id := int(site_a.get_meta("building_id"))
@@ -1829,7 +1871,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	# --- second incomplete site waits while all four are committed ------
 	# Placed while A's builders are still walking, so its zero staff is a
 	# real capacity wait, not a race with A's completion.
-	var far_anchor := _far_bunkhouse_anchor(research_center, BUNKHOUSE_ANCHOR)
+	var far_anchor := _far_bunkhouse_anchor(research_center, _bunkhouse_anchor)
 	if far_anchor.x < 0:
 		_fail("no explored valid Bunkhouse anchor for the waiting second site")
 		return false
@@ -1888,7 +1930,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			return int(GrusBridge.building_snapshot(site_a_id).get("working_builder_count", 0)) == cap,
 			15.0, "the four gatherers never all worked the site"):
 		return false
-	var slots_error := _construction_slots_error(site_a_id, BUNKHOUSE_ANCHOR, 2, 2, [1, 2, 3, 4])
+	var slots_error := _construction_slots_error(site_a_id, _bunkhouse_anchor, 2, 2, [1, 2, 3, 4])
 	if not slots_error.is_empty():
 		_fail(slots_error)
 		return false
@@ -2304,13 +2346,14 @@ func _run() -> void:
 	_camera = get_node("Main/Camera3D") as Camera3D
 	_authored_camera_transform = _camera.global_transform
 	_authored_camera_size = _camera.size
+	_compute_layout_anchors()
 
 	if not GrusBridge.set_sim_speed(_march_speed()):
 		_fail("failed to accelerate Bevy virtual time")
 		return
 
 	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
-			"skirmish startup never settled to 4 units / 1 building / 18 resources"):
+			"skirmish startup never settled to 4 units / 1 building / %d resources" % SmokeHelpers.resource_count()):
 		return
 
 	# Isolated presentation-only regression: one synthetic UnitView in
@@ -2323,7 +2366,7 @@ func _run() -> void:
 		probe.set_meta("team_id", 1)
 		probe.visible = true
 		add_child(probe)
-		probe.global_position = Vector3(STAGING_CELL.x + 0.5, 0.0, STAGING_CELL.y + 0.5)
+		probe.global_position = Vector3(_staging_cell.x + 0.5, 0.0, _staging_cell.y + 0.5)
 		if not await _select_unit(99901):
 			print("GRUS_ECONOMY_STAGING_VANISH_DIAGNOSED")
 		else:
@@ -2815,7 +2858,7 @@ func _run() -> void:
 	# progress ramps through snapshots (Step 10 evidence). Placed with no
 	# selection at all to prove worker-independent placement through the real
 	# armed-click/request path.
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button, BUNKHOUSE_ANCHOR, false)
+	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button, _bunkhouse_anchor, false)
 	var bunkhouse := await _wait_building("Bunkhouse", 20.0)
 	if bunkhouse == null:
 		return
@@ -2869,11 +2912,12 @@ func _run() -> void:
 	# first. The expansion salvage's view becoming visible is the explored
 	# proof (views are the presentation projection of the sim fog).
 	#
-	# HPA-698 opening access: both clicks below stay on the authored default
-	# view. Each real click point must clear every visible HUD surface by at
-	# least 8 px, so the corridor is reachable without a test-only wheel zoom.
-	var scout_point := Vector3(38.25, 0.0, 24.25)
-	var depot_point := Vector3(DEPOT_ANCHOR.x + 0.25, 0.0, DEPOT_ANCHOR.y + 0.25)
+	# The scout cell and Depot anchor are RC-derived layout anchors; each
+	# click point keeps its +0.25 in-cell convention and must clear every
+	# visible HUD surface by at least 8 px, so the corridor is reachable
+	# without a test-only wheel zoom.
+	var scout_point := Vector3(_scout_cell.x + 0.25, 0.0, _scout_cell.y + 0.25)
+	var depot_point := Vector3(_depot_anchor.x + 0.25, 0.0, _depot_anchor.y + 0.25)
 	if not _camera.global_transform.is_equal_approx(_authored_camera_transform) \
 			or not is_equal_approx(_camera.size, _authored_camera_size):
 		_fail("opening accessibility probes are not on the authored camera framing: pos=%s size=%.1f" % [
@@ -2890,7 +2934,7 @@ func _run() -> void:
 			return
 	print("GRUS_ECONOMY_OPENING_CLEARANCE %s" % " ".join(opening_clearances))
 	await _click_view(builder, MOUSE_BUTTON_LEFT)
-	await _click_world(Vector2(38, 24), MOUSE_BUTTON_RIGHT)
+	await _click_world(Vector2(_scout_cell), MOUSE_BUTTON_RIGHT)
 	if not await _wait_until(
 			func(): return _resource_view(FAR_SALVAGE_ID) != null \
 					and (_resource_view(FAR_SALVAGE_ID) as Node3D).is_visible_in_tree(),
@@ -2900,7 +2944,7 @@ func _run() -> void:
 	# Step 5: Depot delivery proof. Retask worker 1 to the northwest
 	# expansion salvage (a few cells from the Depot, ~30 from the Research
 	# Center): every later Scrap deposit must land at the Depot.
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/DepotButton") as Button, DEPOT_ANCHOR)
+	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/DepotButton") as Button, _depot_anchor)
 	var depot := await _wait_building("Depot", 25.0)
 	if depot == null:
 		return
@@ -3010,7 +3054,7 @@ func _run() -> void:
 				str(filter_guard_button.is_visible_in_tree()),
 				str(filter_rifleman_button.is_visible_in_tree())]):
 		return
-	await _click_world(Vector2(RALLY_CELL), MOUSE_BUTTON_RIGHT)
+	await _click_world(Vector2(_rally_cell), MOUSE_BUTTON_RIGHT)
 	if not await _wait_until(_rally_stored.bind(research_center_id), 10.0,
 			"Research Center rally point was never stored"):
 		return
@@ -3146,7 +3190,7 @@ func _run() -> void:
 		_fail("first economy leg did not reach population 5 of 20 with the first trained Worker")
 		return
 	var rally_worker: Node3D = rally_worker_box["view"]
-	var rally_target := Vector3(RALLY_CELL.x + 0.5, 0.0, RALLY_CELL.y + 0.5)
+	var rally_target := Vector3(_rally_cell.x + 0.5, 0.0, _rally_cell.y + 0.5)
 	if not await _wait_until(
 			func(): return rally_worker.global_position.distance_to(rally_target) < 1.5,
 			15.0, "rallied worker never moved toward the rally point"):
@@ -3530,7 +3574,7 @@ func _run() -> void:
 		return
 	var rally_revision := int(GrusBridge.command_feedback_revision())
 	SmokeHelpers.push_mouse_click(get_tree(), _camera.unproject_position(
-		Vector3(RALLY_CELL.x + 0.25, 0.0, RALLY_CELL.y + 0.25)), MOUSE_BUTTON_RIGHT)
+		Vector3(_rally_cell.x + 0.25, 0.0, _rally_cell.y + 0.25)), MOUSE_BUTTON_RIGHT)
 	if str(barracks_status.text) != "Rally point queued" \
 			or str(barracks_main.get("_armed_order")) != "":
 		_fail("armed Rally did not consume into set_rally: %s" % barracks_status.text)

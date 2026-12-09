@@ -1031,8 +1031,16 @@ func _move_scout(unit_id: int, target: Vector2, what: String) -> bool:
 	return await _wait_until(_accepted_since.bind(revision_before), 10.0,
 			"%s: move was not accepted by the sim" % what)
 
-func _cell_state(states: PackedInt32Array, cell: Vector2i) -> int:
-	return states[cell.y * 128 + cell.x]
+## One fog cell's state out of a visibility snapshot dict: row stride is the
+## snapshot's own width and out-of-range cells read -1 so every equality
+## check below fails loudly instead of indexing past the packed payload.
+func _cell_state(snap: Dictionary, cell: Vector2i) -> int:
+	var width := int(snap.get("width", 0))
+	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
+	if width <= 0 or cell.x < 0 or cell.y < 0 \
+			or cell.x >= width or cell.y >= states.size() / width:
+		return -1
+	return states[cell.y * width + cell.x]
 
 ## Fog overlay buffers are authoritative only once every visibility
 ## consumer — the fog overlay, the ruins reveal and the minimap bitmap —
@@ -4282,12 +4290,16 @@ func _run() -> void:
 			salvage_screen, research_rect, camera.global_transform,
 			camera.get_global_transform_interpolated(), default_camera_transform])
 		return
-	for corridor_cell in [Vector2(38, 24), Vector2(40, 20)]:
+	# Northwest scout corridor: the two approach cells west of the core,
+	# derived RC-relative so the same probes hold at any authored map size.
+	var corridor_rc := SmokeHelpers.research_center()
+	for corridor_point in [Vector2(corridor_rc.x - 25.5, corridor_rc.y - 23.5),
+			Vector2(corridor_rc.x - 23.5, corridor_rc.y - 27.5)]:
 		var corridor_screen := camera.unproject_position(
-			Vector3(corridor_cell.x + 0.5, 0.0, corridor_cell.y + 0.5))
+			Vector3(corridor_point.x, 0.0, corridor_point.y))
 		if research_rect.has_point(corridor_screen):
-			_fail("research panel covers northwest corridor cell %s at %s: %s" % [
-				corridor_cell, corridor_screen, research_rect])
+			_fail("research panel covers northwest corridor point %s at %s: %s" % [
+				corridor_point, corridor_screen, research_rect])
 			return
 	if not research_rect.encloses(analyze_button.get_global_rect()):
 		_fail("Analyze button escapes the research panel")
@@ -6324,7 +6336,10 @@ func _run() -> void:
 		return
 
 	var start := unit_one.global_position
-	var target := Vector3(30.5, 0.0, 48.5)
+	# Open ground west of the core, RC-relative so the probe target tracks
+	# the authored layout at any map size.
+	var move_rc := SmokeHelpers.research_center()
+	var target := Vector3(move_rc.x - 33.5, 0.0, move_rc.y + 0.5)
 	_mouse_click(camera.unproject_position(target), MOUSE_BUTTON_RIGHT)
 
 	for _frame in range(80):
@@ -6422,7 +6437,11 @@ func _run() -> void:
 				return "selection=%s click=%s" % [
 					str(controller.selected_ids), str(stop_click)]):
 		return
-	var stop_target := Vector3(40.5, 0.0, 44.5)
+	# Stop-probe move goal on open ground south-west of the core,
+	# RC-relative like every other choreography target.
+	var stop_target := Vector3(
+		SmokeHelpers.research_center().x - 23.5, 0.0,
+		SmokeHelpers.research_center().y - 3.5)
 	var stop_cell := Vector2i(floori(stop_target.x), floori(stop_target.z))
 	var setup_move_revision := int(GrusBridge.command_feedback_revision())
 	_mouse_click(camera.unproject_position(stop_target), MOUSE_BUTTON_RIGHT)
@@ -6729,7 +6748,10 @@ func _run() -> void:
 	# input, confirm its acceptance and goal, then require the tile to
 	# clear that order before the worker reaches its assigned goal.
 	var tile_move_revision := int(GrusBridge.command_feedback_revision())
-	var tile_move_target := Vector3(36.5, 0.0, 44.5)
+	# Same RC-relative open-ground goal family as the stop probe above.
+	var tile_move_target := Vector3(
+		SmokeHelpers.research_center().x - 27.5, 0.0,
+		SmokeHelpers.research_center().y - 3.5)
 	var tile_move_cell := Vector2i(floori(tile_move_target.x), floori(tile_move_target.z))
 	SmokeHelpers.push_mouse_click(get_tree(), camera.unproject_position(tile_move_target), MOUSE_BUTTON_RIGHT)
 	if str(command_status.text) != "Move command queued":
@@ -7300,17 +7322,18 @@ func _run() -> void:
 		_fail("research panel click leaked into world controls")
 		return
 
-	# A genuinely blocked destination: the center of a bridge-reported ruin
-	# rectangle (quad 4, west of the city) — real impassable terrain, never
-	# the friendly Research Center, and its projection lands on open HUD.
-	if ruin_count < 5:
-		_fail("obstacle_rects returned %d ruin rect(s); the blocked-destination probe indexes quad 4" % ruin_count)
+	# A genuinely blocked destination: a bridge-reported ruin cell whose
+	# center projects to open, HUD-free, entity-free world — real impassable
+	# terrain, never the friendly Research Center. The helper picks and
+	# verifies the cell against the live camera/HUD/pick state, so no ruin
+	# quad index is copied here and an unclickable layout fails loudly.
+	var blocked_cell := SmokeHelpers.blocked_ruin_cell(
+		camera, get_node("Main/HUD"), get_node("Main"))
+	if blocked_cell.x < 0:
+		_fail("no bridge-reported ruin cell projects to an open clickable point")
 		return
-	var ruin_min := Vector2i(ruin_rects[16], ruin_rects[17])
-	var ruin_max := Vector2i(ruin_rects[18], ruin_rects[19])
-	var ruin_cells := ruin_max - ruin_min + Vector2i.ONE
 	var blocked_target := Vector3(
-		ruin_min.x + ruin_cells.x * 0.5, 0.0, ruin_min.y + ruin_cells.y * 0.5)
+		blocked_cell.x + 0.5, 0.0, blocked_cell.y + 0.5)
 	_mouse_click(camera.unproject_position(blocked_target), MOUSE_BUTTON_RIGHT)
 	# The unreachable verdict arrives via the bridge feedback poll, so wait
 	# on the settled status rather than a fixed frame count that slow
@@ -7321,7 +7344,10 @@ func _run() -> void:
 		return
 
 	var cadence_start := unit_three.global_position
-	if not GrusBridge.move_units(PackedInt32Array([3]), Vector2(36.5, 44.5)):
+	# The cadence march goal sits just south-west of the core — the same
+	# RC-relative offset family as the move probes above.
+	if not GrusBridge.move_units(PackedInt32Array([3]),
+			SmokeHelpers.research_center() + Vector2(-27.5, -3.5)):
 		_fail("20 Hz cadence probe move was rejected")
 		return
 	var cadence_tick_start := int(GrusBridge.sim_tick())
@@ -7433,7 +7459,7 @@ func _run() -> void:
 	# bottom left; its normalized click mapping keeps one cell per pixel
 	# semantic (see _minimap_click_point and minimap.gd).
 	if minimap.size.x < 180.0 or minimap.size.y < 135.0 \
-			or absf(minimap.size.x / minimap.size.y - 128.0 / 96.0) > 0.01:
+			or absf(minimap.size.x / minimap.size.y - 4.0 / 3.0) > 0.01:
 		_fail("minimap is not the readable 4:3 framed map: %s" % minimap.size)
 		return
 	# The framed control says nothing about the fog bitmap underneath it:
@@ -7465,10 +7491,11 @@ func _run() -> void:
 	# no wave has launched and the fog-gated enemy marker set stays empty.
 	var pre_snap: Dictionary = GrusBridge.visibility_snapshot()
 	var pre_states: PackedInt32Array = pre_snap.get("states", PackedInt32Array())
-	if pre_states.size() != 128 * 96:
-		_fail("visibility snapshot payload is not 128x96: %d" % pre_states.size())
+	if pre_states.size() != bitmap_dims.x * bitmap_dims.y:
+		_fail("visibility snapshot payload is not the live %dx%d layout: %d" % [
+			bitmap_dims.x, bitmap_dims.y, pre_states.size()])
 		return
-	if _cell_state(pre_states, salvage_cell) != 0:
+	if _cell_state(pre_snap, salvage_cell) != 0:
 		_fail("expansion salvage did not stay Unexplored before the leg")
 		return
 	if not _hidden(_resource_view(EXPANSION_SALVAGE_ID)):
@@ -7511,7 +7538,8 @@ func _run() -> void:
 	if not await _wait_until(func():
 			var snap: Dictionary = GrusBridge.visibility_snapshot()
 			var states: PackedInt32Array = snap.get("states", PackedInt32Array())
-			return states.size() == 128 * 96 and _cell_state(states, salvage_cell) == 1,
+			return states.size() == bitmap_dims.x * bitmap_dims.y \
+				and _cell_state(snap, salvage_cell) == 1,
 			60.0, "the scouted expansion salvage never returned to Explored"):
 		return
 	if not _shown(_resource_view(EXPANSION_SALVAGE_ID)):
@@ -7526,10 +7554,10 @@ func _run() -> void:
 	# back to Unexplored.
 	var fog_snap: Dictionary = GrusBridge.visibility_snapshot()
 	var fog_states: PackedInt32Array = fog_snap.get("states", PackedInt32Array())
-	if fog_states.size() != 128 * 96:
+	if fog_states.size() != bitmap_dims.x * bitmap_dims.y:
 		_fail("visibility snapshot lost its payload")
 		return
-	if _cell_state(fog_states, salvage_cell) != 1:
+	if _cell_state(fog_snap, salvage_cell) != 1:
 		_fail("explored resource fog did not persist after the scout left")
 		return
 
@@ -8993,7 +9021,7 @@ func _run() -> void:
 	if not await _wait_until(
 			func(): return get_tree().get_nodes_in_group("unit_views").size() == 4 \
 				and get_tree().get_nodes_in_group("building_views").size() == 1 \
-				and get_tree().get_nodes_in_group("resource_views").size() == 18 \
+				and get_tree().get_nodes_in_group("resource_views").size() == SmokeHelpers.resource_count() \
 				and str(GrusBridge.session_snapshot().get("phase", "")) == "Start",
 			10.0, "restart did not restore the one-building fixture after defense placement"):
 		return

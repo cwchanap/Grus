@@ -576,7 +576,7 @@ func _dig(level: int) -> bool:
 
 func _fixture_ready() -> bool:
 	if get_tree().get_nodes_in_group("unit_views").size() != 4 \
-			or get_tree().get_nodes_in_group("resource_views").size() != 18:
+			or get_tree().get_nodes_in_group("resource_views").size() != SmokeHelpers.resource_count():
 		return false
 	for unit in get_tree().get_nodes_in_group("unit_views"):
 		if str(unit.get_meta("unit_kind", "")) != "Worker":

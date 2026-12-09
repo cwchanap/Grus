@@ -32,6 +32,65 @@ static func map_dims() -> Vector2i:
 	var layout: Dictionary = GrusBridge.map_layout_snapshot()
 	return Vector2i(int(layout.get("width", 0)), int(layout.get("height", 0)))
 
+## The authored finite-resource census from the same static layout
+## snapshot — the single count every fixture census must equal, never a
+## copied fixture number.
+static func resource_count() -> int:
+	var layout: Dictionary = GrusBridge.map_layout_snapshot()
+	return int(layout.get("resource_count", 0))
+
+## The Research Center footprint center in world coordinates — the layout
+## snapshot's research_center_x/y. Core-relative choreography derives its
+## anchors from this point so the same offsets hold at any map size.
+static func research_center() -> Vector2:
+	var layout: Dictionary = GrusBridge.map_layout_snapshot()
+	return Vector2(float(layout.get("research_center_x", 0.0)),
+		float(layout.get("research_center_y", 0.0)))
+
+## A genuinely blocked map cell whose center projects to an open, clickable
+## world point: inside a bridge-reported ruin rectangle, in front of the
+## camera, inside the viewport, clear of every HUD surface, and picking no
+## unit, building or resource — the blocked-destination right-click probe
+## the real-input smokes share. The click's own ground pick must also land
+## inside a reported ruin, so a projected center that drifts onto open
+## ground cannot queue a real Move instead of the unreachable reject.
+## Returns (-1,-1) when no reported cell qualifies so the caller fails
+## loudly instead of silently skipping the probe.
+static func blocked_ruin_cell(camera: Camera3D, hud: Node, main: Node) -> Vector2i:
+	var rects: PackedInt32Array = GrusBridge.obstacle_rects()
+	if rects.is_empty() or rects.size() % 4 != 0:
+		return Vector2i(-1, -1)
+	for i in range(0, rects.size(), 4):
+		for y in range(rects[i + 1], rects[i + 3] + 1):
+			for x in range(rects[i], rects[i + 2] + 1):
+				var cell := Vector2i(x, y)
+				var point := Vector3(cell.x + 0.5, 0.0, cell.y + 0.5)
+				if default_view_clearance(camera, hud, point) <= 0.0:
+					continue
+				var screen := camera.unproject_position(point)
+				if main == null:
+					return cell
+				if (main.call("_nearest_view", "unit_views", screen, 0) as Node3D) != null \
+						or (main.call("_building_at", screen, 0) as Node3D) != null \
+						or (main.call("_resource_at", screen) as Node3D) != null:
+					continue
+				var ground: Variant = main.call("_ground_target", screen)
+				if ground == null:
+					continue
+				var hit := ground as Vector2
+				if not _cell_in_obstacle_rects(
+						Vector2i(floori(hit.x), floori(hit.y)), rects):
+					continue
+				return cell
+	return Vector2i(-1, -1)
+
+static func _cell_in_obstacle_rects(cell: Vector2i, rects: PackedInt32Array) -> bool:
+	for i in range(0, rects.size(), 4):
+		if cell.x >= rects[i] and cell.x <= rects[i + 2] \
+				and cell.y >= rects[i + 1] and cell.y <= rects[i + 3]:
+			return true
+	return false
+
 ## Pre-wave Playing smokes must finish before the first 300 simulated-second
 ## preparation countdown expires. A launched wave means the fixture choreo-
 ## graphy ran long enough for alien combat to intrude, which is a smoke
