@@ -8315,7 +8315,9 @@ func _run() -> void:
 			continue
 		contributor_ids.append(contributor_id)
 		parked_orders[contributor_id] = {
+			"task": str(contributor_task.get("task", "")),
 			"source": int(contributor_task.get("source", -1)),
+			"building": int(contributor_task.get("building", -1)),
 			"goal_x": int(contributor_task.get("move_goal_x", -1)),
 			"goal_y": int(contributor_task.get("move_goal_y", -1)),
 		}
@@ -8367,6 +8369,12 @@ func _run() -> void:
 		return
 	var fog_probe_before: PackedInt32Array = GrusBridge.visibility_snapshot().get(
 		"states", PackedInt32Array())
+	# The monotonic visibility revision is the authoritative no-change
+	# signal across the click span: endpoint packed-state equality reads
+	# only the payload, while the revision moves on ANY effective
+	# visibility/exploration change — the check the endpoint compare
+	# alone cannot make.
+	var visibility_rev_before := int(GrusBridge.visibility_revision())
 	var feedback_revision := int(GrusBridge.command_feedback_revision())
 	var click_at := _minimap_click_point(minimap, Vector2(20, 80))
 	var press := InputEventMouseButton.new()
@@ -8439,6 +8447,9 @@ func _run() -> void:
 	if fog_probe_after != fog_probe_before:
 		_fail("minimap camera clicks changed the fog payload")
 		return
+	if int(GrusBridge.visibility_revision()) != visibility_rev_before:
+		_fail("minimap camera clicks changed the visibility revision")
+		return
 	if int(GrusBridge.command_feedback_revision()) != feedback_revision:
 		_fail("minimap click leaked a gameplay command")
 		return
@@ -8464,19 +8475,81 @@ func _run() -> void:
 	# economy legs below were tuned on these workers cycling their gather
 	# sources, so leaving them Idle would starve the scrap ledger their
 	# placement costs assume. Gather sources resume the full cycle; a
-	# recorded move goal re-issues its destination cell.
+	# recorded move goal re-issues its destination cell. A restore is
+	# issued only where it is still valid — the unit must still answer a
+	# task snapshot and the record must name a restorable order — and the
+	# drained state must then read back the recorded task exactly: a
+	# silently dropped or redirected order would starve those legs
+	# without a named failure here.
 	for unit_id in parked_orders:
 		var rec: Dictionary = parked_orders[unit_id]
+		var task := str(rec.get("task", ""))
 		var source := int(rec.get("source", -1))
+		var goal_x := int(rec.get("goal_x", -1))
+		# Gather cycles restore through Gather and a plain move order
+		# through Move; Idle needs nothing re-issued. Construction
+		# assignments — and any other recorded task without a restore
+		# path — fail loudly rather than silently dropping the
+		# contributor's assignment.
+		if task == "ToConstruction" or task == "Constructing" \
+				or (source <= 0 and goal_x < 0 and task != "Idle"):
+			_fail("parked contributor %d held unrestorable task %s (building %d)" % [
+				unit_id, task, int(rec.get("building", -1))])
+			return
+		if source <= 0 and goal_x < 0:
+			continue
+		if GrusBridge.unit_task_snapshot(unit_id).is_empty():
+			_fail("parked contributor %d no longer answers a task snapshot" % unit_id)
+			return
+		var queued := false
 		if source > 0:
-			GrusBridge.gather(PackedInt32Array([unit_id]), source)
-		elif int(rec.get("goal_x", -1)) >= 0:
-			GrusBridge.move_units(PackedInt32Array([unit_id]),
-				Vector2(float(rec["goal_x"]) + 0.5, float(rec["goal_y"]) + 0.5))
+			queued = GrusBridge.gather(PackedInt32Array([unit_id]), source)
+		else:
+			queued = GrusBridge.move_units(PackedInt32Array([unit_id]),
+				Vector2(float(goal_x) + 0.5, float(rec.get("goal_y", -1)) + 0.5))
+		if not queued:
+			_fail("could not queue the restore order for contributor %d" % unit_id)
+			return
 	var restore_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_sim_ticks(restore_tick0, 3, 5.0):
 		_fail("the restored contributor orders never drained a tick")
 		return
+	# Exact restored task state, read back per contributor after the drain:
+	# a gather restore must name the recorded source again (ToSource /
+	# Gathering / ToDropoff all report it), a move restore must hold the
+	# recorded goal cell — or have already completed inside it — and an
+	# Idle record must still be Idle with no order. The batch feedback
+	# verdict cannot certify this per unit: one drained batch publishes
+	# only its last command's text.
+	for unit_id in parked_orders:
+		var rec: Dictionary = parked_orders[unit_id]
+		var restored: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
+		if restored.is_empty():
+			_fail("restored contributor %d no longer answers a task snapshot" % unit_id)
+			return
+		var source := int(rec.get("source", -1))
+		if source > 0:
+			if int(restored.get("source", -1)) != source:
+				_fail("contributor %d did not resume gathering source %d: %s" % [
+					unit_id, source, restored])
+				return
+		elif int(rec.get("goal_x", -1)) >= 0:
+			var goal := Vector2i(int(rec["goal_x"]), int(rec["goal_y"]))
+			var live_goal := Vector2i(
+				int(restored.get("move_goal_x", -1)),
+				int(restored.get("move_goal_y", -1)))
+			var arrived := live_goal.x < 0 and Vector2i(
+				floori(float(restored.get("pos_x", 0.0))),
+				floori(float(restored.get("pos_y", 0.0)))) == goal
+			if live_goal != goal and not arrived:
+				_fail("contributor %d did not resume its parked move goal %s: %s" % [
+					unit_id, goal, restored])
+				return
+		elif str(restored.get("task", "")) != "Idle" \
+				or int(restored.get("move_goal_x", -1)) >= 0:
+			_fail("idle contributor %d picked up an unrecorded order: %s" % [
+				unit_id, restored])
+			return
 
 	# The corner probe just landed the camera on a distant edge sector —
 	# fog-hidden terrain included — so the opt-in real-render capture takes
