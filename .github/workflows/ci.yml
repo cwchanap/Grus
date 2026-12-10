@@ -302,15 +302,20 @@ jobs:
           # reach, so each launch probe exhausts its reachable component;
           # plan_move_route now answers the remaining slot candidates with
           # one bounded reachability flood instead of one A* each (38.7M ->
-          # 24.5M expanded search nodes, -37%). Measured reset ~155-270 s on
-          # this 4-core aarch64 host across two post-fix runs (was ~413-502 s
-          # pre-fix, ~53 s at 128x96); a third run sharing the host with a
-          # concurrent 60-sim-second fixture test — an artificial worst case
-          # CI's sequential steps never see — took ~426 s. Hosted-runner
-          # timing cannot be measured without pushing, and x86 CI speed is
-          # unverified — 600 s keeps ~1.4x headroom over the worst observed
-          # contended reset (~454 s whole step) and ~2x+ over uncontended
-          # ones, while still failing a true hang.
+          # 24.5M expanded search nodes, -37%). Reset-stage wall time on
+          # this 4-core aarch64 host, by revision: ~413-502 s pre-fix;
+          # the superseded full-flood revision ~155 s (concurrent with a
+          # cargo build/test), ~267 s (quieter) and ~670 s (load ~25);
+          # the final bounded-flood revision has a single local
+          # measurement, ~426 s reset (~454 s whole step) taken while
+          # sharing the host with the 60-sim-second fixture test — an
+          # artificial worst case CI's sequential steps never see — so
+          # uncontended final-revision timing is unmeasured here (the
+          # old-map reset was ~53 s). Hosted-runner timing cannot be
+          # measured without pushing, and x86 CI speed is unverified —
+          # 600 s keeps ~1.3x headroom over the only final-revision
+          # measurement while still failing a true hang; re-check the
+          # bound on the representative runner.
           timeout 600s xvfb-run -a -s "-screen 0 1920x1080x24" godot --path godot --rendering-method gl_compatibility res://scenes/benchmark_200.tscn 2>&1 | tee benchmark.log || rc=$?
           rc=${rc:-0}
           grep -q "GRUS_BENCHMARK_200 start_units=200" benchmark.log || exit 1
