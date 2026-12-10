@@ -304,10 +304,13 @@ jobs:
           # one bounded reachability flood instead of one A* each (38.7M ->
           # 24.5M expanded search nodes, -37%). Measured reset ~155-270 s on
           # this 4-core aarch64 host across two post-fix runs (was ~413-502 s
-          # pre-fix, ~53 s at 128x96). Hosted-runner timing cannot be measured
-          # without pushing, and x86 CI speed is unverified — 600 s keeps
-          # ~2.2x headroom over the worst local reset while still failing a
-          # true hang.
+          # pre-fix, ~53 s at 128x96); a third run sharing the host with a
+          # concurrent 60-sim-second fixture test — an artificial worst case
+          # CI's sequential steps never see — took ~426 s. Hosted-runner
+          # timing cannot be measured without pushing, and x86 CI speed is
+          # unverified — 600 s keeps ~1.4x headroom over the worst observed
+          # contended reset (~454 s whole step) and ~2x+ over uncontended
+          # ones, while still failing a true hang.
           timeout 600s xvfb-run -a -s "-screen 0 1920x1080x24" godot --path godot --rendering-method gl_compatibility res://scenes/benchmark_200.tscn 2>&1 | tee benchmark.log || rc=$?
           rc=${rc:-0}
           grep -q "GRUS_BENCHMARK_200 start_units=200" benchmark.log || exit 1

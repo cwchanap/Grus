@@ -1123,6 +1123,23 @@ fn attack_move_falls_through_to_a_later_reachable_candidate() {
         Some(GridPos::new(10, 10)),
         "first reachable ring candidate in destination order wins"
     );
+    // The installed route must be the canonical A* route to the chosen
+    // slot — reachability probing may pick the slot but never rewrites
+    // the path.
+    let canonical: Vec<Vec2> = map
+        .find_path(TeamId(1), GridPos::new(2, 2), GridPos::new(10, 10))
+        .expect("canonical route to the chosen slot")
+        .into_iter()
+        .skip(1)
+        .map(|cell| map.cell_center(cell))
+        .collect();
+    assert_eq!(
+        world
+            .get::<MoveOrder>(guard)
+            .map(|order| order.waypoints.clone()),
+        Some(canonical),
+        "installed waypoints must equal the canonical A* route"
+    );
 }
 
 #[test]
@@ -1278,11 +1295,13 @@ fn attack_move_accepts_a_candidate_on_the_unit_cell_without_a_flood() {
         6.0,
     );
 
+    let base_nodes = map.path_node_count();
     let outcome = apply_player_command(
         &mut world,
         &mut map,
         attack_move(TeamId(1), UnitId(1), Vec2::new(11.5, 11.5)),
     );
+    let nodes = map.path_node_count() - base_nodes;
 
     assert_eq!(outcome.accepted_units, vec![UnitId(1)]);
     assert_eq!(
@@ -1296,5 +1315,13 @@ fn attack_move_accepts_a_candidate_on_the_unit_cell_without_a_flood() {
     assert!(
         world.get::<MoveOrder>(guard).is_none(),
         "an already-there destination installs no move order"
+    );
+    // The dominant cost is the head candidate's doomed A* (~the whole
+    // 24x24 component); a full-component flood would add ~570 more nodes.
+    // The seed-pop stop keeps the flood at ~1 expansion, so the total
+    // stays far below what reachable_from would cost here.
+    assert!(
+        nodes < 800,
+        "own-cell accept must not pay a component flood: {nodes} nodes"
     );
 }

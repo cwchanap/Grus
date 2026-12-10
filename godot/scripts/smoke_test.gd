@@ -8488,56 +8488,117 @@ func _run() -> void:
 	# text, so batching the restores would leave every verdict but the
 	# last uncertified — and a worker already standing inside its recorded
 	# goal cell would satisfy the post-drain state read even if its move
-	# had been rejected. Two probes ahead of the loop pin the verdict
-	# channel on this same unit-command path: a move to the unit's own
-	# cell is the already-in-goal case — accepted with an empty route, the
-	# only verdict consistent with its post-drain `arrived` read — and a
-	# bogus out-of-bounds move must surface the exact unreachable verdict.
-	# Both are state no-ops (empty path installs no order; a rejection
-	# mutates nothing), so the restores below still own the real orders.
-	# The probes are mandatory whenever the restore loop will issue at
-	# least one order — the same restorable set it skips on — and moot
-	# only when every parked record is pure Idle with nothing to certify.
-	var probe_unit := -1
-	var probe_pos := Vector2.ZERO
-	var restorable := 0
-	for unit_id in parked_orders:
-		var rec: Dictionary = parked_orders[unit_id]
-		if int(rec.get("source", -1)) <= 0 and int(rec.get("goal_x", -1)) < 0:
+	# had been rejected. Three probes ahead of the loop pin the verdict
+	# channel on this same unit-command path, each awaiting its own
+	# feedback revision and requiring an exact verdict string: a move to
+	# the probe unit's own demonstrably unreserved cell is the
+	# already-satisfied goal — accepted with an empty route, the only
+	# verdict consistent with a post-probe idle read; a bogus
+	# out-of-bounds move must surface the exact unreachable verdict; and
+	# an unknown unit id must surface the exact missing-unit verdict — a
+	# negative case proving the channel reports distinct reject kinds
+	# instead of a generic non-accept. All are state no-ops for the
+	# restores below, which still own the real orders. The probes are
+	# mandatory whenever a parked contributor can host one — Idle
+	# records qualify too, since the verdict channel does not care which
+	# order the unit carried. "Demonstrably unreserved" mirrors the
+	# Move seeding: no other visible unit stands on the cell and no
+	# same-team worker already routes its MoveOrder goal there (the only
+	# goal state the bridge exposes); the post-probe read below still
+	# fails loudly if some unobservable reservation slipped through.
+	var snapshots := {}
+	var positions := {}
+	for node in get_tree().get_nodes_in_group("unit_views"):
+		var view_id := int(node.get_meta("unit_id", -1))
+		if view_id <= 0:
 			continue
-		restorable += 1
-		if probe_unit <= 0:
-			var snap: Dictionary = GrusBridge.unit_task_snapshot(int(unit_id))
-			if not snap.is_empty():
-				probe_unit = int(unit_id)
-				probe_pos = Vector2(float(snap.get("pos_x", 0.0)), float(snap.get("pos_y", 0.0)))
-	if restorable > 0 and probe_unit <= 0:
-		_fail("restorable parked contributors exist but none answers a task snapshot")
+		var pos_snap: Dictionary = GrusBridge.unit_position_snapshot(view_id)
+		if not pos_snap.is_empty():
+			positions[view_id] = pos_snap
+		var view_snap: Dictionary = GrusBridge.unit_task_snapshot(view_id)
+		if not view_snap.is_empty():
+			snapshots[view_id] = view_snap
+	var probe_unit := -1
+	var probe_cell := Vector2i.ZERO
+	for unit_id in parked_orders:
+		var snap: Dictionary = snapshots.get(int(unit_id), {})
+		if snap.is_empty():
+			continue
+		var cell := Vector2i(
+			int(floor(float(snap.get("pos_x", 0.0)))),
+			int(floor(float(snap.get("pos_y", 0.0)))))
+		var reserved := false
+		for other_id in positions:
+			if int(other_id) == int(unit_id):
+				continue
+			var other_pos: Dictionary = positions[other_id]
+			if Vector2i(
+					int(floor(float(other_pos.get("pos_x", 0.0)))),
+					int(floor(float(other_pos.get("pos_y", 0.0))))) == cell:
+				reserved = true
+				break
+		for other_id in snapshots:
+			if reserved or int(other_id) == int(unit_id):
+				continue
+			var other: Dictionary = snapshots[other_id]
+			var goal_x := int(other.get("move_goal_x", -1))
+			var goal_y := int(other.get("move_goal_y", -1))
+			if goal_x >= 0 and goal_y >= 0 and Vector2i(goal_x, goal_y) == cell:
+				reserved = true
+				break
+		if not reserved:
+			probe_unit = int(unit_id)
+			probe_cell = cell
+			break
+	if probe_unit <= 0:
+		_fail("no parked contributor offers a demonstrably unreserved probe cell")
 		return
-	if probe_unit > 0:
-		var own_cell := Vector2(floorf(probe_pos.x) + 0.5, floorf(probe_pos.y) + 0.5)
-		var probe_rev := int(GrusBridge.command_feedback_revision())
-		if not GrusBridge.move_units(PackedInt32Array([probe_unit]), own_cell):
-			_fail("could not queue the already-in-goal verdict probe")
-			return
-		if not await _wait_until(func() -> bool:
-				return int(GrusBridge.command_feedback_revision()) > probe_rev, 10.0,
-				"the already-in-goal probe never published a verdict"):
-			return
-		if str(GrusBridge.command_feedback()) != "Command accepted for 1 unit(s)":
-			_fail("the already-in-goal probe was not accepted: %s" % GrusBridge.command_feedback())
-			return
-		probe_rev = int(GrusBridge.command_feedback_revision())
-		if not GrusBridge.move_units(PackedInt32Array([probe_unit]), Vector2(-999.0, -999.0)):
-			_fail("could not queue the restore-rejection probe")
-			return
-		if not await _wait_until(func() -> bool:
-				return int(GrusBridge.command_feedback_revision()) > probe_rev, 10.0,
-				"the restore-rejection probe never published a verdict"):
-			return
-		if str(GrusBridge.command_feedback()) != "Destination unreachable for 1 unit(s)":
-			_fail("the restore-rejection probe did not surface the unreachable verdict: %s" % GrusBridge.command_feedback())
-			return
+	var own_cell := Vector2(probe_cell.x + 0.5, probe_cell.y + 0.5)
+	var probe_verdicts := PackedStringArray()
+	var probe_rev := int(GrusBridge.command_feedback_revision())
+	if not GrusBridge.move_units(PackedInt32Array([probe_unit]), own_cell):
+		_fail("could not queue the already-in-goal verdict probe")
+		return
+	if not await _wait_until(func() -> bool:
+			return int(GrusBridge.command_feedback_revision()) > probe_rev, 10.0,
+			"the already-in-goal probe never published a verdict"):
+		return
+	probe_verdicts.append(str(GrusBridge.command_feedback()))
+	if str(GrusBridge.command_feedback()) != "Command accepted for 1 unit(s)":
+		_fail("the already-in-goal probe was not accepted: %s" % GrusBridge.command_feedback())
+		return
+	var after_probe: Dictionary = GrusBridge.unit_task_snapshot(probe_unit)
+	if int(after_probe.get("move_goal_x", -1)) >= 0:
+		_fail("the already-in-goal probe installed a route: %s" % after_probe)
+		return
+	probe_rev = int(GrusBridge.command_feedback_revision())
+	if not GrusBridge.move_units(PackedInt32Array([probe_unit]), Vector2(-999.0, -999.0)):
+		_fail("could not queue the restore-rejection probe")
+		return
+	if not await _wait_until(func() -> bool:
+			return int(GrusBridge.command_feedback_revision()) > probe_rev, 10.0,
+			"the restore-rejection probe never published a verdict"):
+		return
+	probe_verdicts.append(str(GrusBridge.command_feedback()))
+	var want_unreachable := "Destination unreachable for 1 unit(s)"
+	if str(GrusBridge.command_feedback()) != want_unreachable:
+		_fail("restore-rejection verdict was %s" % GrusBridge.command_feedback())
+		return
+	probe_rev = int(GrusBridge.command_feedback_revision())
+	if not GrusBridge.move_units(PackedInt32Array([99999999]), own_cell):
+		_fail("could not queue the missing-unit verdict probe")
+		return
+	if not await _wait_until(func() -> bool:
+			return int(GrusBridge.command_feedback_revision()) > probe_rev, 10.0,
+			"the missing-unit probe never published a verdict"):
+		return
+	probe_verdicts.append(str(GrusBridge.command_feedback()))
+	var want_missing := "Command: 0 accepted, 0 unreachable, 0 not owned, 1 missing"
+	if str(GrusBridge.command_feedback()) != want_missing:
+		_fail("missing-unit verdict was %s" % GrusBridge.command_feedback())
+		return
+	print("SMOKE_RESTORE_PROBES unit=%d cell=%s verdicts=%s" % [
+		probe_unit, str(probe_cell), str(probe_verdicts)])
 	for unit_id in parked_orders:
 		var rec: Dictionary = parked_orders[unit_id]
 		var task := str(rec.get("task", ""))
