@@ -3959,6 +3959,56 @@ func _assert_start_plays_intro() -> bool:
 	main.set("intro_on_start", false)
 	return true
 
+## The Window-B restore guard, split at the drain boundary so the verdict
+## probes can drive the same predicates the restore loop applies.
+## `_restore_verdict_error` judges the published command verdict before
+## the drain wait; `_restore_state_error` judges the per-unit read-back
+## snapshot after it; `_restore_outcome_error` composes them in the
+## guard's own order — verdict first, state second — for synthetic
+## drives. Each returns "" on pass or the failure reason: the loop
+## _fails on any reason, and the probe block feeds it outcomes the live
+## window cannot stage, so the guard itself is what gets asserted rather
+## than a copy of its checks.
+func _restore_verdict_error(verdict: String) -> String:
+	# Only the bare "Command accepted for 1 unit(s)" certifies a clean
+	# one-unit acceptance — the counted "Command: 1 accepted, ..." form
+	# exists solely for mixed accept/reject batches and cannot certify
+	# an uncontaminated restore here.
+	if verdict == "Command accepted for 1 unit(s)":
+		return ""
+	return "was not accepted: %s" % verdict
+
+func _restore_state_error(rec: Dictionary, restored: Dictionary) -> String:
+	if restored.is_empty():
+		return "no longer answers a task snapshot"
+	var source := int(rec.get("source", -1))
+	if source > 0:
+		# ToSource / Gathering / ToDropoff all report the source again.
+		if int(restored.get("source", -1)) != source:
+			return "did not resume gathering source %d: %s" % [source, restored]
+	elif int(rec.get("goal_x", -1)) >= 0:
+		var goal := Vector2i(int(rec["goal_x"]), int(rec["goal_y"]))
+		var live_goal := Vector2i(
+			int(restored.get("move_goal_x", -1)),
+			int(restored.get("move_goal_y", -1)))
+		# A move restore must hold the recorded goal cell — or have
+		# already completed inside it.
+		var arrived := live_goal.x < 0 and Vector2i(
+			floori(float(restored.get("pos_x", 0.0))),
+			floori(float(restored.get("pos_y", 0.0)))) == goal
+		if live_goal != goal and not arrived:
+			return "did not resume its parked move goal %s: %s" % [goal, restored]
+	elif str(restored.get("task", "")) != "Idle" \
+			or int(restored.get("move_goal_x", -1)) >= 0:
+		return "idle contributor picked up an unrecorded order: %s" % restored
+	return ""
+
+func _restore_outcome_error(rec: Dictionary, verdict: String, restored: Dictionary) -> String:
+	var verdict_err := _restore_verdict_error(verdict)
+	if verdict_err != "":
+		return verdict_err
+	return _restore_state_error(rec, restored)
+
 func _run() -> void:
 	var camera := get_node("Main/Camera3D") as Camera3D
 	var default_camera_transform := camera.global_transform
@@ -8502,16 +8552,21 @@ func _run() -> void:
 	# mandatory whenever a parked contributor can host one — Idle
 	# records qualify too, since the verdict channel does not care which
 	# order the unit carried. "Demonstrably unreserved" mirrors the
-	# Move seeding: no other visible unit stands on the cell and no
-	# same-team worker already routes its MoveOrder goal there (the only
-	# goal state the bridge exposes); the post-probe read below still
-	# fails loudly if some unobservable reservation slipped through.
+	# Move seeding: no other visible unit stands on the cell (the
+	# position snapshot applies the same team-1 visibility rule as
+	# unit_counts_as_occupancy) and no same-team unit already routes
+	# its MoveOrder goal there — production reserves goals only for
+	# the issuer's own team, so foreign route intent never counts; the
+	# post-probe read below still fails loudly if some unobservable
+	# reservation slipped through.
 	var snapshots := {}
 	var positions := {}
+	var unit_teams := {}
 	for node in get_tree().get_nodes_in_group("unit_views"):
 		var view_id := int(node.get_meta("unit_id", -1))
 		if view_id <= 0:
 			continue
+		unit_teams[view_id] = int(node.get_meta("team_id", -1))
 		var pos_snap: Dictionary = GrusBridge.unit_position_snapshot(view_id)
 		if not pos_snap.is_empty():
 			positions[view_id] = pos_snap
@@ -8540,6 +8595,14 @@ func _run() -> void:
 		for other_id in snapshots:
 			if reserved or int(other_id) == int(unit_id):
 				continue
+			# Production reserves a MoveOrder goal only for the issuer's
+			# own team — move_goal_counts_as_occupancy treats a foreign
+			# goal as private intent that never seeds a reject, so a
+			# visible foreign unit's route cannot block this cell. Only
+			# same-team goals count here, mirroring that rule exactly.
+			if int(unit_teams.get(int(other_id), -1)) \
+					!= int(unit_teams.get(int(unit_id), -1)):
+				continue
 			var other: Dictionary = snapshots[other_id]
 			var goal_x := int(other.get("move_goal_x", -1))
 			var goal_y := int(other.get("move_goal_y", -1))
@@ -8567,9 +8630,30 @@ func _run() -> void:
 	if str(GrusBridge.command_feedback()) != "Command accepted for 1 unit(s)":
 		_fail("the already-in-goal probe was not accepted: %s" % GrusBridge.command_feedback())
 		return
+	# The accepted verdict alone cannot certify a no-op: an unobserved
+	# reservation can redirect the move onto a neighbor slot, and at the
+	# 20x speed restored above that route can finish before this
+	# snapshot — a completed move leaves no live goal either, so the
+	# goal read alone would pass even though the worker moved. Require
+	# the full idle signature instead: a live snapshot, an Idle task,
+	# no move goal, and the authoritative position untouched. Any
+	# residual unobservable reservation (a same-team goal the bridge
+	# does not expose, a unit spawning mid-window) now fails loudly
+	# here rather than passing silently.
+	var probe_before: Dictionary = snapshots.get(probe_unit, {})
 	var after_probe: Dictionary = GrusBridge.unit_task_snapshot(probe_unit)
-	if int(after_probe.get("move_goal_x", -1)) >= 0:
-		_fail("the already-in-goal probe installed a route: %s" % after_probe)
+	if after_probe.is_empty():
+		_fail("the probe unit %d no longer answers a task snapshot" % probe_unit)
+		return
+	if str(after_probe.get("task", "")) != "Idle" \
+			or int(after_probe.get("move_goal_x", -1)) >= 0:
+		_fail("the already-in-goal probe left live work on unit %d: %s" % [
+			probe_unit, after_probe])
+		return
+	if float(after_probe.get("pos_x", -1.0)) != float(probe_before.get("pos_x", -2.0)) \
+			or float(after_probe.get("pos_y", -1.0)) != float(probe_before.get("pos_y", -2.0)):
+		_fail("the already-in-goal probe moved unit %d off %s: %s" % [
+			probe_unit, probe_before, after_probe])
 		return
 	probe_rev = int(GrusBridge.command_feedback_revision())
 	if not GrusBridge.move_units(PackedInt32Array([probe_unit]), Vector2(-999.0, -999.0)):
@@ -8599,6 +8683,38 @@ func _run() -> void:
 		return
 	print("SMOKE_RESTORE_PROBES unit=%d cell=%s verdicts=%s" % [
 		probe_unit, str(probe_cell), str(probe_verdicts)])
+	# The live probes certify the verdict channel; this block certifies
+	# the guard itself. The restore loop applies _restore_verdict_error
+	# then _restore_state_error in that order, so _restore_outcome_error
+	# composes the identical predicates for synthetic drives — outcomes
+	# the live window cannot stage. An already-satisfied move goal (the
+	# unit stands on the recorded cell, so a clean accept installs no
+	# route and reads back "arrived") paired with a REJECTED verdict
+	# must fail: the verdict gate fires before the state read. The same
+	# record with a clean accept and an arrived snapshot must pass —
+	# and a redirected live goal must fail — proving the guard
+	# discriminates instead of failing everything or passing vacuously.
+	var sat_cell := Vector2i(11, 17)
+	var sat_rec := {
+		"task": "Idle", "source": -1,
+		"goal_x": sat_cell.x, "goal_y": sat_cell.y}
+	var sat_arrived := {
+		"task": "Idle", "source": -1,
+		"move_goal_x": -1, "move_goal_y": -1,
+		"pos_x": float(sat_cell.x) + 0.5, "pos_y": float(sat_cell.y) + 0.5}
+	if _restore_outcome_error(sat_rec, "Destination unreachable for 1 unit(s)", sat_arrived) == "":
+		_fail("restore guard passed an already-satisfied goal with a rejected verdict")
+		return
+	if _restore_outcome_error(sat_rec, "Command accepted for 1 unit(s)", sat_arrived) != "":
+		_fail("restore guard rejected an already-satisfied goal with a clean accept")
+		return
+	var sat_redirected := sat_arrived.duplicate()
+	sat_redirected["move_goal_x"] = sat_cell.x + 1
+	sat_redirected["move_goal_y"] = sat_cell.y
+	if _restore_outcome_error(sat_rec, "Command accepted for 1 unit(s)", sat_redirected) == "":
+		_fail("restore guard passed a redirected move goal")
+		return
+	print("SMOKE_RESTORE_GUARD satisfied+rejected=fail satisfied+accepted=pass redirected=fail")
 	for unit_id in parked_orders:
 		var rec: Dictionary = parked_orders[unit_id]
 		var task := str(rec.get("task", ""))
@@ -8633,13 +8749,9 @@ func _run() -> void:
 				return int(GrusBridge.command_feedback_revision()) > restore_rev, 10.0,
 				"contributor %d restore never published a verdict" % unit_id):
 			return
-		# Only the bare "Command accepted for 1 unit(s)" certifies a clean
-		# one-unit acceptance — the counted "Command: 1 accepted, ..." form
-		# exists solely for mixed accept/reject batches and cannot certify
-		# an uncontaminated restore here.
-		if str(GrusBridge.command_feedback()) != "Command accepted for 1 unit(s)":
-			_fail("contributor %d restore was not accepted: %s" % [
-				unit_id, GrusBridge.command_feedback()])
+		var verdict_err := _restore_verdict_error(str(GrusBridge.command_feedback()))
+		if verdict_err != "":
+			_fail("contributor %d restore %s" % [unit_id, verdict_err])
 			return
 	var restore_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_sim_ticks(restore_tick0, 3, 5.0):
@@ -8654,32 +8766,9 @@ func _run() -> void:
 	# only its last command's text.
 	for unit_id in parked_orders:
 		var rec: Dictionary = parked_orders[unit_id]
-		var restored: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
-		if restored.is_empty():
-			_fail("restored contributor %d no longer answers a task snapshot" % unit_id)
-			return
-		var source := int(rec.get("source", -1))
-		if source > 0:
-			if int(restored.get("source", -1)) != source:
-				_fail("contributor %d did not resume gathering source %d: %s" % [
-					unit_id, source, restored])
-				return
-		elif int(rec.get("goal_x", -1)) >= 0:
-			var goal := Vector2i(int(rec["goal_x"]), int(rec["goal_y"]))
-			var live_goal := Vector2i(
-				int(restored.get("move_goal_x", -1)),
-				int(restored.get("move_goal_y", -1)))
-			var arrived := live_goal.x < 0 and Vector2i(
-				floori(float(restored.get("pos_x", 0.0))),
-				floori(float(restored.get("pos_y", 0.0)))) == goal
-			if live_goal != goal and not arrived:
-				_fail("contributor %d did not resume its parked move goal %s: %s" % [
-					unit_id, goal, restored])
-				return
-		elif str(restored.get("task", "")) != "Idle" \
-				or int(restored.get("move_goal_x", -1)) >= 0:
-			_fail("idle contributor %d picked up an unrecorded order: %s" % [
-				unit_id, restored])
+		var state_err := _restore_state_error(rec, GrusBridge.unit_task_snapshot(unit_id))
+		if state_err != "":
+			_fail("restored contributor %d %s" % [unit_id, state_err])
 			return
 
 	# The corner probe just landed the camera on a distant edge sector —
