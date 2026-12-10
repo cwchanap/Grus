@@ -600,15 +600,16 @@ func _stage_worker_via_real_input(unit_id: int, camera: Camera3D, controller: No
 			continue
 		# A matching move goal alone is not proof this click issued Move —
 		# the sim must publish a NEW positive verdict for exactly our one
-		# selected worker: "Command accepted for 1 unit(s)" or the counted
-		# form "Command: 1 accepted, ...". A missing revision bump, a
-		# rejection, or acceptance of a different unit count fails the
-		# offset before the goal is even consulted.
+		# selected worker. Only the bare "Command accepted for 1 unit(s)"
+		# proves a clean one-unit acceptance: the bridge emits the counted
+		# "Command: 1 accepted, ..." form solely when rejected_units is
+		# non-empty, so it can never certify an uncontaminated order here.
+		# A missing revision bump, a rejection, or acceptance of a different
+		# unit count fails the offset before the goal is even consulted.
 		var verdict_ok := false
 		if int(GrusBridge.command_feedback_revision()) > revision:
 			var feedback := str(GrusBridge.command_feedback())
-			verdict_ok = feedback == "Command accepted for 1 unit(s)" \
-				or feedback.begins_with("Command: 1 accepted")
+			verdict_ok = feedback == "Command accepted for 1 unit(s)"
 		if not verdict_ok:
 			continue
 		var want_cell := Vector2i(floori(target.x), floori(target.z))
@@ -1328,6 +1329,62 @@ func _marker_counts(points: PackedVector2Array) -> Dictionary:
 		counts[point] = int(counts.get(point, 0)) + 1
 	return counts
 
+## Overlay blockers for minimap framebuffer sampling, in control-local
+## pixels: _draw stacks marker discs, wave/hit ping rings and the camera
+## viewport polyline ON TOP of the fog texture, so a representative cell
+## under one of them reads overlay colour and fails a correct render.
+## Returns {"discs": [[centre, blocked_radius], ...], "segments": [[a, b],
+## ...]} — radii already include the margin covering line width and GPU
+## filter bleed.
+func _minimap_overlay_blockers(minimap: Control, dims: Vector2i) -> Dictionary:
+	var size: Vector2 = minimap.size
+	var to_local := func(point: Vector2) -> Vector2:
+		return Vector2(point.x / float(dims.x) * size.x,
+			point.y / float(dims.y) * size.y)
+	const MARGIN := 2.0
+	var unit := maxf(minf(size.x / float(dims.x), size.y / float(dims.y)), 0.1)
+	var discs: Array = []
+	for key in ["_resource_points", "_enemy_points", "_friendly_points"]:
+		var radius := (1.5 if key == "_resource_points" else 2.0) * unit + MARGIN
+		for point in minimap.get(key):
+			discs.append([to_local.call(point), radius])
+	# Wave pings draw a 1.6u disc plus a 5u ring; hit pings draw a ring out
+	# to 8u — each blocks its whole outer envelope.
+	for point in minimap.get("incoming_ping_points"):
+		discs.append([to_local.call(point), 5.0 * unit + MARGIN])
+	var now := Time.get_ticks_msec()
+	for ping in minimap.get("_hit_pings"):
+		if int(ping.get("until", 0)) > now:
+			discs.append([to_local.call(ping["cell"]), 8.5 * unit + MARGIN])
+	var segments: Array = []
+	var corners: PackedVector2Array = minimap.call("_camera_ground_corners")
+	if corners.size() == 4:
+		for i in 4:
+			segments.append([to_local.call(corners[i]),
+				to_local.call(corners[(i + 1) % 4])])
+	return {"discs": discs, "segments": segments, "margin": MARGIN,
+		"size": size, "dims": dims}
+
+## Whether a fog cell's framebuffer sample point clears every overlay
+## blocker: outside each disc's blocked radius and more than MARGIN from
+## every camera polyline segment.
+func _minimap_sample_clear(blockers: Dictionary, cell: Vector2i) -> bool:
+	var dims: Vector2i = blockers["dims"]
+	var size: Vector2 = blockers["size"]
+	var sample := Vector2(
+		(float(cell.x) + 0.5) / float(dims.x) * size.x,
+		(float(cell.y) + 0.5) / float(dims.y) * size.y)
+	for disc in blockers["discs"]:
+		if sample.distance_to(disc[0]) <= disc[1]:
+			return false
+	for segment in blockers["segments"]:
+		var a: Vector2 = segment[0]
+		var ab: Vector2 = segment[1] - a
+		var t := clampf((sample - a).dot(ab) / maxf(ab.length_squared(), 0.0001), 0.0, 1.0)
+		if sample.distance_to(a + ab * t) <= float(blockers["margin"]):
+			return false
+	return true
+
 ## Rendered-state contract for the minimap: the fog bitmap's pixels must
 ## match the authoritative states at a representative cell of EVERY palette
 ## entry — in the CPU _image, in the _texture handed to the renderer, and in
@@ -1363,32 +1420,45 @@ func _assert_minimap_rendered_state(where: String, minimap: Control, snap: Dicti
 	}
 	# One representative INTERIOR cell per fog state present in the snapshot;
 	# every palette entry must appear or the check would silently skip a
-	# state. Interior means all four neighbours share the state: the
-	# framebuffer readback samples through the GPU's linear filter, so a rep
-	# on a state boundary blends neighbouring palette entries and fails for
-	# the wrong reason (verified under llvmpipe). The fallback pass keeps a
-	# degenerate all-edge state checkable.
+	# state. Interior means the full 3x3 block shares the state: the
+	# framebuffer readback samples through the GPU's linear filter, and at
+	# the framed minimap's 0.75x minification a single pixel blends the
+	# neighbouring texels on BOTH axes — diagonals included — so a rep on
+	# any state boundary (or beside one) fails for the wrong reason
+	# (verified under llvmpipe). Every candidate must also sit clear of
+	# the overlays _draw stacks on the fog bitmap — a marker disc, ping
+	# ring or camera-outline cell reads overlay colour, not the palette.
+	# The fallback pass keeps a degenerate all-edge state checkable, still
+	# overlay-clear.
+	var blockers := _minimap_overlay_blockers(minimap, dims)
 	var reps := {}
-	for y in dims.y:
-		for x in dims.x:
-			var state := _cell_state(snap, Vector2i(x, y))
-			if state < 0 or state > 2 or reps.has(state):
-				continue
-			var interior := true
-			for offset in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
-				if _cell_state(snap, Vector2i(x, y) + offset) != state:
-					interior = false
-					break
-			if interior:
-				reps[state] = Vector2i(x, y)
-	for y in dims.y:
-		for x in dims.x:
-			var state := _cell_state(snap, Vector2i(x, y))
-			if state >= 0 and state <= 2 and not reps.has(state):
-				reps[state] = Vector2i(x, y)
+	for want_interior in [true, false]:
+		for y in dims.y:
+			for x in dims.x:
+				var cell := Vector2i(x, y)
+				var state := _cell_state(snap, cell)
+				if state < 0 or state > 2 or reps.has(state):
+					continue
+				if want_interior:
+					var interior := true
+					for dy in range(-1, 2):
+						for dx in range(-1, 2):
+							if (dx != 0 or dy != 0) \
+									and _cell_state(snap, cell + Vector2i(dx, dy)) != state:
+								interior = false
+								break
+						if not interior:
+							break
+					if not interior:
+						continue
+				if not _minimap_sample_clear(blockers, cell):
+					continue
+				reps[state] = cell
+		if reps.size() == 3:
+			break
 	for state in [0, 1, 2]:
 		if not reps.has(state):
-			_fail("%s: snapshot has no state-%d cell to check rendered fog against" % [where, state])
+			_fail("%s: snapshot has no state-%d cell clear of minimap overlays to check rendered fog against" % [where, state])
 			return false
 		var cell: Vector2i = reps[state]
 		var pixel := image.get_pixel(cell.x, cell.y)
@@ -3093,7 +3163,13 @@ func _hop_worker_to_first_cell(unit: Node3D, cells: Array[Vector2], tolerance: f
 		var revision := int(GrusBridge.command_feedback_revision())
 		if not GrusBridge.move_units(PackedInt32Array([unit_id]), cell):
 			continue
-		for _frame in int(10.0 * Engine.physics_ticks_per_second):
+		# Ten seconds per candidate, never past the smoke-wide envelope:
+		# the frame loop below awaits physics frames, so a starved host
+		# could otherwise spend the whole CI budget inside one candidate
+		# and be killed before the "never accepted" diagnostic below runs.
+		var verdict_deadline_msec := mini(
+			Time.get_ticks_msec() + 10000, _smoke_deadline_msec)
+		while Time.get_ticks_msec() < verdict_deadline_msec:
 			if _accepted_since(revision):
 				# Acceptance alone does not name the destination: when the
 				# requested cell is already reserved the sim assigns a free
@@ -8215,12 +8291,77 @@ func _run() -> void:
 				and str(main.get("_session_phase")) == "Playing",
 			5.0, "bridge and controller never both observed Playing after resume"):
 		return
-	# Nearly freeze contributor motion for the probe span: the phase stays
-	# Playing so dispatch stays live, but at 0.01x no unit crosses a cell
-	# boundary during the ~2 s of clicks, so the fog payload can be compared
-	# bit-for-bit across them — any change is click-caused reveal, never
-	# legitimate vision churn. The command-leak drain runs AFTER speed is
-	# restored, so a leaked order still applies and bumps the revision.
+	# Settle EVERY vision contributor before the click probes: slowing the
+	# sim cannot stop a unit already mid-stride from crossing a cell
+	# boundary, and gather cycles keep workers moving at any speed. Before
+	# wave 1 the only contributors are the team-1 workers, so a real Stop
+	# order parks them all — Idle with no move order they cannot drift, and
+	# the fog payload becomes genuinely frozen while dispatch stays live.
+	# Their pre-stop tasks are recorded and re-issued after Window C so the
+	# defense/economy legs see the same gather cycles they were tuned on.
+	var parked_orders := {}
+	var contributor_ids := PackedInt32Array()
+	for node in get_tree().get_nodes_in_group("unit_views"):
+		var view := node as Node3D
+		if view == null or int(node.get_meta("team_id", -1)) != 1:
+			continue
+		var contributor_id := int(node.get_meta("unit_id", -1))
+		if contributor_id <= 0:
+			continue
+		var contributor_task: Dictionary = GrusBridge.unit_task_snapshot(contributor_id)
+		if contributor_task.is_empty():
+			# Synthetic probe views and non-worker units carry no
+			# WorkerTask — neither is a sim contributor the stop can park.
+			continue
+		contributor_ids.append(contributor_id)
+		parked_orders[contributor_id] = {
+			"source": int(contributor_task.get("source", -1)),
+			"goal_x": int(contributor_task.get("move_goal_x", -1)),
+			"goal_y": int(contributor_task.get("move_goal_y", -1)),
+		}
+	if contributor_ids.is_empty():
+		_fail("no team-1 contributors found to settle for the minimap probes")
+		return
+	var settle_stop_revision := int(GrusBridge.command_feedback_revision())
+	if not GrusBridge.stop_units(contributor_ids):
+		_fail("could not queue the contributor settle stop")
+		return
+	if not await _wait_until(func() -> bool:
+			return int(GrusBridge.command_feedback_revision()) > settle_stop_revision,
+			10.0, "the contributor settle stop produced no sim verdict"):
+		return
+	# Settled means every contributor reads Idle with no live move goal and
+	# holds its position across consecutive physics frames — the scout
+	# settle's contract applied to the whole contributor set.
+	var settle_positions := {}
+	var settle_still := 0
+	var settle_deadline := mini(Time.get_ticks_msec() + 15000, smoke_deadline)
+	while Time.get_ticks_msec() < settle_deadline:
+		var all_settled := true
+		for contributor_id in contributor_ids:
+			var task: Dictionary = GrusBridge.unit_task_snapshot(contributor_id)
+			if task.is_empty() or str(task.get("task", "")) != "Idle" \
+					or int(task.get("move_goal_x", -1)) >= 0:
+				all_settled = false
+				break
+			var pos := Vector2(float(task.get("pos_x", 0.0)), float(task.get("pos_y", 0.0)))
+			if settle_positions.has(contributor_id) and settle_positions[contributor_id] != pos:
+				all_settled = false
+			settle_positions[contributor_id] = pos
+		if all_settled:
+			settle_still += 1
+			if settle_still >= 4:
+				break
+		else:
+			settle_still = 0
+		await get_tree().physics_frame
+	if settle_still < 4:
+		_fail("minimap probe contributors never settled after the stop")
+		return
+	# Nearly freeze the wave clock for the click span: the phase stays
+	# Playing so dispatch stays live, and the parked contributors cannot
+	# move at any speed — the slowdown only keeps a wave launch (and its
+	# new vision origins) out of the probe window.
 	if not GrusBridge.set_sim_speed(0.01):
 		_fail("could not slow the sim for the minimap click probes")
 		return
@@ -8273,38 +8414,41 @@ func _run() -> void:
 			_fail("minimap %s click at normalized %s centered %s, expected %s" % [
 				probe[0], norm, Vector2(probe_hit.x, probe_hit.z), want_cell])
 			return
-	# No-reveal verdict, still at 0.01x: every vision contributor is
-	# effectively frozen, so the fog payload must be bit-identical across
-	# the clicks — a single flipped cell is a click-caused reveal. (At full
-	# speed this compare cannot distinguish click drift from legitimate
-	# vision churn; the freeze is what makes it honest while Playing.)
+	if not GrusBridge.set_sim_speed(20.0):
+		_fail("failed to restore sim speed after the minimap probes")
+		return
+	# Post-click drain BEFORE any verdict: a command a click leaked applies
+	# on the next fixed step, so its revision bump — and any fog reveal it
+	# causes — only lands after ticks pass. Ten genuinely post-click ticks
+	# at full speed cover both the leak check and the deferred-reveal
+	# window the fog compare below must include. (SimTick advances during
+	# Paused as well as Playing — advance_sim increments before step_tick's
+	# phase gate — so the tick baseline is only meaningful once captured
+	# here, after the clicks.)
+	var leak_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_sim_ticks(leak_tick0, 10, 10.0):
+		_fail("the sim never drained after the minimap probes")
+		return
+	# No-reveal verdict, taken only after the drain: every contributor was
+	# verified Idle with no move order before the clicks and cannot have
+	# moved since, so the fog payload must be bit-identical across the
+	# whole click-plus-drain span — a single flipped cell is click-caused,
+	# never legitimate vision churn.
 	var fog_probe_after: PackedInt32Array = GrusBridge.visibility_snapshot().get(
 		"states", PackedInt32Array())
 	if fog_probe_after != fog_probe_before:
 		_fail("minimap camera clicks changed the fog payload")
-		return
-	if not GrusBridge.set_sim_speed(20.0):
-		_fail("failed to restore sim speed after the minimap probes")
-		return
-	# Post-click leak verdict: the baseline revision was captured BEFORE the
-	# clicks, and ten genuinely post-click ticks at full speed must leave it
-	# untouched — a leaked order applies on the first drained tick and bumps
-	# the revision. (SimTick advances during Paused as well as Playing —
-	# advance_sim increments before step_tick's phase gate — so the tick
-	# baseline is only meaningful once captured here, after the clicks.)
-	var leak_tick0 := int(GrusBridge.sim_tick())
-	if not await _wait_sim_ticks(leak_tick0, 10, 10.0):
-		_fail("the sim never drained after the minimap probes")
 		return
 	if int(GrusBridge.command_feedback_revision()) != feedback_revision:
 		_fail("minimap click leaked a gameplay command")
 		return
 
 	# Window C — Paused settle for the post-input rendered-state assert.
-	# The 0.01x no-reveal compare above only covers the click span itself;
-	# re-running the full rendered contract after real input proves the
-	# fog/marker pipeline is still end-to-end consistent once contributors
-	# resume — pixels, texture, drawn positions.
+	# The settled-contributor no-reveal compare above only covers the
+	# click-plus-drain span itself; re-running the full rendered contract
+	# after real input proves the fog/marker pipeline is still end-to-end
+	# consistent once contributors resume — pixels, texture, drawn
+	# positions.
 	GrusBridge.set_paused(true)
 	for _frame in 3:
 		await get_tree().process_frame
@@ -8314,6 +8458,24 @@ func _run() -> void:
 		rendered_after_ok = await _assert_minimap_rendered_state("post-click", minimap, rendered_snap_after)
 	GrusBridge.set_paused(false)
 	if not rendered_after_ok:
+		return
+
+	# Re-issue the orders the contributor settle parked: the defense and
+	# economy legs below were tuned on these workers cycling their gather
+	# sources, so leaving them Idle would starve the scrap ledger their
+	# placement costs assume. Gather sources resume the full cycle; a
+	# recorded move goal re-issues its destination cell.
+	for unit_id in parked_orders:
+		var rec: Dictionary = parked_orders[unit_id]
+		var source := int(rec.get("source", -1))
+		if source > 0:
+			GrusBridge.gather(PackedInt32Array([unit_id]), source)
+		elif int(rec.get("goal_x", -1)) >= 0:
+			GrusBridge.move_units(PackedInt32Array([unit_id]),
+				Vector2(float(rec["goal_x"]) + 0.5, float(rec["goal_y"]) + 0.5))
+	var restore_tick0 := int(GrusBridge.sim_tick())
+	if not await _wait_sim_ticks(restore_tick0, 3, 5.0):
+		_fail("the restored contributor orders never drained a tick")
 		return
 
 	# The corner probe just landed the camera on a distant edge sector —
