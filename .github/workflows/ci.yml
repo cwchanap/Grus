@@ -301,8 +301,10 @@ jobs:
           # frame. The walled fortress puts the research core out of alien
           # reach, so each launch probe exhausts its reachable component;
           # plan_move_route now answers the remaining slot candidates with
-          # one bounded reachability flood instead of one A* each (38.7M ->
-          # 24.5M expanded search nodes, -37%). Reset-stage wall time on
+          # one bounded reachability flood instead of one A* each (an
+          # earlier prototype of that change measured 38.7M -> 24.5M
+          # expanded search nodes, -37%; the final bounded variant was
+          # not independently re-counted). Reset-stage wall time on
           # this 4-core aarch64 host, by revision: ~413-502 s pre-fix;
           # the superseded full-flood revision ~155 s (concurrent with a
           # cargo build/test), ~267 s (quieter) and ~670 s (load ~25);
