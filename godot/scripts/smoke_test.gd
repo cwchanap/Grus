@@ -3959,16 +3959,17 @@ func _assert_start_plays_intro() -> bool:
 	main.set("intro_on_start", false)
 	return true
 
-## The Window-B restore guard, split at the drain boundary so the verdict
-## probes can drive the same predicates the restore loop applies.
-## `_restore_verdict_error` judges the published command verdict before
-## the drain wait; `_restore_state_error` judges the per-unit read-back
-## snapshot after it; `_restore_outcome_error` composes them in the
-## guard's own order — verdict first, state second — for synthetic
-## drives. Each returns "" on pass or the failure reason: the loop
-## _fails on any reason, and the probe block feeds it outcomes the live
-## window cannot stage, so the guard itself is what gets asserted rather
-## than a copy of its checks.
+## The Window-B restore guard, split at the drain boundary.
+## `_restore_verdict_error` judges one issued restore's published
+## verdict before the drain wait — per command, fail-fast;
+## `_restore_state_error` judges the per-unit read-back snapshot after
+## it; `_restore_outcome_error` composes them in the guard's own order
+## — verdict first, state second — and is the post-drain decision the
+## restore loop applies to every issued restore, so the synthetic probe
+## block drives the identical production path rather than a copy of
+## its checks. Records that issued no command (pure Idle) take the
+## state read-back alone. Each returns "" on pass or the failure
+## reason: the loop _fails on any reason.
 func _restore_verdict_error(verdict: String) -> String:
 	# Only the bare "Command accepted for 1 unit(s)" certifies a clean
 	# one-unit acceptance — the counted "Command: 1 accepted, ..." form
@@ -8684,10 +8685,12 @@ func _run() -> void:
 	print("SMOKE_RESTORE_PROBES unit=%d cell=%s verdicts=%s" % [
 		probe_unit, str(probe_cell), str(probe_verdicts)])
 	# The live probes certify the verdict channel; this block certifies
-	# the guard itself. The restore loop applies _restore_verdict_error
-	# then _restore_state_error in that order, so _restore_outcome_error
-	# composes the identical predicates for synthetic drives — outcomes
-	# the live window cannot stage. An already-satisfied move goal (the
+	# the guard itself — through the identical production path. The
+	# restore loop's post-drain decision for every issued restore IS
+	# _restore_outcome_error (the per-command pre-drain verdict gate
+	# stays for fail-fast), so these synthetic drives exercise the same
+	# composed verdict-then-state judgment the loop applies, on
+	# outcomes the live window cannot stage. An already-satisfied move goal (the
 	# unit stands on the recorded cell, so a clean accept installs no
 	# route and reads back "arrived") paired with a REJECTED verdict
 	# must fail: the verdict gate fires before the state read. The same
@@ -8715,6 +8718,10 @@ func _run() -> void:
 		_fail("restore guard passed a redirected move goal")
 		return
 	print("SMOKE_RESTORE_GUARD satisfied+rejected=fail satisfied+accepted=pass redirected=fail")
+	# Each issued restore's published verdict is recorded here so the
+	# post-drain read-back below judges it through _restore_outcome_error
+	# — the same composed decision the synthetic probes above drive.
+	var restore_verdicts := {}
 	for unit_id in parked_orders:
 		var rec: Dictionary = parked_orders[unit_id]
 		var task := str(rec.get("task", ""))
@@ -8749,7 +8756,11 @@ func _run() -> void:
 				return int(GrusBridge.command_feedback_revision()) > restore_rev, 10.0,
 				"contributor %d restore never published a verdict" % unit_id):
 			return
-		var verdict_err := _restore_verdict_error(str(GrusBridge.command_feedback()))
+		# This command's own verdict, kept for the post-drain outcome
+		# below; the pre-drain gate still fails fast on a rejection.
+		var verdict := str(GrusBridge.command_feedback())
+		restore_verdicts[unit_id] = verdict
+		var verdict_err := _restore_verdict_error(verdict)
 		if verdict_err != "":
 			_fail("contributor %d restore %s" % [unit_id, verdict_err])
 			return
@@ -8766,9 +8777,22 @@ func _run() -> void:
 	# only its last command's text.
 	for unit_id in parked_orders:
 		var rec: Dictionary = parked_orders[unit_id]
-		var state_err := _restore_state_error(rec, GrusBridge.unit_task_snapshot(unit_id))
-		if state_err != "":
-			_fail("restored contributor %d %s" % [unit_id, state_err])
+		var restored: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
+		# Issued restores are judged by _restore_outcome_error — the
+		# same composed verdict-then-state decision the synthetic probes
+		# drive — so production and the probes share one guard path. The
+		# verdict was already gated per command before the drain; the
+		# outcome re-judges the recorded string inside that shared path.
+		# Pure-Idle records issued no command and carry no verdict, so
+		# only the state read-back applies to them.
+		var outcome_err := ""
+		if restore_verdicts.has(unit_id):
+			outcome_err = _restore_outcome_error(
+				rec, str(restore_verdicts[unit_id]), restored)
+		else:
+			outcome_err = _restore_state_error(rec, restored)
+		if outcome_err != "":
+			_fail("restored contributor %d %s" % [unit_id, outcome_err])
 			return
 
 	# The corner probe just landed the camera on a distant edge sector —
