@@ -639,24 +639,39 @@ fn plan_move_route(
     }
     let reserved: HashSet<GridPos> = used_slots.keys().copied().collect();
     let candidates = destination_slots(map, target, 1, &reserved);
-    let Some((&first, rest)) = candidates.split_first() else {
-        return None;
-    };
+    let (&first, rest) = candidates.split_first()?;
     // The head candidate keeps the plain A* probe — a reachable
-    // destination, the common command, never pays for a component flood.
+    // destination, the common command, never pays for a reachability flood.
     if let Some(path) = map.find_path(issuer, start, first) {
         return Some((first, route_waypoints(map, path)));
     }
-    // One flood over the reachable component answers every remaining
-    // candidate at once; per-slot A* re-searched the same region once per
-    // ring cell, and each failed probe exhausted the component again.
-    let parents = map.reachable_from(issuer, start);
-    let slot = rest
-        .iter()
-        .copied()
-        .find(|slot| *slot == start || parents.contains_key(slot))?;
-    // The flood proved the slot reachable, so the canonical A* probe —
-    // identical to the per-slot search it replaces — must succeed.
+    // Destination order picks the winner, so only the FIRST remaining
+    // candidate can end the search early: a bounded flood that stops the
+    // moment it pops that cell proves it reachable — nothing earlier in
+    // the order can outrank it — and a unit already standing on it
+    // resolves on the seed pop. If the flood exhausts instead, that
+    // candidate is cut off and the returned parent map is the whole
+    // reachable component, so membership answers every remaining
+    // candidate at once; either way exactly one canonical A* rebuilds
+    // the chosen slot's route, identical to the per-slot probe.
+    let &first_rest = rest.first()?;
+    let mut first_rest_reachable = false;
+    let parents = map.reachable_until(issuer, start, |pos| {
+        if *pos == first_rest {
+            first_rest_reachable = true;
+        }
+        first_rest_reachable
+    });
+    let slot = if first_rest_reachable {
+        first_rest
+    } else {
+        rest.iter()
+            .copied()
+            .find(|slot| *slot == start || parents.contains_key(slot))?
+    };
+    // Both branches proved `slot` reachable — the flood pop or the
+    // exhausted component map — so the canonical A* must succeed and
+    // yields the identical route the per-slot search installed.
     let path = map.find_path(issuer, start, slot)?;
     Some((slot, route_waypoints(map, path)))
 }

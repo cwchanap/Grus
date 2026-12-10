@@ -8488,20 +8488,46 @@ func _run() -> void:
 	# text, so batching the restores would leave every verdict but the
 	# last uncertified — and a worker already standing inside its recorded
 	# goal cell would satisfy the post-drain state read even if its move
-	# had been rejected. The rejected-command probe ahead of the loop
-	# proves the channel discriminates on this same unit-command path: a
-	# bogus out-of-bounds move must surface a non-accepted verdict before
-	# any real restore's acceptance is trusted. (A live restore rejection
-	# cannot be staged here — nothing in this window changes terrain or
-	# fog — so the probe exercises the identical verdict path instead.)
+	# had been rejected. Two probes ahead of the loop pin the verdict
+	# channel on this same unit-command path: a move to the unit's own
+	# cell is the already-in-goal case — accepted with an empty route, the
+	# only verdict consistent with its post-drain `arrived` read — and a
+	# bogus out-of-bounds move must surface the exact unreachable verdict.
+	# Both are state no-ops (empty path installs no order; a rejection
+	# mutates nothing), so the restores below still own the real orders.
+	# The probes are mandatory whenever the restore loop will issue at
+	# least one order — the same restorable set it skips on — and moot
+	# only when every parked record is pure Idle with nothing to certify.
 	var probe_unit := -1
+	var probe_pos := Vector2.ZERO
+	var restorable := 0
 	for unit_id in parked_orders:
 		var rec: Dictionary = parked_orders[unit_id]
-		if int(rec.get("source", -1)) > 0 or int(rec.get("goal_x", -1)) >= 0:
-			probe_unit = int(unit_id)
-			break
+		if int(rec.get("source", -1)) <= 0 and int(rec.get("goal_x", -1)) < 0:
+			continue
+		restorable += 1
+		if probe_unit <= 0:
+			var snap: Dictionary = GrusBridge.unit_task_snapshot(int(unit_id))
+			if not snap.is_empty():
+				probe_unit = int(unit_id)
+				probe_pos = Vector2(float(snap.get("pos_x", 0.0)), float(snap.get("pos_y", 0.0)))
+	if restorable > 0 and probe_unit <= 0:
+		_fail("restorable parked contributors exist but none answers a task snapshot")
+		return
 	if probe_unit > 0:
+		var own_cell := Vector2(floorf(probe_pos.x) + 0.5, floorf(probe_pos.y) + 0.5)
 		var probe_rev := int(GrusBridge.command_feedback_revision())
+		if not GrusBridge.move_units(PackedInt32Array([probe_unit]), own_cell):
+			_fail("could not queue the already-in-goal verdict probe")
+			return
+		if not await _wait_until(func() -> bool:
+				return int(GrusBridge.command_feedback_revision()) > probe_rev, 10.0,
+				"the already-in-goal probe never published a verdict"):
+			return
+		if str(GrusBridge.command_feedback()) != "Command accepted for 1 unit(s)":
+			_fail("the already-in-goal probe was not accepted: %s" % GrusBridge.command_feedback())
+			return
+		probe_rev = int(GrusBridge.command_feedback_revision())
 		if not GrusBridge.move_units(PackedInt32Array([probe_unit]), Vector2(-999.0, -999.0)):
 			_fail("could not queue the restore-rejection probe")
 			return
@@ -8509,8 +8535,8 @@ func _run() -> void:
 				return int(GrusBridge.command_feedback_revision()) > probe_rev, 10.0,
 				"the restore-rejection probe never published a verdict"):
 			return
-		if str(GrusBridge.command_feedback()) == "Command accepted for 1 unit(s)":
-			_fail("the restore-rejection probe was accepted: %s" % GrusBridge.command_feedback())
+		if str(GrusBridge.command_feedback()) != "Destination unreachable for 1 unit(s)":
+			_fail("the restore-rejection probe did not surface the unreachable verdict: %s" % GrusBridge.command_feedback())
 			return
 	for unit_id in parked_orders:
 		var rec: Dictionary = parked_orders[unit_id]

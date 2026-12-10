@@ -1071,3 +1071,230 @@ fn hidden_enemy_move_goal_does_not_reserve_a_visible_destination() {
         "an unseen enemy's goal must not displace the destination"
     );
 }
+
+/// Isolates cell (11,11) behind blocked neighbours so it stays walkable but
+/// unreachable — the shape that forces `plan_move_route` past its head
+/// candidate into the reachability probe.
+fn enclosed_target_map() -> GridMap {
+    let mut map = open_map();
+    for cell in [
+        GridPos::new(10, 11),
+        GridPos::new(11, 10),
+        GridPos::new(12, 11),
+        GridPos::new(11, 12),
+    ] {
+        map.set_blocked(cell, true);
+    }
+    map
+}
+
+fn attack_move(issuer: TeamId, id: UnitId, target: Vec2) -> PlayerCommand {
+    PlayerCommand::Units(UnitCommand {
+        issuer,
+        units: vec![id],
+        kind: UnitCommandKind::AttackMove { target },
+    })
+}
+
+#[test]
+fn attack_move_falls_through_to_a_later_reachable_candidate() {
+    // The clicked cell is walled off; the first walkable ring candidate is
+    // reachable, so the route must land there instead of rejecting.
+    let mut world = World::new();
+    let mut map = enclosed_target_map();
+    let guard = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        Vec2::new(2.5, 2.5),
+        UnitKind::Guard,
+        6.0,
+    );
+
+    let outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        attack_move(TeamId(1), UnitId(1), Vec2::new(11.5, 11.5)),
+    );
+
+    assert_eq!(outcome.accepted_units, vec![UnitId(1)]);
+    assert_eq!(
+        world.get::<MoveOrder>(guard).map(|order| order.goal),
+        Some(GridPos::new(10, 10)),
+        "first reachable ring candidate in destination order wins"
+    );
+}
+
+#[test]
+fn attack_move_skips_an_unreachable_first_rest_candidate() {
+    // (10,10) stays walkable but is enclosed, so it heads the rest list
+    // yet can never be reached; the flood must run to exhaustion and the
+    // first reachable candidate in destination order — (12,10) — wins
+    // through the component membership map, with exactly one canonical
+    // A* for the chosen slot.
+    let mut world = World::new();
+    let mut map = enclosed_target_map();
+    for cell in [GridPos::new(9, 10), GridPos::new(10, 9)] {
+        map.set_blocked(cell, true);
+    }
+    let guard = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        Vec2::new(2.5, 2.5),
+        UnitKind::Guard,
+        6.0,
+    );
+
+    let base_calls = map.path_call_count();
+    let outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        attack_move(TeamId(1), UnitId(1), Vec2::new(11.5, 11.5)),
+    );
+
+    assert_eq!(outcome.accepted_units, vec![UnitId(1)]);
+    assert_eq!(
+        world.get::<MoveOrder>(guard).map(|order| order.goal),
+        Some(GridPos::new(12, 10)),
+        "the unreachable first rest candidate yields to the next in order"
+    );
+    assert_eq!(
+        map.path_call_count() - base_calls,
+        3,
+        "head A* + one bounded flood + one canonical A* — no per-slot probes"
+    );
+}
+
+#[test]
+fn attack_move_prefers_candidate_order_over_flood_distance() {
+    // From (22,2) the flood reaches (12,10) before (10,10), but destination
+    // order still picks (10,10) — reachability probing must not become
+    // nearest-first selection.
+    let mut world = World::new();
+    let mut map = enclosed_target_map();
+    let guard = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        Vec2::new(22.5, 2.5),
+        UnitKind::Guard,
+        6.0,
+    );
+
+    let outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        attack_move(TeamId(1), UnitId(1), Vec2::new(11.5, 11.5)),
+    );
+
+    assert_eq!(outcome.accepted_units, vec![UnitId(1)]);
+    assert_eq!(
+        world.get::<MoveOrder>(guard).map(|order| order.goal),
+        Some(GridPos::new(10, 10)),
+    );
+}
+
+#[test]
+fn attack_move_routes_humans_through_gates_and_rejects_aliens() {
+    // A wall column splits the map; the only crossing is the gate cell,
+    // which is traversable for TeamId(1) but not TeamId(2). The target's
+    // own cell is enclosed so both teams must take the flood path.
+    let mut map = open_map();
+    for y in 0..24 {
+        if y != 12 {
+            map.set_blocked(GridPos::new(12, y), true);
+        }
+    }
+    assert!(map.set_gate(GridPos::new(12, 12)));
+    for cell in [
+        GridPos::new(19, 12),
+        GridPos::new(21, 12),
+        GridPos::new(20, 11),
+        GridPos::new(20, 13),
+    ] {
+        map.set_blocked(cell, true);
+    }
+
+    let mut world = World::new();
+    let guard = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        Vec2::new(2.5, 12.5),
+        UnitKind::Guard,
+        6.0,
+    );
+    let outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        attack_move(TeamId(1), UnitId(1), Vec2::new(20.5, 12.5)),
+    );
+    assert_eq!(outcome.accepted_units, vec![UnitId(1)]);
+    let waypoints = &world
+        .get::<MoveOrder>(guard)
+        .expect("human route")
+        .waypoints;
+    assert!(
+        waypoints.contains(&Vec2::new(12.5, 12.5)),
+        "the accepted route must pass through the gate cell"
+    );
+
+    let mut world = World::new();
+    let alien = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(2),
+        Vec2::new(2.5, 12.5),
+        UnitKind::Swarmer,
+        8.0,
+    );
+    let outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        attack_move(TeamId(2), UnitId(2), Vec2::new(20.5, 12.5)),
+    );
+    assert_eq!(
+        outcome.rejected_units,
+        vec![(UnitId(2), RejectReason::Unreachable)],
+        "aliens cannot traverse the human gate, so every candidate is cut off"
+    );
+    assert!(world.get::<MoveOrder>(alien).is_none());
+}
+
+#[test]
+fn attack_move_accepts_a_candidate_on_the_unit_cell_without_a_flood() {
+    // The unit already stands on the first ring candidate: the flood's stop
+    // predicate fires on the seed pop, and the canonical probe accepts the
+    // cell with an empty route.
+    let mut world = World::new();
+    let mut map = enclosed_target_map();
+    let guard = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        Vec2::new(10.5, 10.5),
+        UnitKind::Guard,
+        6.0,
+    );
+
+    let outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        attack_move(TeamId(1), UnitId(1), Vec2::new(11.5, 11.5)),
+    );
+
+    assert_eq!(outcome.accepted_units, vec![UnitId(1)]);
+    assert_eq!(
+        world.get::<CombatOrder>(guard),
+        Some(&CombatOrder::AttackMove {
+            destination: GridPos::new(10, 10),
+            target: None,
+            last_target_cell: None,
+        }),
+    );
+    assert!(
+        world.get::<MoveOrder>(guard).is_none(),
+        "an already-there destination installs no move order"
+    );
+}
