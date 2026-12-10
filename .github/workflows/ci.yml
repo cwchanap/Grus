@@ -296,12 +296,17 @@ jobs:
           command -v xvfb-run
           set -o pipefail
           # HPA-1351: the benchmark reset seeds the wave-100 launch — 150
-          # dispatch_attack_move A* routes over the 4x-cell 256x192 map —
+          # dispatch_attack_move routes over the 4x-cell 256x192 map —
           # inside one synchronous bridge call before the first sampled
-          # frame. Measured ~413-502 s on a 4-core aarch64 host (was ~53 s
-          # at 128x96); even at a ~3x x86 speedup the reset alone exceeds
-          # the old 90 s bound, so the step timeout grows to cover the
-          # bounded one-time seeding cost while still failing a true hang.
+          # frame. The walled fortress puts the research core out of alien
+          # reach, so each launch probe exhausts its reachable component;
+          # plan_move_route now answers the remaining slot candidates with
+          # one reachability flood instead of one A* each (38.7M -> 24.5M
+          # expanded search nodes, -37%). Estimated reset ~260-320 s on
+          # this 4-core aarch64 host (was ~53 s at 128x96). Hosted-runner
+          # timing cannot be measured without pushing, and x86 CI speed is
+          # unverified — 600 s keeps ~2x headroom over the aarch64 estimate
+          # while still failing a true hang.
           timeout 600s xvfb-run -a -s "-screen 0 1920x1080x24" godot --path godot --rendering-method gl_compatibility res://scenes/benchmark_200.tscn 2>&1 | tee benchmark.log || rc=$?
           rc=${rc:-0}
           grep -q "GRUS_BENCHMARK_200 start_units=200" benchmark.log || exit 1

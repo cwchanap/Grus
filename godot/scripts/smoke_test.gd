@@ -8481,6 +8481,37 @@ func _run() -> void:
 	# drained state must then read back the recorded task exactly: a
 	# silently dropped or redirected order would starve those legs
 	# without a named failure here.
+	#
+	# Each restore is issued ALONE and must publish its own accepted
+	# verdict before the next is queued: apply_pending_commands emits one
+	# feedback revision per drained batch carrying only the LAST command's
+	# text, so batching the restores would leave every verdict but the
+	# last uncertified — and a worker already standing inside its recorded
+	# goal cell would satisfy the post-drain state read even if its move
+	# had been rejected. The rejected-command probe ahead of the loop
+	# proves the channel discriminates on this same unit-command path: a
+	# bogus out-of-bounds move must surface a non-accepted verdict before
+	# any real restore's acceptance is trusted. (A live restore rejection
+	# cannot be staged here — nothing in this window changes terrain or
+	# fog — so the probe exercises the identical verdict path instead.)
+	var probe_unit := -1
+	for unit_id in parked_orders:
+		var rec: Dictionary = parked_orders[unit_id]
+		if int(rec.get("source", -1)) > 0 or int(rec.get("goal_x", -1)) >= 0:
+			probe_unit = int(unit_id)
+			break
+	if probe_unit > 0:
+		var probe_rev := int(GrusBridge.command_feedback_revision())
+		if not GrusBridge.move_units(PackedInt32Array([probe_unit]), Vector2(-999.0, -999.0)):
+			_fail("could not queue the restore-rejection probe")
+			return
+		if not await _wait_until(func() -> bool:
+				return int(GrusBridge.command_feedback_revision()) > probe_rev, 10.0,
+				"the restore-rejection probe never published a verdict"):
+			return
+		if str(GrusBridge.command_feedback()) == "Command accepted for 1 unit(s)":
+			_fail("the restore-rejection probe was accepted: %s" % GrusBridge.command_feedback())
+			return
 	for unit_id in parked_orders:
 		var rec: Dictionary = parked_orders[unit_id]
 		var task := str(rec.get("task", ""))
@@ -8501,6 +8532,7 @@ func _run() -> void:
 		if GrusBridge.unit_task_snapshot(unit_id).is_empty():
 			_fail("parked contributor %d no longer answers a task snapshot" % unit_id)
 			return
+		var restore_rev := int(GrusBridge.command_feedback_revision())
 		var queued := false
 		if source > 0:
 			queued = GrusBridge.gather(PackedInt32Array([unit_id]), source)
@@ -8509,6 +8541,18 @@ func _run() -> void:
 				Vector2(float(goal_x) + 0.5, float(rec.get("goal_y", -1)) + 0.5))
 		if not queued:
 			_fail("could not queue the restore order for contributor %d" % unit_id)
+			return
+		if not await _wait_until(func() -> bool:
+				return int(GrusBridge.command_feedback_revision()) > restore_rev, 10.0,
+				"contributor %d restore never published a verdict" % unit_id):
+			return
+		# Only the bare "Command accepted for 1 unit(s)" certifies a clean
+		# one-unit acceptance — the counted "Command: 1 accepted, ..." form
+		# exists solely for mixed accept/reject batches and cannot certify
+		# an uncontaminated restore here.
+		if str(GrusBridge.command_feedback()) != "Command accepted for 1 unit(s)":
+			_fail("contributor %d restore was not accepted: %s" % [
+				unit_id, GrusBridge.command_feedback()])
 			return
 	var restore_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_sim_ticks(restore_tick0, 3, 5.0):

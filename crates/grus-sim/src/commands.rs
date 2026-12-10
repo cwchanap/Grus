@@ -638,21 +638,34 @@ fn plan_move_route(
         }
     }
     let reserved: HashSet<GridPos> = used_slots.keys().copied().collect();
-    destination_slots(map, target, 1, &reserved)
-        .into_iter()
-        .find_map(|slot| {
-            if used_slots.contains_key(&slot) {
-                return None;
-            }
-            map.find_path(issuer, start, slot).map(|path| {
-                let waypoints: Vec<Vec2> = path
-                    .into_iter()
-                    .skip(1)
-                    .map(|cell| map.cell_center(cell))
-                    .collect();
-                (slot, waypoints)
-            })
-        })
+    let candidates = destination_slots(map, target, 1, &reserved);
+    let Some((&first, rest)) = candidates.split_first() else {
+        return None;
+    };
+    // The head candidate keeps the plain A* probe — a reachable
+    // destination, the common command, never pays for a component flood.
+    if let Some(path) = map.find_path(issuer, start, first) {
+        return Some((first, route_waypoints(map, path)));
+    }
+    // One flood over the reachable component answers every remaining
+    // candidate at once; per-slot A* re-searched the same region once per
+    // ring cell, and each failed probe exhausted the component again.
+    let parents = map.reachable_from(issuer, start);
+    let slot = rest
+        .iter()
+        .copied()
+        .find(|slot| *slot == start || parents.contains_key(slot))?;
+    // The flood proved the slot reachable, so the canonical A* probe —
+    // identical to the per-slot search it replaces — must succeed.
+    let path = map.find_path(issuer, start, slot)?;
+    Some((slot, route_waypoints(map, path)))
+}
+
+fn route_waypoints(map: &GridMap, path: Vec<GridPos>) -> Vec<Vec2> {
+    path.into_iter()
+        .skip(1)
+        .map(|cell| map.cell_center(cell))
+        .collect()
 }
 
 /// Immediate-perimeter candidate generator for gather/build/drop-off tasking.
