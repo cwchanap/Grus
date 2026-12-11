@@ -458,6 +458,27 @@ func _painted_unit_corpse_error(probe: Node3D) -> String:
 
 func _verify_warning_presentation(main: Node3D) -> void:
 	var warning_box := {"snapshot": {}}
+	# This coroutine is deferred at journey boot, but the wave-1 warning
+	# window (the last ~3 physics ticks of the 300 s preparation at the
+	# 20x march) sits behind the whole Start phase and every pre-warning
+	# leg. Those legs are wall-clock-bound, so on a slow renderer a
+	# window-sized tick budget started at boot always expires first —
+	# observed as repeated "waited 30s" failures on llvmpipe where the
+	# budget died during Start, before the wave clock ever ran. Gate the
+	# tight catch on the published wave clock instead: next_wave==1 with
+	# seconds_remaining<=40 means wave 1's window opens within ~10
+	# simulated seconds, which the unchanged 30 s catch budget below
+	# covers at any sim speed this journey uses (>=1x here). The lead-in
+	# budget only has to outlast the journey itself; the parent's own
+	# bounded waits remain the real deadline, and a wave clock that never
+	# approaches still fails loudly instead of hanging.
+	if not await _wait_until(func():
+			var snapshot: Dictionary = GrusBridge.wave_snapshot()
+			return int(snapshot.get("next_wave", -1)) == 1 \
+					and float(snapshot.get("seconds_remaining", 300.0)) <= 40.0,
+			600.0, "wave clock never approached the first warning window"):
+		_stage5_passed = false
+		return
 	if not await _wait_until(func():
 			var snapshot: Dictionary = GrusBridge.wave_snapshot()
 			if not snapshot.get("incoming_zones", []).is_empty() \
