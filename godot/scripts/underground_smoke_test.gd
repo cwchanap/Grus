@@ -100,19 +100,19 @@ func _mouse_drag(start: Vector2, finish: Vector2) -> void:
 	press.button_index = MOUSE_BUTTON_LEFT
 	press.position = start
 	press.pressed = true
-	Input.parse_input_event(press)
+	get_tree().root.push_input(press)
 
 	var motion := InputEventMouseMotion.new()
 	motion.position = finish
 	motion.relative = finish - start
 	motion.button_mask = MOUSE_BUTTON_MASK_LEFT
-	Input.parse_input_event(motion)
+	get_tree().root.push_input(motion)
 
 	var release := InputEventMouseButton.new()
 	release.button_index = MOUSE_BUTTON_LEFT
 	release.position = finish
 	release.pressed = false
-	Input.parse_input_event(release)
+	get_tree().root.push_input(release)
 	await get_tree().process_frame
 	await get_tree().process_frame
 
