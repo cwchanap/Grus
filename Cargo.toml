@@ -13,3 +13,10 @@ bevy = { version = "=0.19.1", default-features = false }
 godot = "=0.5.5"
 godot-bevy = { version = "=0.12.0", default-features = false, features = ["api-4-5", "godot_bevy_log", "experimental-threads"] }
 pathfinding = "=4.16.0"
+
+# Dev target size: line-tables-only keeps file:line in panic backtraces but
+# drops full DWARF from every rlib; incremental only pays off for our two
+# crates, not the ~188-crate Bevy graph that rarely rebuilds.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
