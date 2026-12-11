@@ -3809,6 +3809,10 @@ mod tests {
             }),
         });
         reset_benchmark_world(&mut world);
+        // The benchmark extension keeps the authored layout the snapshot
+        // payload describes — asserted here so the metadata contract test
+        // never has to launch a second full benchmark world.
+        assert_layout_entries_agree(&world, "benchmark");
         assert!(world.get_resource::<MatchSession>().is_none());
         assert_eq!(*world.resource::<Underground>(), Underground::default());
         assert_eq!(
@@ -3855,78 +3859,17 @@ mod tests {
         );
     }
 
-    /// The static `map_layout_snapshot` shape agrees with the live seeded
-    /// map and fog pack after boot, fixture reset and the benchmark
-    /// extension alike: the authored dimensions equal the running
-    /// `GridMap`'s own, the packed cell count covers width×height, the
-    /// footprint center matches the seeded Research Center's, and the
-    /// RESOURCES census equals the seeded `ResourceIndex`.
-    #[test]
-    fn map_layout_fields_match_the_live_seeded_map() {
-        let layout = map_layout_fields();
-        assert_eq!((layout.width, layout.height), (MAP_WIDTH, MAP_HEIGHT));
-        // The authored 4×4 footprint centers on the map midpoint.
-        assert_eq!(
-            (layout.research_center_x, layout.research_center_y),
-            (f64::from(MAP_WIDTH) / 2.0, f64::from(MAP_HEIGHT) / 2.0)
-        );
-        assert_eq!(layout.resource_count, RESOURCES.len());
-
-        let mut world = World::new();
-        setup_fixture(&mut world);
-        assert_map_layout_agrees(&world, "boot");
-        reset_fixture_world(&mut world);
-        assert_map_layout_agrees(&world, "reset");
-        reset_benchmark_world(&mut world);
-        assert_map_layout_agrees(&world, "benchmark");
-    }
-
-    /// One seed path's live-agreement proof for `map_layout_fields`: the
-    /// running `GridMap` dimensions, the packed fog payload's cell count,
-    /// the seeded Research Center's footprint center, and the resource
-    /// census all match the static authored shape.
-    fn assert_map_layout_agrees(world: &World, seed: &str) {
-        let layout = map_layout_fields();
-        let map = world.resource::<GridMap>();
-        assert_eq!(
-            (map.width(), map.height()),
-            (layout.width, layout.height),
-            "{seed}: live map shape"
-        );
-        let states = world.resource::<VisibilityMap>().packed_cell_states(
-            TeamId(1),
-            map.width(),
-            map.height(),
-        );
-        assert_eq!(
-            states.len(),
-            (layout.width * layout.height) as usize,
-            "{seed}: fog pack covers the authored shape"
-        );
-        assert_eq!(
-            world.resource::<ResourceIndex>().iter().count(),
-            layout.resource_count,
-            "{seed}: resource census"
-        );
-        let core = world
-            .resource::<BuildingIndex>()
-            .entity(BuildingId(1))
-            .expect("the seeded Research Center");
-        let center = world.get::<Footprint>(core).unwrap().center();
-        assert_eq!(
-            (f64::from(center.x), f64::from(center.y)),
-            (layout.research_center_x, layout.research_center_y),
-            "{seed}: core footprint center"
-        );
-    }
-
     /// Boundary contract for the actual `map_layout_snapshot` payload —
     /// the five entries `GrusBridgeNode::map_layout_snapshot` serializes
     /// into its dictionary via `map_layout_snapshot_entries`: exactly the
     /// ruled keys, each with its Variant type (`Int`/`Float`) and Phase A
     /// value, answered before any seed exists, and agreeing with the live
-    /// seeded map and fog pack on boot, reset and benchmark alike. A
-    /// missing, renamed, extra or mistyped entry fails here.
+    /// seeded map and fog pack on boot and restart alike. A missing,
+    /// renamed, extra or mistyped entry fails here. The benchmark
+    /// extension's agreement is asserted inside
+    /// `benchmark_reset_is_session_free_survival_workload`, which already
+    /// builds that world — the payload contract itself stays
+    /// seed-path-agnostic and never launches a second benchmark seed.
     #[test]
     fn map_layout_snapshot_payload_is_the_exact_five_key_contract() {
         // Pre-seed: the payload is static fixture data — no world exists.
@@ -3956,9 +3899,7 @@ mod tests {
         setup_fixture(&mut world);
         assert_layout_entries_agree(&world, "boot");
         reset_fixture_world(&mut world);
-        assert_layout_entries_agree(&world, "reset");
-        reset_benchmark_world(&mut world);
-        assert_layout_entries_agree(&world, "benchmark");
+        assert_layout_entries_agree(&world, "restart");
     }
 
     /// Live-agreement proof for the `map_layout_snapshot` payload

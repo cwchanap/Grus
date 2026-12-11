@@ -308,16 +308,25 @@ jobs:
           # this 4-core aarch64 host, by revision: ~413-502 s pre-fix;
           # the superseded full-flood revision ~155 s (concurrent with a
           # cargo build/test), ~267 s (quieter) and ~670 s (load ~25);
-          # the final bounded-flood revision has a single local
-          # measurement, ~426 s reset (~454 s whole step) taken while
-          # sharing the host with the 60-sim-second fixture test — an
-          # artificial worst case CI's sequential steps never see — so
-          # uncontended final-revision timing is unmeasured here (the
-          # old-map reset was ~53 s). Hosted-runner timing cannot be
-          # measured without pushing, and x86 CI speed is unverified —
-          # 600 s keeps ~1.3x headroom over the only final-revision
-          # measurement while still failing a true hang; re-check the
-          # bound on the representative runner.
+          # the old-map reset was ~53 s. GRUS_BENCHMARK_STAGE
+          # elapsed_ms values are cumulative process-clock timestamps,
+          # so a stage's interval is the delta between markers, not the
+          # timestamp itself. The final bounded-flood routing has two
+          # local llvmpipe runs (same committed benchmark script; the
+          # crates/ diff between the build revisions is test-only):
+          # .so built from 93d8774 while sharing the host with the
+          # 60-sim-second fixture test (load ~13-26) — reset interval
+          # ~426 s, ~454 s through the end of the active sample, mean
+          # frame 2514.307 ms; and .so built from 5cb2b94 at task-10
+          # acceptance under host load >70 — reset interval ~451 s,
+          # ~472 s through the end of the active sample, mean frame
+          # 2105.975 ms. Both are contended aarch64 samples and
+          # uncontended final-revision timing is unmeasured here;
+          # hosted-runner timing cannot be measured without pushing,
+          # and x86 CI speed is unverified — 600 s is PROVISIONAL:
+          # ~1.3x headroom over the slower final-routing step while
+          # still failing a true hang, and the bound must be re-checked
+          # on the representative hosted x86 runner.
           timeout 600s xvfb-run -a -s "-screen 0 1920x1080x24" godot --path godot --rendering-method gl_compatibility res://scenes/benchmark_200.tscn 2>&1 | tee benchmark.log || rc=$?
           rc=${rc:-0}
           grep -q "GRUS_BENCHMARK_200 start_units=200" benchmark.log || exit 1
