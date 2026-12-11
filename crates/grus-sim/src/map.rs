@@ -359,5 +359,60 @@ impl GridMap {
     }
 }
 
+/// A batch's reachability-component memo. Movement is 4-directional and
+/// undirected, so a reachability flood that exhausted its component proves
+/// every later start inside that component is confined to the same cells: a
+/// candidate outside it is unreachable and can be skipped without a search.
+/// The full component is stored once a fallback flood exhausts, even when a
+/// later-ranked candidate in it was usable; a partial flood is never stored.
+/// The memo dies with the batch and is invalidated by team or map revision, so
+/// no persistent per-unit or per-tick cache appears.
+#[derive(Debug, Default)]
+pub(crate) struct ReachabilityCache {
+    team: Option<TeamId>,
+    revision: u64,
+    components: Vec<HashSet<GridPos>>,
+}
+
+impl ReachabilityCache {
+    pub(crate) fn component_for(
+        &self,
+        map: &GridMap,
+        team: TeamId,
+        start: GridPos,
+    ) -> Option<&HashSet<GridPos>> {
+        if self.team != Some(team) || self.revision != map.revision() {
+            return None;
+        }
+        self.components
+            .iter()
+            .find(|component| component.contains(&start))
+    }
+
+    pub(crate) fn store(
+        &mut self,
+        map: &GridMap,
+        team: TeamId,
+        start: GridPos,
+        parents: &HashMap<GridPos, (GridPos, u32)>,
+    ) {
+        if self.team != Some(team) || self.revision != map.revision() {
+            self.team = Some(team);
+            self.revision = map.revision();
+            self.components.clear();
+        }
+        if self
+            .components
+            .iter()
+            .any(|component| component.contains(&start))
+        {
+            return;
+        }
+        let mut component: HashSet<GridPos> = parents.keys().copied().collect();
+        component.insert(start);
+        self.components.push(component);
+    }
+}
+
 #[cfg(test)]
 mod tests;

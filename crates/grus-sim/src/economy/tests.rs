@@ -2054,6 +2054,54 @@ fn automatic_return_ignores_hidden_foreign_occupancy() {
     );
 }
 
+/// Wave entries can land in different disconnected components. The memo keeps
+/// each exhausted component instead of overwriting the previous one, so
+/// alternating starts do not re-flood the map.
+#[test]
+fn slot_picker_memoizes_disconnected_components_independently() {
+    let mut map = GridMap::new(16, 16);
+    for y in 0..16 {
+        map.set_blocked(GridPos::new(5, y), true);
+    }
+    for y in 9..=11 {
+        for x in 9..=11 {
+            if x == 10 && y == 10 {
+                continue;
+            }
+            map.set_blocked(GridPos::new(x, y), true);
+        }
+    }
+    let goal = [GridPos::new(10, 10)];
+    let mut memo = ReachabilityCache::default();
+
+    let calls = map.path_call_count();
+    assert_eq!(
+        pick_reachable_slot_memoized(&map, TeamId(1), GridPos::new(1, 1), &goal, &mut memo),
+        Err(RejectReason::Unreachable)
+    );
+    assert_eq!(map.path_call_count() - calls, 2, "left component fill");
+
+    let calls = map.path_call_count();
+    assert_eq!(
+        pick_reachable_slot_memoized(&map, TeamId(1), GridPos::new(6, 1), &goal, &mut memo),
+        Err(RejectReason::Unreachable)
+    );
+    assert_eq!(map.path_call_count() - calls, 2, "right component fill");
+
+    for start in [GridPos::new(2, 2), GridPos::new(7, 2)] {
+        let calls = map.path_call_count();
+        assert_eq!(
+            pick_reachable_slot_memoized(&map, TeamId(1), start, &goal, &mut memo),
+            Err(RejectReason::Unreachable)
+        );
+        assert_eq!(
+            map.path_call_count() - calls,
+            0,
+            "{start:?} must hit its retained component memo"
+        );
+    }
+}
+
 /// A one-shot pick cannot reuse a memo, so a single unreachable goal costs only
 /// its targeted search. The memo-bearing batch pays one exhausted flood and
 /// answers later starts in the same component from it.

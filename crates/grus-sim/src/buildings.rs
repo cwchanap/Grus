@@ -14,12 +14,12 @@ use crate::commands::{
     reserve_slot,
 };
 use crate::economy::{
-    Dropoff, ReachabilityCache, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity,
-    is_idle_worker, pick_reachable_slot_memoized, resume_source, return_worker_to_source,
+    Dropoff, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity, is_idle_worker,
+    pick_reachable_slot_memoized, resume_source, return_worker_to_source,
     seed_assignment_reservations, try_spend,
 };
 use crate::ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};
-use crate::map::{Footprint, GridMap, GridPos};
+use crate::map::{Footprint, GridMap, GridPos, ReachabilityCache};
 use crate::movement::{MoveOrder, SimPosition, Unit};
 use crate::production::{ProductionQueue, is_producer};
 use crate::research::building_unlocked;

@@ -10,7 +10,7 @@ use crate::combat::{
 };
 use crate::economy::{apply_gather, cancel_unit_activity};
 use crate::ids::{BuildingId, ResourceId, TeamId, UnitId};
-use crate::map::{Footprint, GridMap, GridPos};
+use crate::map::{Footprint, GridMap, GridPos, ReachabilityCache};
 use crate::movement::{MoveOrder, SimPosition, Unit};
 use crate::production::{apply_enqueue_unit, apply_set_rally};
 use crate::research::apply_analyze;
@@ -204,6 +204,28 @@ pub fn apply_player_command(
     map: &mut GridMap,
     command: PlayerCommand,
 ) -> CommandResult {
+    apply_player_command_inner(world, map, command, None)
+}
+
+/// Command application with a caller-owned reachability memo. Wave launch and
+/// retry dispatch one command per alien, so their shared memo keeps exhausted
+/// components alive across the whole pass; ordinary player commands
+/// use the per-command memo inside `apply_unit_command`.
+pub(crate) fn apply_player_command_memoized(
+    world: &mut World,
+    map: &mut GridMap,
+    command: PlayerCommand,
+    reachability: &mut ReachabilityCache,
+) -> CommandResult {
+    apply_player_command_inner(world, map, command, Some(reachability))
+}
+
+fn apply_player_command_inner(
+    world: &mut World,
+    map: &mut GridMap,
+    command: PlayerCommand,
+    reachability: Option<&mut ReachabilityCache>,
+) -> CommandResult {
     // One gate for every gameplay command kind: an explicit session outside
     // Playing locks orders; an absent session (pure sim, benchmark) stays open.
     if !gameplay_active(world) {
@@ -213,7 +235,7 @@ pub fn apply_player_command(
         };
     }
     match command {
-        PlayerCommand::Units(units) => apply_unit_command(world, map, units),
+        PlayerCommand::Units(units) => apply_unit_command(world, map, units, reachability),
         PlayerCommand::PlaceBuilding {
             issuer,
             kind,
@@ -320,7 +342,12 @@ fn apply_attack(
     outcome
 }
 
-fn apply_unit_command(world: &mut World, map: &mut GridMap, command: UnitCommand) -> CommandResult {
+fn apply_unit_command(
+    world: &mut World,
+    map: &mut GridMap,
+    command: UnitCommand,
+    batch_reachability: Option<&mut ReachabilityCache>,
+) -> CommandResult {
     let UnitCommand {
         issuer,
         mut units,
@@ -342,6 +369,11 @@ fn apply_unit_command(world: &mut World, map: &mut GridMap, command: UnitCommand
             // activity and installs the combat order plus its opening
             // route. Enemy acquisition happens in `step_combat`.
             let destination = map.world_to_cell(target);
+            let mut local_reachability = ReachabilityCache::default();
+            let reachability = match batch_reachability {
+                Some(cache) => cache,
+                None => &mut local_reachability,
+            };
             for id in units {
                 let entity = match owned_unit_entity(world, id, issuer) {
                     Ok(entity) => entity,
@@ -369,7 +401,7 @@ fn apply_unit_command(world: &mut World, map: &mut GridMap, command: UnitCommand
                 };
                 let start = map.world_to_cell(position.current);
                 let Some((goal, waypoints)) =
-                    plan_move_route(world, map, entity, start, destination)
+                    plan_move_route(world, map, entity, start, destination, reachability)
                 else {
                     outcome.rejected_units.push((id, RejectReason::Unreachable));
                     continue;
@@ -580,7 +612,8 @@ pub(crate) fn assign_move_toward(
     start: GridPos,
     target: GridPos,
 ) -> Option<GridPos> {
-    let (goal, waypoints) = plan_move_route(world, map, entity, start, target)?;
+    let mut reachability = ReachabilityCache::default();
+    let (goal, waypoints) = plan_move_route(world, map, entity, start, target, &mut reachability)?;
     if !waypoints.is_empty() {
         world.entity_mut(entity).insert(MoveOrder {
             waypoints,
@@ -606,6 +639,7 @@ fn plan_move_route(
     entity: Entity,
     start: GridPos,
     target: GridPos,
+    reachability: &mut ReachabilityCache,
 ) -> Option<(GridPos, Vec<Vec2>)> {
     if !map.is_walkable(target) {
         return None;
@@ -639,6 +673,18 @@ fn plan_move_route(
     }
     let reserved: HashSet<GridPos> = used_slots.keys().copied().collect();
     let candidates = destination_slots(map, target, 1, &reserved);
+    let candidates: Vec<GridPos> =
+        if let Some(component) = reachability.component_for(map, issuer, start) {
+            // A complete component from an earlier unit in this batch answers
+            // every candidate without searching. Keep destination order intact:
+            // this filters known-unreachable cells, it never reorders the rest.
+            candidates
+                .into_iter()
+                .filter(|slot| component.contains(slot))
+                .collect()
+        } else {
+            candidates
+        };
     let (&first, rest) = candidates.split_first()?;
     // The head candidate keeps the plain A* probe — a reachable
     // destination, the common command, never pays for a reachability flood.
@@ -662,6 +708,11 @@ fn plan_move_route(
         }
         first_rest_reachable
     });
+    if !first_rest_reachable {
+        // The only stop condition missed, so the flood exhausted the whole
+        // component. Later units starting inside it answer from membership.
+        reachability.store(map, issuer, start, &parents);
+    }
     let slot = if first_rest_reachable {
         first_rest
     } else {

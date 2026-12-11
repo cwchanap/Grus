@@ -16,7 +16,7 @@ use crate::commands::{
     reserve_slot,
 };
 use crate::ids::{BuildingId, ResourceId, TeamId, UnitId};
-use crate::map::{Footprint, GridMap, GridPos};
+use crate::map::{Footprint, GridMap, GridPos, ReachabilityCache};
 use crate::movement::{MoveOrder, SimPosition, Unit};
 use crate::session::gameplay_active;
 use crate::visibility::{explored_by, move_goal_counts_as_occupancy, unit_counts_as_occupancy};
@@ -554,42 +554,6 @@ pub(crate) fn pick_reachable_slot(
     pick_reachable_slot_inner(map, team, start, candidates, None)
 }
 
-/// A batch's negative reachability memo. Movement is 4-directional and
-/// undirected, so a reachability flood that exhausted its component proves
-/// every later start inside that component is confined to the same cells: a
-/// candidate outside it is unreachable and can be skipped without a search.
-/// The full component is stored once a fallback flood exhausts, even when a
-/// later-ranked candidate in it was usable; a partial flood is never stored.
-/// The memo dies with the batch and is invalidated by team or map revision, so
-/// no persistent per-unit or per-tick cache appears.
-#[derive(Debug, Default)]
-pub(crate) struct ReachabilityCache {
-    team: Option<TeamId>,
-    revision: u64,
-    component: HashSet<GridPos>,
-}
-
-impl ReachabilityCache {
-    fn covers(&self, map: &GridMap, team: TeamId, start: GridPos) -> bool {
-        self.team == Some(team)
-            && self.revision == map.revision()
-            && self.component.contains(&start)
-    }
-
-    fn store(
-        &mut self,
-        map: &GridMap,
-        team: TeamId,
-        start: GridPos,
-        parents: &HashMap<GridPos, (GridPos, u32)>,
-    ) {
-        self.team = Some(team);
-        self.revision = map.revision();
-        self.component = parents.keys().copied().collect();
-        self.component.insert(start);
-    }
-}
-
 /// Picks the first reachable candidate in the caller's deterministic order
 /// with a batch memo. The common case — the first ranked candidate has a
 /// route — keeps a plain A* that stops at its goal, so an isolated
@@ -639,13 +603,12 @@ fn pick_reachable_slot_inner(
     // preserves the caller's order: skipped candidates are known failures.
     let memoized = memo
         .as_deref()
-        .is_some_and(|cache| cache.covers(map, team, start));
-    let reachable: Vec<GridPos> = if memoized {
-        let cache = memo.as_deref().expect("memoized");
+        .and_then(|cache| cache.component_for(map, team, start));
+    let reachable: Vec<GridPos> = if let Some(component) = memoized {
         let candidates: Vec<GridPos> = candidates
             .iter()
             .copied()
-            .filter(|slot| *slot == start || cache.component.contains(slot))
+            .filter(|slot| component.contains(slot))
             .collect();
         if candidates.is_empty() {
             return Err(RejectReason::Unreachable);
@@ -672,7 +635,9 @@ fn pick_reachable_slot_inner(
         // exhausts and memoizes the component so later workers do not repeat
         // the traversal; a one-shot caller cannot reuse it and skips the
         // flood.
-        if !memoized && let Some(cache) = memo.as_deref_mut() {
+        if memoized.is_none()
+            && let Some(cache) = memo.as_deref_mut()
+        {
             let parents = map.reachable_until(team, start, |_| false);
             cache.store(map, team, start, &parents);
         }
