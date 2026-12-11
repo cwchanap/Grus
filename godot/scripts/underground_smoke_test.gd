@@ -78,10 +78,11 @@ func _settle() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 
-func _key(keycode: int) -> void:
+func _key(keycode: int, ctrl_pressed := false) -> void:
 	for pressed in [true, false]:
 		var event := InputEventKey.new()
 		event.keycode = keycode
+		event.ctrl_pressed = ctrl_pressed
 		event.pressed = pressed
 		get_tree().root.push_input(event)
 	await _settle()
@@ -93,6 +94,27 @@ func _click(control: Control) -> void:
 func _click_view(view: Node3D, button: int) -> void:
 	SmokeHelpers.push_mouse_click(get_tree(), _main.camera.unproject_position(view.global_position), button)
 	await _settle()
+
+func _mouse_drag(start: Vector2, finish: Vector2) -> void:
+	var press := InputEventMouseButton.new()
+	press.button_index = MOUSE_BUTTON_LEFT
+	press.position = start
+	press.pressed = true
+	Input.parse_input_event(press)
+
+	var motion := InputEventMouseMotion.new()
+	motion.position = finish
+	motion.relative = finish - start
+	motion.button_mask = MOUSE_BUTTON_MASK_LEFT
+	Input.parse_input_event(motion)
+
+	var release := InputEventMouseButton.new()
+	release.button_index = MOUSE_BUTTON_LEFT
+	release.position = finish
+	release.pressed = false
+	Input.parse_input_event(release)
+	await get_tree().process_frame
+	await get_tree().process_frame
 
 func _kind(kind: String) -> Button:
 	var order: Array = _catalogue.underground.room_kinds
@@ -894,6 +916,19 @@ func _run() -> void:
 	scraps.sort_custom(func(a, b): return int(a.get_meta("resource_id")) < int(b.get_meta("resource_id")))
 	if not _check(scraps.size() == 3 and coals.size() == 1, "expected three explored Scrap and one Coal source"):
 		return
+	var group_top_left := Vector2(INF, INF)
+	var group_bottom_right := Vector2(-INF, -INF)
+	for worker in workers:
+		var screen_position: Vector2 = _main.camera.unproject_position(worker.global_position)
+		group_top_left.x = minf(group_top_left.x, screen_position.x)
+		group_top_left.y = minf(group_top_left.y, screen_position.y)
+		group_bottom_right.x = maxf(group_bottom_right.x, screen_position.x)
+		group_bottom_right.y = maxf(group_bottom_right.y, screen_position.y)
+	await _mouse_drag(group_top_left - Vector2(4.0, 4.0), group_bottom_right + Vector2(4.0, 4.0))
+	if not _check(_main.selected_ids.size() == workers.size(),
+			"worker control-group box selection omitted workers: %s" % [_main.selected_ids]):
+		return
+	await _key(KEY_1, true)
 	# HPA-698 opening access: every gather click point stays clear of the HUD
 	# at the authored framing, so this leg uses the default view directly —
 	# no wheel zoom, and the source/worker targets and command path unchanged.
@@ -1090,9 +1125,18 @@ func _run() -> void:
 			"Gather did not fund rooms and cold proof"):
 		return
 	await _key(KEY_TAB)
-	for worker in workers:
-		await _click_view(worker, MOUSE_BUTTON_LEFT)
-		await _key(KEY_E)
+	await _key(KEY_1)
+	if not _check(_main.selected_ids.size() == workers.size(),
+			"worker control-group recall omitted workers: %s" % [_main.selected_ids]):
+		return
+	await _key(KEY_E)
+	if not await _wait(func() -> bool:
+			for retired_worker in workers:
+				if str(GrusBridge.unit_task_snapshot(int(retired_worker.get_meta("unit_id"))).get("task", "")) != "Idle":
+					return false
+			return true,
+			2.0, "retired gatherers did not all become Idle"):
+		return
 	await _settle()
 	_track_deposits = false
 	var gathered_scrap := int(_deposits.scrap)
