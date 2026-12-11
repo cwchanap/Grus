@@ -1,7 +1,7 @@
 extends Control
 
 ## Minimap: a W×H ImageTexture of the Team-1 fog states (1 px per cell),
-## refreshed from the bridge only when the sim visibility revision changes.
+## refreshed from the bridge only when the Team-1 visibility revision changes.
 ## Overlay drawing reads the live scene views: friendly unit/building
 ## markers always, enemy markers only while their view is visible in tree,
 ## explored standalone resource markers, plus the camera viewport. Clicks
@@ -115,32 +115,20 @@ func _apply_visibility(revision: int) -> bool:
 	var width := int(snap.get("width", -1))
 	var height := int(snap.get("height", -1))
 	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
+	var rgb: PackedByteArray = snap.get("minimap_rgb", PackedByteArray())
 	if snap_revision != revision or width != _map_width or height != _map_height \
-			or states.size() != _map_width * _map_height:
+			or states.size() != _map_width * _map_height or rgb.size() != _map_width * _map_height * 3:
 		push_error("minimap visibility payload mismatch: expected revision %d on a %dx%d map (%d states); got revision %d on %dx%d (%d states)" % [
 			revision, _map_width, _map_height, _map_width * _map_height,
 			snap_revision, width, height, states.size()])
 		assert(false, "minimap visibility payload does not match the cached map layout")
 		return false
-	_paint_states(states)
+	_paint_states(rgb)
 	_revision = revision
 	return true
 
-func _paint_states(states: PackedInt32Array) -> void:
-	var x := 0
-	var y := 0
-	for value in states:
-		match value:
-			2:
-				_image.set_pixel(x, y, COLOR_VISIBLE)
-			1:
-				_image.set_pixel(x, y, COLOR_EXPLORED)
-			_:
-				_image.set_pixel(x, y, COLOR_UNEXPLORED)
-		x += 1
-		if x >= _map_width:
-			x = 0
-			y += 1
+func _paint_states(rgb: PackedByteArray) -> void:
+	_image.set_data(_map_width, _map_height, false, Image.FORMAT_RGB8, rgb)
 	_texture.update(_image)
 
 func _refresh_markers() -> void:

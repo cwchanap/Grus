@@ -3,8 +3,8 @@ extends Node3D
 ## Fog-of-war presentation: two primitive MultiMesh overlays over the
 ## terrain — Unexplored (opaque dark) and Explored (translucent dark);
 ## Visible cells get no instance. Polls the bridge's cheap visibility
-## revision every frame and rebuilds the instance buffers only when the sim
-## revision changes. No custom shader, no image assets, no per-cell nodes.
+## revision every frame and rebuilds the instance buffers only when Team-1
+## packed visibility changes. No custom shader, no image assets, no per-cell nodes.
 
 const FOG_Y := 0.15
 
@@ -64,11 +64,14 @@ func _process(_delta: float) -> void:
 	var width := int(snap.get("width", -1))
 	var height := int(snap.get("height", -1))
 	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
+	var unexplored_buffer: PackedFloat32Array = snap.get("unexplored_transforms", PackedFloat32Array())
+	var explored_buffer: PackedFloat32Array = snap.get("explored_transforms", PackedFloat32Array())
 	# Validate before rebuilding or acknowledging: a stale or foreign
 	# snapshot stays unconsumed so the next frame retries the live revision
 	# instead of recording a revision whose payload never applied.
 	if snap_revision != revision or width != _map_width or height != _map_height \
-			or states.size() != _map_width * _map_height:
+			or states.size() != _map_width * _map_height \
+			or unexplored_buffer.size() % 12 != 0 or explored_buffer.size() % 12 != 0:
 		push_error("fog visibility payload mismatch: expected revision %d on a %dx%d map (%d states); got revision %d on %dx%d (%d states)" % [
 			revision, _map_width, _map_height, _map_width * _map_height,
 			snap_revision, width, height, states.size()])
@@ -79,7 +82,7 @@ func _process(_delta: float) -> void:
 
 func _make_layer(color: Color) -> MultiMeshInstance3D:
 	var instance := MultiMeshInstance3D.new()
-	# Discrete overlay, not moving objects: _fill compacts instance indices
+	# Discrete overlay, not moving objects: the rebuild compacts instance indices
 	# as cells change state, so a slot is reassigned to an unrelated cell
 	# rather than a mesh translating. The project enables physics
 	# interpolation globally; opt each layer out per-node or every _process
@@ -104,45 +107,14 @@ func _make_layer(color: Color) -> MultiMeshInstance3D:
 	return instance
 
 func _rebuild(snap: Dictionary) -> void:
-	var width := int(snap.get("width", 0))
-	var height := int(snap.get("height", 0))
-	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
-	if width <= 0 or height <= 0 or states.size() != width * height:
-		return
-	_fill(_unexplored, states, width, 0)
-	_fill(_explored, states, width, 1)
+	_apply_buffer(_unexplored, snap.get("unexplored_transforms", PackedFloat32Array()))
+	_apply_buffer(_explored, snap.get("explored_transforms", PackedFloat32Array()))
 
-func _fill(layer: MultiMeshInstance3D, states: PackedInt32Array, width: int, state: int) -> void:
-	var count := 0
-	for value in states:
-		if value == state:
-			count += 1
+func _apply_buffer(layer: MultiMeshInstance3D, buffer: PackedFloat32Array) -> void:
+	var count := buffer.size() / 12
 	var multimesh := layer.multimesh
-	# Resizing (re)allocates the instance buffer; fill it right after.
+	# Resizing (re)allocates the instance buffer; the Rust payload already
+	# carries the exact 12-float TRANSFORM_3D rows this one packed write installs.
 	multimesh.instance_count = count
-	# One packed write per rebuild instead of a per-instance call per tile:
-	# 12 floats per TRANSFORM_3D instance — identity basis plus the
-	# cell-center origin. The buffer is also the contract the smokes
-	# verify; per-instance writes are no-ops under the headless dummy
-	# renderer, so there would be nothing to assert against.
-	var buffer := PackedFloat32Array()
-	buffer.resize(count * 12)
-	var index := 0
-	var x := 0
-	var y := 0
-	for value in states:
-		if value == state:
-			var offset := index * 12
-			buffer[offset] = 1.0
-			buffer[offset + 3] = x + 0.5
-			buffer[offset + 5] = 1.0
-			buffer[offset + 7] = FOG_Y
-			buffer[offset + 10] = 1.0
-			buffer[offset + 11] = y + 0.5
-			index += 1
-		x += 1
-		if x >= width:
-			x = 0
-			y += 1
 	multimesh.set_buffer(buffer)
 	layer.visible = count > 0

@@ -1279,10 +1279,16 @@ fn launch_rejected_core_attack_moves_fall_back_to_a_reachable_wall() {
         }
     }
 
+    let calls_before_launch = map.path_call_count();
     launch_wave(&mut world, &mut map, 1);
 
     let aliens = live_alien_ids(&world, TeamId(2));
     assert_eq!(aliens.len(), 10);
+    let launch_calls = map.path_call_count() - calls_before_launch;
+    assert!(
+        launch_calls <= aliens.len() as u64 + 2,
+        "the shared component memo leaves only the first failed objective probe plus one fallback route per alien: {launch_calls}"
+    );
     let assigned = aliens
         .iter()
         .filter_map(|id| {
@@ -1701,7 +1707,10 @@ fn sealed_150_aliens_suppress_static_fallback_probes_until_the_map_changes() {
         live_alien_ids(&world, TeamId(2)).len(),
         calls_after_first_probe
     );
-    assert!(calls_after_first_probe > 0);
+    assert!(
+        (1..=2).contains(&calls_after_first_probe),
+        "one failed A* plus one shared component flood must answer the whole sealed retry pass: {calls_after_first_probe}"
+    );
     assert!(live_alien_ids(&world, TeamId(2)).into_iter().all(|id| {
         let entity = world.resource::<UnitIndex>().entity(id).unwrap();
         world

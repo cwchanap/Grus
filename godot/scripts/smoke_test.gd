@@ -8430,7 +8430,7 @@ func _run() -> void:
 		"states", PackedInt32Array())
 	# The monotonic visibility revision is the authoritative no-change
 	# signal across the click span: endpoint packed-state equality reads
-	# only the payload, while the revision moves on ANY effective
+	# only the payload, while the revision moves on any effective Team-1
 	# visibility/exploration change — the check the endpoint compare
 	# alone cannot make.
 	var visibility_rev_before := int(GrusBridge.visibility_revision())

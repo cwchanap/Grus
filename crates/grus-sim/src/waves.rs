@@ -15,11 +15,11 @@ use crate::catalog::{
 use crate::combat::{CombatOrder, Health, PursuitBlocked};
 use crate::commands::{
     CommandResult, PlayerCommand, RejectReason, UnitCommand, UnitCommandKind, UnitIndex,
-    apply_player_command, approach_slots, destination_slots, sorted_unit_ids, spawn_unit,
+    apply_player_command_memoized, approach_slots, destination_slots, sorted_unit_ids, spawn_unit,
 };
 use crate::fixture::{ENTRY_ZONES, EntryZone};
 use crate::ids::{BuildingId, IdAllocator, TeamId, UnitId};
-use crate::map::{Footprint, GridMap, GridPos};
+use crate::map::{Footprint, GridMap, GridPos, ReachabilityCache};
 use crate::movement::{MoveOrder, SimPosition};
 use crate::research::{research_points, unlock_points};
 use crate::session::gameplay_active;
@@ -358,6 +358,7 @@ fn launch_wave(world: &mut World, map: &mut GridMap, wave: u64) {
     reveal_for_team(world, map, TeamId(2), &spawn_cells);
 
     let objective = alien_objective(world, map);
+    let mut reachability = ReachabilityCache::default();
     for (index, id) in spawned.into_iter().enumerate() {
         let target = objective
             .as_ref()
@@ -365,16 +366,17 @@ fn launch_wave(world: &mut World, map: &mut GridMap, wave: u64) {
             .copied();
         match target {
             Some(target) => {
-                let result = dispatch_attack_move(world, map, id, target);
+                let result =
+                    dispatch_attack_move_memoized(world, map, id, target, &mut reachability);
                 if command_accepted(&result, id) {
                     clear_fallback_state(world, id);
                 } else if command_rejected_unreachable(&result, id) {
                     // The objective dispatch and its rejection are one transaction;
                     // preserve the failed MoveOrder until a fallback is accepted.
-                    try_reachable_structure_fallback(world, map, id);
+                    try_reachable_structure_fallback(world, map, id, &mut reachability);
                 }
             }
-            None => try_reachable_structure_fallback(world, map, id),
+            None => try_reachable_structure_fallback(world, map, id, &mut reachability),
         }
     }
 }
@@ -386,6 +388,7 @@ fn retry_stranded_aliens(world: &mut World, map: &mut GridMap) {
     // alien may become dispatchable again without any map change.
     let static_objective = objective.as_ref().is_none_or(|o| !o.mobile);
     let mut target_index = 0;
+    let mut reachability = ReachabilityCache::default();
     for id in live_alien_ids(world, TeamId(2)) {
         let Some(entity) = world
             .get_resource::<UnitIndex>()
@@ -463,20 +466,25 @@ fn retry_stranded_aliens(world: &mut World, map: &mut GridMap) {
             .and_then(|o| o.slots.get(target_index % o.slots.len()))
             .copied();
         if let Some(target) = target {
-            let result = dispatch_attack_move(world, map, id, target);
+            let result = dispatch_attack_move_memoized(world, map, id, target, &mut reachability);
             target_index += 1;
             if command_accepted(&result, id) {
                 clear_fallback_state(world, id);
             } else if command_rejected_unreachable(&result, id) {
-                try_reachable_structure_fallback(world, map, id);
+                try_reachable_structure_fallback(world, map, id, &mut reachability);
             }
         } else {
-            try_reachable_structure_fallback(world, map, id);
+            try_reachable_structure_fallback(world, map, id, &mut reachability);
         }
     }
 }
 
-fn try_reachable_structure_fallback(world: &mut World, map: &mut GridMap, id: UnitId) {
+fn try_reachable_structure_fallback(
+    world: &mut World,
+    map: &mut GridMap,
+    id: UnitId,
+    reachability: &mut ReachabilityCache,
+) {
     let Some(entity) = world
         .get_resource::<UnitIndex>()
         .and_then(|index| index.entity(id))
@@ -519,27 +527,37 @@ fn try_reachable_structure_fallback(world: &mut World, map: &mut GridMap, id: Un
     });
 
     let start = map.world_to_cell(position.current);
-    // One flood from the alien answers every structure's slot reachability;
-    // the per-slot A* it replaces re-searched the same region once per
-    // perimeter cell of each building.
-    let parents = map.reachable_from(TeamId(2), start);
-    for (_, building_id, footprint) in buildings {
-        let slots = objective_slots(map, footprint);
-        let reachable_slot = slots
-            .into_iter()
-            .find(|slot| *slot == start || parents.contains_key(slot));
-        if let Some(slot) = reachable_slot {
-            if command_accepted(&dispatch_attack_move(world, map, id, slot), id) {
-                clear_fallback_state(world, id);
-                world
-                    .entity_mut(entity)
-                    .insert(FallbackObjective(building_id));
-            }
-            // The nearest statically reachable structure is selected. A
-            // command rejection here is transient crowding, so leave the
-            // alien eligible for the next scheduled retry.
-            return;
+    if reachability.component_for(map, TeamId(2), start).is_none() {
+        // Only the first alien in a pass normally pays this flood: the failed
+        // objective probe often stores the same component already, and every
+        // later start inside it answers by membership.
+        let parents = map.reachable_from(TeamId(2), start);
+        reachability.store(map, TeamId(2), start, &parents);
+    }
+    let fallback = reachability
+        .component_for(map, TeamId(2), start)
+        .and_then(|component| {
+            buildings.iter().find_map(|(_, building_id, footprint)| {
+                objective_slots(map, *footprint)
+                    .into_iter()
+                    .find(|slot| component.contains(slot))
+                    .map(|slot| (*building_id, slot))
+            })
+        });
+    if let Some((building_id, slot)) = fallback {
+        if command_accepted(
+            &dispatch_attack_move_memoized(world, map, id, slot, reachability),
+            id,
+        ) {
+            clear_fallback_state(world, id);
+            world
+                .entity_mut(entity)
+                .insert(FallbackObjective(building_id));
         }
+        // The nearest statically reachable structure is selected. A
+        // command rejection here is transient crowding, so leave the
+        // alien eligible for the next scheduled retry.
+        return;
     }
 
     world
@@ -672,14 +690,26 @@ fn objective_slots(map: &GridMap, footprint: Footprint) -> Vec<GridPos> {
     )
 }
 
+#[cfg(test)]
 fn dispatch_attack_move(
     world: &mut World,
     map: &mut GridMap,
     id: UnitId,
     target: GridPos,
 ) -> CommandResult {
+    let mut reachability = ReachabilityCache::default();
+    dispatch_attack_move_memoized(world, map, id, target, &mut reachability)
+}
+
+fn dispatch_attack_move_memoized(
+    world: &mut World,
+    map: &mut GridMap,
+    id: UnitId,
+    target: GridPos,
+    reachability: &mut ReachabilityCache,
+) -> CommandResult {
     let target = map.cell_center(target);
-    apply_player_command(
+    apply_player_command_memoized(
         world,
         map,
         PlayerCommand::Units(UnitCommand {
@@ -687,6 +717,7 @@ fn dispatch_attack_move(
             units: vec![id],
             kind: UnitCommandKind::AttackMove { target },
         }),
+        reachability,
     )
 }
 

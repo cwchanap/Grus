@@ -821,7 +821,7 @@ static func fog_overlay_error(where: String, fog: Node, snap: Dictionary) -> Str
 			continue
 		# Exact tile buffer: 12 floats per TRANSFORM_3D tile — identity
 		# basis (offsets 0/5/10) and the cell-center origin (offsets
-		# 3/7/11) in the same row-major compaction order _fill writes.
+		# 3/7/11) in the same row-major compaction order the Rust payload writes.
 		# get_buffer round-trips through the stored multimesh data on every
 		# renderer, including the headless dummy driver.
 		var buffer: PackedFloat32Array = multimesh.get_buffer()
