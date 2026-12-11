@@ -296,37 +296,38 @@ jobs:
           command -v xvfb-run
           set -o pipefail
           # HPA-1351: the benchmark reset seeds the wave-100 launch — 150
-          # dispatch_attack_move routes over the 4x-cell 256x192 map —
-          # inside one synchronous bridge call before the first sampled
-          # frame. The walled fortress puts the research core out of alien
-          # reach, so each launch probe exhausts its reachable component;
-          # plan_move_route now answers the remaining slot candidates with
-          # one bounded reachability flood instead of one A* each (an
-          # earlier prototype of that change measured 38.7M -> 24.5M
-          # expanded search nodes, -37%; the final bounded variant was
-          # not independently re-counted). Reset-stage wall time on
-          # this 4-core aarch64 host, by revision: ~413-502 s pre-fix;
-          # the superseded full-flood revision ~155 s (concurrent with a
-          # cargo build/test), ~267 s (quieter) and ~670 s (load ~25);
-          # the old-map reset was ~53 s. GRUS_BENCHMARK_STAGE
-          # elapsed_ms values are cumulative process-clock timestamps,
-          # so a stage's interval is the delta between markers, not the
-          # timestamp itself. The final bounded-flood routing has two
-          # local llvmpipe runs (same committed benchmark script; the
-          # crates/ diff between the build revisions is test-only):
-          # .so built from 93d8774 while sharing the host with the
-          # 60-sim-second fixture test (load ~13-26) — reset interval
-          # ~426 s, ~454 s through the end of the active sample, mean
-          # frame 2514.307 ms; and .so built from 5cb2b94 at task-10
-          # acceptance under host load >70 — reset interval ~451 s,
-          # ~472 s through the end of the active sample, mean frame
-          # 2105.975 ms. Both are contended aarch64 samples and
-          # uncontended final-revision timing is unmeasured here;
-          # hosted-runner timing cannot be measured without pushing,
-          # and x86 CI speed is unverified — 600 s is PROVISIONAL:
-          # ~1.3x headroom over the slower final-routing step while
-          # still failing a true hang, and the bound must be re-checked
-          # on the representative hosted x86 runner.
+          # initial dispatch_attack_move attempts, one per alien, over the
+          # 4x-cell 256x192 map, plus fallback structure routing for each
+          # probe rejected unreachable — inside one synchronous bridge
+          # call before the first sampled frame. The walled fortress puts
+          # the research core out of alien reach, so each initial probe
+          # exhausts its reachable component; plan_move_route now answers
+          # the remaining slot candidates with one bounded reachability
+          # flood instead of one A* each (an earlier prototype of that
+          # change measured 38.7M -> 24.5M expanded search nodes, -37%;
+          # the final bounded variant was not independently re-counted).
+          # Reset-stage wall time on this 4-core aarch64 host, by
+          # revision: ~413-502 s pre-fix; the superseded full-flood
+          # revision ~155 s (concurrent with a cargo build/test), ~267 s
+          # (quieter) and ~670 s (load ~25); the old-map reset was ~53 s.
+          # GRUS_BENCHMARK_STAGE elapsed_ms values are cumulative
+          # process-clock timestamps, so a stage's interval is the delta
+          # between markers, not the timestamp itself. The final
+          # bounded-flood routing has two local llvmpipe runs (same
+          # committed benchmark script; the crates/ diff between the
+          # build revisions is test-only): .so built from 93d8774 while
+          # sharing the host with the 60-sim-second fixture test (load
+          # ~13-26) — reset interval ~426 s, ~454 s through the end of the
+          # active sample, mean frame 2514.307 ms; and .so built from
+          # 5cb2b94 at task-10 acceptance under host load >70 — reset
+          # interval ~451 s, ~472 s through the end of the active sample,
+          # mean frame 2105.975 ms. Both are contended aarch64 samples
+          # and uncontended final-revision timing is unmeasured here;
+          # hosted-runner timing cannot be measured without pushing, and
+          # x86 CI speed is unverified — 600 s is PROVISIONAL: ~1.3x
+          # headroom over the slower final-routing step while still
+          # failing a true hang, and the bound must be re-checked on the
+          # representative hosted x86 runner.
           timeout 600s xvfb-run -a -s "-screen 0 1920x1080x24" godot --path godot --rendering-method gl_compatibility res://scenes/benchmark_200.tscn 2>&1 | tee benchmark.log || rc=$?
           rc=${rc:-0}
           grep -q "GRUS_BENCHMARK_200 start_units=200" benchmark.log || exit 1
