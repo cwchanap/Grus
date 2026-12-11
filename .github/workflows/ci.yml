@@ -296,11 +296,12 @@ jobs:
           command -v xvfb-run
           set -o pipefail
           # HPA-1351 post-review: batching complete reachability
-          # components across each wave launch/retry reduced the local
-          # benchmark-reset interval from hundreds of seconds to
-          # single-digit seconds even under host load. The full benchmark
-          # step finished in ~42 s on the contended aarch64 host, so the
-          # original 90 s bound still fails a true hang with headroom.
+          # components across each wave launch/retry reduced benchmark
+          # reset to seconds. Two contended aarch64 runs measured
+          # viewport→active-end in 20.63 s / 42.17 s; hosted x86's
+          # pre-batching run took 56.38 s reset / 73.76 s through the
+          # active sample. The original 90 s bound therefore still fails
+          # a true hang with headroom over the measured post-fix runs.
           timeout 90s xvfb-run -a -s "-screen 0 1920x1080x24" godot --path godot --rendering-method gl_compatibility res://scenes/benchmark_200.tscn 2>&1 | tee benchmark.log || rc=$?
           rc=${rc:-0}
           grep -q "GRUS_BENCHMARK_200 start_units=200" benchmark.log || exit 1

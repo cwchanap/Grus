@@ -559,9 +559,6 @@ func _verify_warning_presentation(main: Node3D) -> void:
 					and not snapshot.get("incoming_zones", []).is_empty(),
 			6.0, "wave border ping never expired inside its warning window"):
 		_stage5_passed = false
-		# No mutating probes will ever run: release the parent's handshake
-		# wait immediately instead of making it poll out its timeout.
-		_stage5_probes_done = true
 		return
 	await get_tree().process_frame
 	await get_tree().process_frame

@@ -128,10 +128,10 @@ static func _ruin_click_clear(main: Node, camera: Camera3D, hud: Node,
 	if main.call("_unit_pick_at", screen, 0, hit_dict) != null:
 		return false
 	var ground: Variant = s.get("ground")
-	if ground == null:
+	if not (ground is Vector2):
 		return false
-	var hit := ground as Vector2
-	return hit != null and _cell_in_obstacle_rects(
+	var hit: Vector2 = ground
+	return _cell_in_obstacle_rects(
 		Vector2i(floori(hit.x), floori(hit.y)), rects)
 
 ## Waits until the camera's rendered (physics-interpolated) transform matches
