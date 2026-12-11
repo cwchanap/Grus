@@ -596,7 +596,7 @@ func _stage_worker_via_real_input(unit_id: int, camera: Camera3D, controller: No
 		# The nested tick wait shares the pick deadline — it must not overrun
 		# the budget the caller already committed.
 		if not await _wait_sim_ticks(tick0, 3,
-				mini(5.0, maxf(0.2, _budget_left_s(deadline_msec)))):
+				minf(5.0, maxf(0.2, _budget_left_s(deadline_msec)))):
 			continue
 		# A matching move goal alone is not proof this click issued Move —
 		# the sim must publish a NEW positive verdict for exactly our one
@@ -697,7 +697,7 @@ func _foreign_nodes(root: Node) -> PackedStringArray:
 func _wait_until(condition: Callable, timeout_s: float, message: String, details := Callable()) -> bool:
 	# The leg's own allowance or whatever remains of the smoke-wide envelope,
 	# whichever is smaller — waits can never collectively outspend the budget.
-	var budgeted_s := mini(timeout_s, _budget_left_s(_smoke_deadline_msec))
+	var budgeted_s := minf(timeout_s, _budget_left_s(_smoke_deadline_msec))
 	var frame_budget := int(ceilf(budgeted_s * Engine.physics_ticks_per_second))
 	# Frame count alone cannot enforce the budgeted seconds: a starved host
 	# delivers physics frames far slower than the nominal rate, so the loop
@@ -724,7 +724,7 @@ func _budget_left_s(deadline_msec: int) -> float:
 ## Never fails on its own, so a probe can restore its camera (and speed)
 ## BEFORE it reports the timeout.
 func _wait_sim_ticks(from_tick: int, ticks: int, timeout_s: float) -> bool:
-	var budgeted_s := mini(timeout_s, _budget_left_s(_smoke_deadline_msec))
+	var budgeted_s := minf(timeout_s, _budget_left_s(_smoke_deadline_msec))
 	var frame_budget := int(ceilf(budgeted_s * Engine.physics_ticks_per_second))
 	# Same wall-clock bound as _wait_until: frame count alone cannot enforce
 	# the budgeted seconds on a starved host.
@@ -4594,15 +4594,23 @@ func _run() -> void:
 		_fail("reaching the wide legacy framing moved the authored camera transform: %s" % camera.global_transform)
 		return
 
-	# Safe-ring coverage at the wide framing: all six authored safe sources
+	# Safe-ring coverage at the wide framing: all six live opening sources
 	# must project inside the viewport above the HUD — the points a real
-	# gather click would land on — with their fog views shown.
+	# gather click would land on — with their fog views shown. Membership is
+	# the boot-explored live scan the Gather probe below commands, never a
+	# copied id table.
 	var hud_for_safe := get_node("Main/HUD")
-	for safe_id in [1, 2, 3, 4, 5, 6]:
-		var safe_view := _resource_view(safe_id)
-		if not _shown(safe_view):
-			_fail("safe source %d lost its shown view at the wide framing" % safe_id)
-			return
+	var safe_ring_sources: Array[Node3D] = []
+	for node in get_tree().get_nodes_in_group("resource_views"):
+		var source := node as Node3D
+		if source != null and source.is_visible_in_tree():
+			safe_ring_sources.append(source)
+	if safe_ring_sources.size() != 6:
+		_fail("expected the six explored starting safe sources at the wide framing, found %d" % [
+			safe_ring_sources.size()])
+		return
+	for safe_view in safe_ring_sources:
+		var safe_id := int(safe_view.get_meta("resource_id", -1))
 		var safe_screen := camera.unproject_position(safe_view.global_position)
 		if camera.is_position_behind(safe_view.global_position) \
 				or not Rect2(Vector2.ZERO, viewport_size).has_point(safe_screen) \
@@ -10890,7 +10898,8 @@ func _run() -> void:
 		if not GrusBridge.move_units(PackedInt32Array([gate_worker_id]), beam_goal):
 			_fail("the beam-overlap transit move was not queued")
 			return
-		if not await _wait_until(_accepted_since.bind(beam_revision), 10.0,
+		if not await _wait_until(_accepted_since.bind(beam_revision),
+				minf(10.0, _budget_left_s(beam_deadline)),
 				"the beam-overlap transit move was not accepted by the sim"):
 			return
 		while not beam_verdict and Time.get_ticks_msec() < beam_deadline:

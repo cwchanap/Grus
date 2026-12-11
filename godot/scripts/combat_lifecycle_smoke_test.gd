@@ -1952,6 +1952,9 @@ func _run() -> void:
 	# lane framing. The minimap owns its click (camera shift + accept_event),
 	# so the armed placement survives it.
 	var rc_view := _building_view(1)
+	if rc_view == null:
+		_fail("the Research Center view was removed before the armed-Result probe")
+		return
 	var rc_center := Vector3(rc_view.global_position.x, 0.0, rc_view.global_position.z)
 	SmokeHelpers.push_mouse_click(get_tree(),
 		_minimap.call("cell_to_global", Vector2(rc_center.x, rc_center.z)),
@@ -1961,6 +1964,10 @@ func _run() -> void:
 		return
 	if SmokeHelpers.default_view_clearance(_main.camera, _main.get_node("HUD"), rc_center) < 0.0:
 		_fail("the Research Center never re-projected clear of the HUD for the armed-Result probe")
+		return
+	rc_view = _building_view(1)
+	if rc_view == null:
+		_fail("the Research Center view was removed during the armed-Result camera settle")
 		return
 	var ghost_anchor := SmokeHelpers.ring_anchor("Bunkhouse", rc_view,
 		_main.camera, _main.get_node("HUD"))
