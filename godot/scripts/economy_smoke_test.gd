@@ -401,8 +401,10 @@ func _right_drag_pan(press_pos: Vector2, pointer_delta: Vector2) -> void:
 ## framing is restored afterwards. `pre_dispatch`, when given, runs between
 ## the verified projection and the click (e.g. a pick-path re-check that
 ## must see the post-jump camera); false fails loudly without clicking.
+## Returns true only after dispatch and a settled restore; failure is already
+## logged, so callers must stop before their result check or next input.
 func _click_world_visible(point: Vector2, button: int, in_cell_offset := 0.25,
-		pre_dispatch := Callable()) -> void:
+		pre_dispatch := Callable()) -> bool:
 	# The whole drain/recenter/verify/click/restore sequence rides input
 	# speed: at the 20x march each awaited frame burns several sim-seconds
 	# on a slow renderer — the same overrun the settle drain in
@@ -413,11 +415,11 @@ func _click_world_visible(point: Vector2, button: int, in_cell_offset := 0.25,
 	if screen == Vector2.INF:
 		_restore_march(march)
 		_fail("the world click %s never projected to an open clickable point" % point)
-		return
+		return false
 	if pre_dispatch.is_valid() and not pre_dispatch.call():
 		_restore_march(march)
 		_fail("the world click %s failed its pre-dispatch check" % point)
-		return
+		return false
 	_mouse_click(screen, button)
 	# _mouse_click dispatched synchronously while the camera still held the
 	# verified framing; the process frames only sync the produced state.
@@ -427,6 +429,8 @@ func _click_world_visible(point: Vector2, button: int, in_cell_offset := 0.25,
 	_restore_march(march)
 	if not restored:
 		_fail("the world click's framing restore never settled")
+		return false
+	return true
 
 ## The far northwest expansion salvage boots behind the top bar at the
 ## authored framing. This real wheel zoom-out restores the former coverage
@@ -1203,10 +1207,11 @@ func _park_at_staging(unit_id: int, gated := false) -> bool:
 	# pre_dispatch slot re-verifies the intended selection after the
 	# buffered-input drain: a stale press flushing under the jump could
 	# have deselected the unit the Move depends on.
-	await _click_world_visible(Vector2(_staging_cell), MOUSE_BUTTON_RIGHT, 0.25,
-		func() -> bool:
-			var selected := _selected_ids()
-			return selected.size() == 1 and int(selected[0]) == unit_id)
+	if not await _click_world_visible(Vector2(_staging_cell), MOUSE_BUTTON_RIGHT, 0.25,
+			func() -> bool:
+				var selected := _selected_ids()
+				return selected.size() == 1 and int(selected[0]) == unit_id):
+		return false
 	# Test-only interleave: after the staging Move is dispatched and before its
 	# result is read, issue a real rejected Move for another stable unit (the
 	# builder) into a bridge-reported ruin. Its route rejection overwrites the
@@ -1229,12 +1234,13 @@ func _park_at_staging(unit_id: int, gated := false) -> bool:
 		# re-validate the real pick path at the actual click coordinate on the
 		# post-jump camera immediately before dispatch, and re-verify the
 		# builder's selection survived the drain the same way.
-		await _click_world_visible(Vector2(blocked_cell), MOUSE_BUTTON_RIGHT, 0.25,
-			func() -> bool:
-				var selected := _selected_ids()
-				return selected.size() == 1 and int(selected[0]) == 4 \
-					and SmokeHelpers.blocked_click_clear(
-						get_node("Main"), _camera, get_node("Main/HUD"), blocked_cell, 0.25))
+		if not await _click_world_visible(Vector2(blocked_cell), MOUSE_BUTTON_RIGHT, 0.25,
+				func() -> bool:
+					var selected := _selected_ids()
+					return selected.size() == 1 and int(selected[0]) == 4 \
+						and SmokeHelpers.blocked_click_clear(
+							get_node("Main"), _camera, get_node("Main/HUD"), blocked_cell, 0.25)):
+			return false
 		await get_tree().process_frame
 		await get_tree().process_frame
 		var injected_reject := int(GrusBridge.last_reject_code())
@@ -1375,7 +1381,8 @@ func _place_building(builder: Node3D, button: Button, anchor: Vector2i, select_b
 		# request ticket carries exactly that generation, so the watch reads
 		# this attempt's dispatch alone.
 		var armed_generation := int(get_node("Main").get("_placement_generation"))
-		await _click_world_visible(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT)
+		if not await _click_world_visible(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT):
+			return
 		# Watch at 1x: the verdict lands within a couple of sim ticks and the
 		# view sync/disarm ride rendered frames, so a fixed-frame watch must
 		# not burn march seconds (each 20x frame is ~4 match-seconds).
@@ -1697,7 +1704,8 @@ func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := C
 		if pre_commit.is_valid():
 			pre_commit.call()
 		return _selected_ids().is_empty() and int(main.get("selected_building_id")) <= 0
-	await _click_world_visible(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT, 0.25, pre_dispatch)
+	if not await _click_world_visible(Vector2(anchor.x, anchor.y), MOUSE_BUTTON_LEFT, 0.25, pre_dispatch):
+		return null
 	if not await _wait_until(func():
 			var verdict: Dictionary = main.get("_last_placement_verdict")
 			return int(verdict.get("generation", -1)) == generation \
@@ -1929,7 +1937,8 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	if not (material.albedo_color.r > 0.8 and material.albedo_color.g < 0.5):
 		_fail("occupied hover ghost is not red: %s" % material.albedo_color)
 		return false
-	await _click_world_visible(Vector2(occupied.x, occupied.y), MOUSE_BUTTON_LEFT)
+	if not await _click_world_visible(Vector2(occupied.x, occupied.y), MOUSE_BUTTON_LEFT):
+		return false
 	if not _controller_status_text().begins_with("Placement blocked"):
 		_fail("invalid placement click did not refuse before dispatch: \"%s\"" % _controller_status_text())
 		return false
@@ -1941,7 +1950,8 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	# --- a right-click cancels the armed placement without placing ------
 	await _hover_world(_bunkhouse_anchor)
 	var cancel_revision := int(GrusBridge.command_feedback_revision())
-	await _click_world_visible(Vector2(_bunkhouse_anchor.x, _bunkhouse_anchor.y), MOUSE_BUTTON_RIGHT)
+	if not await _click_world_visible(Vector2(_bunkhouse_anchor.x, _bunkhouse_anchor.y), MOUSE_BUTTON_RIGHT):
+		return false
 	if str(main.get("_placement_kind")) != "" or preview_box.visible:
 		_fail("right-click did not cancel the armed placement")
 		return false
@@ -3201,10 +3211,11 @@ func _run() -> void:
 	await _click_view(builder, MOUSE_BUTTON_LEFT)
 	# The scout order depends on the builder's selection surviving the
 	# click path's buffered-input drain and recenter.
-	await _click_world_visible(Vector2(_scout_cell), MOUSE_BUTTON_RIGHT, 0.25,
-		func() -> bool:
-			var selected := _selected_ids()
-			return selected.size() == 1 and int(selected[0]) == int(builder.get_meta("unit_id", -1)))
+	if not await _click_world_visible(Vector2(_scout_cell), MOUSE_BUTTON_RIGHT, 0.25,
+			func() -> bool:
+				var selected := _selected_ids()
+				return selected.size() == 1 and int(selected[0]) == int(builder.get_meta("unit_id", -1))):
+		return
 	if not await _wait_until(
 			func(): return _resource_view(FAR_SALVAGE_ID) != null \
 					and (_resource_view(FAR_SALVAGE_ID) as Node3D).is_visible_in_tree(),
@@ -3329,9 +3340,10 @@ func _run() -> void:
 	# the right-click takes the visibility-honest recenter/restore path.
 	# The armed rally order needs the Research Center still selected after
 	# the click path's buffered-input drain.
-	await _click_world_visible(Vector2(_rally_cell), MOUSE_BUTTON_RIGHT, 0.25,
-		func() -> bool:
-			return int(get_node("Main").get("selected_building_id")) == research_center_id)
+	if not await _click_world_visible(Vector2(_rally_cell), MOUSE_BUTTON_RIGHT, 0.25,
+			func() -> bool:
+				return int(get_node("Main").get("selected_building_id")) == research_center_id):
+		return
 	if not await _wait_until(_rally_stored.bind(research_center_id), 10.0,
 			"Research Center rally point was never stored"):
 		return
