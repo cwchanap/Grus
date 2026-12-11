@@ -1276,6 +1276,25 @@ fn survival_seed_creates_one_real_human_core_four_workers_and_economy() {
     );
 }
 
+/// The table constructor is normally const-evaluated, so exercise it as
+/// runtime code as well: the row carries every authored field verbatim and
+/// scales the catalogue base amount by its tier.
+#[test]
+fn resource_constructor_scales_the_catalogue_amount_by_tier() {
+    let cell = GridPos::new(10, 11);
+    let spawn = resource(
+        std::hint::black_box(77),
+        std::hint::black_box(ResourceKind::Scrap),
+        std::hint::black_box(cell),
+        std::hint::black_box(3),
+    );
+
+    assert_eq!(spawn.id, ResourceId(77));
+    assert_eq!(spawn.kind, ResourceKind::Scrap);
+    assert_eq!(spawn.cell, cell);
+    assert_eq!(spawn.amount, resource_amount(ResourceKind::Scrap) * 3);
+}
+
 /// The seed's resource allocator derives `next_resource` from the highest
 /// ID in the fixture actually being seeded — sparse and empty tables prove
 /// it is neither a row count nor a fixed constant.
