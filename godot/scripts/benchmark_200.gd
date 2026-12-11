@@ -238,12 +238,14 @@ func _run() -> void:
 	_progress("unit_views")
 
 	# The visibility revision must advance before timing: a frozen sim never
-	# re-fogs, so timing a stuck world would measure a dead render loop.
-	var revision_baseline: int = GrusBridge.visibility_revision()
+	# re-fogs, so timing a stuck world would measure a dead render loop. This
+	# is the any-team counter, not the Team-1 fog payload key: alien scouting
+	# is real visibility churn even while the human bitmap stays unchanged.
+	var revision_baseline: int = GrusBridge.visibility_any_revision()
 	var revision: int = revision_baseline
 	for _frame in range(VISIBILITY_WAIT_FRAMES):
 		await get_tree().process_frame
-		revision = GrusBridge.visibility_revision()
+		revision = GrusBridge.visibility_any_revision()
 		if revision > revision_baseline:
 			break
 	if revision <= revision_baseline:

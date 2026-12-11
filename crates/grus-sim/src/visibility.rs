@@ -35,6 +35,10 @@ pub struct VisibilityMap {
 struct TeamVision {
     explored: HashSet<GridPos>,
     visible: HashSet<GridPos>,
+    /// Change counter for this team's packed presentation state. The global
+    /// revision still records any team's vision; consumers poll this narrower
+    /// counter so other teams' movement does not redraw them.
+    revision: u64,
     /// Cached reveal-circle union of this team's completed-building edge
     /// cells — walls and other static origins cost their circles once per
     /// building-set or map change (`static_signature`), not every tick.
@@ -77,10 +81,20 @@ impl VisibilitySubject {
 }
 
 impl VisibilityMap {
-    /// Monotonic change counter for cheap per-frame polling (the Godot fog
-    /// overlay and minimap fetch the packed payload only when this moves).
+    /// Monotonic any-team change counter. Presentation consumers normally
+    /// poll the narrower per-team counter instead.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Change counter for one team's visible+explored state; absent teams
+    /// have never changed. Presentation consumers use this for the team they
+    /// actually draw instead of the any-team counter.
+    pub fn team_revision(&self, team: TeamId) -> u64 {
+        self.teams
+            .get(&team)
+            .map(|vision| vision.revision)
+            .unwrap_or(0)
     }
 
     /// Row-major `width`×`height` cell states (0 Unexplored / 1 Explored /
@@ -174,6 +188,7 @@ pub(crate) fn reveal_for_team(world: &mut World, map: &GridMap, team: TeamId, or
     vision.visible.extend(revealed.iter().copied());
     vision.explored.extend(revealed);
     if vision.visible.len() != visible_len || vision.explored.len() != explored_len {
+        vision.revision = vision.revision.wrapping_add(1);
         visibility.revision = visibility.revision.wrapping_add(1);
     }
 }
@@ -280,16 +295,18 @@ pub fn refresh_visibility(world: &mut World, map: &GridMap) {
             vision.static_signature = Some(static_signature);
         }
         visible.extend(vision.static_visible.iter().copied());
-        if vision.visible != visible {
-            changed = true;
-        }
+        let mut team_changed = vision.visible != visible;
         let explored_before = vision.explored.len();
         vision.explored.extend(visible.iter().copied());
-        changed |= vision.explored.len() != explored_before;
+        team_changed |= vision.explored.len() != explored_before;
         // Move the fresh set in — never clone it back. Units march every
         // tick, so the visible set churns each refresh and a clone would
         // copy the whole set per team per tick.
         vision.visible = visible;
+        if team_changed {
+            vision.revision = vision.revision.wrapping_add(1);
+            changed = true;
+        }
     }
     if changed {
         visibility.revision = visibility.revision.wrapping_add(1);

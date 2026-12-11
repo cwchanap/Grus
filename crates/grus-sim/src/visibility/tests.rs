@@ -168,6 +168,69 @@ fn revision_is_stable_when_nothing_changes() {
 }
 
 #[test]
+fn team_revisions_ignore_other_team_only_churn() {
+    let mut world = World::new();
+    let map = GridMap::new(64, 64);
+    let human = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        Vec2::new(20.5, 20.5),
+        crate::catalog::UnitKind::Worker,
+        unit_spec(crate::catalog::UnitKind::Worker).speed,
+    );
+    let alien = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(2),
+        Vec2::new(40.5, 40.5),
+        crate::catalog::UnitKind::Swarmer,
+        unit_spec(crate::catalog::UnitKind::Swarmer).speed,
+    );
+    world.insert_resource(VisibilityMap::default());
+    refresh_visibility(&mut world, &map);
+    assert_eq!(
+        world.resource::<VisibilityMap>().team_revision(TeamId(1)),
+        1
+    );
+    assert_eq!(
+        world.resource::<VisibilityMap>().team_revision(TeamId(2)),
+        1
+    );
+
+    world.get_mut::<SimPosition>(alien).unwrap().current = Vec2::new(50.5, 40.5);
+    refresh_visibility(&mut world, &map);
+    let team_one_after_alien_move = world.resource::<VisibilityMap>().team_revision(TeamId(1));
+    assert_eq!(
+        team_one_after_alien_move, 1,
+        "alien-only vision churn must not invalidate the Team-1 fog payload"
+    );
+    assert_eq!(
+        world.resource::<VisibilityMap>().team_revision(TeamId(2)),
+        2
+    );
+    assert_eq!(world.resource::<VisibilityMap>().revision(), 2);
+
+    reveal_for_team(&mut world, &map, TeamId(2), &[GridPos::new(5, 5)]);
+    assert_eq!(
+        world.resource::<VisibilityMap>().team_revision(TeamId(1)),
+        team_one_after_alien_move,
+        "the wave director's immediate alien reveal is not a Team-1 redraw"
+    );
+    assert_eq!(
+        world.resource::<VisibilityMap>().team_revision(TeamId(2)),
+        3
+    );
+
+    world.get_mut::<SimPosition>(human).unwrap().current = Vec2::new(21.5, 20.5);
+    refresh_visibility(&mut world, &map);
+    assert_eq!(
+        world.resource::<VisibilityMap>().team_revision(TeamId(1)),
+        2
+    );
+}
+
+#[test]
 fn reveal_clips_to_map_bounds() {
     let (mut world, map) = lone_unit_world(TeamId(1), GridPos::new(0, 0));
     world.insert_resource(VisibilityMap::default());

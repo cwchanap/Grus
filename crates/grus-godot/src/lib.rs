@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
 use bevy::prelude::*;
-use godot::builtin::{GString, PackedInt32Array, VarDictionary, Vector2};
+use godot::builtin::{
+    Color as GodotColor, GString, PackedByteArray, PackedFloat32Array, PackedInt32Array,
+    VarDictionary, Vector2,
+};
 use godot::classes::{Engine, INode, Node, Node3D, SceneTree};
 use godot::prelude::*;
 use godot_bevy::BevyApp;
@@ -109,10 +112,10 @@ struct GameplayViewRequested;
 #[class(base=Node)]
 struct GrusBridgeNode {
     base: Base<Node>,
-    /// Last fog payload handed to GDScript, keyed by its visibility
-    /// revision: the fog overlay and the minimap both fetch per revision
-    /// change, and rebuilding the 12k-cell payload twice per revision is
-    /// pure waste. `VarDictionary` is refcounted, so the cache hit clones a
+    /// Last fog payload handed to GDScript, keyed by its Team-1 visibility
+    /// revision: the fog overlay, ruins and minimap all fetch per revision
+    /// change, and rebuilding the 49k-cell payload once per consumer is pure
+    /// waste. `VarDictionary` is refcounted, so the cache hit clones a
     /// handle, not the payload.
     visibility_cache: Option<(i64, VarDictionary)>,
     /// Monotonic ticket counter behind `next_placement_request_id`; node
@@ -629,11 +632,26 @@ impl GrusBridgeNode {
         .unwrap_or_default()
     }
 
-    /// Monotonic Team-1 visibility revision for cheap per-frame polling: fog
-    /// and minimap fetch the packed snapshot only when this changes. `-1`
-    /// when no visibility state exists.
+    /// Monotonic Team-1 visibility revision for cheap per-frame polling: fog,
+    /// ruins and the minimap fetch the packed snapshot only when the payload
+    /// they actually draw changes. `-1` when no visibility state exists.
     #[func]
     fn visibility_revision(&self) -> i64 {
+        with_app(|app| {
+            app.world()
+                .get_resource::<VisibilityMap>()
+                .map(|visibility| visibility.team_revision(TeamId(1)) as i64)
+                .unwrap_or(-1)
+        })
+        .unwrap_or(-1)
+    }
+
+    /// Any-team visibility revision. This is not a fog payload key: the
+    /// benchmark uses it as the visibility-system liveness witness because
+    /// alien scouting is real visibility churn even while the Team-1 bitmap
+    /// is unchanged.
+    #[func]
+    fn visibility_any_revision(&self) -> i64 {
         with_app(|app| {
             app.world()
                 .get_resource::<VisibilityMap>()
@@ -656,7 +674,7 @@ impl GrusBridgeNode {
             let Some(visibility) = world.get_resource::<VisibilityMap>() else {
                 return VarDictionary::new();
             };
-            let revision = visibility.revision() as i64;
+            let revision = visibility.team_revision(TeamId(1)) as i64;
             if let Some((cached_revision, cached)) = &self.visibility_cache
                 && *cached_revision == revision
             {
@@ -666,14 +684,20 @@ impl GrusBridgeNode {
                 return VarDictionary::new();
             };
             let states = visibility.packed_cell_states(TeamId(1), map.width(), map.height());
+            let (unexplored_transforms, explored_transforms, minimap_rgb) =
+                visibility_presentation_payload(&states, map.width());
+            let states = PackedInt32Array::from_iter(states.into_iter().map(i32::from));
+            let unexplored_transforms = PackedFloat32Array::from(unexplored_transforms);
+            let explored_transforms = PackedFloat32Array::from(explored_transforms);
+            let minimap_rgb = PackedByteArray::from(minimap_rgb);
             let mut dict = VarDictionary::new();
             dict.set("width", i64::from(map.width()));
             dict.set("height", i64::from(map.height()));
             dict.set("revision", revision);
-            dict.set(
-                "states",
-                &PackedInt32Array::from_iter(states.into_iter().map(i32::from)),
-            );
+            dict.set("states", &states);
+            dict.set("unexplored_transforms", &unexplored_transforms);
+            dict.set("explored_transforms", &explored_transforms);
+            dict.set("minimap_rgb", &minimap_rgb);
             self.visibility_cache = Some((revision, dict.clone()));
             dict
         })
@@ -1231,6 +1255,54 @@ fn catalogue_snapshot_dict() -> VarDictionary {
     catalogue.set("carry_limit", i64::from(CARRY_LIMIT));
     catalogue.set("max_builders_per_site", MAX_BUILDERS_PER_SITE as i64);
     catalogue
+}
+
+/// Fog MultiMesh instances are one identity X/Z transform per 12 floats.
+/// `FOG_Y` and the minimap colors intentionally mirror the GDScript visual
+/// contract; the smokes compare the emitted arrays against those constants.
+const FOG_TRANSFORM_STRIDE: usize = 12;
+const FOG_Y: f32 = 0.15;
+const MINIMAP_UNEXPLORED: GodotColor = GodotColor::from_rgb(0.05, 0.06, 0.09);
+const MINIMAP_EXPLORED: GodotColor = GodotColor::from_rgb(0.17, 0.2, 0.27);
+const MINIMAP_VISIBLE: GodotColor = GodotColor::from_rgb(0.5, 0.57, 0.64);
+
+/// Builds the two fog MultiMesh transform buffers and the RGB8 minimap
+/// pixels for one row-major packed Team-1 visibility payload. Keeping these
+/// loops in Rust avoids tens of thousands of per-cell GDScript calls on every
+/// legitimate human-vision redraw while preserving the exact binary layouts
+/// the scripts hand to Godot.
+fn visibility_presentation_payload(states: &[u8], width: i32) -> (Vec<f32>, Vec<f32>, Vec<u8>) {
+    let width = width as usize;
+    let unexplored_count = states.iter().filter(|state| **state == 0).count();
+    let explored_count = states.iter().filter(|state| **state == 1).count();
+    let mut unexplored = Vec::with_capacity(unexplored_count * FOG_TRANSFORM_STRIDE);
+    let mut explored = Vec::with_capacity(explored_count * FOG_TRANSFORM_STRIDE);
+    let mut minimap_rgb = Vec::with_capacity(states.len() * 3);
+
+    for (index, state) in states.iter().enumerate() {
+        let x = (index % width) as f32 + 0.5;
+        let y = (index / width) as f32 + 0.5;
+        let target = match state {
+            0 => Some(&mut unexplored),
+            1 => Some(&mut explored),
+            _ => None,
+        };
+        if let Some(target) = target {
+            target.extend_from_slice(&[
+                1.0, 0.0, 0.0, x, // X basis + origin x
+                0.0, 1.0, 0.0, FOG_Y, // Y basis + origin y
+                0.0, 0.0, 1.0, y, // Z basis + origin z
+            ]);
+        }
+        let color = match state {
+            0 => MINIMAP_UNEXPLORED,
+            1 => MINIMAP_EXPLORED,
+            _ => MINIMAP_VISIBLE,
+        };
+        minimap_rgb.extend_from_slice(&[color.r8(), color.g8(), color.b8()]);
+    }
+
+    (unexplored, explored, minimap_rgb)
 }
 
 /// One room slot of the dynamic underground read.
@@ -2690,6 +2762,28 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn visibility_presentation_payload_packs_fog_transforms_and_minimap_rgb() {
+        let (unexplored, explored, minimap_rgb) = visibility_presentation_payload(&[0, 2, 1, 0], 2);
+
+        assert_eq!(unexplored.len(), 24);
+        assert_eq!(explored.len(), 12);
+        assert_eq!(unexplored[0], 1.0);
+        assert_eq!(unexplored[3], 0.5);
+        assert_eq!(unexplored[7], FOG_Y);
+        assert_eq!(unexplored[11], 0.5);
+        assert_eq!(unexplored[15], 1.5);
+        assert_eq!(unexplored[19], FOG_Y);
+        assert_eq!(unexplored[23], 1.5);
+        assert_eq!(explored[3], 0.5);
+        assert_eq!(explored[7], FOG_Y);
+        assert_eq!(explored[11], 1.5);
+        assert_eq!(
+            minimap_rgb,
+            vec![13, 15, 23, 128, 145, 163, 43, 51, 69, 13, 15, 23]
+        );
+    }
 
     /// Enqueue parsing accepts only human trainable units; aliens remain in
     /// the full catalogue for simulation and presentation. Building parsing
