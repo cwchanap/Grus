@@ -2937,6 +2937,9 @@ mod tests {
             world.resource::<VisibilityMap>().revision() >= 1,
             "the benchmark fog must be refreshed, not a stale empty map"
         );
+        // Layout agreement across this test's boot -> restart -> benchmark
+        // transition, on the benchmark reset it already runs.
+        assert_layout_entries_agree(&world, "benchmark");
     }
 
     /// Runtime boot seeds the one authored human core and no passive enemy
