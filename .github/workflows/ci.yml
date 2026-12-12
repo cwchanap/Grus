@@ -110,13 +110,14 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .dvc/cache
-          key: dvc-cache-v1-${{ hashFiles('**/*.dvc', '.dvc/config') }}
+          key: dvc-godot-v1-${{ hashFiles('godot/assets/**/*.dvc', '.dvc/config') }}
           restore-keys: |
-            dvc-cache-v1-
+            dvc-godot-v1-
       - name: Check out assets without Drive credentials
         id: dvc-checkout
         run: |
-          if dvc checkout && [[ "$(dvc status --json)" == '{}' ]]; then
+          if dvc checkout -R godot/assets &&
+             status=$(dvc status --json -R godot/assets) && [[ "$status" == '{}' ]]; then
             echo "restored=true" >> "$GITHUB_OUTPUT"
           else
             echo "restored=false" >> "$GITHUB_OUTPUT"
@@ -133,18 +134,19 @@ jobs:
           dvc remote modify --local gdrive_storage gdrive_use_service_account true
           # Newly uploaded objects may take a few seconds to appear in Drive.
           for attempt in 1 2 3; do
-            if dvc pull -j 4; then
+            if dvc pull -j 4 -R godot/assets &&
+               status=$(dvc status --json -R godot/assets) && [[ "$status" == '{}' ]]; then
               break
             fi
             if (( attempt == 3 )); then
-              echo "::error::DVC pull failed after 3 attempts."
+              echo "::error::Godot asset restore failed after 3 attempts."
+              dvc status -R godot/assets
               exit 1
             fi
             delay=$((15 * attempt))
-            echo "::warning::DVC pull attempt $attempt failed. Retrying in ${delay}s."
+            echo "::warning::Godot asset restore attempt $attempt failed. Retrying in ${delay}s."
             sleep "$delay"
           done
-          [[ "$(dvc status --json)" == '{}' ]]
       - name: Prune unused local objects
         if: steps.dvc-cache.outputs.cache-hit != 'true'
         run: dvc gc -w -f
