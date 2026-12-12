@@ -1,4 +1,9 @@
 dvc==3.67.1
 dvc-gdrive==3.0.1
+# Keep PyDrive2's TLS stack compatible. pyOpenSSL 22 fails to import
+# with newer cryptography releases (missing GEN_EMAIL).
+PyDrive2==1.21.3
+pyOpenSSL==24.2.1
+cryptography==43.0.3
 # httplib2 requires PySocks to use the Cloud HTTPS proxy.
 PySocks==1.7.1
