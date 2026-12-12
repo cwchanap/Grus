@@ -25,7 +25,12 @@ uv pip install -r requirements-dvc.txt
 In new shells, repeat the activation step. Rerun the install command when
 `requirements-dvc.txt` changes. Rust-only checks can run without assets.
 Restore assets before Godot import, export or gameplay tests. Documentation
-images also need local restoration.
+images also need local restoration. The E2E job restores and caches only
+`godot/assets`. Local commands below restore all assets, including source art
+and documentation.
+
+To change DVC dependencies, edit `requirements-dvc.in` and regenerate
+`requirements-dvc.txt` with the uv command in its header. Commit both files.
 
 In Codex Cloud, set `DVC_SITE_CACHE_DIR` to a private writable directory
 outside the checkout if `/var/tmp` is read-only. If the HTTPS proxy uses
