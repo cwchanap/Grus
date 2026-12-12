@@ -1,0 +1,5 @@
+outs:
+- md5: 1dce5ee8760ed867b8a1133289f228e9
+  size: 31089
+  hash: md5
+  path: food.png

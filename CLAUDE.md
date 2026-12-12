@@ -30,7 +30,7 @@ Git cannot see edits to DVC-managed files. Preserve intentional edits outside
 the checkout or record them with `dvc add` before restoring. Never automate a
 forced checkout or restore assets on every build.
 
-**Drive access.** Use a Desktop OAuth client with the Drive API enabled and
+**Drive uploads.** Use a Desktop OAuth client with the Drive API enabled and
 an account with access to the Grus folder. Supply the two values through
 local shell variables, then authorize in the browser on the first transfer.
 
@@ -44,6 +44,20 @@ Keep keys and tokens outside the repo and protect the ignored
 CI uses a Viewer service account. Store its raw JSON in the GitHub Actions
 secret `GDRIVE_CREDENTIALS_DATA`. Only the fallback download step receives
 the secret. Fork PRs without it need a complete cache.
+
+**Headless downloads.** In a clean read-only checkout, give the service
+account Viewer access to the Grus folder. Inject its raw JSON from a secret
+store into the pull step only. For example, in a Bash session with
+`GRUS_GDRIVE_SA_JSON` already set, use the following commands.
+
+```bash
+dvc remote modify --local gdrive_storage gdrive_use_service_account true
+GDRIVE_NON_INTERACTIVE=1 GDRIVE_CREDENTIALS_DATA="$GRUS_GDRIVE_SA_JSON" dvc pull -j 4
+dvc status --json  # expect {}
+```
+
+Run `dvc remote modify --local --unset gdrive_storage gdrive_use_service_account`
+before switching that checkout back to a developer account.
 
 **Updating assets.** Use `dvc add <file>` for each Godot binary or
 `dvc add <directory>` for an existing binary-only directory target. Keep

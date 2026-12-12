@@ -1,0 +1,5 @@
+outs:
+- md5: 90d67eba8210fce4478d5df2c44d61e9
+  size: 5556
+  hash: md5
+  path: structure_albedo.png

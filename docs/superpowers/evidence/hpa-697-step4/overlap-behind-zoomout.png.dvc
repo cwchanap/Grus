@@ -1,0 +1,5 @@
+outs:
+- md5: 3e88909bd4b2ab9460fd01557a27738f
+  size: 606666
+  hash: md5
+  path: overlap-behind-zoomout.png

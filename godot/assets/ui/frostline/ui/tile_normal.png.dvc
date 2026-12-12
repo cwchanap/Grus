@@ -1,0 +1,5 @@
+outs:
+- md5: 1caecc44bff5f7fd276a37bc35fb51e2
+  size: 361335
+  hash: md5
+  path: tile_normal.png

@@ -1,0 +1,5 @@
+outs:
+- md5: 1b340a65a1fc4a6cb3c599273aac229d
+  size: 254062
+  hash: md5
+  path: hpa-291-city-cold-deficit.png

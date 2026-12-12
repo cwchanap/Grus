@@ -1,0 +1,5 @@
+outs:
+- md5: 191172c5b64945480c1c37a17dff94fb
+  size: 20609
+  hash: md5
+  path: mouse_wheel.png

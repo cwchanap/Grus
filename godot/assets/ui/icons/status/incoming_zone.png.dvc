@@ -1,0 +1,5 @@
+outs:
+- md5: fa9a368d5cfbd77be13e7218811785ef
+  size: 25547
+  hash: md5
+  path: incoming_zone.png

@@ -1,0 +1,5 @@
+outs:
+- md5: 08aac9d0bb0ab6924c29c1fd81795180
+  size: 22105
+  hash: md5
+  path: surface_cold.png

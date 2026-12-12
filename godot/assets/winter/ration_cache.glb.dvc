@@ -1,0 +1,5 @@
+outs:
+- md5: e122bf2d07f107d8937d263390b54424
+  size: 11632
+  hash: md5
+  path: ration_cache.glb

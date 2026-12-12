@@ -1,0 +1,5 @@
+outs:
+- md5: 4272fc34d31ef3c05260f036150b29d3
+  size: 32095
+  hash: md5
+  path: gate.png

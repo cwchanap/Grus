@@ -1,0 +1,5 @@
+outs:
+- md5: f14fb1e71345d9439d62ccb65f83f6e0
+  size: 610159
+  hash: md5
+  path: framing-default.png

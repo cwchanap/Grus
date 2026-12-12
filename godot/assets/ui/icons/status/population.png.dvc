@@ -1,0 +1,5 @@
+outs:
+- md5: de036da4d357988d44a7f2f8e0e62f89
+  size: 35600
+  hash: md5
+  path: population.png

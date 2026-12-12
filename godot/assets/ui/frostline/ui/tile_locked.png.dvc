@@ -1,0 +1,5 @@
+outs:
+- md5: 78eff92c710752cf973cb85f2fdb50c8
+  size: 377521
+  hash: md5
+  path: tile_locked.png

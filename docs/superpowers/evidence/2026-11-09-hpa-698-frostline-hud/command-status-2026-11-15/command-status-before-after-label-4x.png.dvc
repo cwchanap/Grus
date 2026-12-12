@@ -1,0 +1,5 @@
+outs:
+- md5: aab3debbdbee8fd346afec6a16681ec6
+  size: 22202
+  hash: md5
+  path: command-status-before-after-label-4x.png

@@ -1,0 +1,5 @@
+outs:
+- md5: e43f7519f85c76a88d67c3748eea9059
+  size: 30163
+  hash: md5
+  path: health.png

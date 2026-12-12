@@ -1,0 +1,5 @@
+outs:
+- md5: defc5ae56928df52d2f2dc54c6edd2c7
+  size: 21060
+  hash: md5
+  path: wall.glb

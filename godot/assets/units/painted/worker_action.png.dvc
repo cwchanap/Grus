@@ -1,0 +1,5 @@
+outs:
+- md5: 66161603ec7569d11fa6349de1cf533b
+  size: 279864
+  hash: md5
+  path: worker_action.png

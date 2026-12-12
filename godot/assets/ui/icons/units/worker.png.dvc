@@ -1,0 +1,5 @@
+outs:
+- md5: c44e13f25157ad2f209bc25dc9be9035
+  size: 25116
+  hash: md5
+  path: worker.png

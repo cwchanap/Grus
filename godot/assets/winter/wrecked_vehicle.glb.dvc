@@ -1,0 +1,5 @@
+outs:
+- md5: a704020592f849cec55a05ddb2f30d0c
+  size: 23068
+  hash: md5
+  path: wrecked_vehicle.glb

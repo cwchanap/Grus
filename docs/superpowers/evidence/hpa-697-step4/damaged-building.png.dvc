@@ -1,0 +1,5 @@
+outs:
+- md5: 72620d54d004419e308933b2d6c09aa2
+  size: 849252
+  hash: md5
+  path: damaged-building.png
