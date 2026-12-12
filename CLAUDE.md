@@ -10,6 +10,45 @@ Grus is a 2.5D real-time strategy game: a Rust/Bevy ECS simulation driving a God
 
 Everything is pinned exactly and CI builds `--locked`: Rust **1.95.0** (`rust-toolchain.toml`), Godot **4.7.2**, `bevy =0.19.1`, `godot =0.5.5`, `godot-bevy =0.12.0`, `pathfinding =4.16.0`. Edition 2024. Bump versions only deliberately — `bevy`/`godot`/`godot-bevy` are `=`-pinned because the bridge depends on version-specific behavior (see "Interpolation" below).
 
+## DVC assets
+
+Use Python 3.12 in a virtual environment outside the checkout. Install the same
+tools as CI with `python -m pip install -r requirements-dvc.txt`. Rust-only
+checks can run without assets. Restore assets before Godot import, export or
+gameplay tests. Documentation images also need local restoration.
+
+**Fresh clone or clean runner.** Run `dvc checkout` and check that
+`dvc status --json` returns `{}`. If checkout fails or objects are missing,
+configure access, run `dvc pull -j 4` and check status again.
+
+**Existing checkout.** Run `dvc status` before restoring or switching revisions.
+Git cannot see edits to DVC-managed files. Preserve intentional edits outside
+the checkout or record them with `dvc add` before restoring. Never automate a
+forced checkout or restore assets on every build.
+
+**Drive access.** Use a Desktop OAuth client with the Drive API enabled and
+an account with access to the Grus folder. Supply the two values through
+local shell variables, then authorize in the browser on the first transfer.
+
+```bash
+dvc remote modify --local gdrive_storage gdrive_client_id "$GDRIVE_CLIENT_ID"
+dvc remote modify --local gdrive_storage gdrive_client_secret "$GDRIVE_CLIENT_SECRET"
+```
+
+Keep keys and tokens outside the repo and protect the ignored
+`.dvc/config.local`. Never commit credentials or put them in `.dvc/config`.
+CI uses a Viewer service account. Store its raw JSON in the GitHub Actions
+secret `GDRIVE_CREDENTIALS_DATA`. Only the fallback download step receives
+the secret. Fork PRs without it need a complete cache.
+
+**Updating assets.** Use `dvc add <file>` for each Godot binary or
+`dvc add <directory>` for an existing binary-only directory target. Keep
+`.import`, `.uid`, `.tscn`, `.tres`, scripts and licenses in Git. Review
+the staged pointers and ignore rules because DVC autostaging is enabled.
+Run `dvc push -j 4` successfully before pushing the Git commit with those
+pointers. Local `dvc gc -w` prunes unused cache entries. Never automate
+remote garbage collection (`dvc gc --cloud`). Older commits need those objects.
+
 ## Build, run, verify
 
 ```bash
