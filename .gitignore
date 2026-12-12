@@ -25,3 +25,8 @@ build/
 /docs/superpowers/evidence/**/generated/
 /docs/superpowers/evidence/**/logs/*.log
 /docs/superpowers/evidence/**/mcp-captures/
+
+# Local Google Drive credentials. Keep the actual files outside the checkout.
+oauth-client.json
+client_secret*.json
+service-account.json
