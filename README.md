@@ -2,6 +2,11 @@
 
 2.5D real-time strategy game built with Godot and Bevy ECS via godot-bevy.
 
+**First checkout** — [Restore the DVC assets](CLAUDE.md#dvc-assets) before
+opening Godot or running `just run`. This also restores the source art and
+documentation screenshots for local viewing. Rust-only checks can run
+without Google Drive access.
+
 ## HPA-470 battlefield baseline
 
 The first retained MVP slice runs a fixed-angle 3D Godot battlefield over a flat Bevy ECS simulation plane. Bevy owns stable unit identity, commands, occupancy/pathing, and authoritative movement. Godot owns presentation and input; gameplay transforms flow one way from Bevy into Godot.
@@ -164,7 +169,8 @@ The ordinary four-worker Rust feasibility test gathers real resources for L1–L
 
 ### Build and launch
 
-Install Godot 4.7.2 Standard with matching export templates, then from the repository root:
+After [restoring assets](CLAUDE.md#dvc-assets), install Godot 4.7.2 Standard
+with matching export templates. Run these commands from the repository root.
 
 ```bash
 cargo build -p grus-godot
