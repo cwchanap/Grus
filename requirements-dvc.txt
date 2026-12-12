@@ -1,2 +1,4 @@
 dvc==3.67.1
 dvc-gdrive==3.0.1
+# httplib2 requires PySocks to use the Cloud HTTPS proxy.
+PySocks==1.7.1

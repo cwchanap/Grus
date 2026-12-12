@@ -17,6 +17,10 @@ tools as CI with `python -m pip install -r requirements-dvc.txt`. Rust-only
 checks can run without assets. Restore assets before Godot import, export or
 gameplay tests. Documentation images also need local restoration.
 
+In Codex Cloud, set `DVC_SITE_CACHE_DIR` to a private writable directory
+outside the checkout if `/var/tmp` is read-only. If the HTTPS proxy uses
+the Linux system trust store, set `HTTPLIB2_CA_CERTS=/etc/ssl/certs/ca-certificates.crt`.
+
 **Fresh clone or clean runner.** Run `dvc checkout` and check that
 `dvc status --json` returns `{}`. If checkout fails or objects are missing,
 configure access, run `dvc pull -j 4` and check status again.
