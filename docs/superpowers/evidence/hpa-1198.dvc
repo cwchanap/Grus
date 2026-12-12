@@ -1,0 +1,6 @@
+outs:
+- md5: 00237c76515cf9bd30454c2047810f02.dir
+  size: 2615663
+  nfiles: 14
+  hash: md5
+  path: hpa-1198

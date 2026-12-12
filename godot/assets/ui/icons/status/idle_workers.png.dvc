@@ -1,0 +1,5 @@
+outs:
+- md5: 6f6750b970bf89bd7bafb7c7ba161197
+  size: 16676
+  hash: md5
+  path: idle_workers.png

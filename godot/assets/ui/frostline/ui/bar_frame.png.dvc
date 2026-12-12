@@ -1,0 +1,5 @@
+outs:
+- md5: 10fe19765fe74d67d59083855c9dd3c9
+  size: 89340
+  hash: md5
+  path: bar_frame.png

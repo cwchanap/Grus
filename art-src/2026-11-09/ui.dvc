@@ -1,0 +1,6 @@
+outs:
+- md5: 806cd04ab812497332e3755c26cb68d3.dir
+  size: 3883045
+  nfiles: 10
+  hash: md5
+  path: ui

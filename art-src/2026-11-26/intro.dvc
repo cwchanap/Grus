@@ -1,0 +1,6 @@
+outs:
+- md5: 476e6f758e90a621111ed31c6b398870.dir
+  size: 9644227
+  nfiles: 4
+  hash: md5
+  path: intro

@@ -1,0 +1,5 @@
+outs:
+- md5: 39cf4d246c7d0b21ae7e80f7452c8bd0
+  size: 24985
+  hash: md5
+  path: gather.png

@@ -1,0 +1,5 @@
+outs:
+- md5: e93c08bf0da4704f66900f0a0ba0e7ee
+  size: 25540
+  hash: md5
+  path: frozen_debris.glb

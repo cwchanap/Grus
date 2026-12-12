@@ -1,0 +1,5 @@
+outs:
+- md5: 05c5b2f7fe95e0e0376881e5aa5d3318
+  size: 25188
+  hash: md5
+  path: gate.glb

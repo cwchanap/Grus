@@ -1,0 +1,5 @@
+outs:
+- md5: 150637f0d37447b005d84232e2b1a157
+  size: 37700
+  hash: md5
+  path: collapsed_building.glb

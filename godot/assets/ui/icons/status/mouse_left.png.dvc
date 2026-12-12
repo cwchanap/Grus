@@ -1,0 +1,5 @@
+outs:
+- md5: bbbfcab73566f91865d55860719c97ea
+  size: 20568
+  hash: md5
+  path: mouse_left.png

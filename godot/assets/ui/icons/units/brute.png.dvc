@@ -1,0 +1,5 @@
+outs:
+- md5: 3b4df78c634dbe5f8a39b92a40c0c0ad
+  size: 33149
+  hash: md5
+  path: brute.png
