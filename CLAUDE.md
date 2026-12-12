@@ -12,10 +12,20 @@ Everything is pinned exactly and CI builds `--locked`: Rust **1.95.0** (`rust-to
 
 ## DVC assets
 
-Use Python 3.12 in a virtual environment outside the checkout. Install the same
-tools as CI with `python -m pip install -r requirements-dvc.txt`. Rust-only
-checks can run without assets. Restore assets before Godot import, export or
-gameplay tests. Documentation images also need local restoration.
+Use [uv](https://docs.astral.sh/uv/getting-started/installation/) to create a
+Python 3.12 environment outside the checkout. From the repository root, run
+these commands once to install the same DVC dependencies as CI.
+
+```bash
+uv venv --python 3.12 "$HOME/.venvs/grus-dvc"
+source "$HOME/.venvs/grus-dvc/bin/activate"
+uv pip install -r requirements-dvc.txt
+```
+
+In new shells, repeat the activation step. Rerun the install command when
+`requirements-dvc.txt` changes. Rust-only checks can run without assets.
+Restore assets before Godot import, export or gameplay tests. Documentation
+images also need local restoration.
 
 In Codex Cloud, set `DVC_SITE_CACHE_DIR` to a private writable directory
 outside the checkout if `/var/tmp` is read-only. If the HTTPS proxy uses
