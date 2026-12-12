@@ -131,7 +131,19 @@ jobs:
             exit 1
           fi
           dvc remote modify --local gdrive_storage gdrive_use_service_account true
-          dvc pull -j 4
+          # Newly uploaded objects may take a few seconds to appear in Drive.
+          for attempt in 1 2 3; do
+            if dvc pull -j 4; then
+              break
+            fi
+            if (( attempt == 3 )); then
+              echo "::error::DVC pull failed after 3 attempts."
+              exit 1
+            fi
+            delay=$((15 * attempt))
+            echo "::warning::DVC pull attempt $attempt failed. Retrying in ${delay}s."
+            sleep "$delay"
+          done
           [[ "$(dvc status --json)" == '{}' ]]
       - name: Prune unused local objects
         if: steps.dvc-cache.outputs.cache-hit != 'true'
