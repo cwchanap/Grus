@@ -99,7 +99,9 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dvc.txt
       - name: Install DVC with Google Drive support
-        run: python -m pip install -r requirements-dvc.txt
+        run: |
+          python -m pip install -r requirements-dvc.txt
+          python -c 'from pydrive2.fs import GDriveFileSystem'
       - name: Restore DVC cache
         id: dvc-cache
         uses: actions/cache/restore@v4
@@ -193,6 +195,7 @@ jobs:
           use-dotnet: false
           include-templates: true
       - name: Verify Godot version
+        id: godot-version
         run: godot --version
       - name: Import Godot project and load extension
         run: timeout 30s godot --headless --path godot --editor --quit-after 120
@@ -388,7 +391,7 @@ jobs:
             --locked \
             -- --test-threads=1
       - name: Capture teardown backtrace
-        # Best-effort postmortem: if any step above failed, rerun every
+        # Once Godot and the extension are available, rerun every
         # headless smoke under gdb and dump all thread backtraces so a
         # recurring teardown fault reports the faulting frame. All seven run
         # because the 139 seen at 163bcc1 hit only some smokes (economy and
@@ -398,7 +401,7 @@ jobs:
         # ran. `timeout -k` caps a wedged gdb/godot per scene; the output is
         # also saved to gdb-teardown.log for the diagnostics artifact.
         # Failure here changes nothing (the job is already red).
-        if: failure()
+        if: failure() && steps.godot-version.outcome == 'success'
         continue-on-error: true
         run: |
           command -v gdb || { sudo apt-get update -qq && sudo apt-get install -y gdb; }
