@@ -1,0 +1,5 @@
+outs:
+- md5: 9334e43b82f8d95366116e64dde4ea20
+  size: 21316
+  hash: md5
+  path: brute_attack.ogg
