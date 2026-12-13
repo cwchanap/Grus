@@ -1,0 +1,5 @@
+outs:
+- md5: 55a6eb5931c4694e5666a8756e8d9854
+  size: 26664
+  hash: md5
+  path: guard_attack.ogg
