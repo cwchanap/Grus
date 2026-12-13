@@ -29,9 +29,10 @@ game and the repository.
 These 15 cues were generated on 2026-12-13 with ElevenLabs Sound Effects,
 model `eleven_text_to_sound_v3`, prompt influence 0.4, loop off, MP3 source.
 Each cue has two takes (A and B) and the table names the one that was kept.
-The Cost column is the credit figure the flow reported per take (the column
-adds up to about 77 credits for the 30 takes; the run was estimated at 255
-credits before it started, and the amount actually charged was not checked).
+The Cost column is the credit figure the flow reported per take. The column
+sums to 38.8 credits for the 15 kept takes, so the 30 takes cost about 78
+credits if the other take of each cue cost the same. The run was estimated at
+255 credits before it started, and the amount actually charged was not checked.
 Prompts name one event, a material and a texture, and ask for no speech. The
 effects also ask for no music; the Wave Horn asks for no melody.
 
@@ -41,7 +42,9 @@ spectrum and decay the cue needs (for example a brief Flame Tower burst
 rather than a sustained one, a bright two-ping Freeze alarm, a low Behemoth
 boom, a Defeat tone that falls, a Wave Horn with a clear low pitch, and a
 Behemoth death that lasts longer than the Brute death). None of this replaces
-listening. To swap a take, convert the other one and re-add it with `dvc add`.
+listening. To swap a take, convert the other one, re-add it with `dvc add`,
+run `dvc push` for that file before pushing the Git commit (otherwise CI and
+fresh clones cannot restore it), and update the Take column above.
 Both MP3 takes of every cue are in the ElevenLabs flow `olHAWxJRJTE2sEutlevn`
 (its nodes are named after the files) and were also saved outside the repo.
 
@@ -80,7 +83,10 @@ ffmpeg -i INPUT.mp3 -af highpass=f=100 -c:a vorbis -strict experimental -q:a 4 O
 The Behemoth attack is almost pure sub-bass (after its first quarter second,
 99% of its energy is below 60 Hz) and the Behemoth death keeps much of its
 weight in the low end, so both may be hard to hear on laptop speakers. Check
-them on speakers and headphones in game. The owner confirmed on 2026-11-28
+them on speakers and headphones in game, Behemoth attack first. Its other
+take is no better (97.9% of its energy below 60 Hz after the first quarter
+second), so if it drops out on laptop speakers a take swap will not fix it;
+it needs a mid-bass layer or a regenerated take. The owner confirmed on 2026-11-28
 that their ElevenLabs rights cover shipping these files in the game and the
 repository.
 
