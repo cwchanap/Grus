@@ -23,6 +23,9 @@ const ZOOM_STEP := 9.0
 const PAN_SPEED := 0.9
 const EDGE_PAN_MARGIN := 3.0
 const RC_ALERT_SECONDS := 5.0
+## One Coal fuels a furnace for only two seconds; a shorter warm pulse is
+## fuel flicker, not a recovered surface.
+const FREEZE_REARM_SECONDS := 5.0
 ## Normalized (u, v) muzzle coordinates on painted combat-tower sprites
 ## (top-down texture space, matching BuildingView.sprite_local_from_pixel).
 const PAINTED_MUZZLE_UV := {
@@ -113,9 +116,11 @@ var _idle_cursor := 0
 var _session_phase := ""
 var _session_winner := -2
 ## Snapshot-derived rising edges for the wave horn and the freeze warning;
-## a fresh fixture is no-warning and warm, which re-arms both naturally.
+## the cold latch re-arms only after sustained warmth so fuel flicker cannot
+## flap the alarm.
 var _was_warning: bool = false
 var _was_cold: bool = false
+var _freeze_warm_seconds := 0.0
 var _research_center_view: Node3D = null
 ## Real-time end of the "under attack" window after the Research Center is hit.
 var _rc_alert_until_msec := 0
@@ -248,7 +253,7 @@ func _process(delta: float) -> void:
 	_refresh_session()
 	_previous_unit_kinds = _unit_kinds
 	_reconcile_selection()
-	_refresh_hud()
+	_refresh_hud(delta)
 	# Reconcile the wind every frame so a direct reset+start without a
 	# visible phase edge still restarts it.
 	if not _shutting_down:
@@ -490,18 +495,34 @@ func _reconcile_selection() -> void:
 	if changed:
 		_apply_selection()
 
+## Returns true only on a cold rising edge. A warm snapshot re-arms that edge
+## only after it stays warm through FREEZE_REARM_SECONDS; the state still
+## updates in every phase so a paused/start observation never replays on resume.
+func _update_freeze_cold(cold: bool, delta: float) -> bool:
+	if cold:
+		_freeze_warm_seconds = 0.0
+		var edge := not _was_cold
+		_was_cold = true
+		return edge
+	if _was_cold:
+		_freeze_warm_seconds += delta
+		if _freeze_warm_seconds >= FREEZE_REARM_SECONDS:
+			_was_cold = false
+			_freeze_warm_seconds = 0.0
+	return false
+
 ## One read of each HUD snapshot per frame, handed straight to the HUD view;
 ## the controller keeps the selection/session context the render needs and
 ## never keeps a second copy of the rendered values.
-func _refresh_hud() -> void:
+func _refresh_hud(delta: float) -> void:
 	var economy: Dictionary = GrusBridge.economy_snapshot()
 	var wave: Dictionary = GrusBridge.wave_snapshot()
 	_hud.refresh_economy(economy)
 	_hud.refresh_wave(wave)
 	# Rising-edge alerts off the same snapshots the HUD just rendered: the
 	# horn only when a wave turns announced and the freeze warning only when
-	# the surface turns cold, both while Playing; the booleans re-arm on the
-	# next clear snapshot in any phase.
+	# the surface turns cold, both while Playing. The horn re-arms on the next
+	# clear snapshot; the freeze edge re-arms only after sustained warmth.
 	var incoming_zones: Array = wave.get("incoming_zones", [])
 	var warning: bool = not incoming_zones.is_empty()
 	if _session_phase == "Playing" and warning and not _was_warning \
@@ -509,10 +530,11 @@ func _refresh_hud() -> void:
 		_fx.play_cue("wave_horn")
 	_was_warning = warning
 	var cold: bool = float(economy.get("surface_efficiency", 1.0)) < 1.0
-	if _session_phase == "Playing" and cold and not _was_cold \
+	# Heat is frozen outside Playing, so the sustained-warm clock is too.
+	var freeze_edge := _update_freeze_cold(cold, delta if _session_phase == "Playing" else 0.0)
+	if _session_phase == "Playing" and freeze_edge \
 			and _fx != null and not _shutting_down:
 		_fx.play_cue("freeze_warning")
-	_was_cold = cold
 	var research: Dictionary = GrusBridge.research_snapshot()
 	var building: Dictionary = {}
 	var building_health := -1.0
@@ -1499,6 +1521,8 @@ func _clear_reset_state() -> void:
 	_selected_building_snap_id = -1
 	_research_center_view = null
 	_rc_alert_until_msec = 0
+	_was_cold = false
+	_freeze_warm_seconds = 0.0
 	_unit_kinds = {}
 	_previous_unit_kinds = {}
 	_building_kinds = {}
