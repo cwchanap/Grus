@@ -3505,11 +3505,27 @@ func _run() -> void:
 	if research_center == null or builder == null:
 		_fail("Research Center or builder worker missing after the guarded reset")
 		return
+	# HPA-1354: the guarded reset stopped the wind loop and cleared cue
+	# telemetry; capture the cleared count so the direct reset+start below
+	# must prove the per-frame wind reconciliation restarts the loop even
+	# without a visible phase edge.
+	var wind_fx := get_node("Main/CombatFx")
+	var winds_before_restart := int((wind_fx.get("cue_counts") as Dictionary).get("winter_wind", 0))
 	# START through the real button (not the bridge): the construction leg
 	# has to prove the production Start path, not just the bridge transition.
 	await _click_button(get_node("Main/HUD/SessionPanel/StartButton") as Button)
 	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
 			"the real Start click never reached Playing for the construction journey"):
+		return
+	# HPA-1354: the wind loop must be playing again with its start count
+	# advanced by exactly the one reconciliation restart.
+	var wind_player := (wind_fx.get("_players") as Dictionary).get("winter_wind") as AudioStreamPlayer
+	if int((wind_fx.get("cue_counts") as Dictionary).get("winter_wind", 0)) != winds_before_restart + 1 \
+			or wind_player == null or not wind_player.playing or wind_player.stream_paused:
+		_fail("the direct reset+start did not restart the winter wind loop: count=%d before=%d playing=%s paused=%s" % [
+			int((wind_fx.get("cue_counts") as Dictionary).get("winter_wind", 0)), winds_before_restart,
+			str(wind_player != null and wind_player.playing),
+			str(wind_player != null and wind_player.stream_paused)])
 		return
 	# The construction journey stages only its timing: on a slow windowed
 	# renderer it runs at half speed so the Bunkhouse's build window outlasts
@@ -3650,6 +3666,15 @@ func _run() -> void:
 			_heat_stage_ok.bind(15, 13, 1.0, "15 / 13 · surface 100%"),
 			10.0, "heat baseline after the Barracks never read 15/13 at 100%"):
 		return
+	# HPA-1354 freeze-warning baseline while warm: the count is a delta
+	# against this leg only (a fixture reset clears cue telemetry), and the
+	# controller's cold edge flag must read re-armed at 100%.
+	var smoke_fx := get_node("Main/CombatFx")
+	var smoke_main := get_node("Main")
+	var freeze_baseline := int((smoke_fx.get("cue_counts") as Dictionary).get("freeze_warning", 0))
+	if bool(smoke_main.get("_was_cold")):
+		_fail("the controller's cold edge flag stayed set while the surface read 100%")
+		return
 	# Funding proven earlier in the leg — retire the gatherers like the
 	# first leg: finite
 	# sources idle workers at drop-off slots at 20x, and the later
@@ -3695,6 +3720,14 @@ func _run() -> void:
 	if not await _wait_until_at_1x(_all_overlaid.bind(heat_views, true), 10.0,
 			"cold overlay never reached the completed demand-bearing views"):
 		return
+	# HPA-1354: the first cold edge played exactly one freeze warning and
+	# latched the controller's cold flag while Playing.
+	if int((smoke_fx.get("cue_counts") as Dictionary).get("freeze_warning", 0)) != freeze_baseline + 1 \
+			or not bool(smoke_main.get("_was_cold")):
+		_fail("the first cold transition did not play exactly one freeze warning: count=%d baseline=%d was_cold=%s" % [
+			int((smoke_fx.get("cue_counts") as Dictionary).get("freeze_warning", 0)),
+			freeze_baseline, str(smoke_main.get("_was_cold"))])
+		return
 	# Opt-in real-render evidence of the icy tint on cold painted sprites.
 	var cold_capture := await _capture_at_1x("economy-cold")
 	if not cold_capture.is_empty():
@@ -3718,6 +3751,13 @@ func _run() -> void:
 	heat_views.append(heat_bunkhouse)
 	if not await _wait_until_at_1x(_all_overlaid.bind(heat_views, true), 10.0,
 			"cold overlay never reached the completed Bunkhouse"):
+		return
+	# HPA-1354: staying cold at 88% must not repeat the warning.
+	if int((smoke_fx.get("cue_counts") as Dictionary).get("freeze_warning", 0)) != freeze_baseline + 1 \
+			or not bool(smoke_main.get("_was_cold")):
+		_fail("remaining cold at 88% repeated the freeze warning or dropped the cold flag: count=%d baseline=%d was_cold=%s" % [
+			int((smoke_fx.get("cue_counts") as Dictionary).get("freeze_warning", 0)),
+			freeze_baseline, str(smoke_main.get("_was_cold"))])
 		return
 	# The zero-demand defenses standing through this deficit never take the
 	# cold overlay — and the 15/17 stage above already proved their presence
@@ -3751,6 +3791,15 @@ func _run() -> void:
 		return
 	if not await _wait_until_at_1x(_all_overlaid.bind(heat_views, false), 10.0,
 			"cold overlay never cleared after the Coal Furnace completed"):
+		return
+	# HPA-1354: warm recovery re-arms the cold flag without replaying the
+	# warning.
+	if bool(smoke_main.get("_was_cold")):
+		_fail("warm recovery did not re-arm the controller's cold edge flag")
+		return
+	if int((smoke_fx.get("cue_counts") as Dictionary).get("freeze_warning", 0)) != freeze_baseline + 1:
+		_fail("warm recovery replayed the freeze warning: count=%d baseline=%d" % [
+			int((smoke_fx.get("cue_counts") as Dictionary).get("freeze_warning", 0)), freeze_baseline])
 		return
 	# Opt-in real-render evidence of the restored warm WHITE modulate.
 	var warm_capture := await _capture_at_1x("economy-warm")
