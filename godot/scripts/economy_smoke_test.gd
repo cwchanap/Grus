@@ -3498,34 +3498,41 @@ func _run() -> void:
 	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
 			"economy fixture did not settle after its guarded reset"):
 		return
-	_building_ids = {1: true}
-	research_center = _building_view(1)
-	research_center_id = int(research_center.get_meta("building_id", -1))
-	builder = _unit_view(4)
-	if research_center == null or builder == null:
-		_fail("Research Center or builder worker missing after the guarded reset")
-		return
-	# HPA-1354: the guarded reset stopped the wind loop and cleared cue
-	# telemetry; capture the cleared count so the direct reset+start below
-	# must prove the per-frame wind reconciliation restarts the loop even
-	# without a visible phase edge.
-	var wind_fx := get_node("Main/CombatFx")
-	var winds_before_restart := int((wind_fx.get("cue_counts") as Dictionary).get("winter_wind", 0))
 	# START through the real button (not the bridge): the construction leg
 	# has to prove the production Start path, not just the bridge transition.
 	await _click_button(get_node("Main/HUD/SessionPanel/StartButton") as Button)
 	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
 			"the real Start click never reached Playing for the construction journey"):
 		return
-	# HPA-1354: the wind loop must be playing again with its start count
-	# advanced by exactly the one reconciliation restart.
-	var wind_player := (wind_fx.get("_players") as Dictionary).get("winter_wind") as AudioStreamPlayer
-	if int((wind_fx.get("cue_counts") as Dictionary).get("winter_wind", 0)) != winds_before_restart + 1 \
-			or wind_player == null or not wind_player.playing or wind_player.stream_paused:
-		_fail("the direct reset+start did not restart the winter wind loop: count=%d before=%d playing=%s paused=%s" % [
-			int((wind_fx.get("cue_counts") as Dictionary).get("winter_wind", 0)), winds_before_restart,
-			str(wind_player != null and wind_player.playing),
-			str(wind_player != null and wind_player.stream_paused)])
+	# HPA-1354: Playing with the wind loop live — now reset+start back-to-back
+	# with no controller frame in between, so the controller never observes a
+	# Start edge. The reset's Ready feedback cleanup stops the wind and clears
+	# cue counts; only the per-frame wind reconciliation may restart the loop.
+	# The feedback-epoch check forces at least one controller frame so the
+	# first synchronous poll can never pass on the pre-reset count.
+	var wind_fx := get_node("Main/CombatFx")
+	var wind_main := get_node("Main")
+	var feedback_epoch := int(wind_main.get("_feedback_revision"))
+	if not GrusBridge.reset_fixture() or not GrusBridge.start_match():
+		_fail("the hidden direct reset+start between economy smoke legs was rejected")
+		return
+	if not await _wait_until(func():
+			var player := (wind_fx.get("_players") as Dictionary).get("winter_wind") as AudioStreamPlayer
+			return int(wind_main.get("_feedback_revision")) != feedback_epoch \
+				and str(wind_main.get("_session_phase")) == "Playing" \
+				and int((wind_fx.get("cue_counts") as Dictionary).get("winter_wind", 0)) == 1 \
+				and player != null and player.playing and not player.stream_paused,
+			5.0, "the hidden reset+start edge never restarted the winter wind loop"):
+		return
+	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
+			"economy fixture did not settle after the hidden reset+start"):
+		return
+	_building_ids = {1: true}
+	research_center = _building_view(1)
+	research_center_id = int(research_center.get_meta("building_id", -1))
+	builder = _unit_view(4)
+	if research_center == null or builder == null:
+		_fail("Research Center or builder worker missing after the hidden reset+start")
 		return
 	# The construction journey stages only its timing: on a slow windowed
 	# renderer it runs at half speed so the Bunkhouse's build window outlasts
