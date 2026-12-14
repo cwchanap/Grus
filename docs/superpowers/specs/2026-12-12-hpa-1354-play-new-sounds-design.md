@@ -1,6 +1,6 @@
 # HPA-1354 — Play the new sounds in game
 
-**Status:** Implemented on this branch — post-review hardening verified locally (Godot smokes, macOS arm64); required CI evidence pending.
+**Status:** Implemented on this branch — post-review hardening verified locally (Godot smokes, macOS arm64) and hosted CI green on `255f639` (all 5 checks, run 49235303501).
 **Linear:** [HPA-1354](https://linear.app/cwchanap/issue/HPA-1354/play-the-new-sounds-in-game)
 **Dependency:** [HPA-1353 / PR #47](https://github.com/cwchanap/Grus/pull/47), merged; all 15 additional OGGs have DVC pointers and import sidecars on main.
 **Prior contract:** [HPA-269 SFX design](2026-11-07-hpa-269-survival-sfx-design.md), Presentation integration. This follow-up implements the deferred routing. The decisions below supersede the earlier pilot-only/human-gate language and the older per-event missing-mapping and warning-latch implementation details.

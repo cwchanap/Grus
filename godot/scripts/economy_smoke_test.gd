@@ -2802,20 +2802,26 @@ func _run() -> void:
 			or not (freeze_rearm_value is float or freeze_rearm_value is int) \
 			or float(freeze_rearm_value) <= 2.0:
 		_fail("freeze warning needs a sustained-warm re-arm longer than the two seconds one Coal fuels a furnace")
+		if freeze_probe != null:
+			freeze_probe.free()
 		return
 	var freeze_rearm_seconds := float(freeze_rearm_value)
 	if not bool(freeze_probe.call("_update_freeze_cold", true, 0.0)):
 		_fail("the isolated freeze edge did not alert on the first cold transition")
+		freeze_probe.free()
 		return
 	if bool(freeze_probe.call("_update_freeze_cold", true, 1.0)):
 		_fail("the isolated freeze edge repeated while the surface stayed cold")
+		freeze_probe.free()
 		return
 	freeze_probe.call("_update_freeze_cold", false, 2.0)
 	if not bool(freeze_probe.get("_was_cold")):
 		_fail("a two-second warm pulse re-armed the freeze warning edge")
+		freeze_probe.free()
 		return
 	if bool(freeze_probe.call("_update_freeze_cold", true, 0.0)):
 		_fail("a two-second warm pulse let the freeze warning repeat")
+		freeze_probe.free()
 		return
 	# Returning to cold must reset the warm-dwell accumulator: a single
 	# freeze_rearm_seconds - 1.0 s warm window after cold (which would exceed
@@ -2823,13 +2829,16 @@ func _run() -> void:
 	freeze_probe.call("_update_freeze_cold", false, freeze_rearm_seconds - 1.0)
 	if not bool(freeze_probe.get("_was_cold")):
 		_fail("returning to cold did not reset the freeze-warning warm-dwell timer")
+		freeze_probe.free()
 		return
 	freeze_probe.call("_update_freeze_cold", false, 1.01)
 	if bool(freeze_probe.get("_was_cold")):
 		_fail("a sustained warm surface never re-armed the freeze warning edge")
+		freeze_probe.free()
 		return
 	if not bool(freeze_probe.call("_update_freeze_cold", true, 0.0)):
 		_fail("the re-armed freeze warning edge did not alert on the next cold transition")
+		freeze_probe.free()
 		return
 	freeze_probe.free()
 
