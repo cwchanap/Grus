@@ -2817,8 +2817,14 @@ func _run() -> void:
 	if bool(freeze_probe.call("_update_freeze_cold", true, 0.0)):
 		_fail("a two-second warm pulse let the freeze warning repeat")
 		return
-	freeze_probe.call("_update_freeze_cold", false, freeze_rearm_seconds * 0.5)
-	freeze_probe.call("_update_freeze_cold", false, freeze_rearm_seconds * 0.5 + 0.01)
+	# Returning to cold must reset the warm-dwell accumulator: a single
+	# freeze_rearm_seconds - 1.0 s warm window after cold (which would exceed
+	# freeze_rearm_seconds if added to the earlier 2.0 s pulse) must stay armed.
+	freeze_probe.call("_update_freeze_cold", false, freeze_rearm_seconds - 1.0)
+	if not bool(freeze_probe.get("_was_cold")):
+		_fail("returning to cold did not reset the freeze-warning warm-dwell timer")
+		return
+	freeze_probe.call("_update_freeze_cold", false, 1.01)
 	if bool(freeze_probe.get("_was_cold")):
 		_fail("a sustained warm surface never re-armed the freeze warning edge")
 		return
@@ -3549,6 +3555,12 @@ func _run() -> void:
 	# first synchronous poll can never pass on the pre-reset count.
 	var wind_fx := get_node("Main/CombatFx")
 	var wind_main := get_node("Main")
+	if not await _wait_until(func():
+			var player := (wind_fx.get("_players") as Dictionary).get("winter_wind") as AudioStreamPlayer
+			return str(wind_main.get("_session_phase")) == "Playing" \
+				and player != null and player.playing and not player.stream_paused,
+			5.0, "controller did not observe Playing with winter wind live before hidden reset+start"):
+		return
 	var feedback_epoch := int(wind_main.get("_feedback_revision"))
 	if not GrusBridge.reset_fixture() or not GrusBridge.start_match():
 		_fail("the hidden direct reset+start between economy smoke legs was rejected")
