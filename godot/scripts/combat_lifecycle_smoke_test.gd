@@ -2658,8 +2658,11 @@ func _run() -> void:
 	if float(GrusBridge.research_snapshot().get("points", 0.0)) <= 0.0:
 		_fail("research never banked points during the defeat journey: %s" % [GrusBridge.research_snapshot()])
 		return
-	if not await _wait_until(func(): return _cue_count("guard_attack") > observer_forwarded_attacks, 20.0,
-			"no post-observer Guard combat reached the guard_attack cue through the controller's own per-frame drain: %s" % [_fx.get("cue_counts")]):
+	# Result has already settled, so no further genuine Guard attacks can
+	# arrive: the post-observer strike delta must already be in the cue
+	# count — assert immediately instead of waiting on it.
+	if _cue_count("guard_attack") <= observer_forwarded_attacks:
+		_fail("no post-observer Guard combat reached the guard_attack cue through the controller's own per-frame drain: %s" % [_fx.get("cue_counts")])
 		return
 	# HPA-1198 painted-unit motion rides the same drain: each unit attack
 	# shows the attacker's action pose, and a visible unit's death topples

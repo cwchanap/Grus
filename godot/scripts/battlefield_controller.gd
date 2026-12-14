@@ -369,7 +369,7 @@ func _refresh_session() -> void:
 	# First Result frame: the drain above consumed the settle tick's killing
 	# blow (its own cue is untouched), so the outcome stinger lands after it.
 	if result_frame:
-		_fx.play_result_cue(int(snap.get("winner_team", 0)))
+		_fx.play_result_cue(winner_team)
 
 ## Gameplay orders only ever leave Godot while the session is Playing and no
 ## quit is pending.

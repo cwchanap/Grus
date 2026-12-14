@@ -3498,8 +3498,9 @@ func _run() -> void:
 	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
 			"economy fixture did not settle after its guarded reset"):
 		return
-	# START through the real button (not the bridge): the construction leg
-	# has to prove the production Start path, not just the bridge transition.
+	# START through the real button (not the bridge): verify the production
+	# Start button path first, then exercise the hidden reset_fixture()+
+	# start_match() wind edge before the construction leg runs.
 	await _click_button(get_node("Main/HUD/SessionPanel/StartButton") as Button)
 	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
 			"the real Start click never reached Playing for the construction journey"):
@@ -3529,11 +3530,11 @@ func _run() -> void:
 		return
 	_building_ids = {1: true}
 	research_center = _building_view(1)
-	research_center_id = int(research_center.get_meta("building_id", -1))
 	builder = _unit_view(4)
 	if research_center == null or builder == null:
 		_fail("Research Center or builder worker missing after the hidden reset+start")
 		return
+	research_center_id = int(research_center.get_meta("building_id", -1))
 	# The construction journey stages only its timing: on a slow windowed
 	# renderer it runs at half speed so the Bunkhouse's build window outlasts
 	# the click machinery; headless keeps 1x. Gameplay and every assertion
