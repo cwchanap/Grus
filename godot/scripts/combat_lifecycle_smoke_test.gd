@@ -1105,6 +1105,16 @@ func _cue_telemetry_leg() -> bool:
 	if _cue_count("victory") != 1 or _cue_count("defeat") != 1:
 		_fail("an invalid winner played a result cue: %s" % [_fx.get("cue_counts")])
 		return false
+	# The remaining alert/result rows opt out of the throttle per-row:
+	# back-to-back plays count for each (single plays above could not catch
+	# a row losing its "throttle": false opt-out).
+	for cue_id in ["wave_horn", "victory", "defeat"]:
+		var before := _cue_count(cue_id)
+		_fx.call("play_cue", cue_id)
+		_fx.call("play_cue", cue_id)
+		if _cue_count(cue_id) != before + 2:
+			_fail("the alert/result cue %s did not opt out of the combat throttle: %s" % [cue_id, _fx.get("cue_counts")])
+			return false
 	_fx.call("clear_all")
 	if not _cue_counts_empty():
 		_fail("cue telemetry did not clear before the real journey: %s" % [_fx.get("cue_counts")])
