@@ -18,6 +18,51 @@ const HudHelpers := preload("res://scripts/hud_helpers.gd")
 const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
 const StoryIntro := preload("res://scripts/story_intro.gd")
 const UnitView := preload("res://scripts/unit_view.gd")
+const CombatFxScript := preload("res://scripts/combat_fx.gd")
+
+## HPA-1354 exact cue inventory: cue id -> [ogg resource path, player
+## polyphony, stream loop]. The wind is the only looping row.
+const EXPECTED_CUE_STREAMS := {
+	"gun_turret_fire": ["res://assets/audio/combat/gun_turret_fire.ogg", 2, false],
+	"flame_tower_fire": ["res://assets/audio/combat/flame_tower_fire.ogg", 2, false],
+	"crystal_lance_fire": ["res://assets/audio/combat/crystal_lance_fire.ogg", 2, false],
+	"guard_attack": ["res://assets/audio/combat/guard_attack.ogg", 2, false],
+	"rifleman_shot": ["res://assets/audio/combat/rifleman_shot.ogg", 2, false],
+	"swarmer_attack": ["res://assets/audio/combat/swarmer_attack.ogg", 2, false],
+	"spitter_attack": ["res://assets/audio/combat/spitter_attack.ogg", 2, false],
+	"brute_attack": ["res://assets/audio/combat/brute_attack.ogg", 2, false],
+	"behemoth_attack": ["res://assets/audio/combat/behemoth_attack.ogg", 2, false],
+	"swarmer_death": ["res://assets/audio/combat/swarmer_death.ogg", 2, false],
+	"spitter_death": ["res://assets/audio/combat/spitter_death.ogg", 2, false],
+	"brute_death": ["res://assets/audio/combat/brute_death.ogg", 2, false],
+	"behemoth_death": ["res://assets/audio/combat/behemoth_death.ogg", 2, false],
+	"wave_horn": ["res://assets/audio/alerts/wave_horn.ogg", 1, false],
+	"freeze_warning": ["res://assets/audio/alerts/freeze_warning.ogg", 1, false],
+	"victory": ["res://assets/audio/alerts/victory.ogg", 1, false],
+	"defeat": ["res://assets/audio/alerts/defeat.ogg", 1, false],
+	"winter_wind": ["res://assets/audio/ambience/winter_wind_loop.ogg", 1, true],
+}
+
+## The one attack/death route table the production CombatFx script must
+## expose, kind for kind — a swapped or missing route fails the leg.
+const EXPECTED_ATTACK_ROUTES := {
+	"GunTurret": "gun_turret_fire",
+	"FlameTower": "flame_tower_fire",
+	"CrystalLance": "crystal_lance_fire",
+	"Guard": "guard_attack",
+	"Rifleman": "rifleman_shot",
+	"Swarmer": "swarmer_attack",
+	"Spitter": "spitter_attack",
+	"Brute": "brute_attack",
+	"Behemoth": "behemoth_attack",
+}
+
+const EXPECTED_DEATH_ROUTES := {
+	"Swarmer": "swarmer_death",
+	"Spitter": "spitter_death",
+	"Brute": "brute_death",
+	"Behemoth": "behemoth_death",
+}
 
 var _main: Node3D
 var _fx: Node3D
@@ -902,61 +947,168 @@ func _research_boundary_leg() -> bool:
 		return false
 	return true
 
-func _blip_cue_count() -> int:
+func _cue_count(cue_id: String) -> int:
 	var counts = _fx.get("cue_counts")
 	if not counts is Dictionary:
 		return -1
-	return int((counts as Dictionary).get("generic_blip", -1))
+	return int((counts as Dictionary).get(cue_id, 0))
+
+## Route-table exactness shared by the attack and death checks: distinct
+## mapped cue ids, every mapped id a live CUES entry with a player, and
+## every kind bound to its exact expected cue.
+func _cue_routes_exact(routes: Dictionary, expected: Dictionary, players: Dictionary,
+		label: String) -> bool:
+	var mapped := {}
+	for kind in routes:
+		var cue_id := str(routes[kind])
+		if mapped.has(cue_id):
+			_fail("%s routes share cue %s across kinds" % [label, cue_id])
+			return false
+		mapped[cue_id] = true
+		if not CombatFxScript.CUES.has(cue_id) or not players.has(cue_id):
+			_fail("%s route %s -> %s names a missing cue" % [label, kind, cue_id])
+			return false
+		if str(expected.get(str(kind), "")) != cue_id:
+			_fail("%s route %s maps to %s, not the spec cue %s" % [
+				label, kind, cue_id, expected.get(str(kind), "")])
+			return false
+	return true
 
 func _cue_counts_empty() -> bool:
 	var counts = _fx.get("cue_counts")
 	return counts is Dictionary and (counts as Dictionary).is_empty()
 
+## HPA-1354 inventory and seam leg: exactly the 18 spec OGG streams with
+## their polyphony/loop flags, attack routes covering exactly the catalogue's
+## damage kinds plus the four aliens, death routes covering exactly the
+## aliens, the shared combat throttle on a combat row, the alert rows'
+## throttle opt-out, and both winner mappings of the production result
+## helper (invalid winners silent). Clears telemetry so the real journey's
+## cue baselines all start at zero. No private kind-map injection.
 func _cue_telemetry_leg() -> bool:
 	var players = _fx.get("_players")
-	for cue_id in ["gun_turret_fire", "swarmer_death", "winter_wind"]:
-		var pilot_player: AudioStreamPlayer = (players as Dictionary).get(cue_id) as AudioStreamPlayer
-		if pilot_player == null or not pilot_player.stream is AudioStreamOggVorbis:
-			_fail("pilot cue %s has no OGG stream" % cue_id)
+	if not players is Dictionary or (players as Dictionary).size() != EXPECTED_CUE_STREAMS.size():
+		_fail("CombatFx does not expose exactly the 18 cue players: %s" % [players])
+		return false
+	var seen_paths := {}
+	for cue_id in EXPECTED_CUE_STREAMS:
+		var expected: Array = EXPECTED_CUE_STREAMS[cue_id]
+		var player: AudioStreamPlayer = (players as Dictionary).get(cue_id) as AudioStreamPlayer
+		if player == null:
+			_fail("cue %s has no CombatFx player" % cue_id)
 			return false
-		if cue_id == "winter_wind" and not (pilot_player.stream as AudioStreamOggVorbis).loop:
-			_fail("pilot wind stream does not loop")
+		var stream := player.stream as AudioStreamOggVorbis
+		if stream == null:
+			_fail("cue %s does not hold a non-null AudioStreamOggVorbis" % cue_id)
 			return false
-	var player: AudioStreamPlayer = null
-	if players is Dictionary:
-		player = (players as Dictionary).get("generic_blip") as AudioStreamPlayer
-	if player == null:
-		_fail("blip cue player is missing from the cue table: %s" % [players])
+		if stream.resource_path != str(expected[0]):
+			_fail("cue %s holds %s, not the spec stream %s" % [cue_id, stream.resource_path, expected[0]])
+			return false
+		if seen_paths.has(stream.resource_path):
+			_fail("cue %s duplicates stream %s" % [cue_id, stream.resource_path])
+			return false
+		seen_paths[stream.resource_path] = true
+		if player.max_polyphony != int(expected[1]):
+			_fail("cue %s polyphony %d does not match the spec %d" % [
+				cue_id, player.max_polyphony, expected[1]])
+			return false
+		if stream.loop != bool(expected[2]):
+			_fail("cue %s loop flag %s does not match the spec %s" % [
+				cue_id, stream.loop, expected[2]])
+			return false
+	for cue_id in (players as Dictionary):
+		if not EXPECTED_CUE_STREAMS.has(str(cue_id)):
+			_fail("CombatFx exposes an unexpected cue player: %s" % cue_id)
+			return false
+	# Attack coverage derives from the live catalogue: every unit/building
+	# row that serializes a damage field is a combatant, and the four alien
+	# kinds ride the human-only catalogue's blind spot.
+	var catalogue: Dictionary = GrusBridge.catalogue_snapshot()
+	var expected_attack_kinds := {}
+	for section in ["units", "buildings"]:
+		var rows: Dictionary = catalogue.get(section, {})
+		for kind in rows:
+			if (rows[kind] as Dictionary).has("damage"):
+				expected_attack_kinds[str(kind)] = true
+	for alien in ALIEN_KINDS:
+		expected_attack_kinds[str(alien)] = true
+	var attack_routes: Dictionary = CombatFxScript.ATTACK_CUES
+	var death_routes: Dictionary = CombatFxScript.DEATH_CUES
+	for kind in expected_attack_kinds:
+		if not attack_routes.has(kind):
+			_fail("attack routes omit catalogue combatant %s" % kind)
+			return false
+	for kind in attack_routes:
+		if not expected_attack_kinds.has(str(kind)):
+			_fail("attack routes map noncombatant %s" % kind)
+			return false
+	if not _cue_routes_exact(attack_routes, EXPECTED_ATTACK_ROUTES, players, "attack"):
+		return false
+	if death_routes.size() != ALIEN_KINDS.size():
+		_fail("death routes do not cover exactly the four alien kinds: %s" % [death_routes])
+		return false
+	for alien in ALIEN_KINDS:
+		if not death_routes.has(alien):
+			_fail("death routes omit alien %s" % alien)
+			return false
+	if not _cue_routes_exact(death_routes, EXPECTED_DEATH_ROUTES, players, "death"):
 		return false
 	if not _cue_counts_empty():
 		_fail("cue telemetry did not start empty: %s" % [_fx.get("cue_counts")])
 		return false
-	_fx.call("play_hit_cue")
-	if _blip_cue_count() != 1:
-		_fail("accepted blip cue was not counted: %s" % [_fx.get("cue_counts")])
+	# The combat row shares the 150 ms wall-clock throttle; clear_all must
+	# forget the old window so a post-clear request counts fresh.
+	_fx.call("play_cue", "guard_attack")
+	if _cue_count("guard_attack") != 1:
+		_fail("accepted guard cue was not counted: %s" % [_fx.get("cue_counts")])
 		return false
-	_fx.call("play_hit_cue")
-	if _blip_cue_count() != 1:
+	_fx.call("play_cue", "guard_attack")
+	if _cue_count("guard_attack") != 1:
 		_fail("immediate repeat inside the 150 ms throttle was counted: %s" % [_fx.get("cue_counts")])
 		return false
 	_fx.call("clear_all")
 	if not _cue_counts_empty():
 		_fail("clear_all left cue telemetry: %s" % [_fx.get("cue_counts")])
 		return false
-	_fx.call("play_hit_cue")
-	if _blip_cue_count() != 1:
+	_fx.call("play_cue", "guard_attack")
+	if _cue_count("guard_attack") != 1:
 		_fail("post-clear request inside the old throttle window was not counted: %s" % [_fx.get("cue_counts")])
 		return false
-	_fx.call("play_hit_cue")
-	if _blip_cue_count() != 1:
+	_fx.call("play_cue", "guard_attack")
+	if _cue_count("guard_attack") != 1:
 		_fail("post-clear repeat inside the fresh throttle window was counted: %s" % [_fx.get("cue_counts")])
 		return false
 	OS.delay_msec(200)
-	_fx.call("play_hit_cue")
-	if _blip_cue_count() != 2:
-		_fail("blip cue did not count again after the 150 ms throttle expired: %s" % [_fx.get("cue_counts")])
+	_fx.call("play_cue", "guard_attack")
+	if _cue_count("guard_attack") != 2:
+		_fail("guard cue did not count again after the 150 ms throttle expired: %s" % [_fx.get("cue_counts")])
+		return false
+	# Alert rows opt out of the combat throttle: back-to-back alerts both
+	# count inside one throttle window.
+	_fx.call("play_cue", "freeze_warning")
+	_fx.call("play_cue", "freeze_warning")
+	if _cue_count("freeze_warning") != 2:
+		_fail("the alert cue did not opt out of the combat throttle: %s" % [_fx.get("cue_counts")])
+		return false
+	# Winner-to-cue mapping through the production result helper; invalid
+	# winners stay silent.
+	_fx.call("play_result_cue", 1)
+	if _cue_count("victory") != 1 or _cue_count("defeat") != 0:
+		_fail("winner 1 did not play exactly the victory cue: %s" % [_fx.get("cue_counts")])
+		return false
+	_fx.call("play_result_cue", 2)
+	if _cue_count("defeat") != 1 or _cue_count("victory") != 1:
+		_fail("winner 2 did not play exactly the defeat cue: %s" % [_fx.get("cue_counts")])
+		return false
+	_fx.call("play_result_cue", 0)
+	_fx.call("play_result_cue", 3)
+	if _cue_count("victory") != 1 or _cue_count("defeat") != 1:
+		_fail("an invalid winner played a result cue: %s" % [_fx.get("cue_counts")])
 		return false
 	_fx.call("clear_all")
+	if not _cue_counts_empty():
+		_fail("cue telemetry did not clear before the real journey: %s" % [_fx.get("cue_counts")])
+		return false
 	return true
 
 ## HPA-1208: the intro plays on every new game, so START on the fresh Start
@@ -1020,7 +1172,7 @@ func _snapshot_has_safe_surface(snapshot: Dictionary) -> bool:
 	return true
 
 func _success_marker() -> String:
-	return "GRUS_COMBAT_LIFECYCLE_SMOKE_OK stage=restart-fresh fixture=4/1/%d warning=North live_aliens=true fog=hidden_then_revealed markers=visibility_gated controller_attack_move=accepted controller_visible_alien_right_click=accepted right_click_target=guard_event_readback crystal_reward=1 pause_frozen=true result=alien_defeat result_reject=session_locked restart_wave_reset=true research_boundary=analyze_reject8_zero_crystal research_progress=20x_advancing restart_research=zero blip_cue=counted_throttled_cleared" % SmokeHelpers.resource_count()
+	return "GRUS_COMBAT_LIFECYCLE_SMOKE_OK stage=restart-fresh fixture=4/1/%d warning=North live_aliens=true fog=hidden_then_revealed markers=visibility_gated controller_attack_move=accepted controller_visible_alien_right_click=accepted right_click_target=guard_event_readback crystal_reward=1 pause_frozen=true result=alien_defeat result_reject=session_locked restart_wave_reset=true research_boundary=analyze_reject8_zero_crystal research_progress=20x_advancing restart_research=zero cue_inventory=18_routed guard_cue=counted_throttled_cleared horn=first_warning_once defeat_stinger=once" % SmokeHelpers.resource_count()
 
 func _run() -> void:
 	var window := get_window()
@@ -1034,6 +1186,13 @@ func _run() -> void:
 	get_tree().process_frame.connect(_note_attack_pose)
 
 	if not _cue_telemetry_leg():
+		return
+	# Horn baseline after the telemetry cleanup: the journey's first live
+	# warning is the only expected wave_horn source, so every later check
+	# reads as exactly one count over this baseline.
+	var wave_horn_baseline := _cue_count("wave_horn")
+	if wave_horn_baseline != 0:
+		_fail("wave_horn did not baseline at zero after the telemetry leg: %s" % [_fx.get("cue_counts")])
 		return
 
 	if not GrusBridge.set_sim_speed(20.0):
@@ -1257,6 +1416,50 @@ func _run() -> void:
 		return
 	if not GrusBridge.set_sim_speed(5.0):
 		_fail("failed to set a readable speed for the warning/combat window")
+		return
+	# HPA-1354 horn lifecycle on the live first warning: the controller's
+	# own rising edge fires the horn exactly once, it stays quiet while the
+	# warning remains active, and a brief pause/resume through the same
+	# bridge seam the stage-5 handshake uses neither replays it nor loses
+	# the warning. Frame waits only — nothing here ages the warning past
+	# the wave smoke's live ping window, and the sim speed above is the
+	# journey's existing switch.
+	if not await _wait_until(func(): return _cue_count("wave_horn") == wave_horn_baseline + 1, 5.0,
+			"the first warning never fired the wave horn through the controller"):
+		return
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if _cue_count("wave_horn") != wave_horn_baseline + 1:
+		_fail("the wave horn replayed while the first warning stayed active: %s" % [_fx.get("cue_counts")])
+		return
+	if (GrusBridge.wave_snapshot().get("incoming_zones", []) as Array).is_empty():
+		_fail("the wave-1 warning cleared before the brief horn pause")
+		return
+	GrusBridge.set_paused(true)
+	if not await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused", 5.0,
+			"the brief horn pause never reached Paused"):
+		return
+	if not await _wait_until(func(): return str(_main.get("_session_phase")) == "Paused", 5.0,
+			"the controller never rendered the brief horn pause"):
+		return
+	if (GrusBridge.wave_snapshot().get("incoming_zones", []) as Array).is_empty() \
+			or _cue_count("wave_horn") != wave_horn_baseline + 1:
+		_fail("the Paused window lost the wave-1 warning or moved the horn count: %s" % [_fx.get("cue_counts")])
+		return
+	GrusBridge.set_paused(false)
+	if not await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing", 5.0,
+			"the brief horn pause never resumed to Playing"):
+		return
+	if not await _wait_until(func(): return str(_main.get("_session_phase")) == "Playing", 5.0,
+			"the controller never rendered the horn resume"):
+		return
+	var horn_resume_wave: Dictionary = GrusBridge.wave_snapshot()
+	if int(horn_resume_wave.get("wave", -1)) != 0 \
+			or (horn_resume_wave.get("incoming_zones", []) as Array).is_empty():
+		_fail("the horn resume is not the same pre-launch wave-1 warning: %s" % [horn_resume_wave])
+		return
+	if _cue_count("wave_horn") != wave_horn_baseline + 1:
+		_fail("the wave horn replayed on resume: %s" % [_fx.get("cue_counts")])
 		return
 	var scout := _find_view("unit_views", "unit_id", 4)
 	# The scout holds ten cells north of the defender line — the same
@@ -1573,6 +1776,20 @@ func _run() -> void:
 	if int(_minimap.enemy_marker_count) != _visible_alien_count():
 		_fail("minimap marker count did not track the revealed live alien set")
 		return
+	# Settled quiet snapshot after the launch: the warning zones cleared,
+	# the controller re-armed its latch within a processed frame, and the
+	# horn stayed at its single first-warning count.
+	if not await _wait_until(func():
+			return (GrusBridge.wave_snapshot().get("incoming_zones", []) as Array).is_empty(),
+			5.0, "wave 1 never cleared its warning zones after launch"):
+		return
+	await get_tree().process_frame
+	if bool(_main.get("_was_warning")):
+		_fail("the controller kept its warning latch after wave 1 cleared")
+		return
+	if _cue_count("wave_horn") != wave_horn_baseline + 1:
+		_fail("the quiet post-launch snapshot replayed the wave horn: %s" % [_fx.get("cue_counts")])
+		return
 
 	# An ordinary direct-attack command lets the trained defender kill an
 	# actual Swarmer; its real catalogue reward must reach the shared stockpile.
@@ -1684,16 +1901,33 @@ func _run() -> void:
 			"the strike observer never stopped draining"):
 		return
 	# The observer forwards its drained events straight into the cosmetics
-	# dispatch, so its strikes alone could satisfy the final blip check even
-	# if the controller's own per-frame drain never ran. Snapshot here: any
-	# later generic_blip must have arrived through _refresh_session.
-	var observer_forwarded_blips := _blip_cue_count()
+	# dispatch, so its strikes alone could satisfy the final attack-cue delta
+	# even if the controller's own per-frame drain never ran. Snapshot here:
+	# any later guard_attack must have arrived through _refresh_session.
+	var observer_forwarded_attacks := _cue_count("guard_attack")
 	if not await _wait_until(
 			func(): return int(GrusBridge.economy_snapshot().get("crystals", -1)) > crystals_before,
 			15.0, "Guard combat never killed an alien or credited Crystals"):
 		return
 	if int(GrusBridge.economy_snapshot().get("crystals", -1)) != crystals_before + 1:
 		_fail("one Swarmer kill did not credit exactly one Crystal: %s" % [GrusBridge.economy_snapshot()])
+		return
+	# The delta below needs real Guard combat AFTER the manual observer
+	# stopped: the first volley's leftover strikes can land inside the
+	# observer's own final drain batch. Re-arm the surviving Guards on
+	# another revealed alien through the ordinary bridge command (the same
+	# attack_units seam the real right-click dispatches); with no second
+	# observer, its strikes can only reach the cue through the controller's
+	# own per-frame drain.
+	var live_guard_ids := PackedInt32Array()
+	for guard in _guard_views():
+		live_guard_ids.append(int(guard.get_meta("unit_id", -1)))
+	var second_box := {"view": null}
+	if live_guard_ids.is_empty() or not _visible_alien(second_box):
+		_fail("no live Guards or visible alien remain for the post-observer attack delta")
+		return
+	if not GrusBridge.attack_units(live_guard_ids, "unit", int((second_box["view"] as Node3D).get_meta("unit_id", -1))):
+		_fail("bridge rejected the post-observer Guard attack command")
 		return
 
 	# A phase change clears the one modal order: arm Attack-move through its
@@ -2034,6 +2268,21 @@ func _run() -> void:
 				and not armed_ghost.visible \
 				and not (_main.get_node("HUD/CommandPanel") as Control).visible,
 			5.0, "Result did not reset the build menu and clear the armed placement/ghost"):
+		return
+	# HPA-1354 defeat stinger: the authoritative Team-2 Result edge played
+	# the defeat cue exactly once (victory untouched — both baselined at
+	# zero when the telemetry leg cleared) and it does not replay across
+	# settled real frames. Asserted here, BEFORE the HPA-1349 probe below
+	# rewinds the cached phase to Playing and re-runs the Result edge, which
+	# may legitimately request a second stinger.
+	await get_tree().process_frame
+	if _cue_count("defeat") != 1 or _cue_count("victory") != 0:
+		_fail("the alien Defeat result did not play exactly the defeat stinger: %s" % [_fx.get("cue_counts")])
+		return
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if _cue_count("defeat") != 1 or _cue_count("victory") != 0:
+		_fail("the defeat stinger replayed across settled frames: %s" % [_fx.get("cue_counts")])
 		return
 	# HPA-1349: Result must drain result-path tickets, not clear them.
 	# Convention exception: this is controller/bridge bookkeeping rather than a
@@ -2402,8 +2651,8 @@ func _run() -> void:
 	if float(GrusBridge.research_snapshot().get("points", 0.0)) <= 0.0:
 		_fail("research never banked points during the defeat journey: %s" % [GrusBridge.research_snapshot()])
 		return
-	if _blip_cue_count() <= observer_forwarded_blips:
-		_fail("no combat event reached the blip cue through the controller's own per-frame drain: %s" % [_fx.get("cue_counts")])
+	if not await _wait_until(func(): return _cue_count("guard_attack") > observer_forwarded_attacks, 20.0,
+			"no post-observer Guard combat reached the guard_attack cue through the controller's own per-frame drain: %s" % [_fx.get("cue_counts")]):
 		return
 	# HPA-1198 painted-unit motion rides the same drain: each unit attack
 	# shows the attacker's action pose, and a visible unit's death topples
@@ -2473,6 +2722,12 @@ func _run() -> void:
 		return
 	if not _cue_counts_empty():
 		_fail("restart left stale cue telemetry: %s" % [_fx.get("cue_counts")])
+		return
+	# The restart-shaped Start surface re-arms the controller's warning
+	# latch: one processed frame in Start must leave it cleared again.
+	await get_tree().process_frame
+	if bool(_main.get("_was_warning")):
+		_fail("restart left the controller warning latch armed in Start")
 		return
 
 	# The real restart path wipes banked research with the match: the live
