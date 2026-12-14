@@ -2791,6 +2791,42 @@ func _run() -> void:
 		return
 	print("GRUS_ECONOMY_PLACEMENT_WATCH_PROBE_OK")
 
+	# HPA-1354 coal-flap regression: one credited Coal keeps a furnace warm
+	# for only two seconds (0.5 Coal/s burn), so that pulse must never re-arm
+	# the audio edge; only a sustained warm surface does. This is synchronous
+	# controller state only — no gameplay write or extra journey time.
+	var freeze_script := load("res://scripts/battlefield_controller.gd") as Script
+	var freeze_probe := freeze_script.new() as Node3D
+	var freeze_rearm_value: Variant = freeze_script.get("FREEZE_REARM_SECONDS")
+	if freeze_probe == null or not freeze_probe.has_method("_update_freeze_cold") \
+			or not (freeze_rearm_value is float or freeze_rearm_value is int) \
+			or float(freeze_rearm_value) <= 2.0:
+		_fail("freeze warning needs a sustained-warm re-arm longer than the two seconds one Coal fuels a furnace")
+		return
+	var freeze_rearm_seconds := float(freeze_rearm_value)
+	if not bool(freeze_probe.call("_update_freeze_cold", true, 0.0)):
+		_fail("the isolated freeze edge did not alert on the first cold transition")
+		return
+	if bool(freeze_probe.call("_update_freeze_cold", true, 1.0)):
+		_fail("the isolated freeze edge repeated while the surface stayed cold")
+		return
+	freeze_probe.call("_update_freeze_cold", false, 2.0)
+	if not bool(freeze_probe.get("_was_cold")):
+		_fail("a two-second warm pulse re-armed the freeze warning edge")
+		return
+	if bool(freeze_probe.call("_update_freeze_cold", true, 0.0)):
+		_fail("a two-second warm pulse let the freeze warning repeat")
+		return
+	freeze_probe.call("_update_freeze_cold", false, freeze_rearm_seconds * 0.5)
+	freeze_probe.call("_update_freeze_cold", false, freeze_rearm_seconds * 0.5 + 0.01)
+	if bool(freeze_probe.get("_was_cold")):
+		_fail("a sustained warm surface never re-armed the freeze warning edge")
+		return
+	if not bool(freeze_probe.call("_update_freeze_cold", true, 0.0)):
+		_fail("the re-armed freeze warning edge did not alert on the next cold transition")
+		return
+	freeze_probe.free()
+
 	var boot: Dictionary = GrusBridge.economy_snapshot()
 	if int(boot.get("food", -1)) != 200 or int(boot.get("scrap", -1)) != 300 or int(boot.get("coal", -1)) != 150:
 		_fail("starting stockpile is not 200/300/150: %s" % [boot])
@@ -3800,10 +3836,12 @@ func _run() -> void:
 	if not await _wait_until_at_1x(_all_overlaid.bind(heat_views, false), 10.0,
 			"cold overlay never cleared after the Coal Furnace completed"):
 		return
-	# HPA-1354: warm recovery re-arms the cold flag without replaying the
-	# warning.
-	if bool(smoke_main.get("_was_cold")):
-		_fail("warm recovery did not re-arm the controller's cold edge flag")
+	# HPA-1354: sustained warm recovery re-arms the cold flag without
+	# replaying the warning. The re-arm is deliberately delayed so a two-second
+	# single-Coal warm pulse cannot flap it.
+	if not await _wait_until(
+			func(): return not bool(smoke_main.get("_was_cold")),
+			10.0, "sustained warm recovery never re-armed the controller's cold edge flag"):
 		return
 	if int((smoke_fx.get("cue_counts") as Dictionary).get("freeze_warning", 0)) != freeze_baseline + 1:
 		_fail("warm recovery replayed the freeze warning: count=%d baseline=%d" % [
