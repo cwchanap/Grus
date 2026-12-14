@@ -1,6 +1,9 @@
 extends Node3D
 
 const HudHelpers := preload("res://scripts/hud_helpers.gd")
+## The cue tables live on the CombatFx script; the controller routes events
+## through them without instantiating anything.
+const CombatFx := preload("res://scripts/combat_fx.gd")
 ## Static access to building_view.gd's shared sprite alpha cache and
 ## art-geometry predicate — the one cache used by both health-bar seating
 ## and camera-ray silhouette picking.
@@ -109,6 +112,10 @@ var _last_placement_verdict := {}
 var _idle_cursor := 0
 var _session_phase := ""
 var _session_winner := -2
+## Snapshot-derived rising edges for the wave horn and the freeze warning;
+## a fresh fixture is no-warning and warm, which re-arms both naturally.
+var _was_warning: bool = false
+var _was_cold: bool = false
 var _research_center_view: Node3D = null
 ## Real-time end of the "under attack" window after the Research Center is hit.
 var _rc_alert_until_msec := 0
@@ -242,6 +249,10 @@ func _process(delta: float) -> void:
 	_previous_unit_kinds = _unit_kinds
 	_reconcile_selection()
 	_refresh_hud()
+	# Reconcile the wind every frame so a direct reset+start without a
+	# visible phase edge still restarts it.
+	if not _shutting_down:
+		_fx.set_wind_phase(_wind_phase())
 	if _ug_drawer.visible \
 			and (int(GrusBridge.sim_tick()) != _ug_last_tick or _session_phase != _ug_last_phase):
 		_refresh_underground_panel()
@@ -355,6 +366,10 @@ func _refresh_session() -> void:
 	var events: Array = GrusBridge.drain_combat_events()
 	for event in events:
 		_dispatch_combat_event(event)
+	# First Result frame: the drain above consumed the settle tick's killing
+	# blow (its own cue is untouched), so the outcome stinger lands after it.
+	if result_frame:
+		_fx.play_result_cue(int(snap.get("winner_team", 0)))
 
 ## Gameplay orders only ever leave Godot while the session is Playing and no
 ## quit is pending.
@@ -387,13 +402,21 @@ func _dispatch_combat_event(event: Dictionary) -> void:
 		if unit_target:
 			var target_id := int(event.get("target_id", -1))
 			var target_kind := str(_unit_kinds.get(target_id, _previous_unit_kinds.get(target_id, "")))
-			if target_kind == "Swarmer":
-				_fx.play_cue("swarmer_death")
-	if attacker_kind == "building" \
-			and str(_building_kinds.get(attacker_id, "")) == "GunTurret":
-		_fx.play_cue("gun_turret_fire")
-	elif attacker_id > 0:
-		_fx.play_hit_cue()
+			var death_cue := str(CombatFx.DEATH_CUES.get(target_kind, ""))
+			if death_cue != "":
+				_fx.play_cue(death_cue)
+	# Attack cues need a positive attacker id and an explicit payload type;
+	# unknown kinds and missing identities stay silent.
+	if attacker_id > 0:
+		match attacker_kind:
+			"unit":
+				var attack_cue := str(CombatFx.ATTACK_CUES.get(str(_unit_kinds.get(attacker_id, "")), ""))
+				if attack_cue != "":
+					_fx.play_cue(attack_cue)
+			"building":
+				var attack_cue := str(CombatFx.ATTACK_CUES.get(str(_building_kinds.get(attacker_id, "")), ""))
+				if attack_cue != "":
+					_fx.play_cue(attack_cue)
 
 ## A friendly building took damage: ping the minimap, and open the Research
 ## Center alert window when it was the Research Center (the only lose
@@ -471,8 +494,25 @@ func _reconcile_selection() -> void:
 ## the controller keeps the selection/session context the render needs and
 ## never keeps a second copy of the rendered values.
 func _refresh_hud() -> void:
-	_hud.refresh_economy(GrusBridge.economy_snapshot())
-	_hud.refresh_wave(GrusBridge.wave_snapshot())
+	var economy: Dictionary = GrusBridge.economy_snapshot()
+	var wave: Dictionary = GrusBridge.wave_snapshot()
+	_hud.refresh_economy(economy)
+	_hud.refresh_wave(wave)
+	# Rising-edge alerts off the same snapshots the HUD just rendered: the
+	# horn only when a wave turns announced and the freeze warning only when
+	# the surface turns cold, both while Playing; the booleans re-arm on the
+	# next clear snapshot in any phase.
+	var incoming_zones: Array = wave.get("incoming_zones", [])
+	var warning: bool = not incoming_zones.is_empty()
+	if _session_phase == "Playing" and warning and not _was_warning \
+			and _fx != null and not _shutting_down:
+		_fx.play_cue("wave_horn")
+	_was_warning = warning
+	var cold: bool = float(economy.get("surface_efficiency", 1.0)) < 1.0
+	if _session_phase == "Playing" and cold and not _was_cold \
+			and _fx != null and not _shutting_down:
+		_fx.play_cue("freeze_warning")
+	_was_cold = cold
 	var research: Dictionary = GrusBridge.research_snapshot()
 	var building: Dictionary = {}
 	var building_health := -1.0
@@ -1378,7 +1418,9 @@ func _on_intro_closed() -> void:
 			# Read the new phase now, so the wind loop runs on from the intro
 			# into the match instead of stopping for a frame on a stale Start.
 			_refresh_session()
-	_fx.set_wind_phase(_wind_phase())
+	# The intro also closes on the quit path: never start audio mid-drain.
+	if not _shutting_down:
+		_fx.set_wind_phase(_wind_phase())
 
 ## The winter wind loop plays under the intro as it does in a match.
 func _wind_phase() -> String:
@@ -1457,6 +1499,9 @@ func _clear_reset_state() -> void:
 	_selected_building_snap_id = -1
 	_research_center_view = null
 	_rc_alert_until_msec = 0
+	_unit_kinds = {}
+	_previous_unit_kinds = {}
+	_building_kinds = {}
 	_unit_views = {}
 	_building_views = {}
 	_friendly_unit_views = []

@@ -1,7 +1,7 @@
 extends Node3D
 
-## Transient tracer/hit/death flashes and the pilot sound cues. The generic
-## blip remains for combat events without a dedicated pilot sound.
+## Transient tracer/hit/death flashes and the 18 preloaded OGG sound cues:
+## combat one-shots, wave/cold alerts, result stingers and the winter wind.
 
 const CUE_THROTTLE_MS := 150
 ## Best-effort shutdown drain tuning. Two internal mixer blocks (the pinned
@@ -14,10 +14,47 @@ const DRAIN_TIMEOUT_MS := 500
 ## stop it just gets a real-time pause to reclaim the playbacks.
 const DUMMY_SETTLE_SECONDS := 0.1
 const CUES := {
-	"generic_blip": {"volume_db": -14.0, "max_polyphony": 1},
 	"gun_turret_fire": {"stream": preload("res://assets/audio/combat/gun_turret_fire.ogg"), "volume_db": -12.0, "max_polyphony": 2},
+	"flame_tower_fire": {"stream": preload("res://assets/audio/combat/flame_tower_fire.ogg"), "volume_db": -14.0, "max_polyphony": 2},
+	"crystal_lance_fire": {"stream": preload("res://assets/audio/combat/crystal_lance_fire.ogg"), "volume_db": -14.0, "max_polyphony": 2},
+	"guard_attack": {"stream": preload("res://assets/audio/combat/guard_attack.ogg"), "volume_db": -14.0, "max_polyphony": 2},
+	"rifleman_shot": {"stream": preload("res://assets/audio/combat/rifleman_shot.ogg"), "volume_db": -14.0, "max_polyphony": 2},
+	"swarmer_attack": {"stream": preload("res://assets/audio/combat/swarmer_attack.ogg"), "volume_db": -14.0, "max_polyphony": 2},
+	"spitter_attack": {"stream": preload("res://assets/audio/combat/spitter_attack.ogg"), "volume_db": -14.0, "max_polyphony": 2},
+	"brute_attack": {"stream": preload("res://assets/audio/combat/brute_attack.ogg"), "volume_db": -14.0, "max_polyphony": 2},
+	"behemoth_attack": {"stream": preload("res://assets/audio/combat/behemoth_attack.ogg"), "volume_db": -12.0, "max_polyphony": 2},
 	"swarmer_death": {"stream": preload("res://assets/audio/combat/swarmer_death.ogg"), "volume_db": -12.0, "max_polyphony": 2},
+	"spitter_death": {"stream": preload("res://assets/audio/combat/spitter_death.ogg"), "volume_db": -12.0, "max_polyphony": 2},
+	"brute_death": {"stream": preload("res://assets/audio/combat/brute_death.ogg"), "volume_db": -14.0, "max_polyphony": 2},
+	"behemoth_death": {"stream": preload("res://assets/audio/combat/behemoth_death.ogg"), "volume_db": -12.0, "max_polyphony": 2},
+	"wave_horn": {"stream": preload("res://assets/audio/alerts/wave_horn.ogg"), "volume_db": -10.0, "max_polyphony": 1, "throttle": false},
+	"freeze_warning": {"stream": preload("res://assets/audio/alerts/freeze_warning.ogg"), "volume_db": -10.0, "max_polyphony": 1, "throttle": false},
+	"victory": {"stream": preload("res://assets/audio/alerts/victory.ogg"), "volume_db": -10.0, "max_polyphony": 1, "throttle": false},
+	"defeat": {"stream": preload("res://assets/audio/alerts/defeat.ogg"), "volume_db": -10.0, "max_polyphony": 1, "throttle": false},
 	"winter_wind": {"stream": preload("res://assets/audio/ambience/winter_wind_loop.ogg"), "volume_db": -25.0, "max_polyphony": 1, "loop": true},
+}
+
+## Attacker kind → attack cue. Kinds without a row (Worker, other
+## noncombatants) stay silent; every value must name a CUES entry (asserted
+## in _ready).
+const ATTACK_CUES := {
+	"GunTurret": "gun_turret_fire",
+	"FlameTower": "flame_tower_fire",
+	"CrystalLance": "crystal_lance_fire",
+	"Guard": "guard_attack",
+	"Rifleman": "rifleman_shot",
+	"Swarmer": "swarmer_attack",
+	"Spitter": "spitter_attack",
+	"Brute": "brute_attack",
+	"Behemoth": "behemoth_attack",
+}
+
+## Victim kind → death cue. Friendly kinds have no row and stay silent.
+const DEATH_CUES := {
+	"Swarmer": "swarmer_death",
+	"Spitter": "spitter_death",
+	"Brute": "brute_death",
+	"Behemoth": "behemoth_death",
 }
 
 ## Unit corpses: topple over the feet, then fade out.
@@ -42,14 +79,15 @@ func _ready() -> void:
 		var spec: Dictionary = CUES.get(cue_id, {})
 		var player := AudioStreamPlayer.new()
 		player.stream = spec.get("stream", null) as AudioStream
-		if player.stream == null:
-			player.stream = _make_blip()
-		if bool(spec.get("loop", false)):
-			(player.stream as AudioStreamOggVorbis).loop = true
+		# The table owns looping: it overrides the import sidecar for the wind
+		# loop and keeps every one-shot non-looping.
+		(player.stream as AudioStreamOggVorbis).loop = bool(spec.get("loop", false))
 		player.volume_db = float(spec.get("volume_db", 0.0))
 		player.max_polyphony = maxi(int(spec.get("max_polyphony", 1)), 1)
 		_players[cue_id] = player
 		add_child(player)
+	for cue_id in ATTACK_CUES.values() + DEATH_CUES.values():
+		assert(CUES.has(cue_id), "cue map names a missing CUES entry: %s" % str(cue_id))
 
 func _exit_tree() -> void:
 	for cue_id in _players:
@@ -61,18 +99,24 @@ func play_cue(cue_id: String) -> void:
 	var player := _players.get(cue_id) as AudioStreamPlayer
 	if player == null:
 		return
-	var now := Time.get_ticks_msec()
-	if _last_cue_ms.has(cue_id) and now - int(_last_cue_ms[cue_id]) < CUE_THROTTLE_MS:
-		return
-	_last_cue_ms[cue_id] = now
+	# Combat one-shots share the 150 ms wall-clock throttle; the alert and
+	# result rows (throttle: false) always fire.
+	if bool(CUES.get(cue_id, {}).get("throttle", true)):
+		var now := Time.get_ticks_msec()
+		if _last_cue_ms.has(cue_id) and now - int(_last_cue_ms[cue_id]) < CUE_THROTTLE_MS:
+			return
+		_last_cue_ms[cue_id] = now
 	player.play()
 	_has_played_audio = true
 	cue_counts[cue_id] = int(cue_counts.get(cue_id, 0)) + 1
 
-## Plays at most one cue per drain batch, throttled so a fast tick burst
-## stays a cue instead of a machine gun.
-func play_hit_cue() -> void:
-	play_cue("generic_blip")
+## Winner-to-cue mapping only; the controller owns the Result edge.
+func play_result_cue(winner_team: int) -> void:
+	match winner_team:
+		1:
+			play_cue("victory")
+		2:
+			play_cue("defeat")
 
 func set_wind_phase(phase: String) -> void:
 	var player := _players["winter_wind"] as AudioStreamPlayer
@@ -179,7 +223,10 @@ func clear_all() -> void:
 		node.queue_free()
 	_live.clear()
 	for cue_id in _players:
-		(_players[cue_id] as AudioStreamPlayer).stop()
+		var player := _players[cue_id] as AudioStreamPlayer
+		player.stop()
+		# Normalize the wind's pause so the next session starts unpaused.
+		player.stream_paused = false
 	cue_counts.clear()
 	_last_cue_ms.clear()
 	corpses_spawned = 0
@@ -272,18 +319,3 @@ func _spawn_transient(mesh: Mesh, color: Color, lifetime: float) -> MeshInstance
 			node.queue_free()
 	)
 	return view
-
-## One tiny attack/hit blip: a generated 8-bit sawtooth click — no audio
-## asset, no audio framework.
-func _make_blip() -> AudioStreamWAV:
-	var rate := 11025
-	var data := PackedByteArray()
-	data.resize(int(rate * 0.06))
-	for i in data.size():
-		data[i] = (i % 16) * 15
-	var wav := AudioStreamWAV.new()
-	wav.format = AudioStreamWAV.FORMAT_8_BITS
-	wav.mix_rate = rate
-	wav.stereo = false
-	wav.data = data
-	return wav
