@@ -1171,6 +1171,14 @@ func _snapshot_has_safe_surface(snapshot: Dictionary) -> bool:
 			return false
 	return true
 
+func _is_same_wave_warning(snapshot: Dictionary, expected_wave: int, expected_zones: Array, expected_anchor: Vector2) -> bool:
+	var snapshot_zones: Array = snapshot.get("incoming_zones", [])
+	if int(snapshot.get("wave", -1)) != expected_wave \
+			or snapshot_zones.is_empty() \
+			or snapshot_zones != expected_zones:
+		return false
+	return Vector2(float(snapshot_zones[0].get("anchor_x", -1.0)), float(snapshot_zones[0].get("anchor_y", -1.0))) == expected_anchor
+
 func _success_marker() -> String:
 	return "GRUS_COMBAT_LIFECYCLE_SMOKE_OK stage=restart-fresh fixture=4/1/%d warning=North live_aliens=true fog=hidden_then_revealed markers=visibility_gated controller_attack_move=accepted controller_visible_alien_right_click=accepted right_click_target=guard_event_readback crystal_reward=1 pause_frozen=true result=alien_defeat result_reject=session_locked restart_wave_reset=true research_boundary=analyze_reject8_zero_crystal research_progress=20x_advancing restart_research=zero cue_inventory=18_routed guard_cue=counted_throttled_cleared horn=first_warning_once defeat_stinger=once" % SmokeHelpers.resource_count()
 
@@ -1432,8 +1440,8 @@ func _run() -> void:
 	if _cue_count("wave_horn") != wave_horn_baseline + 1:
 		_fail("the wave horn replayed while the first warning stayed active: %s" % [_fx.get("cue_counts")])
 		return
-	if (GrusBridge.wave_snapshot().get("incoming_zones", []) as Array).is_empty():
-		_fail("the wave-1 warning cleared before the brief horn pause")
+	if not _is_same_wave_warning(GrusBridge.wave_snapshot(), int(warning.get("wave", -1)), zones, anchor):
+		_fail("the wave-1 warning changed before the brief horn pause: %s" % [GrusBridge.wave_snapshot()])
 		return
 	GrusBridge.set_paused(true)
 	if not await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused", 5.0,
@@ -1442,7 +1450,7 @@ func _run() -> void:
 	if not await _wait_until(func(): return str(_main.get("_session_phase")) == "Paused", 5.0,
 			"the controller never rendered the brief horn pause"):
 		return
-	if (GrusBridge.wave_snapshot().get("incoming_zones", []) as Array).is_empty() \
+	if not _is_same_wave_warning(GrusBridge.wave_snapshot(), int(warning.get("wave", -1)), zones, anchor) \
 			or _cue_count("wave_horn") != wave_horn_baseline + 1:
 		_fail("the Paused window lost the wave-1 warning or moved the horn count: %s" % [_fx.get("cue_counts")])
 		return
@@ -1454,8 +1462,7 @@ func _run() -> void:
 			"the controller never rendered the horn resume"):
 		return
 	var horn_resume_wave: Dictionary = GrusBridge.wave_snapshot()
-	if int(horn_resume_wave.get("wave", -1)) != 0 \
-			or (horn_resume_wave.get("incoming_zones", []) as Array).is_empty():
+	if not _is_same_wave_warning(horn_resume_wave, int(warning.get("wave", -1)), zones, anchor):
 		_fail("the horn resume is not the same pre-launch wave-1 warning: %s" % [horn_resume_wave])
 		return
 	if _cue_count("wave_horn") != wave_horn_baseline + 1:
