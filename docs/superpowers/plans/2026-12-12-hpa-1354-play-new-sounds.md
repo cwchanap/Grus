@@ -1,6 +1,6 @@
 # HPA-1354 — Play the new sounds in game: implementation plan
 
-**Status:** Draft, docs only. Implement on this same PR.
+**Status:** Implemented on this branch — post-review hardening verified locally (Godot smokes, macOS arm64); required CI evidence pending. Checkboxes remain unchecked: they record the planned checkpoints, not a per-item audit.
 **Design:** [HPA-1354 spec](../specs/2026-12-12-hpa-1354-play-new-sounds-design.md)
 **Ticket:** [HPA-1354](https://linear.app/cwchanap/issue/HPA-1354/play-the-new-sounds-in-game)
 
