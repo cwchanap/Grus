@@ -288,17 +288,38 @@ func _restore_camera(target: Camera3D, home: Vector3) -> void:
 ## hard-coded pixel. Vector2.INF when the frame offers none.
 func _phase_gesture_point() -> Vector2:
 	var hud_rects := SmokeHelpers.hud_rects(_main.get_node("HUD"))
+	var viewport := Rect2(Vector2.ZERO, Vector2(TEST_VIEWPORT_SIZE))
+	var clear := func(point: Vector2) -> bool:
+		return viewport.has_point(point) \
+			and not hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(point))
 	for group in ["unit_views", "building_views"]:
 		for node in get_tree().get_nodes_in_group(group):
 			var view := node as Node3D
 			if view == null or not view.is_visible_in_tree():
 				continue
 			var point: Vector2 = _main.camera.unproject_position(view.global_position)
-			if not Rect2(Vector2.ZERO, Vector2(TEST_VIEWPORT_SIZE)).has_point(point):
+			if clear.call(point):
+				return point
+	# Fallback for framings where every live view projects under a HUD
+	# card or off-screen (the fight-lane camera at Result, with the
+	# Research Center view gone): search offsets around the visible
+	# views' projections for the nearest open screen point. Still
+	# entity-anchored and derived from the live frame, never a pixel
+	# constant; Vector2.INF only when no view is on screen at all.
+	for group in ["unit_views", "building_views"]:
+		for node in get_tree().get_nodes_in_group(group):
+			var view := node as Node3D
+			if view == null or not view.is_visible_in_tree():
 				continue
-			if hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(point)):
-				continue
-			return point
+			var origin: Vector2 = _main.camera.unproject_position(view.global_position)
+			for step in range(1, 13):
+				var reach := float(step) * 40.0
+				for offset in [Vector2(reach, 0.0), Vector2(-reach, 0.0),
+						Vector2(0.0, reach), Vector2(0.0, -reach),
+						Vector2(reach, reach), Vector2(-reach, reach),
+						Vector2(reach, -reach), Vector2(-reach, -reach)]:
+					if clear.call(origin + offset):
+						return origin + offset
 	return Vector2.INF
 
 ## HPA-1350 WASD pan regression, Playing. Physical key holds are measured
@@ -573,17 +594,20 @@ func _recenter_world_clickable(world_point: Vector3, recenters := 2) -> Vector2:
 			return Vector2.INF
 	return Vector2.INF
 
-func _fixture_views_settled() -> bool:
-	var units := get_tree().get_nodes_in_group("unit_views")
-	var buildings := get_tree().get_nodes_in_group("building_views")
-	var resources := get_tree().get_nodes_in_group("resource_views")
-	if units.size() != 4 or buildings.size() != 1 \
-			or resources.size() != SmokeHelpers.resource_count():
-		return false
-	for id in range(1, 5):
-		if _find_view("unit_views", "unit_id", id) == null:
-			return false
-	return _building_view(1) != null
+## The live North Gate view (smallest footprint-anchor y among Gate
+## views), or null — derived from the seeded ring views, never a copied
+## fixture coordinate.
+func _north_gate_view() -> Node3D:
+	var gate: Node3D = null
+	var gate_anchor := Vector2i(-1, -1)
+	for node in get_tree().get_nodes_in_group("building_views"):
+		if str(node.get_meta("building_kind", "")) != "Gate":
+			continue
+		var anchor := SmokeHelpers.footprint_anchor(node as Node3D)
+		if gate == null or anchor.y < gate_anchor.y:
+			gate = node as Node3D
+			gate_anchor = anchor
+	return gate
 
 func _building_complete(id: int) -> bool:
 	return bool(GrusBridge.building_snapshot(id).get("complete", false))
@@ -1155,14 +1179,6 @@ func _assert_start_after_restart_plays_intro() -> bool:
 	_main.set("intro_on_start", false)
 	return true
 
-func _restart_settled() -> bool:
-	if not _fixture_views_settled():
-		return false
-	var ids := {}
-	for node in get_tree().get_nodes_in_group("unit_views"):
-		ids[int(node.get_meta("unit_id", -1))] = true
-	return ids.size() == 4 and ids.has(1) and ids.has(2) and ids.has(3) and ids.has(4)
-
 func _snapshot_has_safe_surface(snapshot: Dictionary) -> bool:
 	if snapshot.size() != 7:
 		return false
@@ -1190,7 +1206,7 @@ func _is_same_wave_warning(snapshot: Dictionary, expected_wave: int, expected_zo
 	return Vector2(float(snapshot_zones[0].get("anchor_x", -1.0)), float(snapshot_zones[0].get("anchor_y", -1.0))) == expected_anchor
 
 func _success_marker() -> String:
-	return "GRUS_COMBAT_LIFECYCLE_SMOKE_OK stage=restart-fresh fixture=4/1/%d warning=North live_aliens=true fog=hidden_then_revealed markers=visibility_gated controller_attack_move=accepted controller_visible_alien_right_click=accepted right_click_target=guard_event_readback crystal_reward=1 pause_frozen=true result=alien_defeat result_reject=session_locked restart_wave_reset=true research_boundary=analyze_reject8_zero_crystal research_progress=20x_advancing restart_research=zero cue_inventory=18_routed guard_cue=counted_throttled_cleared horn=first_warning_once defeat_stinger=once" % SmokeHelpers.resource_count()
+	return "GRUS_COMBAT_LIFECYCLE_SMOKE_OK stage=restart-fresh fixture=4/%d/%d warning=North live_aliens=true fog=hidden_then_revealed markers=visibility_gated controller_attack_move=accepted controller_visible_alien_right_click=accepted right_click_target=guard_event_readback crystal_reward=1 pause_frozen=true result=alien_defeat result_reject=session_locked restart_wave_reset=true research_boundary=analyze_reject8_zero_crystal research_progress=20x_advancing restart_research=zero cue_inventory=18_routed guard_cue=counted_throttled_cleared horn=first_warning_once defeat_stinger=once" % [SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count()]
 
 func _run() -> void:
 	var window := get_window()
@@ -1216,8 +1232,30 @@ func _run() -> void:
 	if not GrusBridge.set_sim_speed(20.0):
 		_fail("failed to accelerate the sim")
 		return
-	if not await _wait_until(_fixture_views_settled, 20.0,
-			"one-base fixture never settled to 4 units / 1 building / %d resources" % SmokeHelpers.resource_count()):
+	if not await SmokeHelpers.fixture_views_settled(get_tree()):
+		_fail("one-base fixture never settled to 4 units / %d buildings / %d resources" % [
+			SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count()])
+		return
+	# The fresh fog snapshot's revealed boundary on the future North lane
+	# (the live North Gate's column): the pre-scout band the spawn reveal
+	# below must escape. Recorded before any staging move leaves the ring.
+	var fresh_snap: Dictionary = GrusBridge.visibility_snapshot()
+	var fresh_states: PackedInt32Array = fresh_snap.get("states", PackedInt32Array())
+	var fresh_width := int(fresh_snap.get("width", 0))
+	var fresh_gate_view := _north_gate_view()
+	if fresh_gate_view == null or fresh_width <= 0 \
+			or fresh_states.size() != fresh_width * int(fresh_snap.get("height", 0)):
+		_fail("fresh fog snapshot or live North Gate missing for the reveal boundary")
+		return
+	var fresh_gate_anchor := SmokeHelpers.footprint_anchor(fresh_gate_view)
+	var fresh_lane_x := fresh_gate_anchor.x
+	var fresh_boundary_y := -1
+	for row in range(int(fresh_snap.get("height", 0))):
+		if fresh_states[row * fresh_width + fresh_lane_x] > 0:
+			fresh_boundary_y = row
+			break
+	if fresh_boundary_y < 0:
+		_fail("fresh fog never reveals the North lane column %d" % fresh_lane_x)
 		return
 
 	var initial_wave: Dictionary = GrusBridge.wave_snapshot()
@@ -1371,16 +1409,15 @@ func _run() -> void:
 	if barracks_anchor.x < 0:
 		_fail("no valid Barracks anchor in the human Research Center ring")
 		return
+	var buildings_before_barracks := SmokeHelpers.building_ids(get_tree())
 	if not GrusBridge.place_building("Barracks", barracks_anchor.x, barracks_anchor.y):
 		_fail("Barracks placement command was rejected")
 		return
-	var barracks_box := {"view": null}
-	if not await _wait_until(
-			func(): return _first_kind_view("building_views", "building_kind", "Barracks", barracks_box),
-			20.0, "Barracks view never appeared"):
+	var barracks_id := await SmokeHelpers.wait_new_building_id(get_tree(),
+		buildings_before_barracks, "Barracks", barracks_anchor, 1200)
+	if barracks_id < 0:
+		_fail("Barracks view never appeared")
 		return
-	var barracks: Node3D = barracks_box["view"]
-	var barracks_id := int(barracks.get_meta("building_id", -1))
 	if not await _wait_until(_building_complete.bind(barracks_id), 20.0,
 			"Barracks never completed during preparation"):
 		return
@@ -1403,6 +1440,52 @@ func _run() -> void:
 		guard_ids.append(int(guard.get_meta("unit_id", -1)))
 	if guard_ids.size() != 3 or int(GrusBridge.economy_snapshot().get("population_used", -1)) != 7:
 		_fail("trained defender census is wrong: guards=%d economy=%s" % [guard_ids.size(), GrusBridge.economy_snapshot()])
+		return
+
+	# Preparation-phase staging near the live North Gate (the 20x clock is
+	# still running): the Worker scout crosses the seeded Gate to an open
+	# cell beyond the ring's outer vision band (the fresh snapshot's
+	# revealed edge on this lane is fresh_boundary_y; the spawn anchors
+	# themselves stay hidden), and the Guards stage inside the ring on
+	# the lane so the warning window only spends its 30 seconds on the
+	# final moves along the announced lane. Authoritative arrivals are
+	# the proof — a blocked or unreachable destination never arrives.
+	var staging_gate_anchor := SmokeHelpers.footprint_anchor(_north_gate_view())
+	if staging_gate_anchor.x != fresh_lane_x:
+		_fail("North Gate moved between the fresh fog read and staging: %s vs lane %d" % [
+			staging_gate_anchor, fresh_lane_x])
+		return
+	var scout_target := Vector2(fresh_lane_x + 0.5, float(staging_gate_anchor.y - 12) + 0.5)
+	var scout_revision := int(GrusBridge.command_feedback_revision())
+	if not GrusBridge.move_units(PackedInt32Array([4]), scout_target):
+		_fail("scout move through the North Gate was not queued")
+		return
+	if not await _wait_until(
+			func(): return int(GrusBridge.command_feedback_revision()) > scout_revision \
+					and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
+			10.0, "scout move was not accepted by the simulation"):
+		return
+	var scout_view := _find_view("unit_views", "unit_id", 4)
+	if scout_view == null:
+		_fail("the scout Worker view vanished before its Gate crossing")
+		return
+	if not await _wait_until(
+			func(): return is_instance_valid(scout_view) \
+					and scout_view.global_position.distance_to(Vector3(scout_target.x, 0.0, scout_target.y)) < 2.0,
+			15.0, "scout never crossed the North Gate to its exterior post"):
+		return
+	var defender_prep := Vector2(fresh_lane_x + 0.5, float(staging_gate_anchor.y + 16) + 0.5)
+	if not GrusBridge.move_units(guard_ids, defender_prep):
+		_fail("Guard staging move inside the North Gate was not queued")
+		return
+	if not await _wait_until(func():
+			for guard_id in guard_ids:
+				var pos: Dictionary = GrusBridge.unit_position_snapshot(int(guard_id))
+				if pos.is_empty() \
+						or Vector2(float(pos.get("pos_x", 0.0)), float(pos.get("pos_y", 0.0))).distance_to(defender_prep) >= 3.0:
+					return false
+			return true,
+			15.0, "Guards never staged inside the North Gate"):
 		return
 
 	# Wait for the real 30-second warning, then use its fixture-authored North
@@ -1478,31 +1561,18 @@ func _run() -> void:
 	if _cue_count("wave_horn") != wave_horn_baseline + 1:
 		_fail("the wave horn replayed on resume: %s" % [_fx.get("cue_counts")])
 		return
-	var scout := _find_view("unit_views", "unit_id", 4)
-	# The scout holds ten cells north of the defender line — the same
-	# RC-relative staging the defenders use below — so its reveal bubble
-	# overlaps theirs at any authored map size. entry+22 only coincided with
-	# that on the 128x96 layout; on 256x192 it sat ~48 cells outside their
-	# 10-cell vision and the attack orders dropped the tick targets left
-	# team sight.
-	var scout_target := Vector2(anchor.x, SmokeHelpers.research_center().y - 26.0)
-	var scout_revision := int(GrusBridge.command_feedback_revision())
-	if not GrusBridge.move_units(PackedInt32Array([4]), scout_target):
-		_fail("scout move toward the announced entry was not queued")
+	# The announced lane must be the live North Gate's lane: the Gate view
+	# derived from the ring and the warning anchor are the same column,
+	# and the scout already staged beyond the outer vision band during
+	# preparation (above), so the warning window only spends its seconds
+	# on the Guards' final moves along this lane.
+	if int(anchor.x) != fresh_lane_x:
+		_fail("announced North lane %s is not the live North Gate lane %d" % [anchor, fresh_lane_x])
 		return
-	if not await _wait_until(
-			func(): return int(GrusBridge.command_feedback_revision()) > scout_revision \
-					and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
-			10.0, "scout move was not accepted by the simulation"):
-		return
-	if not await _wait_until(
-			func(): return scout.global_position.distance_to(Vector3(scout_target.x, 0.0, scout_target.y)) < 2.0,
-			15.0, "scout never reached its warning-derived position"):
-		return
-	# Defender staging: 16 cells north of the core on the announced north
-	# lane's x — core-centered like the scout reveal target, not entry+32,
-	# so the same relative post holds at any authored map size.
-	var defender_target := Vector2(anchor.x, SmokeHelpers.research_center().y - 16.0)
+	# Final defender destination: just outside the seeded Gate on the
+	# lane — the attack-move march crosses the Gate from the prep staging
+	# inside the ring, and the line overlaps the scout's reveal bubble.
+	var defender_target := Vector2(anchor.x + 0.5, float(staging_gate_anchor.y - 2) + 0.5)
 	if not await _select_guards(guards, guard_ids):
 		return
 	# The armed attack-move press/release must land on open world: the wave
@@ -1753,6 +1823,34 @@ func _run() -> void:
 			echo_revision + 1, int(GrusBridge.command_feedback_revision())])
 		return
 
+	# The Q/E probes left the Guards stopped short inside the ring:
+	# reissue the march through the ordinary attack-move command and
+	# verify authoritative progress toward the Gate destination before
+	# the direct attack below.
+	var reissue_start: Dictionary = GrusBridge.unit_position_snapshot(int(guard_ids[0]))
+	if reissue_start.is_empty():
+		_fail("no authoritative Guard position before the march reissue")
+		return
+	var reissue_from := Vector2(
+		float(reissue_start.get("pos_x", 0.0)), float(reissue_start.get("pos_y", 0.0)))
+	var reissue_revision := int(GrusBridge.command_feedback_revision())
+	if not GrusBridge.attack_move_units(guard_ids, defender_target):
+		_fail("bridge rejected the Guard march reissue")
+		return
+	if not await _wait_until(
+			func(): return int(GrusBridge.command_feedback_revision()) > reissue_revision \
+					and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
+			10.0, "Guard march reissue was not accepted by the simulation"):
+		return
+	if not await _wait_until(func():
+			var position: Dictionary = GrusBridge.unit_position_snapshot(int(guard_ids[0]))
+			if position.is_empty():
+				return false
+			var now := Vector2(float(position.get("pos_x", 0.0)), float(position.get("pos_y", 0.0)))
+			return now.distance_to(defender_target) < reissue_from.distance_to(defender_target) - 1.0,
+			15.0, "the reissued Guard march never progressed toward the Gate destination"):
+		return
+
 	if not await _wait_until(func():
 			var snapshot: Dictionary = GrusBridge.wave_snapshot()
 			return int(snapshot.get("wave", 0)) >= 1 and int(snapshot.get("live_aliens", 0)) >= 10,
@@ -1763,13 +1861,14 @@ func _run() -> void:
 	# windowed renderer's ~4.5 FPS: the metadata-stamp pass that first makes
 	# alien views countable can lag the spawn by ~2 wall-s, and at 5x (or even
 	# 1x) the swarm uses that window to march several cells toward the scout.
-	# The scout therefore waits on its RC-relative staging ten cells north of
-	# the defender line — the same core-relative post the defenders use, so
-	# the scout↔defender vision overlap holds at any authored map size — and
-	# 0.25x (the smoke_test gate-corridor precedent for render-paced sampling)
-	# pins the remaining drift under ~2 cells. The hidden-aliens census below
-	# is the guard that the spawn-slot band still sits outside its vision.
-	# The 5x combat march resumes right after the check.
+	# The scout therefore waits on its prep-stage post beyond the ring's
+	# outer vision band on the North lane — close enough that its bubble
+	# overlaps the Guard line at the Gate, far enough that the spawn slots
+	# stay hidden — and 0.25x (the smoke_test gate-corridor precedent for
+	# render-paced sampling) pins the remaining drift under ~2 cells. The
+	# hidden-aliens census below is the guard that the spawn-slot band
+	# still sits outside its vision. The 5x combat march resumes right
+	# after the check.
 	GrusBridge.set_sim_speed(0.25)
 	if not await _wait_until(func(): return _alien_views().size() >= 10, 5.0,
 			"live wave aliens never reached the Godot view tree"):
@@ -1792,6 +1891,35 @@ func _run() -> void:
 	await get_tree().process_frame
 	if int(_minimap.enemy_marker_count) != _visible_alien_count():
 		_fail("minimap marker count did not track the revealed live alien set")
+		return
+	# The reveal must be the scout's, not the ring's: some visible alien
+	# now sits in a cell the fresh Start snapshot left Unexplored (north
+	# of the recorded band boundary on this lane) and beyond every
+	# Guard's vision radius (10 cells, the catalogue-wide bubble), while
+	# the scout's bubble is what shows it. Poll briefly at march speed —
+	# the entrants cross that band in about a wall-second at 5x.
+	var scout_reveal_seen := false
+	for _reveal_try in range(120):
+		for alien in _alien_views():
+			if not alien.is_visible_in_tree():
+				continue
+			var cell := Vector2i(int(alien.global_position.x), int(alien.global_position.z))
+			if cell.x < 0 or cell.y < 0 or cell.x >= fresh_width \
+					or cell.y * fresh_width + cell.x >= fresh_states.size() \
+					or fresh_states[cell.y * fresh_width + cell.x] != 0 \
+					or cell.y >= fresh_boundary_y:
+				continue
+			var nearest_guard := INF
+			for guard in _guard_views():
+				nearest_guard = minf(nearest_guard, alien.global_position.distance_to(guard.global_position))
+			if nearest_guard > 10.0:
+				scout_reveal_seen = true
+				break
+		if scout_reveal_seen:
+			break
+		await get_tree().process_frame
+	if not scout_reveal_seen:
+		_fail("no alien was newly revealed outside the fresh ring band and beyond Guard vision by the scout")
 		return
 	# Settled quiet snapshot after the launch: the warning zones cleared,
 	# the controller re-armed its latch within a processed frame, and the
@@ -2155,6 +2283,13 @@ func _run() -> void:
 		return
 	if not ug_drawer.visible:
 		_fail("Paused inspection drawer did not survive Resume into Playing")
+		return
+	# From here the journey only waits on the assault: restore the 20x
+	# clock for the Research Center damage and Defeat waits (the armed
+	# build probe below slows to 1x for its own clicks). Each wait's
+	# budget is measured from that wait's start by _wait_until.
+	if not GrusBridge.set_sim_speed(20.0):
+		_fail("failed to restore 20x for the assault endgame")
 		return
 	# Opt-in real-render evidence of the damaged painted Research Center under
 	# its real assault: the world health bar renders only below full health, so
@@ -2684,6 +2819,26 @@ func _run() -> void:
 	if int(_fx.get("corpses_spawned")) < 1:
 		_fail("no unit death toppled a painted corpse through the death effect")
 		return
+	# The assault reached the Research Center only through the ring:
+	# capture the first seeded segment (row-major IDs, so the north row
+	# first) the aliens damaged or destroyed, to prove Restart restores
+	# that exact segment at full health below.
+	var breached_segment_id := -1
+	var breached_health_before := -1.0
+	for segment_id in range(2, SmokeHelpers.survival_building_count() + 1):
+		var segment_view := _building_view(segment_id)
+		if segment_view == null:
+			breached_segment_id = segment_id
+			breached_health_before = -1.0
+			break
+		var segment_ratio := float(segment_view.call("health_ratio"))
+		if segment_ratio < 0.999:
+			breached_segment_id = segment_id
+			breached_health_before = segment_ratio
+			break
+	if breached_segment_id < 0:
+		_fail("no seeded ring segment was damaged — the assault never breached the wall")
+		return
 	# The Result-phase Restart button is actually visible here, so a real
 	# click exercises the full production path — hit test, pressed signal
 	# and handler — rather than a private handler call.
@@ -2693,12 +2848,19 @@ func _run() -> void:
 			or _main.command_status.text != str(GrusBridge.command_feedback()):
 		_fail("restart did not consume its own Ready feedback revision")
 		return
-	if not await _wait_until(_restart_settled, 20.0,
-			"restart never re-settled to the exact fresh 4-unit fixture"):
+	if not await SmokeHelpers.fixture_views_settled(get_tree()):
+		_fail("restart never re-settled to the exact fresh survival fixture")
 		return
-	if get_tree().get_nodes_in_group("building_views").size() != 1 \
-			or get_tree().get_nodes_in_group("resource_views").size() != SmokeHelpers.resource_count():
-		_fail("restart left a stale building/resource view")
+	var fresh_restart_error := SmokeHelpers.fresh_start_error(get_tree())
+	if not fresh_restart_error.is_empty():
+		_fail("restart fresh Start: %s" % fresh_restart_error)
+		return
+	var restored_segment := _building_view(breached_segment_id)
+	if restored_segment == null \
+			or absf(float(restored_segment.call("health_ratio")) - 1.0) > 0.001 \
+			or not _building_complete(breached_segment_id):
+		_fail("restart did not restore breached segment %d (was health %s) at full HP: view=%s" % [
+			breached_segment_id, breached_health_before, restored_segment])
 		return
 	for unit in get_tree().get_nodes_in_group("unit_views"):
 		var id := int(unit.get_meta("unit_id", -1))

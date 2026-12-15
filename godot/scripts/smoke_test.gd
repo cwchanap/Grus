@@ -752,6 +752,35 @@ func _building_view(id: int) -> Node3D:
 func _resource_view(id: int) -> Node3D:
 	return _find_view("resource_views", "resource_id", id)
 
+## The explored sources inside the seeded starting ring: visible resource
+## views whose cell lies within the Wall/Gate view bounds derived live.
+## The ring's vision band also exposes exterior deposits just outside
+## the wall; those are not starting safe sources.
+func _visible_safe_sources() -> Array[Node3D]:
+	var ring_min := Vector2i(1000000, 1000000)
+	var ring_max := Vector2i(-1000000, -1000000)
+	for node in get_tree().get_nodes_in_group("building_views"):
+		var kind := str(node.get_meta("building_kind", ""))
+		if kind != "Wall" and kind != "Gate":
+			continue
+		var anchor := SmokeHelpers.footprint_anchor(node as Node3D)
+		ring_min.x = mini(ring_min.x, anchor.x)
+		ring_min.y = mini(ring_min.y, anchor.y)
+		ring_max.x = maxi(ring_max.x, anchor.x)
+		ring_max.y = maxi(ring_max.y, anchor.y)
+	var sources: Array[Node3D] = []
+	if ring_min.x > ring_max.x:
+		return sources
+	for node in get_tree().get_nodes_in_group("resource_views"):
+		var source := node as Node3D
+		if source == null or not source.is_visible_in_tree():
+			continue
+		var cell := SmokeHelpers.cell_of(source)
+		if cell.x >= ring_min.x and cell.x <= ring_max.x \
+				and cell.y >= ring_min.y and cell.y <= ring_max.y:
+			sources.append(source)
+	return sources
+
 func _shown(view: Node3D) -> bool:
 	return view != null and view.is_visible_in_tree()
 
@@ -4118,8 +4147,12 @@ func _run() -> void:
 		if member == null or int(member.get_meta("team_id", -1)) != 1:
 			_fail("Team 1 worker %d is missing or has the wrong team metadata" % id)
 			return
-	if _building_view(2) != null:
-		_fail("one-base fixture unexpectedly contains a second Research Center")
+	var research_center_views := 0
+	for node in get_tree().get_nodes_in_group("building_views"):
+		if str(node.get_meta("building_kind", "")) == "ResearchCenter":
+			research_center_views += 1
+	if research_center_views != 1:
+		_fail("one-base fixture unexpectedly contains %d Research Centers" % research_center_views)
 		return
 
 	# Normal skirmish boots into Start; gameplay opens only via start_match.
@@ -4600,11 +4633,7 @@ func _run() -> void:
 	# the boot-explored live scan the Gather probe below commands, never a
 	# copied id table.
 	var hud_for_safe := get_node("Main/HUD")
-	var safe_ring_sources: Array[Node3D] = []
-	for node in get_tree().get_nodes_in_group("resource_views"):
-		var source := node as Node3D
-		if source != null and source.is_visible_in_tree():
-			safe_ring_sources.append(source)
+	var safe_ring_sources := _visible_safe_sources()
 	if safe_ring_sources.size() != 6:
 		_fail("expected the six explored starting safe sources at the wide framing, found %d" % [
 			safe_ring_sources.size()])
@@ -5000,21 +5029,20 @@ func _run() -> void:
 	# clear of the HUD, and commandable through the real right-click path at
 	# the wide legacy framing (at the authored 27 most sources sit
 	# off-screen). Membership comes from the boot-explored live views
-	# (the fixture's six authored safe sources are what team 1 has explored
-	# before any scouting), never an id or coordinate table; worker 1 is
-	# re-selected through the real click path first, so the command panel is
-	# at its real in-match size.
+	# (the fixture's six authored safe sources plus the exterior deposits
+	# inside the starting ring's vision band), never an id or coordinate
+	# table; worker 1 is re-selected through the real click path first, so
+	# the command panel is at its real in-match size.
+	# (Exterior deposits inside the ring band are explored too, but they
+	# are not starting safe sources — _visible_safe_sources bounds to the
+	# ring interior.)
 	_mouse_click(camera.unproject_position(unit_one.global_position), MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			return (framing_main.selected_ids as Array).size() == 1 \
 				and int(framing_main.selected_ids[0]) == int(unit_one.get_meta("unit_id", -1)),
 			5.0, "the wide safe-source probe could not re-select worker 1"):
 		return
-	var opening_safe_sources: Array[Node3D] = []
-	for node in get_tree().get_nodes_in_group("resource_views"):
-		var source := node as Node3D
-		if source != null and source.is_visible_in_tree():
-			opening_safe_sources.append(source)
+	var opening_safe_sources := _visible_safe_sources()
 	if opening_safe_sources.size() != 6:
 		_fail("expected the six explored starting safe sources at the wide 54 framing, found %d" % [
 			opening_safe_sources.size()])
@@ -8315,6 +8343,82 @@ func _run() -> void:
 		_fail("explored resource fog did not persist after the scout left")
 		return
 
+	# Seeded-Gate crossing: the settled scout crosses the live North Gate
+	# (derived from the Gate views) to an exterior objective and returns,
+	# driven only by real selection clicks, minimap camera jumps and
+	# ground right-clicks — arrival is the authoritative sim position.
+	var crossing_gate: Node3D = null
+	var crossing_gate_anchor := Vector2i(-1, -1)
+	for node in get_tree().get_nodes_in_group("building_views"):
+		if str(node.get_meta("building_kind", "")) != "Gate":
+			continue
+		var anchor := SmokeHelpers.footprint_anchor(node as Node3D)
+		if crossing_gate == null or anchor.y < crossing_gate_anchor.y:
+			crossing_gate = node as Node3D
+			crossing_gate_anchor = anchor
+	if crossing_gate == null:
+		_fail("no live North Gate view for the seeded-gate crossing")
+		return
+	var crossing_target := Vector2(crossing_gate_anchor.x + 0.5, float(crossing_gate_anchor.y - 6) + 0.5)
+	var crossing_worker := _unit_view(4)
+	if crossing_worker == null:
+		_fail("the crossing scout view is missing")
+		return
+	SmokeHelpers.push_mouse_click(get_tree(),
+		_minimap_click_point(minimap, Vector2(crossing_worker.global_position.x, crossing_worker.global_position.z)),
+		MOUSE_BUTTON_LEFT)
+	if not await SmokeHelpers.camera_settled(get_tree(), camera):
+		_fail("the crossing selection jump never settled the camera")
+		return
+	_mouse_click(camera.unproject_position(crossing_worker.global_position), MOUSE_BUTTON_LEFT)
+	if not await _wait_until(func():
+			return main.selected_ids == [4] and int(main.selected_building_id) == -1,
+			5.0, "real click did not select only the crossing scout"):
+		return
+	SmokeHelpers.push_mouse_click(get_tree(),
+		_minimap_click_point(minimap, crossing_target), MOUSE_BUTTON_LEFT)
+	if not await SmokeHelpers.camera_settled(get_tree(), camera):
+		_fail("the crossing target jump never settled the camera")
+		return
+	var gate_crossing_revision := int(GrusBridge.command_feedback_revision())
+	_mouse_click(camera.unproject_position(Vector3(crossing_target.x, 0.0, crossing_target.y)), MOUSE_BUTTON_RIGHT)
+	if not await _wait_until(func():
+			return int(GrusBridge.command_feedback_revision()) > gate_crossing_revision \
+				and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
+			10.0, "the exterior crossing move was not accepted by the sim"):
+		return
+	if not await _wait_until(func():
+			var snap: Dictionary = GrusBridge.unit_task_snapshot(4)
+			return Vector2(float(snap.get("pos_x", 0.0)), float(snap.get("pos_y", 0.0))).distance_to(crossing_target) < 1.5,
+			30.0, "the scout never arrived at the exterior objective past the North Gate"):
+		return
+	var exterior_snap: Dictionary = GrusBridge.unit_task_snapshot(4)
+	if float(exterior_snap.get("pos_y", 0.0)) >= float(crossing_gate_anchor.y):
+		_fail("the scout never actually crossed north of the seeded Gate row: %s" % [exterior_snap])
+		return
+	SmokeHelpers.push_mouse_click(get_tree(),
+		_minimap_click_point(minimap, home_cell), MOUSE_BUTTON_LEFT)
+	if not await SmokeHelpers.camera_settled(get_tree(), camera):
+		_fail("the crossing return jump never settled the camera")
+		return
+	var gate_return_revision := int(GrusBridge.command_feedback_revision())
+	_mouse_click(camera.unproject_position(Vector3(home_cell.x, 0.0, home_cell.y)), MOUSE_BUTTON_RIGHT)
+	if not await _wait_until(func():
+			return int(GrusBridge.command_feedback_revision()) > gate_return_revision \
+				and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
+			10.0, "the return crossing move was not accepted by the sim"):
+		return
+	if not await _wait_until(func():
+			var snap: Dictionary = GrusBridge.unit_task_snapshot(4)
+			return int(snap.get("move_goal_x", -1)) < 0 \
+				and Vector2(float(snap.get("pos_x", 0.0)), float(snap.get("pos_y", 0.0))).distance_to(home_cell) < 1.5,
+			30.0, "the scout never returned inside the North Gate"):
+		return
+	var clear_after_crossing := _clear_click_point(viewport_size, main)
+	if clear_after_crossing != Vector2.INF:
+		_mouse_click(clear_after_crossing, MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+
 	# Hide transition: exploration persists as state 1 tiles — same exact
 	# buffer contract on the other side of the reveal.
 	var fog_snap_hidden := await _settled_fog_snapshot("hidden")
@@ -8966,6 +9070,7 @@ func _run() -> void:
 			main.get("_placement_kind"), command_status.text])
 		return
 
+	var ids_before_defense_placements := SmokeHelpers.building_ids(get_tree())
 	for defense_kind in ["Wall", "Gate"]:
 		var build_button := get_node("Main/HUD/CommandPanel/BuildGrid/%sButton" % defense_kind) as Button
 		if not await _arm_defense(main, build_button, defense_kind):
@@ -9001,9 +9106,14 @@ func _run() -> void:
 	# construction-site sprite until Rust pushes complete — the freshest
 	# Gate (8s build) is still mid-construction here.
 	var freshest_gate: Node3D = null
+	var freshest_gate_bid := -1
 	for node in get_tree().get_nodes_in_group("building_views"):
-		if str(node.get_meta("building_kind", "")) == "Gate":
+		if str(node.get_meta("building_kind", "")) != "Gate":
+			continue
+		var node_id := int(node.get_meta("building_id", -1))
+		if node_id > freshest_gate_bid and not ids_before_defense_placements.has(node_id):
 			freshest_gate = node as Node3D
+			freshest_gate_bid = node_id
 	if freshest_gate == null:
 		_fail("placed Gate view is missing for the construction-site check")
 		return
@@ -10147,7 +10257,10 @@ func _run() -> void:
 	if corner_click == Vector2.INF:
 		_fail("no transparent in-bounds pixel overlaps the hopped worker for the transparent-corner click")
 		return
-	_mouse_click(corner_click, MOUSE_BUTTON_LEFT)
+	# Synchronous dispatch: the probe above validated this exact pixel
+	# against the live frame; a buffered click would let a frame pass
+	# before the pick runs against a changed frame.
+	_push_sync_mouse_click(corner_click, MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			return (main.selected_ids as Array).size() == 1 \
 				and int(main.selected_ids[0]) == int(corner_worker.get_meta("unit_id", -1)) \
@@ -10248,12 +10361,12 @@ func _run() -> void:
 	if not GrusBridge.reset_fixture():
 		_fail("restart after defense placement was rejected")
 		return
+	if not await SmokeHelpers.fixture_views_settled(get_tree()):
+		_fail("restart did not restore the settled survival fixture after defense placement")
+		return
 	if not await _wait_until(
-			func(): return get_tree().get_nodes_in_group("unit_views").size() == 4 \
-				and get_tree().get_nodes_in_group("building_views").size() == 1 \
-				and get_tree().get_nodes_in_group("resource_views").size() == SmokeHelpers.resource_count() \
-				and str(GrusBridge.session_snapshot().get("phase", "")) == "Start",
-			10.0, "restart did not restore the one-building fixture after defense placement"):
+			func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Start",
+			10.0, "restart did not return to Start after defense placement"):
 		return
 	# The bridge snapshot can read Start a physics step before
 	# _refresh_session consumes the edge (and process_frame fires before
@@ -10285,8 +10398,9 @@ func _run() -> void:
 		_fail("a release inside the forbidden Start phase dispatched a command: %s" % command_status.text)
 		return
 	if not await _wait_until(func():
-			var restarted_view := get_tree().get_nodes_in_group("building_views")[0] as Node3D
+			var restarted_view := _building_view(1)
 			return restarted_view != null \
+				and str(restarted_view.get_meta("building_kind", "")) == "ResearchCenter" \
 				and SmokeHelpers.building_model_error(restarted_view, "ResearchCenter", true).is_empty(),
 			5.0, "restart left the new Research Center without its painted sprite"):
 		return
@@ -10333,28 +10447,29 @@ func _run() -> void:
 	if wall_anchor.x < 0:
 		_fail("no valid Wall anchor along the Research Center's north edge")
 		return
+	var buildings_before_wall := SmokeHelpers.building_ids(get_tree())
 	if not GrusBridge.place_building("Wall", wall_anchor.x, wall_anchor.y):
 		_fail("radius-steal Wall placement was not queued")
 		return
 	if not GrusBridge.set_sim_speed(20.0):
 		_fail("could not accelerate the radius-steal Wall construction")
 		return
-	var steal_wall_box := [null]
+	var steal_wall_id := await SmokeHelpers.wait_new_building_id(get_tree(),
+		buildings_before_wall, "Wall", wall_anchor, 1200)
+	if steal_wall_id < 0:
+		_fail("the radius-steal Wall view never appeared")
+		return
 	if not await _wait_until(func():
-			for node in get_tree().get_nodes_in_group("building_views"):
-				var view := node as Node3D
-				if str(view.get_meta("building_kind", "")) != "Wall":
-					continue
-				var view_model := view.get_node_or_null("Model") as Node3D
-				if view_model == null or not view_model.scene_file_path.ends_with("wall.glb"):
-					continue
-				if bool(GrusBridge.building_snapshot(int(view.get_meta("building_id", -1))).get("complete", false)):
-					steal_wall_box[0] = view
-					return true
-			return false,
+			var view := _building_view(steal_wall_id)
+			return view != null \
+				and bool(GrusBridge.building_snapshot(steal_wall_id).get("complete", false)) \
+				and SmokeHelpers.building_model_error(view, "Wall", true).is_empty(),
 			30.0, "the placed Wall never completed with its styled model"):
 		return
-	var steal_wall := steal_wall_box[0] as Node3D
+	var steal_wall := _building_view(steal_wall_id)
+	if steal_wall == null:
+		_fail("the completed radius-steal Wall view disappeared")
+		return
 	var park_ids := PackedInt32Array()
 	for unit_node in get_tree().get_nodes_in_group("unit_views"):
 		if int(unit_node.get_meta("team_id", -1)) == 1:
@@ -10701,22 +10816,19 @@ func _run() -> void:
 	if gate_anchor.x < 0:
 		_fail("no valid on-screen Gate anchor south of the Research Center for the corridor click")
 		return
+	var buildings_before_gate := SmokeHelpers.building_ids(get_tree())
 	if not GrusBridge.place_building("Gate", gate_anchor.x, gate_anchor.y):
 		_fail("the corridor-click Gate placement was not queued")
 		return
-	var gate_box := [null]
-	if not await _wait_until(func():
-			for node in get_tree().get_nodes_in_group("building_views"):
-				var view := node as Node3D
-				if str(view.get_meta("building_kind", "")) != "Gate":
-					continue
-				gate_box[0] = view
-				return true
-			return false,
-			10.0, "the placed Gate never produced a building view"):
+	var gate_id := await SmokeHelpers.wait_new_building_id(get_tree(),
+		buildings_before_gate, "Gate", gate_anchor, 1200)
+	if gate_id < 0:
+		_fail("the placed Gate never produced a building view")
 		return
-	var gate_view := gate_box[0] as Node3D
-	var gate_id := int(gate_view.get_meta("building_id", -1))
+	var gate_view := _building_view(gate_id)
+	if gate_view == null:
+		_fail("the placed Gate view disappeared before completion")
+		return
 	if not await _wait_until(func():
 			return bool(GrusBridge.building_snapshot(gate_id).get("complete", false)) \
 				and SmokeHelpers.building_model_error(gate_view, "Gate", true).is_empty(),

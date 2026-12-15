@@ -18,10 +18,7 @@ func _fail(message: String) -> void:
 	get_tree().quit(1)
 
 func _building_view(id: int) -> Node3D:
-	for node in get_tree().get_nodes_in_group("building_views"):
-		if int(node.get_meta("building_id", -1)) == id:
-			return node as Node3D
-	return null
+	return SmokeHelpers.building_view(get_tree(), id)
 
 ## The controller mints one ticket per dispatched placement click and keeps it
 ## until the bridge returns that request's result. The armed-reset probe needs
@@ -71,10 +68,37 @@ func _assert_runtime_visibility(where: String) -> bool:
 			or states[own_cell.y * stride + own_cell.x] != 2:
 		_fail("%s: own Research Center cell %s is not Visible" % [where, own_cell])
 		return false
-	# The radius-10 reveal covers only the human core, so nearly all of the
-	# map must still be Unexplored — an all-Visible full-info payload cannot
-	# pass. This is the remote-cell fog probe that does not need a fixture
-	# coordinate re-typed into GDScript.
+	# The starting ring's radius-10 band is Visible at Start — the live
+	# North Gate (smallest-anchor-y Gate view) and its outward band edge —
+	# while one cell beyond the band stays Unexplored, and the scout
+	# deposit (authored ResourceId 14) is still hidden: its view exists
+	# but the fog must not show it.
+	var gate_cell := Vector2i(-1, -1)
+	for node in get_tree().get_nodes_in_group("building_views"):
+		if str(node.get_meta("building_kind", "")) == "Gate":
+			var anchor := SmokeHelpers.footprint_anchor(node as Node3D)
+			if gate_cell.x < 0 or anchor.y < gate_cell.y:
+				gate_cell = anchor
+	if gate_cell.x < 0:
+		_fail("%s: no live Gate view to probe the ring band" % where)
+		return false
+	var band_edge_outside := Vector2i(gate_cell.x, gate_cell.y - 10)
+	var beyond_band := Vector2i(gate_cell.x, gate_cell.y - 11)
+	if states[gate_cell.y * stride + gate_cell.x] != 2 \
+			or states[band_edge_outside.y * stride + band_edge_outside.x] != 2 \
+			or states[beyond_band.y * stride + beyond_band.x] != 0:
+		_fail("%s: North Gate band at %s is not Visible-to-Unexplored at the radius-10 edge" % [where, gate_cell])
+		return false
+	var scout_view: Node3D = null
+	for node in get_tree().get_nodes_in_group("resource_views"):
+		if int(node.get_meta("resource_id", -1)) == 14:
+			scout_view = node as Node3D
+			break
+	if scout_view == null or scout_view.visible:
+		_fail("%s: scout deposit 14 is not hidden at the fresh fixture" % where)
+		return false
+	# Nearly all of the map must still be Unexplored — an all-Visible
+	# full-info payload cannot pass.
 	var unexplored := 0
 	for value in states:
 		if value == 0:
@@ -187,23 +211,18 @@ func _run() -> void:
 	var units: Array[Node] = []
 	var buildings: Array[Node] = []
 	var resources: Array[Node] = []
-	for _frame in range(160):
-		await get_tree().physics_frame
-		await get_tree().process_frame
+	if not await SmokeHelpers.fixture_views_settled(get_tree()):
 		units = get_tree().get_nodes_in_group("unit_views")
 		buildings = get_tree().get_nodes_in_group("building_views")
 		resources = get_tree().get_nodes_in_group("resource_views")
-		# Group membership lands at instantiation; the `building_id` meta is
-		# stamped one bridge Update later — wait for the actual views the
-		# fog assertions below look up, not just the count.
-		if units.size() == 4 and buildings.size() == 1 \
-				and resources.size() == SmokeHelpers.resource_count() \
-				and _building_view(1) != null:
-			break
-
-	if units.size() != 4 or buildings.size() != 1 \
-			or resources.size() != SmokeHelpers.resource_count():
-		_fail("skirmish startup expected 4 units, 1 building, %d resources; found %d/%d/%d" % [SmokeHelpers.resource_count(), units.size(), buildings.size(), resources.size()])
+		_fail("skirmish startup expected 4 units, %d buildings, %d resources settled; found %d/%d/%d" % [SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count(), units.size(), buildings.size(), resources.size()])
+		return
+	units = get_tree().get_nodes_in_group("unit_views")
+	buildings = get_tree().get_nodes_in_group("building_views")
+	resources = get_tree().get_nodes_in_group("resource_views")
+	var fresh_error := SmokeHelpers.fresh_start_error(get_tree())
+	if not fresh_error.is_empty():
+		_fail("skirmish startup: %s" % fresh_error)
 		return
 	if not GrusBridge.has_method("reset_fixture"):
 		_fail("fixture reset bridge is missing")
@@ -347,7 +366,8 @@ func _run() -> void:
 			if id > 0:
 				resource_ids[id] = true
 		if units.size() == 4 and unique_ids.size() == 4 \
-				and buildings.size() == 1 and building_ids.size() == 1 \
+				and buildings.size() == SmokeHelpers.survival_building_count() \
+				and building_ids.size() == SmokeHelpers.survival_building_count() \
 				and resources.size() == SmokeHelpers.resource_count() \
 				and resource_ids.size() == SmokeHelpers.resource_count():
 			break
@@ -355,8 +375,9 @@ func _run() -> void:
 	if units.size() != 4 or unique_ids.size() != 4:
 		_fail("fixture reset left duplicate/stale unit views: nodes=%d unique_ids=%d" % [units.size(), unique_ids.size()])
 		return
-	if buildings.size() != 1 or building_ids.size() != 1:
-		_fail("fixture reset expected 1 unique building view: nodes=%d unique_ids=%d" % [buildings.size(), building_ids.size()])
+	if buildings.size() != SmokeHelpers.survival_building_count() \
+			or building_ids.size() != SmokeHelpers.survival_building_count():
+		_fail("fixture reset expected %d unique building views: nodes=%d unique_ids=%d" % [SmokeHelpers.survival_building_count(), buildings.size(), building_ids.size()])
 		return
 	if resources.size() != SmokeHelpers.resource_count() \
 			or resource_ids.size() != SmokeHelpers.resource_count():
@@ -388,17 +409,28 @@ func _run() -> void:
 		if not unique_ids.has(id):
 			_fail("fixture reset lost stable UnitId %d" % id)
 			return
-	if not building_ids.has(1):
-		_fail("fixture reset lost stable BuildingId 1")
-		return
+	for id in range(1, SmokeHelpers.survival_building_count() + 1):
+		if not building_ids.has(id):
+			_fail("fixture reset lost stable BuildingId %d" % id)
+			return
 	for id in range(1, SmokeHelpers.resource_count() + 1):
 		if not resource_ids.has(id):
 			_fail("fixture reset lost stable ResourceId %d" % id)
 			return
+	var research_centers := 0
 	for building in buildings:
-		if str(building.get_meta("building_kind", "")) != "ResearchCenter":
-			_fail("building view %d is not a Research Center" % int(building.get_meta("building_id", -1)))
+		var kind := str(building.get_meta("building_kind", ""))
+		if kind == "ResearchCenter":
+			research_centers += 1
+			if int(building.get_meta("building_id", -1)) != 1:
+				_fail("Research Center view %d does not carry stable BuildingId 1" % int(building.get_meta("building_id", -1)))
+				return
+		elif kind != "Wall" and kind != "Gate":
+			_fail("building view %d has unexpected kind %s after reset" % [int(building.get_meta("building_id", -1)), kind])
 			return
+	if research_centers != 1:
+		_fail("fixture reset expected exactly one Research Center view, found %d" % research_centers)
+		return
 	# Restart must restyle a fresh view from scratch: the reseeded Research
 	# Center carries its painted sprite — never a stale construction site
 	# or a model orphaned from the pre-reset view.
@@ -449,6 +481,13 @@ func _run() -> void:
 		_fail("reset did not return the session to Start: %s" % [session])
 		return
 
+	if not await SmokeHelpers.fixture_views_settled(get_tree()):
+		_fail("post-probe reset views never settled")
+		return
+	fresh_error = SmokeHelpers.fresh_start_error(get_tree())
+	if not fresh_error.is_empty():
+		_fail("reset to Start: %s" % fresh_error)
+		return
 	var economy: Dictionary = GrusBridge.economy_snapshot()
 	if int(economy.get("food", -1)) != 200 or int(economy.get("scrap", -1)) != 300 or int(economy.get("coal", -1)) != 150 or int(economy.get("crystals", -1)) != 0:
 		_fail("Team 1 stockpile after reset is not 200/300/150/0: %s" % [economy])
@@ -497,6 +536,6 @@ func _run() -> void:
 		return
 
 	var marker_dims := SmokeHelpers.map_dims()
-	print("GRUS_RESET_SMOKE_OK units=4 buildings=1 resources=%d stockpile=200/300/150/0 population=4/10 fog=%dx%d pre_wave=true heat=15/10/100%%" % [
-		SmokeHelpers.resource_count(), marker_dims.x, marker_dims.y])
+	print("GRUS_RESET_SMOKE_OK units=4 buildings=%d resources=%d stockpile=200/300/150/0 population=4/10 fog=%dx%d pre_wave=true heat=15/10/100%%" % [
+		SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count(), marker_dims.x, marker_dims.y])
 	get_tree().quit(0)

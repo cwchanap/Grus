@@ -913,9 +913,23 @@ func _run() -> void:
 	var workers: Array[Node3D] = []
 	workers.assign(get_tree().get_nodes_in_group("unit_views"))
 	workers.sort_custom(func(a, b): return int(a.get_meta("unit_id")) < int(b.get_meta("unit_id")))
-	scraps.sort_custom(func(a, b): return int(a.get_meta("resource_id")) < int(b.get_meta("resource_id")))
-	if not _check(scraps.size() == 3 and coals.size() == 1, "expected three explored Scrap and one Coal source"):
+	# The starting ring's vision band exposes more deposits than the bare
+	# base did (the near-base sources plus exterior ones inside the band):
+	# the journey needs the three nearest explored Scrap sources and the
+	# nearest explored Coal source to the idle Workers, never a fixture
+	# census copied into the test.
+	var nearest_worker_distance := func(source: Node3D) -> float:
+		var nearest := INF
+		for worker_view in workers:
+			nearest = minf(nearest, source.global_position.distance_to(worker_view.global_position))
+		return nearest
+	scraps.sort_custom(func(a, b): return nearest_worker_distance.call(a) < nearest_worker_distance.call(b))
+	coals.sort_custom(func(a, b): return nearest_worker_distance.call(a) < nearest_worker_distance.call(b))
+	if not _check(scraps.size() >= 3 and coals.size() >= 1,
+			"expected at least three explored Scrap and one Coal source, found %d/%d" % [scraps.size(), coals.size()]):
 		return
+	scraps.resize(3)
+	coals.resize(1)
 	var group_top_left := Vector2(INF, INF)
 	var group_bottom_right := Vector2(-INF, -INF)
 	for worker in workers:
@@ -1147,7 +1161,10 @@ func _run() -> void:
 
 	# Parallel real surface construction creates a 15/16 cold base. No
 	# underground heat demand and no fabricated heat state are involved.
-	var rc: Node3D = get_tree().get_nodes_in_group("building_views")[0]
+	var rc: Node3D = SmokeHelpers.building_view(get_tree(), 1)
+	if not _check(rc != null and str(rc.get_meta("building_kind", "")) == "ResearchCenter",
+			"Research Center view id 1 is missing for the cold proof"):
+		return
 	for index in 2:
 		var worker: Node3D = workers[index]
 		var id := int(worker.get_meta("unit_id"))
@@ -1170,10 +1187,15 @@ func _run() -> void:
 		var anchor := SmokeHelpers.ring_anchor("Barracks", rc)
 		if not _check(anchor.x >= 0, "no live placement candidate for cold proof"):
 			return
+		var before_count := get_tree().get_nodes_in_group("building_views").size()
+		var before_ids := SmokeHelpers.building_ids(get_tree())
 		SmokeHelpers.push_mouse_click(get_tree(), _main.camera.unproject_position(
 			Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25)), MOUSE_BUTTON_LEFT)
-		if not await _wait(func(): return get_tree().get_nodes_in_group("building_views").size() == index + 2,
-				2.0, "real Barracks placement failed"):
+		var paid_barracks_id := await SmokeHelpers.wait_new_building_id(get_tree(),
+			before_ids, "Barracks", anchor, 240)
+		if not _check(paid_barracks_id > 0 \
+				and get_tree().get_nodes_in_group("building_views").size() == before_count + 1,
+				"real Barracks placement failed"):
 			return
 		if not _check(int(_stock().scrap) == int(before_barracks.scrap) - int(barracks_cost.scrap),
 				"Barracks was not paid exactly once"):

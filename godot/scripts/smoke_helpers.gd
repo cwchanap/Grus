@@ -47,6 +47,116 @@ static func research_center() -> Vector2:
 	return Vector2(float(layout.get("research_center_x", 0.0)),
 		float(layout.get("research_center_y", 0.0)))
 
+## The survival fixture census from the bridge — bare base plus the
+## completed starting ring — never a copied literal.
+static func survival_building_count() -> int:
+	if not GrusBridge.has_method("survival_building_count"):
+		return -1
+	return int(GrusBridge.survival_building_count())
+
+## The live building view carrying `id` in its stamped metadata, or null.
+static func building_view(tree: SceneTree, id: int) -> Node3D:
+	for node in tree.get_nodes_in_group("building_views"):
+		if int(node.get_meta("building_id", -1)) == id:
+			return node as Node3D
+	return null
+
+## Snapshot set of positive building-view metadata IDs currently live.
+static func building_ids(tree: SceneTree) -> Dictionary:
+	var ids := {}
+	for node in tree.get_nodes_in_group("building_views"):
+		var id := int(node.get_meta("building_id", -1))
+		if id > 0:
+			ids[id] = true
+	return ids
+
+## Waits until the fresh survival fixture's views have settled: positive,
+## unique metadata IDs on the expected buildings (the bridge survival
+## census), exactly four Workers, and every authored resource. Views join
+## the group at instantiation but their metadata lands a bridge update
+## later, so counts alone settle early. False on timeout.
+static func fixture_views_settled(tree: SceneTree, frames := 600) -> bool:
+	var expected_buildings := survival_building_count()
+	var expected_resources := resource_count()
+	if expected_buildings <= 0 or expected_resources <= 0:
+		return false
+	for _frame in range(frames):
+		await tree.physics_frame
+		await tree.process_frame
+		var units := tree.get_nodes_in_group("unit_views")
+		var buildings := tree.get_nodes_in_group("building_views")
+		var resources := tree.get_nodes_in_group("resource_views")
+		if units.size() != 4 or buildings.size() != expected_buildings \
+				or resources.size() != expected_resources:
+			continue
+		var unit_ids := {}
+		var building_seen := {}
+		var resource_ids := {}
+		var settled := true
+		for unit in units:
+			var unit_id := int(unit.get_meta("unit_id", -1))
+			if unit_id <= 0 or unit_ids.has(unit_id):
+				settled = false
+				break
+			unit_ids[unit_id] = true
+		if not settled:
+			continue
+		for building in buildings:
+			var building_id := int(building.get_meta("building_id", -1))
+			if building_id <= 0 or building_seen.has(building_id) \
+					or str(building.get_meta("building_kind", "")).is_empty():
+				settled = false
+				break
+			building_seen[building_id] = true
+		if not settled:
+			continue
+		for resource in resources:
+			var resource_id := int(resource.get_meta("resource_id", -1))
+			if resource_id <= 0 or resource_ids.has(resource_id):
+				settled = false
+				break
+			resource_ids[resource_id] = true
+		if settled:
+			return true
+	return false
+
+## The fresh-Start contract on the seeded Research Center: view ID 1 of
+## kind ResearchCenter, complete at full health, with the untouched
+## 200/300/150/0 stockpile. Phase checks stay with callers — some resets
+## enter Playing immediately. Returns "" when the fixture is fresh.
+static func fresh_start_error(tree: SceneTree) -> String:
+	var rc := building_view(tree, 1)
+	if rc == null:
+		return "fresh fixture has no Research Center view (id 1)"
+	if str(rc.get_meta("building_kind", "")) != "ResearchCenter":
+		return "view id 1 is %s, not the ResearchCenter" % str(rc.get_meta("building_kind", ""))
+	var snap: Dictionary = GrusBridge.building_snapshot(1)
+	if snap.is_empty() or not bool(snap.get("complete", false)):
+		return "fresh Research Center is not complete: %s" % [snap]
+	if absf(float(rc.call("health_ratio")) - 1.0) > 0.001:
+		return "fresh Research Center is not at full health: ratio=%s" % str(rc.call("health_ratio"))
+	var economy: Dictionary = GrusBridge.economy_snapshot()
+	if int(economy.get("food", -1)) != 200 or int(economy.get("scrap", -1)) != 300 \
+			or int(economy.get("coal", -1)) != 150 or int(economy.get("crystals", -1)) != 0:
+		return "fresh stockpile is not 200/300/150/0: %s" % [economy]
+	return ""
+
+## Waits for a paid placement to appear: a building-view ID absent from
+## the pre-command `before` set, of the requested kind, at the intended
+## footprint anchor. Returns its ID, or -1 on timeout. The seeded ring
+## can never satisfy this — its IDs are always in the baseline.
+static func wait_new_building_id(tree: SceneTree, before: Dictionary, kind: String,
+		anchor: Vector2i, frames := 600) -> int:
+	for _frame in range(frames):
+		for node in tree.get_nodes_in_group("building_views"):
+			var id := int(node.get_meta("building_id", -1))
+			if id > 0 and not before.has(id) \
+					and str(node.get_meta("building_kind", "")) == kind \
+					and footprint_anchor(node as Node3D) == anchor:
+				return id
+		await tree.process_frame
+	return -1
+
 ## A genuinely blocked map cell whose in-cell click point projects to an
 ## open, clickable world point: inside a bridge-reported ruin rectangle, in
 ## front of the camera, inside the viewport, clear of every HUD surface, and
