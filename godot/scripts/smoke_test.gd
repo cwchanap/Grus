@@ -6765,21 +6765,48 @@ func _run() -> void:
 	# The select click projects the worker's live view position, and the
 	# A/S no-order probes deliberately preserve its fresh long march: a
 	# buffered click aimed at where the worker was lands where it is not.
-	# Wait for the authoritative march to finish, let the view interpolation
-	# settle, then click through the synchronous path so the pick and the
-	# projection share a frame — the same primitive batch staging uses for
-	# moving feet.
+	# Wait for the authoritative march to finish, then settle on RENDER
+	# frames: the view transform syncs in _process, so three physics ticks
+	# can land inside one rendered frame on a starved host and leave the
+	# view a tick behind the authoritative stop, exactly where the click
+	# misses. Require the authoritative position and the view position
+	# unchanged across three process frames, click through the synchronous
+	# path so pick and projection share a moment (the same primitive batch
+	# staging uses for moving feet), and retry the real click, freshly
+	# re-projected after re-settling, while the ring stays hidden: at most
+	# three attempts inside one 10 s envelope clamped to the smoke deadline.
 	var select_uid := int(unit_one.get_meta("unit_id", -1))
 	if not await _wait_until(func():
 			return int(GrusBridge.unit_task_snapshot(select_uid).get("move_goal_x", -1)) < 0,
 			30.0, "worker 1's preserved march never finished before the select click"):
 		return
-	for _settle in 3:
-		await get_tree().physics_frame
-	_push_sync_mouse_click(camera.unproject_position(unit_one.global_position), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-
-	if not _ring(unit_one).visible:
+	var select_settle_deadline := mini(Time.get_ticks_msec() + 10000, _smoke_deadline_msec)
+	var select_clicked := false
+	for _attempt in range(3):
+		var last_auth_pos := Vector2(INF, INF)
+		var last_view_pos := Vector3(INF, INF, INF)
+		var stable_frames := 0
+		while Time.get_ticks_msec() < select_settle_deadline and stable_frames < 3:
+			await get_tree().process_frame
+			var task: Dictionary = GrusBridge.unit_task_snapshot(select_uid)
+			var auth_pos := Vector2(float(task.get("pos_x", 0.0)), float(task.get("pos_y", 0.0)))
+			var view_pos := unit_one.global_position
+			if int(task.get("move_goal_x", -1)) < 0 and auth_pos == last_auth_pos \
+					and view_pos == last_view_pos:
+				stable_frames += 1
+			else:
+				stable_frames = 0
+			last_auth_pos = auth_pos
+			last_view_pos = view_pos
+		if stable_frames < 3:
+			break
+		_push_sync_mouse_click(camera.unproject_position(unit_one.global_position),
+			MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+		if _ring(unit_one).visible:
+			select_clicked = true
+			break
+	if not select_clicked:
 		_fail("left-click input did not select friendly unit 1 after camera pan/zoom")
 		return
 
