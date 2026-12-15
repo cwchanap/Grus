@@ -66,11 +66,21 @@ pub struct AttackCooldown(pub f32);
 /// different cell reopens the attempt. Waves retry treats the stamp like a
 /// failed route so a blocked alien is re-tasked to another structure.
 /// `cancel_unit_activity` clears it so a new command starts fresh.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+///
+/// Building pursuits also record `slots`: the unreserved approach slots a
+/// flood proved unreachable at `revision` (reservations never affect
+/// reachability, so the proof is static even when the reachable slots are
+/// all reservation-held). The stamp holds while every current candidate
+/// is inside `slots`; a slot freed by movement outside the set reopens
+/// the flood without a map change, so crowded-siege recovery keeps its
+/// next-tick behavior. Empty for unit pursuits, whose cell check above is
+/// their whole validity.
+#[derive(Component, Clone, Debug, PartialEq)]
 pub(crate) struct PursuitBlocked {
     pub target: CombatTarget,
     pub cell: GridPos,
     pub revision: u64,
+    pub slots: Vec<GridPos>,
 }
 
 /// One hit recorded during a single combat tick: attacker/target identity,
@@ -708,6 +718,7 @@ fn pursue(
                         target,
                         cell: target_cell,
                         revision: map.revision(),
+                        slots: Vec::new(),
                     });
                 }
             }
@@ -736,11 +747,6 @@ fn pursue(
             let Some(team) = world.get::<Unit>(attacker).map(|unit| unit.team) else {
                 return;
             };
-            // A pursuit proven sealed at this map revision waits for the
-            // next map change instead of re-running the flood every tick.
-            if pursuit_blocked(world, map, attacker, target, footprint.anchor) {
-                return;
-            }
             let mut used: HashMap<GridPos, usize> = HashMap::new();
             let others: Vec<Entity> = world
                 .get_resource::<UnitIndex>()
@@ -769,6 +775,22 @@ fn pursue(
             if candidates.is_empty() {
                 return;
             }
+            // A pursuit whose candidates were all proven unreachable at
+            // this revision waits instead of re-running the flood every
+            // tick. The stamp holds only while the candidate set stays
+            // within the proven-unreachable slots: a slot freed by
+            // movement outside that set reopens the flood on the next
+            // tick, exactly like reservation crowding recovering.
+            if pursuit_blocked_for_candidates(
+                world,
+                map,
+                attacker,
+                target,
+                footprint.anchor,
+                &candidates,
+            ) {
+                return;
+            }
             // Combat-site-only ordering: nearest perimeter cell to the
             // attacker first. Stable sort keeps approach_slots' ring order on
             // distance ties. The global approach_slots ordering is unchanged.
@@ -782,14 +804,9 @@ fn pursue(
             // region once per ring cell. It stops as soon as every usable
             // candidate has been examined: unreachable slots elsewhere on
             // the ring must not hold a found route hostage. When no
-            // candidate is reached the flood exhausts the region anyway, so
-            // the seal check below still sees the complete parent map and
-            // can decide against every static slot, not only the
-            // unreserved ones.
-            let static_slots: HashSet<GridPos> =
-                approach_slots(map, footprint, &HashSet::new(), usize::MAX)
-                    .into_iter()
-                    .collect();
+            // candidate is reached the flood exhausts the region anyway,
+            // which proves every candidate unreachable at this revision.
+            let flood_candidates = candidates.clone();
             let mut pending: HashSet<GridPos> = candidates.iter().copied().collect();
             let parents = map.reachable_until(team, start, |cell| {
                 pending.remove(cell);
@@ -819,18 +836,44 @@ fn pursue(
                 world.entity_mut(attacker).remove::<PursuitBlocked>();
                 return;
             }
-            // Stamp only a static seal — no approach cell reachable even
-            // ignoring reservations. Unreserved-failures from crowding stay
-            // transient and retry next tick like before.
-            if static_slots.iter().all(|slot| !reached(*slot)) {
-                world.entity_mut(attacker).insert(PursuitBlocked {
-                    target,
-                    cell: footprint.anchor,
-                    revision: map.revision(),
-                });
-            }
+            // No candidate was reached, so the exhausted flood proved
+            // every candidate unreachable at this revision — reservations
+            // never affect reachability, so this holds even when a
+            // reserved slot was reachable. Stamp exactly those slots:
+            // later ticks skip the flood while the candidate set stays
+            // within them, a freed slot outside the set reopens it
+            // without a map change, and a revision change reopens it
+            // regardless.
+            world.entity_mut(attacker).insert(PursuitBlocked {
+                target,
+                cell: footprint.anchor,
+                revision: map.revision(),
+                slots: flood_candidates,
+            });
         }
     }
+}
+
+/// Whether `attacker`'s recorded building-pursuit failure still holds for
+/// the current candidate set: same target, same footprint anchor, same
+/// static-map revision, and every candidate inside the slots the earlier
+/// flood proved unreachable.
+fn pursuit_blocked_for_candidates(
+    world: &World,
+    map: &GridMap,
+    attacker: Entity,
+    target: CombatTarget,
+    cell: GridPos,
+    candidates: &[GridPos],
+) -> bool {
+    world
+        .get::<PursuitBlocked>(attacker)
+        .is_some_and(|blocked| {
+            blocked.target == target
+                && blocked.cell == cell
+                && blocked.revision == map.revision()
+                && candidates.iter().all(|slot| blocked.slots.contains(slot))
+        })
 }
 
 /// Whether `attacker`'s recorded pursuit failure still holds: same target,

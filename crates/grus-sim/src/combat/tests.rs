@@ -3143,6 +3143,127 @@ fn crowded_building_pursuit_skips_the_flood_until_a_slot_frees() {
     );
 }
 
+/// The mixed crowded siege the fully-reserved case above misses: every
+/// *reachable* approach slot is reservation-held by a standing blocker,
+/// so the only unreserved candidates are the sealed east slots. The first
+/// fixed tick pays one exhaustive flood and stamps exactly those
+/// unreachable candidates; the following fixed ticks at the unchanged
+/// revision run no search at all, and a freed reachable slot reopens the
+/// flood without a map change.
+#[test]
+fn crowded_siege_pursuit_with_unreachable_candidates_stamps_and_recovers_on_slot_free() {
+    let mut world = World::new();
+    let mut map = open_map();
+    let _wall = spawn_building(
+        &mut world,
+        &mut map,
+        BuildingId(1),
+        TeamId(1),
+        BuildingKind::Wall,
+        GridPos::new(16, 32),
+    );
+    // Seal the east approach slots (17, 31..=33) in a pocket: a full
+    // column at x=18, blocked corridor cells north/south of the pocket
+    // at x=17, and blocked west entries at (16, 31) and (16, 33). The
+    // pocket cells stay walkable approach slots — unreachable ones.
+    for y in 0..map.height() {
+        map.set_blocked(GridPos::new(18, y), true);
+        if !(31..=33).contains(&y) {
+            map.set_blocked(GridPos::new(17, y), true);
+        }
+    }
+    map.set_blocked(GridPos::new(16, 31), true);
+    map.set_blocked(GridPos::new(16, 33), true);
+    let attacker = spawn_combatant(
+        &mut world,
+        UnitId(1),
+        TeamId(2),
+        Vec2::new(4.5, 32.5),
+        UnitKind::Swarmer,
+    );
+    // Blockers stand on every reachable approach slot of the 1×1 wall:
+    // the west column. (The north/south cells are blocked terrain, the
+    // east slots stay unreserved but unreachable.)
+    let reachable_slots = [
+        GridPos::new(15, 31),
+        GridPos::new(15, 32),
+        GridPos::new(15, 33),
+    ];
+    let blockers: Vec<Entity> = reachable_slots
+        .iter()
+        .enumerate()
+        .map(|(i, slot)| {
+            spawn_combatant(
+                &mut world,
+                UnitId(10 + i as u32),
+                TeamId(2),
+                map.cell_center(*slot),
+                UnitKind::Swarmer,
+            )
+        })
+        .collect();
+    world.entity_mut(attacker).insert(CombatOrder::Attack {
+        target: CombatTarget::Building(BuildingId(1)),
+        last_target_cell: None,
+    });
+
+    let calls_before = map.path_call_count();
+    let nodes_before = map.path_node_count();
+    step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert_eq!(
+        map.path_call_count() - calls_before,
+        1,
+        "the first crowded pursuit pays exactly one flood"
+    );
+    assert!(
+        map.path_node_count() > nodes_before,
+        "the first crowded pursuit flood expanded no nodes"
+    );
+    assert!(
+        world
+            .get::<PursuitBlocked>(attacker)
+            .is_some_and(|blocked| blocked.revision == map.revision()),
+        "candidates proven unreachable must stamp the pursuit"
+    );
+    assert!(world.get::<MoveOrder>(attacker).is_none());
+
+    // Fixed-tick play at the unchanged revision and candidate set: the
+    // stamp suppresses every repeated search. Runtime is informational.
+    let calls_after_first = map.path_call_count();
+    let nodes_after_first = map.path_node_count();
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
+    }
+    eprintln!(
+        "HPA1352 crowded-siege fixed ticks: 20 ticks in {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        map.path_call_count(),
+        calls_after_first,
+        "a stamped crowded pursuit re-searched on a later fixed tick"
+    );
+    assert_eq!(
+        map.path_node_count(),
+        nodes_after_first,
+        "a stamped crowded pursuit expanded nodes on a later fixed tick"
+    );
+
+    // One blocker stepping aside frees a reachable slot outside the
+    // stamped set: the flood runs again and assigns the pursuit leg
+    // without any map revision change.
+    world
+        .entity_mut(blockers[1])
+        .insert(SimPosition::new(map.cell_center(GridPos::new(4, 60))));
+    step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert!(
+        world.get::<MoveOrder>(attacker).is_some(),
+        "a freed reachable slot replans the crowded pursuit"
+    );
+    assert!(world.get::<PursuitBlocked>(attacker).is_none());
+}
+
 /// Cooldown ticking splits by attacker class: in the same cold world and
 /// the same tick, a unit attacker drains at real time while a completed Gun
 /// Turret drains at surface efficiency.
