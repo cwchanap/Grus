@@ -1192,7 +1192,7 @@ func _run() -> void:
 		SmokeHelpers.push_mouse_click(get_tree(), _main.camera.unproject_position(
 			Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25)), MOUSE_BUTTON_LEFT)
 		var paid_barracks_id := await SmokeHelpers.wait_new_building_id(get_tree(),
-			before_ids, "Barracks", anchor, 240)
+			before_ids, "Barracks", anchor, 240, 2.0)
 		if not _check(paid_barracks_id > 0 \
 				and get_tree().get_nodes_in_group("building_views").size() == before_count + 1,
 				"real Barracks placement failed"):

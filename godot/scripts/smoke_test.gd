@@ -10361,7 +10361,7 @@ func _run() -> void:
 	if not GrusBridge.reset_fixture():
 		_fail("restart after defense placement was rejected")
 		return
-	if not await SmokeHelpers.fixture_views_settled(get_tree()):
+	if not await SmokeHelpers.fixture_views_settled(get_tree(), 600, 10.0, _smoke_deadline_msec):
 		_fail("restart did not restore the settled survival fixture after defense placement")
 		return
 	if not await _wait_until(
@@ -10455,7 +10455,7 @@ func _run() -> void:
 		_fail("could not accelerate the radius-steal Wall construction")
 		return
 	var steal_wall_id := await SmokeHelpers.wait_new_building_id(get_tree(),
-		buildings_before_wall, "Wall", wall_anchor, 1200)
+		buildings_before_wall, "Wall", wall_anchor, 1200, 30.0, _smoke_deadline_msec)
 	if steal_wall_id < 0:
 		_fail("the radius-steal Wall view never appeared")
 		return
@@ -10821,7 +10821,7 @@ func _run() -> void:
 		_fail("the corridor-click Gate placement was not queued")
 		return
 	var gate_id := await SmokeHelpers.wait_new_building_id(get_tree(),
-		buildings_before_gate, "Gate", gate_anchor, 1200)
+		buildings_before_gate, "Gate", gate_anchor, 1200, 10.0, _smoke_deadline_msec)
 	if gate_id < 0:
 		_fail("the placed Gate never produced a building view")
 		return

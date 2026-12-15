@@ -1232,7 +1232,7 @@ func _run() -> void:
 	if not GrusBridge.set_sim_speed(20.0):
 		_fail("failed to accelerate the sim")
 		return
-	if not await SmokeHelpers.fixture_views_settled(get_tree()):
+	if not await SmokeHelpers.fixture_views_settled(get_tree(), 600, 20.0):
 		_fail("one-base fixture never settled to 4 units / %d buildings / %d resources" % [
 			SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count()])
 		return
@@ -1414,7 +1414,7 @@ func _run() -> void:
 		_fail("Barracks placement command was rejected")
 		return
 	var barracks_id := await SmokeHelpers.wait_new_building_id(get_tree(),
-		buildings_before_barracks, "Barracks", barracks_anchor, 1200)
+		buildings_before_barracks, "Barracks", barracks_anchor, 1200, 20.0)
 	if barracks_id < 0:
 		_fail("Barracks view never appeared")
 		return
@@ -1892,29 +1892,51 @@ func _run() -> void:
 	if int(_minimap.enemy_marker_count) != _visible_alien_count():
 		_fail("minimap marker count did not track the revealed live alien set")
 		return
-	# The reveal must be the scout's, not the ring's: some visible alien
-	# now sits in a cell the fresh Start snapshot left Unexplored (north
-	# of the recorded band boundary on this lane) and beyond every
-	# Guard's vision radius (10 cells, the catalogue-wide bubble), while
-	# the scout's bubble is what shows it. Poll briefly at march speed —
-	# the entrants cross that band in about a wall-second at 5x.
+	# The reveal must be the scout's, not the ring's and not another
+	# vision source's: some visible alien now sits in a cell the fresh
+	# Start snapshot left Unexplored (north of the recorded band boundary
+	# on this lane), beyond every Guard's vision radius (10 cells, the
+	# catalogue-wide bubble), AND within the living scout's own vision
+	# radius of the alien's authoritative position. All three distances
+	# read authoritative sim positions (unit_position_snapshot), never
+	# interpolated views. Poll briefly at march speed — the entrants
+	# cross that band in about a wall-second at 5x.
 	var scout_reveal_seen := false
 	for _reveal_try in range(120):
-		for alien in _alien_views():
-			if not alien.is_visible_in_tree():
-				continue
-			var cell := Vector2i(int(alien.global_position.x), int(alien.global_position.z))
-			if cell.x < 0 or cell.y < 0 or cell.x >= fresh_width \
-					or cell.y * fresh_width + cell.x >= fresh_states.size() \
-					or fresh_states[cell.y * fresh_width + cell.x] != 0 \
-					or cell.y >= fresh_boundary_y:
-				continue
-			var nearest_guard := INF
-			for guard in _guard_views():
-				nearest_guard = minf(nearest_guard, alien.global_position.distance_to(guard.global_position))
-			if nearest_guard > 10.0:
-				scout_reveal_seen = true
-				break
+		var scout_snap: Dictionary = GrusBridge.unit_position_snapshot(4)
+		if scout_snap.has("pos_x") and scout_snap.has("pos_y"):
+			var scout_cell := Vector2i(
+				floori(float(scout_snap.get("pos_x", 0.0))),
+				floori(float(scout_snap.get("pos_y", 0.0))))
+			var guard_cells: Array[Vector2i] = []
+			for guard_id in guard_ids:
+				var guard_snap: Dictionary = GrusBridge.unit_position_snapshot(int(guard_id))
+				if guard_snap.has("pos_x") and guard_snap.has("pos_y"):
+					guard_cells.append(Vector2i(
+						floori(float(guard_snap.get("pos_x", 0.0))),
+						floori(float(guard_snap.get("pos_y", 0.0)))))
+			for alien in _alien_views():
+				if not alien.is_visible_in_tree():
+					continue
+				var alien_snap: Dictionary = GrusBridge.unit_position_snapshot(int(alien.get_meta("unit_id", -1)))
+				if not alien_snap.has("pos_x") or not alien_snap.has("pos_y"):
+					continue
+				var cell := Vector2i(
+					floori(float(alien_snap.get("pos_x", 0.0))),
+					floori(float(alien_snap.get("pos_y", 0.0))))
+				if cell.x < 0 or cell.y < 0 or cell.x >= fresh_width \
+						or cell.y * fresh_width + cell.x >= fresh_states.size() \
+						or fresh_states[cell.y * fresh_width + cell.x] != 0 \
+						or cell.y >= fresh_boundary_y:
+					continue
+				if Vector2(cell).distance_to(Vector2(scout_cell)) > 10.0:
+					continue
+				var nearest_guard := INF
+				for guard_cell in guard_cells:
+					nearest_guard = minf(nearest_guard, Vector2(cell).distance_to(Vector2(guard_cell)))
+				if nearest_guard > 10.0:
+					scout_reveal_seen = true
+					break
 		if scout_reveal_seen:
 			break
 		await get_tree().process_frame
@@ -2848,7 +2870,7 @@ func _run() -> void:
 			or _main.command_status.text != str(GrusBridge.command_feedback()):
 		_fail("restart did not consume its own Ready feedback revision")
 		return
-	if not await SmokeHelpers.fixture_views_settled(get_tree()):
+	if not await SmokeHelpers.fixture_views_settled(get_tree(), 600, 20.0):
 		_fail("restart never re-settled to the exact fresh survival fixture")
 		return
 	var fresh_restart_error := SmokeHelpers.fresh_start_error(get_tree())
