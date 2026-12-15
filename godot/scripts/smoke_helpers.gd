@@ -128,6 +128,12 @@ static func fixture_views_settled(tree: SceneTree, frames := 600, timeout_s := 2
 				break
 			resource_ids[resource_id] = true
 		if settled:
+			# Recheck after the awaited frames: success accepted only
+			# inside the caller's bounds, never past them.
+			if budget_msec > 0 and Time.get_ticks_msec() - start_msec > budget_msec:
+				return false
+			if deadline_msec > 0 and Time.get_ticks_msec() >= deadline_msec:
+				return false
 			return true
 	return false
 
@@ -172,6 +178,11 @@ static func wait_new_building_id(tree: SceneTree, before: Dictionary, kind: Stri
 			if id > 0 and not before.has(id) \
 					and str(node.get_meta("building_kind", "")) == kind \
 					and footprint_anchor(node as Node3D) == anchor:
+				# Recheck after any awaited frames before accepting.
+				if budget_msec > 0 and Time.get_ticks_msec() - start_msec > budget_msec:
+					return -1
+				if deadline_msec > 0 and Time.get_ticks_msec() >= deadline_msec:
+					return -1
 				return id
 		await tree.process_frame
 	return -1

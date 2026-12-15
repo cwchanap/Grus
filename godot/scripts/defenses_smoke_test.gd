@@ -9,7 +9,6 @@ const REJECT_OCCUPIED := 10
 
 var _defense_ids: Array[int] = []
 var _outer_ring_ids: Array[int] = []
-var _paid_views_by_id: Dictionary = {}
 var _turret_view_ref: Node3D = null
 var _ring_min := Vector2i.ZERO
 var _ring_max := Vector2i.ZERO
@@ -418,13 +417,11 @@ func _run() -> void:
 	# when the Team-1 building is gone — Team-1 buildings are never
 	# fog-hidden), not from views: a destroyed segment's view is hidden
 	# by the fog pass before it is freed, so view validity lags or never
-	# reports the loss. The health-ratio damage scan stops once damage
-	# is seen; only the snapshot sweep runs every poll.
-	var outer_views_by_id := {}
-	for node in get_tree().get_nodes_in_group("building_views"):
-		outer_views_by_id[int(node.get_meta("building_id", -1))] = node
-	var outer_breach_state := {"damaged": false}
+	# reports the loss. The snapshot sweep runs every poll; its
+	# authoritative health scan stops once damage is seen.
+	var outer_breach_state := {"damaged": false, "polls": 0}
 	if not await _wait_until(func():
+			outer_breach_state["polls"] = int(outer_breach_state["polls"]) + 1
 			_observe_turret(turret_id, crystals_before_wave)
 			var destroyed := false
 			var damaged := bool(outer_breach_state["damaged"])
@@ -434,9 +431,9 @@ func _run() -> void:
 					damaged = true
 					continue
 				if not damaged:
-					var view := outer_views_by_id.get(id) as Node3D
-					if view != null and is_instance_valid(view) \
-							and float(view.call("health_ratio")) < 0.999:
+					var snap: Dictionary = GrusBridge.building_snapshot(id)
+					if int(snap.get("health", -1)) >= 0 \
+							and int(snap.get("health", 0)) < int(snap.get("max_health", 0)):
 						damaged = true
 			outer_breach_state["damaged"] = damaged
 			if destroyed:
@@ -471,28 +468,32 @@ func _run() -> void:
 			return false, 10.0, "no visible alien exposed an authoritative position"):
 		return
 
-	# Phase B1: the inner ring falls — the second breach, carrying the
-	# original breach wait's budget. Phase B2 is the original
-	# post-breach follow-on at its original 20s budget: further damage
-	# on a baseline structure that still survives (paid defence or
-	# core, snapshot present, health below its outer-breach baseline).
-	# Destruction alone never satisfies B2.
+	# Inner destruction is the second breach and SHARES the original
+	# breach envelope with the outer one: one 45s frame budget from the
+	# outer-breach wait's start covers both ring losses — no new breach
+	# allowance. The follow-on after it is the original post-breach
+	# wait at its original 20s budget: subsequent damage on a baseline
+	# structure that still survives (snapshot present, authoritative
+	# health below its outer-breach baseline; paid defence or core).
+	# Destruction alone never satisfies the follow-on.
+	var breach_budget_frames := int(ceilf(45.0 * float(Engine.physics_ticks_per_second)))
+	var breach_left_s := maxf(0.0, float(breach_budget_frames - int(outer_breach_state["polls"])) \
+		/ float(Engine.physics_ticks_per_second))
 	if not await _wait_until(func():
 			_observe_turret(turret_id, crystals_before_wave)
 			for bid in _defense_ids:
 				if GrusBridge.building_snapshot(bid).is_empty():
 					return true
 			return false,
-			45.0, "aliens did not destroy an inner ring defence after the outer breach"):
+			breach_left_s, "aliens did not destroy an inner ring defence within the shared breach envelope"):
 		return
 	if not await _wait_until(func():
 			_observe_turret(turret_id, crystals_before_wave)
 			for bid in _health_at_gate_breach:
-				if GrusBridge.building_snapshot(bid).is_empty():
+				var snap: Dictionary = GrusBridge.building_snapshot(bid)
+				if snap.is_empty():
 					continue
-				var view := _paid_views_by_id.get(bid) as Node3D
-				if view != null and is_instance_valid(view) \
-						and float(view.call("health_ratio")) < float(_health_at_gate_breach[bid]) - 0.001:
+				if int(snap.get("health", -1)) < int(_health_at_gate_breach[bid]):
 					return true
 			return false,
 			20.0, "aliens dealt no further damage to a surviving inner structure or the core after the outer breach"):
@@ -700,19 +701,15 @@ func _all_defenses_complete() -> bool:
 	return true
 
 func _capture_health_at_gate_breach() -> void:
+	# Authoritative baseline: bridge snapshot health at the breach
+	# sample for the core and every paid defence. View ratios are never
+	# captured — a delayed view sync could make damage dealt before the
+	# outer loss look later than it was.
 	_health_at_gate_breach.clear()
-	_paid_views_by_id.clear()
-	var core := _building_view(1)
-	if core != null:
-		_health_at_gate_breach[1] = float(core.call("health_ratio"))
-		_paid_views_by_id[1] = core
-	# Only the paid inner ring's health is compared after the breach —
-	# the seeded outer ring is tracked by loss, never by paid identity.
-	for id in _defense_ids:
-		var view := _building_view(id)
-		if view != null:
-			_health_at_gate_breach[id] = float(view.call("health_ratio"))
-			_paid_views_by_id[id] = view
+	for bid in [1] + _defense_ids:
+		var snap: Dictionary = GrusBridge.building_snapshot(bid)
+		if not snap.is_empty():
+			_health_at_gate_breach[bid] = int(snap.get("health", -1))
 
 func _on_fx_child_entered(node: Node, turret_id: int, crystals_before_wave: int) -> void:
 	if _turret_tracer_seen or not (node is MeshInstance3D and node.mesh is BoxMesh):
