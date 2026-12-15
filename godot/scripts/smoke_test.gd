@@ -10454,8 +10454,12 @@ func _run() -> void:
 	if not GrusBridge.set_sim_speed(20.0):
 		_fail("could not accelerate the radius-steal Wall construction")
 		return
+	# One shared 30s envelope for view-appear + completion (the original
+	# single _wait_until budget), also capped by the smoke-wide deadline:
+	# the completion wait gets only the time the view wait did not use.
+	var steal_wall_deadline := mini(Time.get_ticks_msec() + 30000, _smoke_deadline_msec)
 	var steal_wall_id := await SmokeHelpers.wait_new_building_id(get_tree(),
-		buildings_before_wall, "Wall", wall_anchor, 1200, 30.0, _smoke_deadline_msec)
+		buildings_before_wall, "Wall", wall_anchor, 1200, 30.0, steal_wall_deadline)
 	if steal_wall_id < 0:
 		_fail("the radius-steal Wall view never appeared")
 		return
@@ -10464,7 +10468,7 @@ func _run() -> void:
 			return view != null \
 				and bool(GrusBridge.building_snapshot(steal_wall_id).get("complete", false)) \
 				and SmokeHelpers.building_model_error(view, "Wall", true).is_empty(),
-			30.0, "the placed Wall never completed with its styled model"):
+			_budget_left_s(steal_wall_deadline), "the placed Wall never completed with its styled model"):
 		return
 	var steal_wall := _building_view(steal_wall_id)
 	if steal_wall == null:

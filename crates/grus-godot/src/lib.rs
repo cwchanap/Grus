@@ -868,6 +868,9 @@ impl GrusBridgeNode {
             dict.set("kind", &debug_variant(kind));
             dict.set("team_id", i64::from(team.0));
             dict.set("complete", construction.complete);
+            let (health_current, health_max) = building_health(world, entity);
+            dict.set("health", i64::from(health_current));
+            dict.set("max_health", i64::from(health_max));
             let spec = building_spec(kind);
             let construction_progress = if construction.complete {
                 1.0
@@ -1838,6 +1841,15 @@ fn snapshot_builder_counts(
         return (0, 0);
     }
     builder_counts(world, team, building)
+}
+
+/// Authoritative current/max health for the snapshot payload — the sim's
+/// `Health` component, never the view's cached ratio (a delayed view sync
+/// can make pre-existing damage look later than it is).
+fn building_health(world: &World, entity: Entity) -> (u32, u32) {
+    world
+        .get::<Health>(entity)
+        .map_or((0, 0), |health| (health.current, health.max))
 }
 
 fn combat_attacker_kind_and_id(attacker: CombatTarget) -> (&'static str, u32) {
@@ -3413,6 +3425,26 @@ mod tests {
             (1, 1),
             "the local player's own census stays live"
         );
+    }
+
+    /// The snapshot health read is the sim's authoritative `Health`, not
+    /// a view ratio: a seeded building reports full current health, and
+    /// damage applied to the component is visible immediately.
+    #[test]
+    fn building_health_reads_the_authoritative_component() {
+        let fixture = MapFixture::battlefield();
+        let mut map = fixture.map.clone();
+        let mut world = World::new();
+        seed_skirmish(&mut world, &mut map, &fixture);
+        let rc = world
+            .resource::<BuildingIndex>()
+            .entity(BuildingId(1))
+            .expect("seeded Research Center");
+        let (current, max) = building_health(&world, rc);
+        assert_eq!(current, max, "a fresh seeded building is at full health");
+        assert!(max > 0);
+        world.get_mut::<Health>(rc).unwrap().current -= 1;
+        assert_eq!(building_health(&world, rc), (max - 1, max));
     }
 
     /// The enemy branch of the building fog gate: with the Team-2 base gone,
