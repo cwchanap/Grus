@@ -766,7 +766,7 @@ func _fixture_views_settled() -> bool:
 	var units := get_tree().get_nodes_in_group("unit_views")
 	var buildings := get_tree().get_nodes_in_group("building_views")
 	var resources := get_tree().get_nodes_in_group("resource_views")
-	if units.size() != 4 or buildings.size() != 1 \
+	if units.size() != 4 or buildings.size() != SmokeHelpers.survival_building_count() \
 			or resources.size() != SmokeHelpers.resource_count():
 		return false
 	for unit in units:
@@ -2500,8 +2500,8 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			_fail("production Restart left worker %d with a construction task: %s" % [
 				worker_id, task])
 			return false
-	if get_tree().get_nodes_in_group("building_views").size() != 1:
-		_fail("production Restart did not reseed exactly one building view")
+	if get_tree().get_nodes_in_group("building_views").size() != SmokeHelpers.survival_building_count():
+		_fail("production Restart did not reseed the %d-building survival fixture" % SmokeHelpers.survival_building_count())
 		return false
 	print("GRUS_ECONOMY_CONSTRUCTION_OK cap=%d seconds=%d scrap=%d eta=%d quarter_seconds=%.2f predicted_completion=%.2f last_incomplete=%.2f first_complete=%.2f sample_gap=%.3f staged_coal=%d" % [
 		cap, seconds, scrap_cost, eta, expected_quarter_seconds, predicted_completion,
@@ -3049,7 +3049,7 @@ func _run() -> void:
 		_fail("Research Center view 1 is missing")
 		return
 	var research_center_id := int(research_center.get_meta("building_id"))
-	_building_ids = {1: true}
+	_building_ids = SmokeHelpers.building_ids(get_tree())
 	var builder := _unit_view(4)
 	if builder == null:
 		_fail("builder worker 4 is missing")
@@ -3585,7 +3585,7 @@ func _run() -> void:
 	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
 			"economy fixture did not settle after the hidden reset+start"):
 		return
-	_building_ids = {1: true}
+	_building_ids = SmokeHelpers.building_ids(get_tree())
 	research_center = _building_view(1)
 	builder = _unit_view(4)
 	if research_center == null or builder == null:
@@ -3614,7 +3614,7 @@ func _run() -> void:
 	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
 			"economy fixture did not settle after the construction restart"):
 		return
-	_building_ids = {1: true}
+	_building_ids = SmokeHelpers.building_ids(get_tree())
 	research_center = _building_view(1)
 	research_center_id = int(research_center.get_meta("building_id", -1))
 	builder = _unit_view(4)

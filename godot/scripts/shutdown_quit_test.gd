@@ -293,11 +293,8 @@ func _run() -> void:
 	# Normal restart still reseeds the fixture and returns to Start.
 	_button("HUD/SessionPanel/RestartButton").pressed.emit()
 	_note(await _wait_phase("Start"), "Restart did not return to Start")
-	var reseeded := func() -> bool:
-		return get_tree().get_nodes_in_group("unit_views").size() == 4 \
-			and get_tree().get_nodes_in_group("building_views").size() == 1
-	_note(await _wait_until(reseeded),
-		"Restart did not reseed four worker views and one building view")
+	_note(await SmokeHelpers.fixture_views_settled(get_tree()),
+		"Restart did not reseed the settled survival fixture")
 	_button("HUD/SessionPanel/StartButton").pressed.emit()
 	_note(await _wait_phase("Playing"), "Start after Restart did not enter Playing")
 	_note(await _wait_until(_playing),

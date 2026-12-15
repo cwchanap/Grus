@@ -8,6 +8,9 @@ extends "res://scripts/combat_lifecycle_smoke_test.gd"
 const REJECT_OCCUPIED := 10
 
 var _defense_ids: Array[int] = []
+var _outer_ring_ids: Array[int] = []
+var _paid_views_by_id: Dictionary = {}
+var _turret_view_ref: Node3D = null
 var _ring_min := Vector2i.ZERO
 var _ring_max := Vector2i.ZERO
 var _gate_cell := Vector2i.ZERO
@@ -28,8 +31,20 @@ func _run() -> void:
 	if not GrusBridge.set_sim_speed(20.0):
 		_fail("could not accelerate the defense journey")
 		return
-	if not await _wait_until(_fixture_views_settled, 20.0,
-			"one-base fixture did not settle before defense placement"):
+	if not await SmokeHelpers.fixture_views_settled(get_tree()):
+		_fail("survival fixture did not settle before defense placement")
+		return
+	# The seeded outer ring (the survival fixture's Wall/Gate views),
+	# tracked separately from the paid inner ring this journey builds:
+	# the wave must breach the outer ring before it can touch the inner.
+	for node in get_tree().get_nodes_in_group("building_views"):
+		var kind := str(node.get_meta("building_kind", ""))
+		if kind == "Wall" or kind == "Gate":
+			_outer_ring_ids.append(int(node.get_meta("building_id", -1)))
+	_outer_ring_ids.sort()
+	if _outer_ring_ids.size() != SmokeHelpers.survival_building_count() - 1:
+		_fail("seeded outer ring census is %d, expected %d" % [
+			_outer_ring_ids.size(), SmokeHelpers.survival_building_count() - 1])
 		return
 	if not GrusBridge.start_match():
 		_fail("Start did not enter Playing")
@@ -126,16 +141,12 @@ func _run() -> void:
 
 	if not await _select_worker(builder):
 		return
-	var gate_before := _building_ids_of_kind("Gate").size()
 	if not await _arm_build("Gate"):
 		return
-	var gate_feedback_revision := int(GrusBridge.command_feedback_revision())
-	if not await _place_armed_defense("Gate", _gate_cell, gate_before + 1, 8.0):
+	var gate_id := await _place_armed_defense("Gate", _gate_cell, 8.0)
+	if gate_id < 0:
 		return
-	if not await _wait_until(func(): return _building_ids_of_kind("Gate").size() == gate_before + 1 \
-			and int(GrusBridge.command_feedback_revision()) > gate_feedback_revision,
-			8.0, "Gate placement did not appear through the controller"):
-		return
+	_defense_ids.append(gate_id)
 	if str(_main._placement_kind) != "Gate":
 		_fail("successful Gate placement did not keep placement armed")
 		return
@@ -182,14 +193,15 @@ func _run() -> void:
 	for cell in ring_cells:
 		if cell == _gate_cell:
 			continue
-		var before := _building_ids_of_kind("Wall").size()
-		if not await _place_armed_defense("Wall", cell, before + 1, 8.0):
+		var wall_id := await _place_armed_defense("Wall", cell, 8.0)
+		if wall_id < 0:
 			return
+		_defense_ids.append(wall_id)
 		if str(_main._placement_kind) != "Wall":
 			_fail("successful Wall placement did not keep placement armed")
 			return
-	if _building_ids_of_kind("Wall").size() != ring_cells.size() - 1:
-		_fail("wall ring census is incomplete")
+	if _defense_ids.size() != ring_cells.size():
+		_fail("paid inner ring census is incomplete: %d of %d" % [_defense_ids.size(), ring_cells.size()])
 		return
 
 	# Esc must cancel the armed Wall tool before the normal pause action.
@@ -202,10 +214,6 @@ func _run() -> void:
 		_fail("Esc did not cancel Wall placement while keeping the match Playing and Defense open")
 		return
 
-	var gate_id := _building_ids_of_kind("Gate")[0]
-	_defense_ids.append(gate_id)
-	for id in _building_ids_of_kind("Wall"):
-		_defense_ids.append(id)
 	# One builder constructs every defense sequentially (5 s per wall, 8 s
 	# for the Gate, plus slot walks), so the completion budget is sized for
 	# the builder-paced tail after the last placement, not for a single
@@ -251,12 +259,22 @@ func _run() -> void:
 
 	# This ground goal is outside the one-cell Gate. With the ring closed, a
 	# successful route proves humans traverse the Gate while it is complete.
-	# Automatic staffing can leave the last builder on an outer approach
-	# cell, so any friendly Worker still inside the ring serves the proof.
+	# Stage the builder deterministically inside the paid ring first:
+	# automatic staffing and the concurrent gatherer both move through
+	# the interior, so a transient inside position proves nothing — the
+	# measured move below starts from this settled interior cell.
 	var outside_gate := Vector2i(_gate_cell.x - 2, _gate_cell.y - 1)
-	var traverser := _worker_inside_ring()
+	var inside_cell := Vector2i(_ring_min.x + 1, _ring_min.y + 1)
+	if not GrusBridge.move_units(PackedInt32Array([builder_id]),
+			Vector2(inside_cell.x + 0.5, inside_cell.y + 0.5)):
+		_fail("could not stage the builder inside the paid ring for the traversal proof")
+		return
+	if not await _wait_until(_traversal_settled_inside.bind(builder_id), 15.0,
+			"the builder never settled inside the paid ring before the measured move"):
+		return
+	var traverser := _find_view("unit_views", "unit_id", builder_id)
 	if traverser == null:
-		_fail("no friendly Worker inside the closed ring for the Gate traversal proof")
+		_fail("the staged builder view vanished before the traversal proof")
 		return
 	if not await _select_worker(traverser):
 		return
@@ -310,14 +328,14 @@ func _run() -> void:
 		return
 	if not await _arm_build("GunTurret"):
 		return
-	var turret_before := _building_ids_of_kind("GunTurret").size()
-	if not await _place_armed_defense("GunTurret", turret_anchor, turret_before + 1, 8.0):
+	var turret_id := await _place_armed_defense("GunTurret", turret_anchor, 8.0)
+	if turret_id < 0:
 		return
-	var turret_id := _building_ids_of_kind("GunTurret")[0]
 	if not await _wait_until(_building_complete.bind(turret_id), 20.0,
 			"Gun Turret did not complete before the first wave"):
 		return
 	var done_turret_view := _building_view(turret_id)
+	_turret_view_ref = done_turret_view
 	if done_turret_view == null:
 		_fail("completed Gun Turret view is missing")
 		return
@@ -386,40 +404,61 @@ func _run() -> void:
 	GrusBridge.set_paused(false)
 	var first_launch_msec := int(wave_launch["msec"])
 
-	var breach_state := {"damaged": false}
+	# Two-ring breach, outer loss strictly before inner loss. The
+	# authoritative checks are simulation snapshots, not views: at 20x a
+	# single tick both destroys a defence and carries waiting aliens
+	# through the gap, so entry on the destruction tick is allowed — a
+	# still-live view node would read as "inside before destroyed" for a
+	# poll. Phase A waits for a seeded OUTER segment to fall (any
+	# segment — wall-chewing is the intended fallback, not a
+	# Gate-specific contract) while no alien is inside the paid INNER
+	# ring; phase B then requires further damage to a surviving inner
+	# structure or the core (health captured at the outer breach).
+	# Destruction is read from the authoritative snapshot (empty exactly
+	# when the Team-1 building is gone — Team-1 buildings are never
+	# fog-hidden), not from views: a destroyed segment's view is hidden
+	# by the fog pass before it is freed, so view validity lags or never
+	# reports the loss. The health-ratio damage scan stops once damage
+	# is seen; only the snapshot sweep runs every poll.
+	var outer_views_by_id := {}
+	for node in get_tree().get_nodes_in_group("building_views"):
+		outer_views_by_id[int(node.get_meta("building_id", -1))] = node
+	var outer_breach_state := {"damaged": false, "polls": 0}
 	if not await _wait_until(func():
-			# The authoritative breach check must be the simulation snapshot,
-			# not the view: at 20x a single tick both destroys a defence and
-			# carries waiting aliens through the gap, so a still-live view
-			# node would read as "inside before destroyed" for a poll. The
-			# breach is any ring defence falling — wall-chewing is the
-			# intended fallback, not a Gate-specific contract.
+			_observe_turret(turret_id, crystals_before_wave)
+			# The 392-segment snapshot sweep runs every tenth poll: at
+			# 20x the per-physics-frame sweep saturates the frame and
+			# throttles the march being timed (the wait's sim-time budget
+			# is frame-counted either way, and outer-loss-before-inner
+			# ordering is preserved within each sweep).
+			outer_breach_state["polls"] = int(outer_breach_state["polls"]) + 1
+			if int(outer_breach_state["polls"]) % 10 != 0:
+				return false
 			var destroyed := false
-			var damaged := bool(breach_state["damaged"])
-			for id in _defense_ids:
+			var damaged := bool(outer_breach_state["damaged"])
+			for id in _outer_ring_ids:
 				if GrusBridge.building_snapshot(id).is_empty():
 					destroyed = true
 					damaged = true
 					continue
-				var view := _building_view(id)
-				if view != null and float(view.call("health_ratio")) < 0.999:
-					damaged = true
-			breach_state["damaged"] = damaged
+				if not damaged:
+					var view := outer_views_by_id.get(id) as Node3D
+					if view != null and is_instance_valid(view) \
+							and float(view.call("health_ratio")) < 0.999:
+						damaged = true
+			outer_breach_state["damaged"] = damaged
 			if destroyed:
-				if _health_at_gate_breach.is_empty():
-					_capture_health_at_gate_breach()
-				_observe_turret(turret_id, crystals_before_wave)
+				_capture_health_at_gate_breach()
 				return damaged
 			for alien in _alien_views():
 				if _alien_inside_ring(alien):
-					_fail("alien entered the ring before any defence was destroyed")
+					_fail("alien entered the inner ring before any outer defence was destroyed")
 					return false
-			_observe_turret(turret_id, crystals_before_wave)
 			return false,
-			45.0, "aliens did not AttackMove to and destroy a ring defence"):
+			45.0, "aliens did not AttackMove to and destroy an outer ring defence"):
 		return
-	if not bool(breach_state["damaged"]):
-		_fail("the ring breach was never observed: damaged=%s" % [breach_state["damaged"]])
+	if not bool(outer_breach_state["damaged"]):
+		_fail("the outer ring breach was never observed: damaged=%s" % [outer_breach_state["damaged"]])
 		return
 	if not await _wait_until(func():
 			for alien in _alien_views():
@@ -429,10 +468,26 @@ func _run() -> void:
 			return false, 10.0, "no visible alien exposed an authoritative position"):
 		return
 
+	# Phase B ends when the assault is inside the turret's reach: an
+	# inner paid segment destroyed (snapshot-empty is authoritative for
+	# Team-1 buildings) or the core itself further damaged past the
+	# outer-breach capture. Inner-only damage ends neither — the aliens
+	# are still chewing the paid ring north of the turret's range, and
+	# the crystal window below must start with them in range.
+	var inner_poll := {"n": 0}
 	if not await _wait_until(func():
 			_observe_turret(turret_id, crystals_before_wave)
-			return _post_breach_damage_seen(),
-			20.0, "aliens stopped attacking after the Gate breach instead of damaging another structure"):
+			inner_poll["n"] = int(inner_poll["n"]) + 1
+			if int(inner_poll["n"]) % 5 != 0:
+				return false
+			for id in _defense_ids:
+				if GrusBridge.building_snapshot(id).is_empty():
+					return true
+			var core := _paid_views_by_id.get(1) as Node3D
+			return core != null and is_instance_valid(core) \
+				and _health_at_gate_breach.has(1) \
+				and float(core.call("health_ratio")) < float(_health_at_gate_breach[1]) - 0.001,
+			45.0, "aliens stopped attacking after the outer breach instead of destroying an inner defence or damaging the core"):
 		return
 	if not await _wait_until(func():
 			_observe_turret(turret_id, crystals_before_wave)
@@ -483,14 +538,6 @@ func _perimeter_cells() -> Array[Vector2i]:
 		cells.append(Vector2i(_ring_max.x, y))
 	return cells
 
-func _building_ids_of_kind(kind: String) -> Array[int]:
-	var ids: Array[int] = []
-	for node in get_tree().get_nodes_in_group("building_views"):
-		if str(node.get_meta("building_kind", "")) == kind:
-			ids.append(int(node.get_meta("building_id", -1)))
-	ids.sort()
-	return ids
-
 func _other_friendly_worker(excluding_id: int) -> Node3D:
 	var candidate: Node3D = null
 	for node in get_tree().get_nodes_in_group("unit_views"):
@@ -502,23 +549,6 @@ func _other_friendly_worker(excluding_id: int) -> Node3D:
 				or int(node.get_meta("unit_id", -1)) < int(candidate.get_meta("unit_id", -1)):
 			candidate = node as Node3D
 	return candidate
-
-## Any live friendly Worker standing inside the closed ring — the traversal
-## proof needs a human inside, and automatic staffing can leave the last
-## builder on an outer approach cell.
-func _worker_inside_ring() -> Node3D:
-	for node in get_tree().get_nodes_in_group("unit_views"):
-		var view := node as Node3D
-		if view == null or str(view.get_meta("unit_kind", "")) != "Worker" \
-				or int(view.get_meta("team_id", -1)) != 1:
-			continue
-		# The rendered transform lags the authoritative tick and automatic
-		# staffing can leave builders walking across the ring edge, so pick by
-		# the sim position the settle check actually reads.
-		var snapshot: Dictionary = GrusBridge.unit_task_snapshot(int(view.get_meta("unit_id", -1)))
-		if view.is_visible_in_tree() and _snapshot_inside_ring(snapshot):
-			return view
-	return null
 
 ## The authoritative snapshot says the unit is settled for the measured move:
 ## `Idle`, no `MoveOrder` (`move_goal_x`/`move_goal_y` are -1), and its sim
@@ -567,26 +597,45 @@ func _wait_for_gatherer_settled(worker: Node3D, source: Node3D, timeout_s: float
 			return int(settled["frames"]) >= 2,
 		timeout_s, "independent Worker did not settle beside the visible Scrap source")
 
-func _place_armed_defense(kind: String, cell: Vector2i, expected_count: int, timeout_s: float) -> bool:
+## The paid placement's identity: the one live view whose ID is absent
+## from the pre-command baseline, of the requested kind, at the intended
+## footprint. The seeded outer ring's IDs are always in the baseline, so
+## a seeded segment can never satisfy a paid-placement check. -1 absent.
+func _new_defense_id(kind: String, cell: Vector2i, before_ids: Dictionary) -> int:
+	for node in get_tree().get_nodes_in_group("building_views"):
+		var id := int(node.get_meta("building_id", -1))
+		if id > 0 and not before_ids.has(id) \
+				and str(node.get_meta("building_kind", "")) == kind \
+				and SmokeHelpers.footprint_anchor(node as Node3D) == cell:
+			return id
+	return -1
+
+## Places one armed defense and returns its paid building ID (or -1 via
+## the _fail paths, which quit). The baseline ID set is captured before
+## the first click of this attempt, so retries inside the attempt still
+## match only the placement they issued.
+func _place_armed_defense(kind: String, cell: Vector2i, timeout_s: float) -> int:
 	# The placement polls (request drain, census, view sync) must not burn
 	# march seconds: at 20x each awaited physics step advances ~1 sim-s under
 	# the windowed renderer, which is how 29 placements once consumed the
 	# whole 300-s wave preparation. Slow the whole armed-placement attempt to
 	# 1x; every buffered click inside already rides 1x on its own. The _fail
 	# paths quit the process, so only the success paths restore the march.
+	var before_ids := SmokeHelpers.building_ids(get_tree())
 	var march := _slow_for_input()
 	var deadline_msec := Time.get_ticks_msec() + int(timeout_s * 1000.0)
 	var last_preview: Dictionary = {}
 	while Time.get_ticks_msec() < deadline_msec:
-		if _building_ids_of_kind(kind).size() >= expected_count:
+		var placed_id := _new_defense_id(kind, cell, before_ids)
+		if placed_id > 0:
 			_restore_march(march)
-			return true
+			return placed_id
 		last_preview = GrusBridge.placement_preview(kind, cell.x, cell.y)
 		if not bool(last_preview.get("valid", false)):
 			var reject_code := int(last_preview.get("reject_code", -1))
 			if reject_code != REJECT_OCCUPIED:
 				_fail("%s preview at %s failed with non-transient code %d: %s" % [kind, cell, reject_code, last_preview])
-				return false
+				return -1
 			await get_tree().physics_frame
 			continue
 
@@ -597,26 +646,28 @@ func _place_armed_defense(kind: String, cell: Vector2i, expected_count: int, tim
 				await get_tree().physics_frame
 			if not _main._pending_placement_requests.is_empty():
 				_fail("%s placement at %s never returned an authoritative result" % [kind, cell])
-				return false
-			if _building_ids_of_kind(kind).size() >= expected_count:
+				return -1
+			placed_id = _new_defense_id(kind, cell, before_ids)
+			if placed_id > 0:
 				_restore_march(march)
-				return true
+				return placed_id
 			var feedback := str(_main.command_status.text)
 			if feedback == "Command accepted":
 				while Time.get_ticks_msec() < deadline_msec \
-						and _building_ids_of_kind(kind).size() < expected_count:
+						and _new_defense_id(kind, cell, before_ids) < 0:
 					await get_tree().physics_frame
-				if _building_ids_of_kind(kind).size() >= expected_count:
+				placed_id = _new_defense_id(kind, cell, before_ids)
+				if placed_id > 0:
 					_restore_march(march)
-					return true
+					return placed_id
 				var orphan_preview: Dictionary = GrusBridge.placement_preview(kind, cell.x, cell.y)
-				_fail("simulation accepted %s placement at %s but its view never appeared (views=%s preview_now=%s feedback=%s)" % [
-					kind, cell, _building_ids_of_kind(kind), orphan_preview,
+				_fail("simulation accepted %s placement at %s but its view never appeared (paid_id=%d preview_now=%s feedback=%s)" % [
+					kind, cell, placed_id, orphan_preview,
 					GrusBridge.command_feedback()])
-				return false
+				return -1
 			if feedback != "Command rejected (Occupied)":
 				_fail("%s placement at %s was rejected: %s" % [kind, cell, feedback])
-				return false
+				return -1
 		else:
 			var status := str(_main.command_status.text)
 			last_preview = GrusBridge.placement_preview(kind, cell.x, cell.y)
@@ -629,10 +680,10 @@ func _place_armed_defense(kind: String, cell: Vector2i, expected_count: int, tim
 				await get_tree().physics_frame
 				continue
 			_fail("%s placement at %s was not queued: %s; preview=%s" % [kind, cell, status, last_preview])
-			return false
+			return -1
 
 	_fail("%s placement at %s did not become valid and reach the simulation: %s" % [kind, cell, last_preview])
-	return false
+	return -1
 
 func _all_defenses_complete() -> bool:
 	for id in _defense_ids:
@@ -642,29 +693,19 @@ func _all_defenses_complete() -> bool:
 
 func _capture_health_at_gate_breach() -> void:
 	_health_at_gate_breach.clear()
+	_paid_views_by_id.clear()
 	var core := _building_view(1)
 	if core != null:
 		_health_at_gate_breach[1] = float(core.call("health_ratio"))
-	for id in _building_ids_of_kind("Wall"):
+		_paid_views_by_id[1] = core
+	# Only the paid inner ring's health is compared after the breach —
+	# the seeded outer ring is tracked by loss, never by paid identity.
+	for id in _defense_ids:
 		var view := _building_view(id)
 		if view != null:
 			_health_at_gate_breach[id] = float(view.call("health_ratio"))
+			_paid_views_by_id[id] = view
 
-func _post_breach_damage_seen() -> bool:
-	var core := _building_view(1)
-	if core == null and _health_at_gate_breach.has(1):
-		return true
-	if core != null and _health_at_gate_breach.has(1) \
-			and float(core.call("health_ratio")) < float(_health_at_gate_breach[1]) - 0.001:
-		return true
-	for key in _health_at_gate_breach:
-		var id := int(key)
-		if id == 1:
-			continue
-		var view := _building_view(id)
-		if view == null or float(view.call("health_ratio")) < float(_health_at_gate_breach[id]) - 0.001:
-			return true
-	return false
 func _on_fx_child_entered(node: Node, turret_id: int, crystals_before_wave: int) -> void:
 	if _turret_tracer_seen or not (node is MeshInstance3D and node.mesh is BoxMesh):
 		return
@@ -674,7 +715,10 @@ func _on_fx_child_entered(node: Node, turret_id: int, crystals_before_wave: int)
 	_observe_turret.call_deferred(turret_id, crystals_before_wave)
 
 func _observe_turret(turret_id: int, crystals_before_wave: int) -> void:
-	var turret := _building_view(turret_id)
+	var turret := _turret_view_ref
+	if turret == null or not is_instance_valid(turret):
+		turret = _building_view(turret_id)
+		_turret_view_ref = turret
 	if not _turret_tracer_seen and is_instance_valid(turret) and _turret_tracer_from(turret):
 		_turret_tracer_seen = true
 	if not _turret_crystal_kill_seen \

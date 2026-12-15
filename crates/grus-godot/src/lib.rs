@@ -26,8 +26,9 @@ use grus_sim::{
     WorkerTask, active_phase, apply_player_command, benchmark_building_count, builder_counts,
     clear_match_world, explored_by, extend_with_benchmark_workload, gameplay_active,
     idle_worker_ids, live_alien_ids, population_cap, population_used, produces, refresh_visibility,
-    research_points, research_rate, resolve_target, seed_skirmish, set_paused, start_match,
-    step_tick, surface_efficiency, target_eligible, unlock_points, validate_placement, visible_to,
+    research_points, research_rate, resolve_target, seed_skirmish, seed_survival, set_paused,
+    start_match, step_tick, surface_efficiency, survival_building_count, target_eligible,
+    unlock_points, validate_placement, visible_to,
 };
 
 #[cfg(feature = "e2e")]
@@ -619,6 +620,14 @@ impl GrusBridgeNode {
     #[func]
     fn benchmark_building_count(&self) -> i64 {
         benchmark_building_count() as i64
+    }
+
+    /// The survival fixture census `setup_fixture`/`reset_fixture` seed
+    /// (bare base + starting wall ring) — smokes assert settled building
+    /// views against this instead of a copied literal.
+    #[func]
+    fn survival_building_count(&self) -> i64 {
+        survival_building_count() as i64
     }
 
     #[func]
@@ -1855,7 +1864,7 @@ fn setup_fixture(world: &mut World) {
     if world.get_resource::<UnitIndex>().is_some() {
         return;
     }
-    seed_match_world(world);
+    seed_match_world(world, seed_survival);
     // Normal Godot setup boots into Start; start_match opens gameplay.
     world.insert_resource(MatchSession {
         phase: MatchPhase::Start,
@@ -1863,15 +1872,17 @@ fn setup_fixture(world: &mut World) {
 }
 
 /// The one shared match seed path for boot, restart and the benchmark:
-/// seeds the authored skirmish, inserts the map, and inserts fresh Team-1
-/// fog with an initial refresh. Deliberately does NOT insert a
-/// `MatchSession` — normal callers add `Start`; the benchmark stays
-/// session-free so the missing session (Playing forever) can never freeze
-/// the load.
-fn seed_match_world(world: &mut World) {
+/// seeds with the caller's seed function (normal setup/reset use
+/// `seed_survival` — bare base plus the completed starting wall ring;
+/// the benchmark keeps the bare `seed_skirmish` base and extends it),
+/// inserts the map, and inserts fresh Team-1 fog with an initial
+/// refresh. Deliberately does NOT insert a `MatchSession` — normal
+/// callers add `Start`; the benchmark stays session-free so the missing
+/// session (Playing forever) can never freeze the load.
+fn seed_match_world(world: &mut World, seed: fn(&mut World, &mut GridMap, &MapFixture)) {
     let fixture = MapFixture::battlefield();
     let mut map = fixture.map.clone();
-    seed_skirmish(world, &mut map, &fixture);
+    seed(world, &mut map, &fixture);
     world.insert_resource(map);
     insert_fresh_visibility(world);
 }
@@ -2396,7 +2407,7 @@ fn update_worker_view_states(world: &mut World) {
 
 fn reset_fixture_world(world: &mut World) {
     clear_gameplay_world(world);
-    seed_match_world(world);
+    seed_match_world(world, seed_survival);
     // A normal-skirmish restart returns the session to Start — fogged with a
     // fresh exploration state, same as a first boot.
     world.insert_resource(MatchSession {
@@ -2411,8 +2422,9 @@ fn reset_fixture_world(world: &mut World) {
 fn reset_benchmark_world(world: &mut World) {
     clear_gameplay_world(world);
     // The benchmark always measures the authored load fixture through the
-    // one ordinary start seed path.
-    seed_match_world(world);
+    // one ordinary start seed path — the bare base only, never the
+    // survival starting ring.
+    seed_match_world(world, seed_skirmish);
     // The benchmark extends the normal seed with the pure mixed workload —
     // roster, staging and initial orders belong to grus-sim — and inserts
     // no session: the missing session reads as Playing forever, which is
@@ -3048,7 +3060,10 @@ mod tests {
             start.research_center_anchor,
             "boot seeds the authored human core"
         );
-        assert_eq!(world.resource::<BuildingIndex>().iter().count(), 1);
+        assert_eq!(
+            world.resource::<BuildingIndex>().iter().count(),
+            survival_building_count()
+        );
         assert!(world.resource::<TeamEconomy>().0.contains_key(&TeamId(1)));
         assert!(!world.resource::<TeamEconomy>().0.contains_key(&TeamId(2)));
     }
@@ -3727,7 +3742,10 @@ mod tests {
             .map(|(id, _)| id.0)
             .collect();
         building_ids.sort_unstable();
-        assert_eq!(building_ids, vec![1]);
+        assert_eq!(
+            building_ids,
+            (1..=survival_building_count() as u32).collect::<Vec<u32>>()
+        );
 
         assert_eq!(
             world.resource::<ResourceIndex>().iter().count(),
@@ -3954,6 +3972,64 @@ mod tests {
             world.resource::<ResourceIndex>().iter().count(),
             RESOURCES.len()
         );
+        assert_eq!(
+            world.resource::<BuildingIndex>().iter().count(),
+            benchmark_building_count()
+        );
+        assert_eq!(
+            world.resource::<TeamEconomy>().0[&TeamId(1)].stockpile.coal,
+            400
+        );
+        assert_eq!(world.resource::<IdAllocator>().next_building, 147);
+    }
+
+    /// Survival → benchmark → survival through the bridge reset seam:
+    /// each leg reseeds clean indexes and fog with no residual buildings
+    /// from the previous leg.
+    #[test]
+    fn survival_benchmark_survival_resets_leave_no_residual_buildings() {
+        fn fog_is_fresh(world: &World) {
+            let map = world.resource::<GridMap>();
+            let states = world.resource::<VisibilityMap>().packed_cell_states(
+                TeamId(1),
+                map.width(),
+                map.height(),
+            );
+            let width = map.width();
+            let rc = MapFixture::team_starts()[0].research_center_anchor;
+            assert_eq!(states[(rc.y * width + rc.x) as usize], 2);
+            let entry = EntryZone::North.anchor();
+            assert_eq!(states[(entry.y * width + entry.x) as usize], 0);
+        }
+
+        let mut world = World::new();
+        setup_fixture(&mut world);
+        assert_fixture_restored(&world);
+        fog_is_fresh(&world);
+
+        reset_benchmark_world(&mut world);
+        assert!(world.get_resource::<MatchSession>().is_none());
+        let mut teams = [0usize, 0usize];
+        for (_, entity) in world.resource::<UnitIndex>().iter() {
+            let unit = world.get::<Unit>(*entity).unwrap();
+            teams[(unit.team.0 - 1) as usize] += 1;
+        }
+        assert_eq!(teams, [50, 150]);
+        assert_eq!(
+            world.resource::<BuildingIndex>().iter().count(),
+            benchmark_building_count()
+        );
+        assert_eq!(
+            world.resource::<TeamEconomy>().0[&TeamId(1)].stockpile.coal,
+            400
+        );
+        assert_eq!(world.resource::<IdAllocator>().next_building, 147);
+        fog_is_fresh(&world);
+
+        reset_fixture_world(&mut world);
+        assert_fixture_restored(&world);
+        assert_eq!(world.resource::<IdAllocator>().next_building, 398);
+        fog_is_fresh(&world);
     }
 
     /// Boundary contract for the actual `map_layout_snapshot` payload —
