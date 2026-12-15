@@ -3267,39 +3267,47 @@ func _clear_click_point(viewport_size: Vector2, main: Node) -> Vector2:
 			return point
 	return Vector2.INF
 
-## Scan the screen column above a transit worker's ground projection for a
+## Scan the screen patch above a transit worker's ground projection for a
 ## Gate-beam pixel in the bug regime: a real art hit whose depth sits
 ## strictly between the worker's own mesh hit and its +0.15 feet anchor —
 ## beam nearer than the feet rule's reference but behind the visible body.
-## The qualifying band is only a few pixels tall, so the caller re-derives
-## the pick right before the verdict click and takes the run's middle row —
-## the freshest sample the frame allows, not an interior-margin guess.
+## Any mesh-covered pixel counts, not just the centre column: the centre
+## ray grazes the silhouette edge within a float-rounding stride across
+## arches (ARM passes, x86 CI missed deterministically), so scan a small
+## patch and keep the qualifying pixel with the deepest margin on BOTH
+## bounds — the 0.15 depth margins themselves are the contract and stay
+## exactly as the controller compares them. The caller re-derives the
+## pick right before the verdict click.
 ## Returns [screen_point, gate_depth, unit_depth] or [] when no such pixel
 ## exists at this position.
 func _beam_overlap_pick(transit_view: Node3D, transit_model: Node3D,
 		camera: Camera3D, main: Node, gate_view: Node3D) -> Array:
 	var feet_screen: Vector2 = camera.unproject_position(transit_view.global_position)
-	var run: Array = []
-	for dy in range(4, 40, 3):
-		var candidate := feet_screen + Vector2(0.0, -float(dy))
-		var ray_o := camera.project_ray_origin(candidate)
-		var ray_d := camera.project_ray_normal(candidate)
-		var hit: Dictionary = main.call("_building_hit_at", candidate, 1)
-		if hit.get("view") != gate_view:
-			continue
-		var gate_depth := float(hit.get("depth", INF))
-		var unit_depth := float(main.call("_model_ray_hit_depth",
-				transit_model, ray_o, ray_d))
-		if gate_depth >= INF or unit_depth < 0.0 \
-				or gate_depth - unit_depth < 0.15:
-			continue
-		var anchor := (transit_view.global_position \
-				+ Vector3(0.0, 0.15, 0.0) - ray_o).dot(ray_d)
-		if gate_depth < anchor:
-			run.append([candidate, gate_depth, unit_depth])
-	if run.is_empty():
-		return []
-	return run[int(run.size() / 2)]
+	var best: Array = []
+	var best_margin := -INF
+	for dx in [-6.0, -3.0, 0.0, 3.0, 6.0]:
+		for dy in range(3, 43, 3):
+			var candidate := feet_screen + Vector2(dx, -float(dy))
+			var ray_o := camera.project_ray_origin(candidate)
+			var ray_d := camera.project_ray_normal(candidate)
+			var hit: Dictionary = main.call("_building_hit_at", candidate, 1)
+			if hit.get("view") != gate_view:
+				continue
+			var gate_depth := float(hit.get("depth", INF))
+			var unit_depth := float(main.call("_model_ray_hit_depth",
+					transit_model, ray_o, ray_d))
+			if gate_depth >= INF or unit_depth < 0.0 \
+					or gate_depth - unit_depth < 0.15:
+				continue
+			var anchor := (transit_view.global_position \
+					+ Vector3(0.0, 0.15, 0.0) - ray_o).dot(ray_d)
+			if gate_depth >= anchor:
+				continue
+			var margin := minf(gate_depth - unit_depth - 0.15, anchor - gate_depth)
+			if margin > best_margin:
+				best_margin = margin
+				best = [candidate, gate_depth, unit_depth]
+	return best
 
 func _assert_overlapping_building_pick(main: Node, camera: Camera3D, viewport_size: Vector2) -> bool:
 	var point := viewport_size * 0.5
@@ -11057,18 +11065,28 @@ func _run() -> void:
 	# Worker parked just inside its rear half projects its upper body over
 	# beam pixels the beam can be nearer than the feet anchor yet still sit
 	# behind — the one place the feet-reference rule could hand the click to
-	# the Gate although the Worker's mesh occludes the beam there. March the
-	# Worker through the corridor at 0.05x and, per physics frame inside
-	# that band, scan its screen column for a beam pixel its mesh covers —
-	# the verdict click fires only on a pick re-derived at the post-deselect
-	# position (the run's middle row), so march drift can never slide the
-	# ray off the mesh edge into the anchor rule it is meant to discriminate. The
-	# deselection click first empties the selection so the verdict can only
-	# ever come from the beam click itself, never a stale selection.
+	# the Gate although the Worker's mesh occludes the beam there. Sample
+	# the parked position the corridor leg just left the Worker in (the
+	# march starts there, so the first in-band scan is the parked scan) and
+	# then both march directions through the corridor at 0.05x, scanning
+	# once per distinct view position inside the Gate cell per direction:
+	# rescanning the same interpolated transform every frame only starves
+	# a slow host. (The parked sample is also the arch-stable one: the
+	# walk bob/waddle settle to zero at rest, and a north/south march
+	# never flips the sprite, so rest geometry depends only on position.) The
+	# verdict click fires only on a pick re-derived at the post-deselect
+	# position, so march drift can never slide the ray off the mesh edge
+	# into the anchor rule it is meant to discriminate. The deselection
+	# click first empties the selection so the verdict can only ever come
+	# from the beam click itself, never a stale selection.
 	var beam_verdict := false
 	var beam_gate_depth := -1.0
 	var beam_unit_depth := -1.0
 	var beam_click := Vector2.INF
+	var beam_scans := 0
+	var beam_last_scan_pos := Vector2.INF
+	var beam_z_min := INF
+	var beam_z_max := -INF
 	if not GrusBridge.set_sim_speed(0.05):
 		_fail("could not slow the sim for the beam-overlap transit")
 		return
@@ -11085,21 +11103,29 @@ func _run() -> void:
 				minf(10.0, _budget_left_s(beam_deadline)),
 				"the beam-overlap transit move was not accepted by the sim"):
 			return
+		# Each direction rescans: the walk-bob phase at a given position
+		# differs northbound vs southbound, so samples are not shared.
+		beam_last_scan_pos = Vector2.INF
 		while not beam_verdict and Time.get_ticks_msec() < beam_deadline:
 			var transit_view := _unit_view(gate_worker_id)
 			if transit_view == null:
 				break
 			var transit_z := transit_view.global_position.z
-			# The scan ends with the transit itself: once the worker crosses
-			# the beam band's far edge (or its accepted route ends early) no
-			# beam-cover pixel remains reachable this direction — sampling
-			# the parked or passing worker to the deadline would only starve
-			# the other direction's own march.
-			if (beam_goal.y < gate_center.y and transit_z <= gate_center.y - 0.55) \
-					or (beam_goal.y > gate_center.y and transit_z >= gate_center.y + 0.1) \
-					or _unit_idle(transit_view):
-				break
-			if transit_z > gate_center.y - 0.55 and transit_z < gate_center.y + 0.1:
+			var transit_pos := Vector2(transit_view.global_position.x, transit_z)
+			# Scan once per distinct position inside the whole Gate cell
+			# (gate_center is the cell centre, so the cell is ±0.5; the
+			# north edge keeps the previous -0.55 reach): the first scan
+			# of a march is the parked position the corridor leg left, and
+			# positions the interpolated view merely repeats between
+			# scans would only re-derive the identical pick at full cost.
+			var in_beam_band := transit_z > gate_center.y - 0.55 \
+					and transit_z < gate_center.y + 0.5
+			if in_beam_band and (beam_last_scan_pos == Vector2.INF \
+					or transit_pos.distance_to(beam_last_scan_pos) >= 0.05):
+				beam_last_scan_pos = transit_pos
+				beam_scans += 1
+				beam_z_min = minf(beam_z_min, transit_z)
+				beam_z_max = maxf(beam_z_max, transit_z)
 				var transit_model := transit_view.get_node_or_null("Model") as Node3D
 				if transit_model != null:
 					var beam_pick := _beam_overlap_pick(transit_view, transit_model,
@@ -11148,6 +11174,14 @@ func _run() -> void:
 							_fail("the beam-overlap click selected neither the corridor Worker nor the Gate (beam=%.3f worker=%.3f units=%s building=%s)" % [
 								beam_gate_depth, beam_unit_depth, str(main.selected_ids), str(main.selected_building_id)])
 							return
+			# The transit ends at the far cell edge (or when the accepted
+			# route ends early): sampling past it would only starve the
+			# other direction's own march. An idle worker inside the band
+			# was scanned above at this same position before breaking.
+			if (beam_goal.y < gate_center.y and transit_z <= gate_center.y - 0.55) \
+					or (beam_goal.y > gate_center.y and transit_z >= gate_center.y + 0.5) \
+					or _unit_idle(transit_view):
+				break
 			await get_tree().physics_frame
 	if not GrusBridge.stop_units(PackedInt32Array([gate_worker_id])):
 		_fail("the beam-overlap stop was not queued")
@@ -11156,7 +11190,8 @@ func _run() -> void:
 		_fail("could not restore sim speed after the beam-overlap click")
 		return
 	if not beam_verdict:
-		_fail("the corridor transits never produced a Worker-in-front-of-beam overlap pixel")
+		_fail("the corridor transits never produced a Worker-in-front-of-beam overlap pixel (scans=%d sampled_z=[%.2f,%.2f] gate_z=%.2f)" % [
+			beam_scans, beam_z_min, beam_z_max, gate_center.y])
 		return
 	if not await _wait_until(_unit_idle.bind(gate_worker), 10.0,
 			"the corridor worker never idled after the beam-overlap stop"):
