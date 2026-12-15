@@ -75,12 +75,20 @@ pub struct AttackCooldown(pub f32);
 /// the flood without a map change, so crowded-siege recovery keeps its
 /// next-tick behavior. Empty for unit pursuits, whose cell check above is
 /// their whole validity.
+///
+/// `sealed` distinguishes a fully sealed pursuit (no approach slot
+/// reachable even ignoring reservations) from a reservation-dependent
+/// one (some reserved slot was reachable, so freeing it reopens the
+/// pursuit). Only sealed stamps make the wave director treat the alien
+/// as retry-eligible for retargeting; a reservation-dependent stamp
+/// leaves the alien's attack order waiting for the slot to free.
 #[derive(Component, Clone, Debug, PartialEq)]
 pub(crate) struct PursuitBlocked {
     pub target: CombatTarget,
     pub cell: GridPos,
     pub revision: u64,
     pub slots: Vec<GridPos>,
+    pub sealed: bool,
 }
 
 /// One hit recorded during a single combat tick: attacker/target identity,
@@ -719,6 +727,7 @@ fn pursue(
                         cell: target_cell,
                         revision: map.revision(),
                         slots: Vec::new(),
+                        sealed: true,
                     });
                 }
             }
@@ -843,12 +852,18 @@ fn pursue(
             // later ticks skip the flood while the candidate set stays
             // within them, a freed slot outside the set reopens it
             // without a map change, and a revision change reopens it
-            // regardless.
+            // regardless. `sealed` records whether every static slot was
+            // unreachable (fully sealed) or only the unreserved
+            // candidates were (reservation-dependent).
+            let sealed = approach_slots(map, footprint, &HashSet::new(), usize::MAX)
+                .iter()
+                .all(|slot| !reached(*slot));
             world.entity_mut(attacker).insert(PursuitBlocked {
                 target,
                 cell: footprint.anchor,
                 revision: map.revision(),
                 slots: flood_candidates,
+                sealed,
             });
         }
     }

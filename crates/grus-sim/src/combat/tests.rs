@@ -3222,8 +3222,8 @@ fn crowded_siege_pursuit_with_unreachable_candidates_stamps_and_recovers_on_slot
     assert!(
         world
             .get::<PursuitBlocked>(attacker)
-            .is_some_and(|blocked| blocked.revision == map.revision()),
-        "candidates proven unreachable must stamp the pursuit"
+            .is_some_and(|blocked| { blocked.revision == map.revision() && !blocked.sealed }),
+        "candidates proven unreachable must stamp the pursuit as reservation-dependent"
     );
     assert!(world.get::<MoveOrder>(attacker).is_none());
 

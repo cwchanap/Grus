@@ -412,12 +412,16 @@ fn retry_stranded_aliens(world: &mut World, map: &mut GridMap) {
             .get::<MoveOrder>(entity)
             .is_some_and(|order| order.last_failed_replan == Some(map.revision()));
         // A pursuit proven sealed at this revision (target alive and
-        // visible but unreachable) produces no MoveOrder, so it must not
-        // count as busy on its CombatOrder alone — the alien stays
-        // retry-eligible for a reachable retarget.
+        // visible but every approach slot unreachable) produces no
+        // MoveOrder, so it must not count as busy on its CombatOrder
+        // alone — the alien stays retry-eligible for a reachable
+        // retarget. A reservation-dependent stamp (some reserved slot
+        // reachable) does not qualify: the alien's attack order waits
+        // for the slot to free instead of being replaced here, which
+        // would clear the stamp and re-pay the flood on reacquisition.
         let pursuit_blocked = world
             .get::<PursuitBlocked>(entity)
-            .is_some_and(|blocked| blocked.revision == map.revision());
+            .is_some_and(|blocked| blocked.revision == map.revision() && blocked.sealed);
         let combat_order = world.get::<CombatOrder>(entity);
         // An accepted fallback `AttackMove` stays targetless until combat
         // acquisition sees the structure: while the alien waits on the
