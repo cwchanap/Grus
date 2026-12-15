@@ -10914,10 +10914,40 @@ func _run() -> void:
 		_fail("the direct gate crossing cell was not assignable; a neighbour cannot prove the corridor route: verdict=%s snapshot=%s" % [
 			crossing_verdict, str(goal_snapshot)])
 		return
+	# Entry evidence is authoritative-sim, not the exact view center: a
+	# separation push or a starved host's sampling can keep the closest
+	# sampled approach ~0.35 from the center (CI x86 Linux timed out on the
+	# old 0.15 view-center radius while the local run passed). Accept the
+	# worker inside the Gate cell within 0.45 of the cell center — the same
+	# radius the stop-inside leg below requires, so the stop can hold — or
+	# the legacy 0.15 view-center sample, or a segment between consecutive
+	# authoritative samples that crosses the whole Gate cell (prev sample
+	# not yet north of it, current sample north): that straddle is the only
+	# evidence left when a starved host samples past cell occupancy.
+	var gate_cell_center := Vector2(float(gate_anchor.x) + 0.5, float(gate_anchor.y) + 0.5)
+	var corridor_prev := {"pos": Vector2.INF}
 	if not await _wait_until(func():
 			var snap: Dictionary = GrusBridge.unit_task_snapshot(gate_worker_id)
 			var sim_pos := Vector2(float(snap.get("pos_x", 0.0)), float(snap.get("pos_y", 0.0)))
-			return sim_pos.distance_to(Vector2(gate_center.x, gate_center.y)) <= 0.15,
+			var prev_pos: Vector2 = corridor_prev["pos"]
+			corridor_prev["pos"] = sim_pos
+			var in_gate_cell := Vector2i(floori(sim_pos.x), floori(sim_pos.y)) == gate_anchor
+			if in_gate_cell and sim_pos.distance_to(gate_cell_center) <= 0.45:
+				return true
+			if sim_pos.distance_to(Vector2(gate_center.x, gate_center.y)) <= 0.15:
+				return true
+			if prev_pos != Vector2.INF and prev_pos.y >= float(gate_anchor.y) \
+					and sim_pos.y < float(gate_anchor.y):
+				var gate_rect := Rect2(Vector2(gate_anchor), Vector2.ONE)
+				var corners := [gate_rect.position,
+					gate_rect.position + Vector2(1.0, 0.0),
+					gate_rect.position + Vector2.ONE,
+					gate_rect.position + Vector2(0.0, 1.0)]
+				for edge in 4:
+					if Geometry2D.segment_intersects_segment(prev_pos, sim_pos,
+							corners[edge], corners[(edge + 1) % 4]) != null:
+						return true
+			return false,
 			10.0, "the crossing worker never entered the Gate corridor",
 			func():
 				var view := _unit_view(gate_worker_id)
