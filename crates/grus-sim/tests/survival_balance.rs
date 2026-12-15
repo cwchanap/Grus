@@ -7,7 +7,7 @@ use grus_sim::{
     AttackCooldown, Building, BuildingId, BuildingIndex, BuildingKind, CombatEvents, CombatTarget,
     Footprint, GridMap, GridPos, HeatState, MapFixture, MatchPhase, MatchResult, MatchSession,
     SIM_STEP_SECONDS, TIMER_BOUNDARY_EPSILON_SECONDS, TeamId, UnitIndex, UnitKind, VisibilityMap,
-    WaveState, WorkerTask, active_phase, living_research_core, seed_skirmish, sorted_unit_ids,
+    WaveState, WorkerTask, active_phase, living_research_core, seed_survival, sorted_unit_ids,
     spawn_completed_building, start_match, step_heat, step_tick, surface_efficiency, wave_deadline,
 };
 
@@ -80,7 +80,7 @@ fn reference_defense() -> (World, GridMap, [BuildingId; 2]) {
     let fixture = MapFixture::battlefield();
     let mut map = fixture.map.clone();
     let mut world = World::new();
-    seed_skirmish(&mut world, &mut map, &fixture);
+    seed_survival(&mut world, &mut map, &fixture);
 
     world.insert_resource(VisibilityMap::default());
     world.insert_resource(MatchSession {
@@ -150,7 +150,7 @@ fn reference_defense_layout_is_legal_and_fully_heated() {
     }
 
     let index = world.resource::<BuildingIndex>();
-    assert_eq!(index.iter().count(), 45);
+    assert_eq!(index.iter().count(), 441);
     let count = |kind| {
         index
             .iter()
@@ -161,8 +161,10 @@ fn reference_defense_layout_is_legal_and_fully_heated() {
             })
             .count()
     };
-    assert_eq!(count(BuildingKind::Wall), 41);
-    assert_eq!(count(BuildingKind::Gate), 1);
+    // The seeded starting ring (392 Walls, 4 Gates) plus this reference
+    // defense's inner ring (41 Walls, 1 Gate).
+    assert_eq!(count(BuildingKind::Wall), 433);
+    assert_eq!(count(BuildingKind::Gate), 5);
     assert_eq!(count(BuildingKind::GunTurret), 2);
     assert_eq!(count(BuildingKind::ResearchCenter), 1);
 

@@ -6,7 +6,10 @@ use crate::buildings::ConstructionState;
 use crate::catalog::{BuildingKind, MAX_LIVE_ALIENS, building_spec, unit_spec};
 use crate::combat::{CombatOrder, CombatTarget, Health, destroy_building, step_combat};
 use crate::commands::{UnitIndex, spawn_unit};
-use crate::fixture::{EntryZone, MAP_HEIGHT, MAP_WIDTH, MapFixture, seed_skirmish};
+use crate::fixture::{
+    EntryZone, MAP_HEIGHT, MAP_WIDTH, MapFixture, STARTING_WALL_SIDE_LENGTH, seed_skirmish,
+    seed_survival, starting_wall_gates, starting_wall_interior,
+};
 use crate::ids::{BuildingId, IdAllocator, TeamId, UnitId};
 use crate::map::{Footprint, GridMap, GridPos};
 use crate::movement::{MoveOrder, SIM_STEP_SECONDS, SimPosition, Unit, step_movement};
@@ -2047,4 +2050,680 @@ fn a_recorded_fallback_failure_does_not_suppress_a_mobile_objective() {
     assert!(order.goal.x <= 15, "the retask stays on the reachable side");
     assert_eq!(order.last_failed_replan, None);
     assert!(world.get::<FailedFallbackRevision>(alien).is_none());
+}
+
+/// Launches wave 100 exactly as the benchmark extension does — the
+/// `WaveState` deadline for wave 100, then one fixed step — returning the
+/// path-search counters and wall time spent inside that launch step only.
+fn launch_wave_100(world: &mut World, map: &mut GridMap) -> (u64, u64, f64) {
+    world.insert_resource(WaveState {
+        elapsed: wave_deadline(100),
+        next_wave: 100,
+    });
+    let calls_before = map.path_call_count();
+    let nodes_before = map.path_node_count();
+    let started = std::time::Instant::now();
+    step_waves(world, map, SIM_STEP_SECONDS);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    (
+        map.path_call_count() - calls_before,
+        map.path_node_count() - nodes_before,
+        elapsed_ms,
+    )
+}
+
+/// Advances the wave clock one fixed step at a time until the next
+/// scheduled whole-second retry fires, returning the path counters spent
+/// inside that retry step only.
+fn step_to_next_scheduled_retry(world: &mut World, map: &mut GridMap) -> (u64, u64) {
+    for _ in 0..40 {
+        let previous_floor = world.resource::<WaveState>().elapsed.floor();
+        let calls_before = map.path_call_count();
+        let nodes_before = map.path_node_count();
+        step_waves(world, map, SIM_STEP_SECONDS);
+        if world.resource::<WaveState>().elapsed.floor() > previous_floor {
+            return (
+                map.path_call_count() - calls_before,
+                map.path_node_count() - nodes_before,
+            );
+        }
+    }
+    panic!("no scheduled retry fired within 40 wave steps");
+}
+
+/// A sealed wave-100 launch on the starting wall: the first blocked core
+/// order pays one exhausted A* plus one component flood, the batch memo
+/// answers the rest, and the assigned aliens fall back to reachable ring
+/// segments while the crowded-out batch stays blocked. The intact retry,
+/// a natural combat breach, the post-breach retry and the same launch on
+/// the bare seed for comparison are measured alongside; timing is
+/// informational only.
+#[test]
+fn sealed_wave_100_launch_on_the_starting_wall_bounds_path_searches() {
+    let fixture = MapFixture::battlefield();
+
+    // Sealed launch on the walled seed, with the fresh fog the runtime has.
+    let mut sealed_map = fixture.map.clone();
+    let mut sealed_world = World::new();
+    seed_survival(&mut sealed_world, &mut sealed_map, &fixture);
+    sealed_world.insert_resource(VisibilityMap::default());
+    refresh_visibility(&mut sealed_world, &sealed_map);
+    let (sealed_calls, sealed_nodes, sealed_ms) =
+        launch_wave_100(&mut sealed_world, &mut sealed_map);
+
+    let aliens = live_alien_ids(&sealed_world, TeamId(2));
+    assert_eq!(aliens.len(), 150);
+    let exterior =
+        (MAP_WIDTH * MAP_HEIGHT - STARTING_WALL_SIDE_LENGTH * STARTING_WALL_SIDE_LENGTH) as u64;
+    assert!(
+        sealed_calls <= aliens.len() as u64 + 2,
+        "sealed launch searches: calls={sealed_calls}, aliens={}, nodes={sealed_nodes}, \
+         launch_ms={sealed_ms:.3}",
+        aliens.len()
+    );
+    assert!(
+        sealed_nodes <= 3 * exterior,
+        "sealed launch nodes: nodes={sealed_nodes}, exterior={exterior}, calls={sealed_calls}, \
+         launch_ms={sealed_ms:.3}"
+    );
+
+    // Every expected zone receives aliens at its anchor.
+    let spawn_cells: Vec<GridPos> = aliens
+        .iter()
+        .map(|id| {
+            let entity = sealed_world.resource::<UnitIndex>().entity(*id).unwrap();
+            sealed_map.world_to_cell(sealed_world.get::<SimPosition>(entity).unwrap().current)
+        })
+        .collect();
+    for zone in zones_for(100) {
+        let anchor = zone.anchor();
+        assert!(
+            spawn_cells
+                .iter()
+                .any(|cell| (cell.x - anchor.x).abs() <= 2 && (cell.y - anchor.y).abs() <= 2),
+            "no wave-100 alien spawned near the {zone:?} anchor at {anchor:?}"
+        );
+    }
+
+    // Actual fallback orders: an ordinary targetless AttackMove with a
+    // march route and a recorded ring-segment objective. The measured
+    // census is 120 fallback orders: the 30 aliens spawning on the rings
+    // facing the city are crowded out by already-claimed fallback slots
+    // (the existing destination-slot crowding path, which stamps no
+    // failure) and stay orderless — the previously blocked batch the
+    // retry phases below exercise.
+    let ring_ids: std::collections::HashSet<BuildingId> = (2..=397).map(BuildingId).collect();
+    let mut fallback = 0_usize;
+    let mut marching = 0_usize;
+    let mut blocked: Vec<UnitId> = Vec::new();
+    for id in &aliens {
+        let entity = sealed_world.resource::<UnitIndex>().entity(*id).unwrap();
+        let is_fallback = matches!(
+            sealed_world.get::<CombatOrder>(entity),
+            Some(CombatOrder::AttackMove { target: None, .. })
+        ) && sealed_world
+            .get::<FallbackObjective>(entity)
+            .is_some_and(|objective| ring_ids.contains(&objective.0));
+        if is_fallback {
+            fallback += 1;
+        }
+        if sealed_world.get::<MoveOrder>(entity).is_some() {
+            marching += 1;
+        }
+        if sealed_world.get::<CombatOrder>(entity).is_none()
+            && sealed_world.get::<MoveOrder>(entity).is_none()
+        {
+            assert!(
+                sealed_world.get::<FallbackObjective>(entity).is_none(),
+                "blocked alien {id:?} carries a fallback objective"
+            );
+            assert!(
+                sealed_world.get::<FailedFallbackRevision>(entity).is_none(),
+                "blocked alien {id:?} carries a failed-fallback stamp"
+            );
+            blocked.push(*id);
+        }
+    }
+    eprintln!(
+        "HPA1352 sealed wave-100 launch: calls={sealed_calls} nodes={sealed_nodes} \
+         ms={sealed_ms:.3} fallback={fallback}/150 marching={marching} blocked={blocked:?}"
+    );
+    assert_eq!(fallback, 120, "sealed launch fallback census regressed");
+    assert_eq!(marching, 120, "sealed launch marching census regressed");
+    assert_eq!(blocked.len(), 30, "sealed launch blocked census regressed");
+
+    // The next scheduled retry with the ring intact: the blocked batch is
+    // eligible again, but the sealed core probe still pays only the first
+    // exhausted A* plus one shared component flood, and with no movement
+    // between launch and retry the claimed slots stay claimed, so the
+    // batch stays blocked.
+    let (intact_calls, intact_nodes) =
+        step_to_next_scheduled_retry(&mut sealed_world, &mut sealed_map);
+    eprintln!("HPA1352 sealed intact retry: calls={intact_calls} nodes={intact_nodes}");
+    assert!(
+        intact_calls <= blocked.len() as u64 + 2,
+        "intact retry searches: calls={intact_calls}, blocked={}, nodes={intact_nodes}",
+        blocked.len()
+    );
+    assert!(
+        intact_nodes <= 3 * exterior,
+        "intact retry nodes: nodes={intact_nodes}, exterior={exterior}"
+    );
+    for id in &blocked {
+        let entity = sealed_world.resource::<UnitIndex>().entity(*id).unwrap();
+        assert!(
+            sealed_world.get::<CombatOrder>(entity).is_none()
+                && sealed_world.get::<MoveOrder>(entity).is_none(),
+            "blocked alien {id:?} gained an order from the intact retry"
+        );
+    }
+
+    // March the horde naturally until a ring segment dies through combat.
+    let interior = starting_wall_interior();
+    let inside_interior = |cell: GridPos| {
+        cell.x >= interior.anchor.x
+            && cell.x < interior.anchor.x + i32::from(interior.width)
+            && cell.y >= interior.anchor.y
+            && cell.y < interior.anchor.y + i32::from(interior.height)
+    };
+    let mut ring_alive: std::collections::HashMap<
+        BuildingId,
+        (bevy::prelude::Entity, GridPos, BuildingKind),
+    > = sealed_world
+        .resource::<BuildingIndex>()
+        .iter()
+        .filter_map(|(id, entity)| {
+            sealed_world.get::<Building>(*entity).and_then(|building| {
+                matches!(building.kind, BuildingKind::Wall | BuildingKind::Gate).then_some((
+                    *id,
+                    *entity,
+                    building.kind,
+                ))
+            })
+        })
+        .map(|(id, entity, kind)| {
+            let cell = sealed_world.get::<Footprint>(entity).unwrap().anchor;
+            (id, (entity, cell, kind))
+        })
+        .collect();
+    let mut first_death: Option<(BuildingId, GridPos, BuildingKind)> = None;
+    let mut march_ticks = 0_usize;
+    for tick in 0..4_000 {
+        // March composition only: omitting the wave step keeps the
+        // scheduled retries isolated to the measured crossings above and
+        // below, so the blocked batch stays blocked until the breach.
+        // Combat runs in one-second calls (the existing siege-test
+        // precedent): a fixed-step combat call per tick would flood the
+        // whole exterior once per waiting alien per tick while the
+        // claimed approach slots stay crowded, dwarfing the launch
+        // counters this test exists to bound.
+        if tick % 20 == 0 {
+            refresh_visibility(&mut sealed_world, &sealed_map);
+            crate::combat::step_combat(&mut sealed_world, &mut sealed_map, 1.0);
+            let mut destroyed: Vec<(BuildingId, GridPos, BuildingKind)> = ring_alive
+                .iter()
+                .filter(|(_, (entity, _, _))| sealed_world.get::<Building>(*entity).is_none())
+                .map(|(id, (_, cell, kind))| (*id, *cell, *kind))
+                .collect();
+            destroyed.sort_by_key(|(id, _, _)| id.0);
+            if let Some(death) = destroyed.into_iter().next() {
+                ring_alive.remove(&death.0);
+                first_death = Some(death);
+                break;
+            }
+        }
+        crate::movement::step_movement(&mut sealed_world, &sealed_map, SIM_STEP_SECONDS);
+        march_ticks += 1;
+    }
+    let (dead_id, gap_cell, dead_kind) =
+        first_death.expect("no ring segment died through combat within 200 simulated seconds");
+    eprintln!(
+        "HPA1352 first ring death through combat: {dead_kind:?} {dead_id:?} at {gap_cell:?} \
+         after {march_ticks} march ticks"
+    );
+    assert!(
+        sealed_map.is_traversable_for(TeamId(2), gap_cell),
+        "the destroyed segment left no traversable gap at {gap_cell:?}"
+    );
+
+    // The next scheduled retry after the breach: a previously blocked
+    // alien is eligible again, receives a viable core order routed
+    // through the opened boundary, and makes progress.
+    let tagged = blocked[0];
+    {
+        let entity = sealed_world.resource::<UnitIndex>().entity(tagged).unwrap();
+        assert!(
+            sealed_world.get::<CombatOrder>(entity).is_none()
+                && sealed_world.get::<MoveOrder>(entity).is_none(),
+            "previously blocked alien {tagged:?} gained an order during the march"
+        );
+    }
+    let tagged_entity = sealed_world.resource::<UnitIndex>().entity(tagged).unwrap();
+    let tagged_start = sealed_world
+        .get::<SimPosition>(tagged_entity)
+        .unwrap()
+        .current;
+    let before_orders: std::collections::HashMap<UnitId, (Option<CombatOrder>, Option<GridPos>)> =
+        aliens
+            .iter()
+            .map(|id| {
+                let entity = sealed_world.resource::<UnitIndex>().entity(*id).unwrap();
+                (
+                    *id,
+                    (
+                        sealed_world.get::<CombatOrder>(entity).cloned(),
+                        sealed_world
+                            .get::<MoveOrder>(entity)
+                            .map(|order| order.goal),
+                    ),
+                )
+            })
+            .collect();
+    let (retry_calls, retry_nodes) =
+        step_to_next_scheduled_retry(&mut sealed_world, &mut sealed_map);
+    let changed = aliens
+        .iter()
+        .filter(|id| {
+            let entity = sealed_world.resource::<UnitIndex>().entity(**id).unwrap();
+            let now = (
+                sealed_world.get::<CombatOrder>(entity).cloned(),
+                sealed_world
+                    .get::<MoveOrder>(entity)
+                    .map(|order| order.goal),
+            );
+            before_orders[id] != now
+        })
+        .count() as u64;
+    eprintln!(
+        "HPA1352 post-breach retry: calls={retry_calls} nodes={retry_nodes} \
+         changed={changed} tagged={tagged:?}"
+    );
+    assert!(changed >= 1, "the post-breach retry retasked nobody");
+    assert!(
+        retry_calls <= changed + 2,
+        "post-breach retry searches: calls={retry_calls}, changed={changed}, nodes={retry_nodes}"
+    );
+    // Measured route cost is ~6.3k expanded nodes per retasked alien
+    // (spawn edge to a core slot through the gap); the bound reserves one
+    // exterior flood plus 8k nodes per changed alien.
+    assert!(
+        retry_nodes <= exterior + changed * 8_192,
+        "post-breach retry nodes: nodes={retry_nodes}, changed={changed}, exterior={exterior}"
+    );
+    let tagged_order = sealed_world.get::<CombatOrder>(tagged_entity);
+    assert!(
+        matches!(
+            tagged_order,
+            Some(CombatOrder::AttackMove { target: None, .. })
+        ),
+        "tagged alien {tagged:?} must hold a viable AttackMove after the retry, got {tagged_order:?}"
+    );
+    let tagged_move = sealed_world
+        .get::<MoveOrder>(tagged_entity)
+        .expect("tagged alien holds a march route after the retry");
+    assert!(
+        inside_interior(tagged_move.goal),
+        "tagged route goal {:?} is not inside the wall square",
+        tagged_move.goal
+    );
+    assert!(
+        tagged_move
+            .waypoints
+            .contains(&sealed_map.cell_center(gap_cell)),
+        "tagged route must cross the opened boundary {gap_cell:?}"
+    );
+    let mut progressed = false;
+    for _ in 0..300 {
+        crate::movement::step_movement(&mut sealed_world, &sealed_map, SIM_STEP_SECONDS);
+        let now = sealed_world
+            .get::<SimPosition>(tagged_entity)
+            .unwrap()
+            .current;
+        if now.distance(tagged_start) > 20.0 {
+            progressed = true;
+            break;
+        }
+    }
+    assert!(
+        progressed,
+        "tagged alien {tagged:?} made no progress after retargeting"
+    );
+    eprintln!(
+        "HPA1352 tagged alien progress: from {tagged_start:?} to {:?}",
+        sealed_world
+            .get::<SimPosition>(tagged_entity)
+            .unwrap()
+            .current
+    );
+
+    // The same launch on the bare seed, measured the same way, for the
+    // in-process comparison. Its orders reach the core directly.
+    let (mut bare_world, mut bare_map) = seeded_world();
+    bare_world.insert_resource(VisibilityMap::default());
+    refresh_visibility(&mut bare_world, &bare_map);
+    let (bare_calls, bare_nodes, bare_ms) = launch_wave_100(&mut bare_world, &mut bare_map);
+    assert_eq!(live_alien_ids(&bare_world, TeamId(2)).len(), 150);
+    eprintln!(
+        "HPA1352 bare wave-100 launch: calls={bare_calls} nodes={bare_nodes} ms={bare_ms:.3}"
+    );
+}
+
+/// The natural breach journey on the walled seed: idle workers, ordinary
+/// waves, fallback AttackMove, combat damage, a segment death opening a
+/// traversable gap, interior entry, core damage and Team 2 Defeat — no
+/// direct kills, teleports or scripted results. Milestones are logged in
+/// simulated seconds from the first launch. Ignored in the fast suite;
+/// run in release like the survival-balance guard.
+#[test]
+#[ignore = "thousands of fixed ticks to natural Defeat; CI runs it in --release explicitly"]
+fn starting_wall_breach_journey_ends_in_defeat_before_wave_40() {
+    let fixture = MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    seed_survival(&mut world, &mut map, &fixture);
+    world.insert_resource(VisibilityMap::default());
+    world.insert_resource(MatchSession {
+        phase: MatchPhase::Start,
+    });
+    refresh_visibility(&mut world, &map);
+    start_match(&mut world);
+    assert_eq!(world.resource::<MatchSession>().phase, MatchPhase::Playing);
+
+    // The authored ring, snapshotted once: workers stay idle and nothing
+    // builds, so a ring id absent from `Building` was destroyed by combat.
+    let mut ring: std::collections::HashMap<
+        BuildingId,
+        (bevy::prelude::Entity, GridPos, BuildingKind),
+    > = world
+        .resource::<BuildingIndex>()
+        .iter()
+        .filter_map(|(id, entity)| {
+            world.get::<Building>(*entity).and_then(|building| {
+                matches!(building.kind, BuildingKind::Wall | BuildingKind::Gate).then_some((
+                    *id,
+                    *entity,
+                    building.kind,
+                ))
+            })
+        })
+        .map(|(id, entity, kind)| {
+            let cell = world.get::<Footprint>(entity).unwrap().anchor;
+            (id, (entity, cell, kind))
+        })
+        .collect();
+    assert_eq!(ring.len(), 396);
+    let ring_by_cell: std::collections::HashMap<GridPos, BuildingId> =
+        ring.iter().map(|(id, (_, cell, _))| (*cell, *id)).collect();
+
+    let interior = starting_wall_interior();
+    let inside_interior = |cell: GridPos| {
+        cell.x >= interior.anchor.x
+            && cell.x < interior.anchor.x + i32::from(interior.width)
+            && cell.y >= interior.anchor.y
+            && cell.y < interior.anchor.y + i32::from(interior.height)
+    };
+    let start = MapFixture::team_starts()[0];
+    let core_footprint = Footprint::new(start.research_center_anchor, 4, 4);
+    let core_slots = approach_slots(&map, core_footprint, &HashSet::new(), usize::MAX);
+    assert!(!core_slots.is_empty());
+    let core_center_cell = GridPos::new(
+        start.research_center_anchor.x + 2,
+        start.research_center_anchor.y + 2,
+    );
+    let core_max_health = building_spec(BuildingKind::ResearchCenter).max_health;
+    let gate_cell = starting_wall_gates()[0];
+
+    let tick_cap = (wave_deadline(40) / f64::from(SIM_STEP_SECONDS)).ceil() as usize;
+    let mut simulated = 0.0_f64;
+    let mut last_event = "seeded; awaiting the first launch".to_string();
+    let mut first_launch: Option<f64> = None;
+    let mut first_fallback: Option<(f64, UnitId, BuildingId)> = None;
+    let mut first_damage: Option<(f64, BuildingId, BuildingKind, GridPos)> = None;
+    let mut damaged: HashSet<BuildingId> = HashSet::new();
+    let mut first_death: Option<(f64, BuildingId, BuildingKind, GridPos)> = None;
+    let mut first_entry: Option<(f64, UnitId)> = None;
+    let mut core_targeted: Option<f64> = None;
+    let mut core_damaged: Option<f64> = None;
+    let mut defeat: Option<f64> = None;
+
+    for _ in 0..tick_cap {
+        let revision_before = map.revision();
+        crate::tick::step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+        simulated += f64::from(SIM_STEP_SECONDS);
+
+        let aliens = live_alien_ids(&world, TeamId(2));
+        if first_launch.is_none() && !aliens.is_empty() {
+            first_launch = Some(simulated);
+            // The North attacker closest to the lane center: its initial
+            // fallback must be the North Gate or an adjacent segment,
+            // reached through an ordinary targetless AttackMove.
+            let north_attacker = aliens.iter().min_by_key(|id| {
+                let entity = world.resource::<UnitIndex>().entity(**id).unwrap();
+                let cell = map.world_to_cell(world.get::<SimPosition>(entity).unwrap().current);
+                (
+                    (cell.x - gate_cell.x).abs(),
+                    (cell.y - gate_cell.y).abs(),
+                    id.0,
+                )
+            });
+            let attacker_id = *north_attacker.unwrap();
+            let entity = world.resource::<UnitIndex>().entity(attacker_id).unwrap();
+            let objective = world
+                .get::<FallbackObjective>(entity)
+                .map(|objective| objective.0)
+                .unwrap_or_else(|| {
+                    panic!("north attacker {attacker_id:?} has no fallback objective")
+                });
+            assert!(
+                matches!(
+                    world.get::<CombatOrder>(entity),
+                    Some(CombatOrder::AttackMove { target: None, .. })
+                ),
+                "north attacker {attacker_id:?} must hold a targetless fallback AttackMove, got {:?}",
+                world.get::<CombatOrder>(entity)
+            );
+            let mut allowed = HashSet::new();
+            for cell in [
+                gate_cell,
+                GridPos::new(gate_cell.x - 1, gate_cell.y),
+                GridPos::new(gate_cell.x + 1, gate_cell.y),
+            ] {
+                allowed.insert(ring_by_cell[&cell]);
+            }
+            assert!(
+                allowed.contains(&objective),
+                "north fallback objective {objective:?} is not the North Gate or an adjacent segment"
+            );
+            first_fallback = Some((simulated, attacker_id, objective));
+            last_event = format!(
+                "north attacker {attacker_id:?} fell back to {objective:?} at {simulated:.2} simulated s"
+            );
+        }
+
+        // Ring damage and deaths, in stable id order for determinism.
+        let mut ring_ids: Vec<BuildingId> = ring.keys().copied().collect();
+        ring_ids.sort_unstable();
+        let mut destroyed: Vec<BuildingId> = Vec::new();
+        for id in &ring_ids {
+            let (entity, cell, kind) = ring[id];
+            if world.get::<Building>(entity).is_none() {
+                destroyed.push(*id);
+                continue;
+            }
+            if world
+                .get::<Health>(entity)
+                .is_some_and(|health| health.current < health.max)
+            {
+                damaged.insert(*id);
+                if first_damage.is_none() {
+                    first_damage = Some((simulated, *id, kind, cell));
+                    last_event = format!(
+                        "first ring damage on {kind:?} {id:?} at {cell:?}, {simulated:.2} simulated s"
+                    );
+                }
+            }
+        }
+        for id in destroyed {
+            let (_, cell, kind) = ring.remove(&id).unwrap();
+            assert!(
+                damaged.contains(&id),
+                "ring segment {id:?} ({kind:?} at {cell:?}) died before any observed damage"
+            );
+            assert!(
+                world.resource::<BuildingIndex>().entity(id).is_none(),
+                "destroyed segment {id:?} must leave the building index"
+            );
+            assert!(
+                map.revision() > revision_before,
+                "segment {id:?} died without a newer map revision"
+            );
+            assert!(
+                map.is_traversable_for(TeamId(2), cell),
+                "destroyed segment {id:?} left no traversable gap at {cell:?}"
+            );
+            if first_death.is_none() {
+                first_death = Some((simulated, id, kind, cell));
+                last_event = format!(
+                    "first ring death: {kind:?} {id:?} at {cell:?}, {simulated:.2} simulated s"
+                );
+                // A route from outside the square to a core approach now
+                // exists and crosses the opened boundary cell.
+                let toward = GridPos::new(
+                    (core_center_cell.x - cell.x).signum(),
+                    (core_center_cell.y - cell.y).signum(),
+                );
+                let outside = GridPos::new(cell.x - toward.x, cell.y - toward.y);
+                let route = core_slots
+                    .iter()
+                    .find_map(|slot| map.find_path(TeamId(2), outside, *slot))
+                    .unwrap_or_else(|| {
+                        panic!("no Team 2 route through the {cell:?} gap to a core approach")
+                    });
+                assert!(
+                    route.contains(&cell),
+                    "the route {route:?} must cross the opened boundary {cell:?}"
+                );
+            }
+        }
+
+        // No alien inside the wall square before a segment falls; entry
+        // on the destruction tick itself is allowed (combat precedes
+        // movement in the canonical tick, and deaths were read above).
+        for id in &aliens {
+            let Some(entity) = world.resource::<UnitIndex>().entity(*id) else {
+                continue;
+            };
+            let cell = map.world_to_cell(world.get::<SimPosition>(entity).unwrap().current);
+            if inside_interior(cell) {
+                assert!(
+                    first_death.is_some(),
+                    "alien {id:?} entered the interior at {cell:?} before any ring segment fell"
+                );
+                if first_entry.is_none() {
+                    first_entry = Some((simulated, *id));
+                    last_event = format!(
+                        "first interior entry by {id:?} at {cell:?}, {simulated:.2} simulated s"
+                    );
+                }
+            }
+            if core_targeted.is_none()
+                && matches!(
+                    world.get::<CombatOrder>(entity),
+                    Some(
+                        CombatOrder::AttackMove {
+                            target: Some(CombatTarget::Building(BuildingId(1))),
+                            ..
+                        } | CombatOrder::Attack {
+                            target: CombatTarget::Building(BuildingId(1)),
+                            ..
+                        }
+                    )
+                )
+            {
+                core_targeted = Some(simulated);
+                last_event = format!("first core targeting at {simulated:.2} simulated s");
+            }
+        }
+
+        if core_damaged.is_none() {
+            let core_entity = world.resource::<BuildingIndex>().entity(BuildingId(1));
+            if let Some(health) = core_entity.and_then(|entity| world.get::<Health>(entity))
+                && health.current < core_max_health
+            {
+                core_damaged = Some(simulated);
+                last_event = format!("first core damage at {simulated:.2} simulated s");
+            }
+        }
+
+        match world.resource::<MatchSession>().phase {
+            MatchPhase::Playing => {}
+            MatchPhase::Result(result) => {
+                assert_eq!(
+                    result.0,
+                    TeamId(2),
+                    "the breach journey must end in Team 2 victory"
+                );
+                defeat = Some(simulated);
+                last_event = format!("Team 2 Defeat at {simulated:.2} simulated s");
+                break;
+            }
+            phase => panic!("session must stay Playing until Result; found {phase:?}"),
+        }
+    }
+
+    let Some(defeat_seconds) = defeat else {
+        panic!(
+            "no Defeat by the wave-40 deadline after {simulated:.2} simulated s; \
+             last event: {last_event}; first_launch={first_launch:?}, \
+             first_fallback={first_fallback:?}, first_damage={first_damage:?}, \
+             first_death={first_death:?}, first_entry={first_entry:?}, \
+             core_targeted={core_targeted:?}, core_damaged={core_damaged:?}"
+        );
+    };
+    let launch = first_launch.expect("Defeat implies a launched wave");
+    let (fallback_seconds, fallback_attacker, fallback_objective) =
+        first_fallback.expect("the first launch records a fallback");
+    let (damage_seconds, damage_id, damage_kind, damage_cell) =
+        first_damage.expect("the ring took damage");
+    let (death_seconds, death_id, death_kind, death_cell) =
+        first_death.expect("a ring segment fell");
+    let (entry_seconds, entry_alien) = first_entry.expect("an alien entered the interior");
+    let targeted_seconds = core_targeted.expect("an alien targeted the core");
+    let core_damage_seconds = core_damaged.expect("the core took damage");
+
+    assert!(
+        damage_seconds < death_seconds,
+        "damage must precede the first loss"
+    );
+    assert!(
+        death_seconds <= entry_seconds,
+        "entry may share the destruction tick but never precede it"
+    );
+    assert!(
+        death_seconds <= targeted_seconds,
+        "core targeting follows the breach"
+    );
+    assert!(
+        entry_seconds <= core_damage_seconds,
+        "core damage follows entry"
+    );
+    assert!(core_damage_seconds < defeat_seconds);
+
+    let rel = |seconds: f64| seconds - launch;
+    eprintln!(
+        "HPA1352 breach journey: first launch at {launch:.2} simulated s; \
+         fallback attacker {fallback_attacker:?} -> {fallback_objective:?} at \
+         +{:.2} s; first damage {damage_kind:?} {damage_id:?} at {damage_cell:?} \
+         +{:.2} s; first ring death {death_kind:?} {death_id:?} at {death_cell:?} \
+         +{:.2} s; first interior entry {entry_alien:?} +{:.2} s; \
+         core targeted +{:.2} s; core damaged +{:.2} s; Team 2 Defeat \
+         +{:.2} s ({defeat_seconds:.2} simulated s total)",
+        rel(fallback_seconds),
+        rel(damage_seconds),
+        rel(death_seconds),
+        rel(entry_seconds),
+        rel(targeted_seconds),
+        rel(core_damage_seconds),
+        rel(defeat_seconds),
+    );
 }

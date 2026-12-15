@@ -7,6 +7,7 @@ use crate::catalog::{BuildingKind, unit_spec};
 use crate::commands::spawn_unit;
 use crate::fixture::{
     ENTRY_ZONES, MAP_HEIGHT, MAP_WIDTH, MapFixture, RESOURCES, ResourceSpawn, seed_skirmish,
+    seed_survival, starting_wall_gates,
 };
 use crate::ids::{ResourceId, UnitId};
 
@@ -63,6 +64,103 @@ fn initial_reveal_shows_the_human_core_and_hides_entry_zones() {
         "team 2 without live entities sees nothing"
     );
     assert_eq!(visibility.revision, 1, "initial reveal changes state");
+}
+
+/// The walled Start case: the completed perimeter reveals its band at
+/// Start — the Research Center, a Gate with both sides of its vision band,
+/// and the north exterior deposits 20/21 are Visible, while the scout
+/// deposit 14 and every entry anchor stay Unexplored.
+#[test]
+fn walled_start_reveal_shows_the_ring_band_but_hides_scout_and_entries() {
+    let fixture = MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    seed_survival(&mut world, &mut map, &fixture);
+    world.insert_resource(crate::session::MatchSession {
+        phase: crate::session::MatchPhase::Start,
+    });
+    world.insert_resource(VisibilityMap::default());
+
+    refresh_visibility(&mut world, &map);
+
+    let visibility = world.resource::<VisibilityMap>();
+    let own_start = MapFixture::team_starts()[0];
+    assert_eq!(
+        visibility.cell_state(TeamId(1), own_start.research_center_anchor),
+        CellVisibility::Visible,
+        "the Research Center is visible at the walled Start"
+    );
+
+    let gate = starting_wall_gates()[0];
+    let center = GridPos::new(
+        own_start.research_center_anchor.x + 2,
+        own_start.research_center_anchor.y + 2,
+    );
+    // The gate's inward normal: north/south gates share the center column,
+    // east/west gates share the center row.
+    let step = if gate.x == center.x {
+        GridPos::new(0, (center.y - gate.y).signum())
+    } else {
+        GridPos::new((center.x - gate.x).signum(), 0)
+    };
+    for (name, cell) in [
+        ("gate", gate),
+        (
+            "inside neighbour",
+            GridPos::new(gate.x + step.x, gate.y + step.y),
+        ),
+        (
+            "outside neighbour",
+            GridPos::new(gate.x - step.x, gate.y - step.y),
+        ),
+        (
+            "inside band edge",
+            GridPos::new(
+                gate.x + step.x * VISION_RADIUS_CELLS,
+                gate.y + step.y * VISION_RADIUS_CELLS,
+            ),
+        ),
+        (
+            "outside band edge",
+            GridPos::new(
+                gate.x - step.x * VISION_RADIUS_CELLS,
+                gate.y - step.y * VISION_RADIUS_CELLS,
+            ),
+        ),
+    ] {
+        assert_eq!(
+            visibility.cell_state(TeamId(1), cell),
+            CellVisibility::Visible,
+            "{name} cell {cell:?} of the gate band must be Visible"
+        );
+    }
+
+    let resource = |id: u32| {
+        RESOURCES
+            .iter()
+            .find(|spawn| spawn.id.0 == id)
+            .unwrap_or_else(|| panic!("authored deposit {id}"))
+            .cell
+    };
+    for id in [20, 21] {
+        assert_eq!(
+            visibility.cell_state(TeamId(1), resource(id)),
+            CellVisibility::Visible,
+            "north exterior deposit {id} sits inside the ring band"
+        );
+    }
+    assert_eq!(
+        visibility.cell_state(TeamId(1), resource(14)),
+        CellVisibility::Unexplored,
+        "the northwest scout deposit stays hidden at Start"
+    );
+    for (zone, anchor) in ENTRY_ZONES {
+        assert_eq!(
+            visibility.cell_state(TeamId(1), anchor),
+            CellVisibility::Unexplored,
+            "{zone:?} entry anchor stays Unexplored at the walled Start"
+        );
+    }
 }
 
 #[test]

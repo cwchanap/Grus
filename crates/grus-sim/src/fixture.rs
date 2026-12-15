@@ -133,6 +133,49 @@ const fn core_cell(dx: i32, dy: i32) -> GridPos {
     )
 }
 
+/// Side length, in cells, of the completed starting-city wall boundary.
+pub(crate) const STARTING_WALL_SIDE_LENGTH: i32 = 100;
+
+/// The higher midpoint cell of the 4×4 Research Center footprint: the
+/// footprint spans anchor..anchor+3 per axis, so its two middle cells are
+/// anchor+1 and anchor+2, and the wall derives its center from the higher.
+fn research_center_midpoint_cell() -> GridPos {
+    GridPos::new(
+        HUMAN_RESEARCH_CENTER_ANCHOR.x + 2,
+        HUMAN_RESEARCH_CENTER_ANCHOR.y + 2,
+    )
+}
+
+/// The starting wall's [`Footprint`]: the 98×98 interior inset one cell
+/// from the 100×100 boundary derived from the Research Center footprint
+/// midpoint — each axis spans midpoint−50..=midpoint+49 inclusive, so
+/// `perimeter_cells()` on this interior walks exactly that boundary.
+pub(crate) fn starting_wall_interior() -> Footprint {
+    let center = research_center_midpoint_cell();
+    let half = STARTING_WALL_SIDE_LENGTH / 2;
+    let side = (STARTING_WALL_SIDE_LENGTH - 2) as u8;
+    Footprint::new(
+        GridPos::new(center.x - half + 1, center.y - half + 1),
+        side,
+        side,
+    )
+}
+
+/// The four starting-wall Gates: the higher midpoint cell of each boundary
+/// side, facing an entry lane — north/south share the center column,
+/// east/west share the center row. Order is north, south, west, east.
+pub(crate) fn starting_wall_gates() -> [GridPos; 4] {
+    let center = research_center_midpoint_cell();
+    let half = STARTING_WALL_SIDE_LENGTH / 2;
+    let far = half - 1;
+    [
+        GridPos::new(center.x, center.y - half),
+        GridPos::new(center.x, center.y + far),
+        GridPos::new(center.x - half, center.y),
+        GridPos::new(center.x + far, center.y),
+    ]
+}
+
 /// One authored resource row: the node's `amount` is its kind's catalogue
 /// base scaled by `tier` — the safe ring is ×1, the twelve inner expansion
 /// deposits ×2 and the four exterior clusters ×3 on the larger map.
@@ -274,12 +317,15 @@ impl MapFixture {
     }
 }
 
-/// The pure simulation survival seed: one completed human Research Center
+/// The pure simulation survival seed — the bare base every other seed
+/// builds on: one completed human Research Center
 /// (4×4 Footprint + `Dropoff` from birth), four Workers with fresh worker
 /// components, one starting stockpile (200 Food / 300 Scrap / 150 Coal /
 /// 0 Crystals), the wave clock, authored finite resource sources, and
 /// `UnitIndex`/`BuildingIndex` `IdAllocator` counters above authored ids.
-/// Every starting entity flows through the production constructors.
+/// Every starting entity flows through the production constructors. The
+/// normal match seed is [`seed_survival`], which adds the starting wall
+/// ring on top of this bare base.
 pub fn seed_skirmish(world: &mut World, map: &mut GridMap, fixture: &MapFixture) {
     let starts = MapFixture::team_starts();
     let mut economy = TeamEconomy::default();
@@ -368,6 +414,42 @@ pub fn seed_skirmish(world: &mut World, map: &mut GridMap, fixture: &MapFixture)
         .max()
         .map_or(1, |max_id| max_id + 1);
     world.insert_resource(IdAllocator::new(unit_counter + 1, 2, next_resource));
+}
+
+/// Seeds one completed Team 1 Wall/Gate ring around `interior`: walking
+/// `interior.perimeter_cells()` row-major (each corner once) and spawning
+/// each cell through [`spawn_completed_building`] — Gate where the cell is
+/// in `gates`, Wall elsewhere. Occupancy, IDs, indexing and completion all
+/// come from that shared helper, so the survival ring and the benchmark
+/// fortress differ only in their interior footprint and gate list.
+pub(crate) fn seed_wall_ring(
+    world: &mut World,
+    map: &mut GridMap,
+    interior: Footprint,
+    gates: &[GridPos],
+) {
+    for cell in interior.perimeter_cells() {
+        let kind = if gates.contains(&cell) {
+            BuildingKind::Gate
+        } else {
+            BuildingKind::Wall
+        };
+        spawn_completed_building(world, map, TeamId(1), kind, cell);
+    }
+}
+
+/// The normal match seed: the bare [`seed_skirmish`] base followed by the
+/// completed starting wall ring. The Research Center keeps ID 1, the ring
+/// takes IDs 2..=397 row-major, and the next paid building gets ID 398.
+pub fn seed_survival(world: &mut World, map: &mut GridMap, fixture: &MapFixture) {
+    seed_skirmish(world, map, fixture);
+    seed_wall_ring(world, map, starting_wall_interior(), &starting_wall_gates());
+}
+
+/// The authoritative census the survival seed authors: the one Research
+/// Center plus every starting-wall segment on the ring's perimeter.
+pub fn survival_building_count() -> usize {
+    1 + starting_wall_interior().perimeter_cells().len()
 }
 
 /// The seed's inverse and every reset path's one shared clear: all
@@ -498,14 +580,22 @@ const BENCHMARK_FURNACE_ANCHORS: [GridPos; 9] = [
     core_cell(11, 9),
 ];
 
+/// The benchmark fortress ring's interior footprint, derived separately
+/// from its authored min/max bounds: inset one cell from the ring, so
+/// `perimeter_cells()` walks exactly the `MIN..=MAX` boundary row-major.
+fn benchmark_wall_interior() -> Footprint {
+    Footprint::new(
+        GridPos::new(BENCHMARK_WALL_MIN.x + 1, BENCHMARK_WALL_MIN.y + 1),
+        (BENCHMARK_WALL_MAX.x - BENCHMARK_WALL_MIN.x - 1) as u8,
+        (BENCHMARK_WALL_MAX.y - BENCHMARK_WALL_MIN.y - 1) as u8,
+    )
+}
+
 /// The authoritative census the benchmark fortress seeds: the one human
 /// Research Center plus the ring walls, gates, towers and furnaces. The
 /// Godot runner reads this through the bridge rather than copying a count.
 pub fn benchmark_building_count() -> usize {
-    let ring_width = (BENCHMARK_WALL_MAX.x - BENCHMARK_WALL_MIN.x + 1) as usize;
-    let ring_height = (BENCHMARK_WALL_MAX.y - BENCHMARK_WALL_MIN.y + 1) as usize;
-    let ring_cells = 2 * (ring_width + ring_height) - 4;
-    1 + ring_cells
+    1 + benchmark_wall_interior().perimeter_cells().len()
         + BENCHMARK_GUN_ANCHORS.len()
         + BENCHMARK_FLAME_ANCHORS.len()
         + BENCHMARK_LANCE_ANCHORS.len()
@@ -518,24 +608,7 @@ pub fn benchmark_building_count() -> usize {
 /// run the interior staging scan on the same post-fortress map the runtime
 /// consumes — the scan must see every blocked footprint it has to skip.
 fn seed_benchmark_fortress(world: &mut World, map: &mut GridMap) {
-    for y in BENCHMARK_WALL_MIN.y..=BENCHMARK_WALL_MAX.y {
-        for x in BENCHMARK_WALL_MIN.x..=BENCHMARK_WALL_MAX.x {
-            if x != BENCHMARK_WALL_MIN.x
-                && x != BENCHMARK_WALL_MAX.x
-                && y != BENCHMARK_WALL_MIN.y
-                && y != BENCHMARK_WALL_MAX.y
-            {
-                continue;
-            }
-            let cell = GridPos::new(x, y);
-            let kind = if BENCHMARK_GATES.contains(&cell) {
-                BuildingKind::Gate
-            } else {
-                BuildingKind::Wall
-            };
-            spawn_completed_building(world, map, TeamId(1), kind, cell);
-        }
-    }
+    seed_wall_ring(world, map, benchmark_wall_interior(), &BENCHMARK_GATES);
     for (kind, anchors) in [
         (BuildingKind::GunTurret, BENCHMARK_GUN_ANCHORS.as_slice()),
         (BuildingKind::FlameTower, BENCHMARK_FLAME_ANCHORS.as_slice()),
