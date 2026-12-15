@@ -1040,14 +1040,8 @@ fn worker_starts_stay_walkable_and_adjacent_to_their_research_center() {
 /// Legal approaches and drop-offs on the fully seeded map: every authored
 /// source keeps a reachable, walkable perimeter cell from its owning
 /// team's workers; every drop-off/build anchor keeps a full ring of
-/// approach cells.
-#[test]
-fn every_authored_source_and_build_site_keeps_reachable_approaches() {
-    let fixture = MapFixture::battlefield();
-    let mut map = fixture.map.clone();
-    let mut world = World::new();
-    seed_skirmish(&mut world, &mut map, &fixture);
-
+/// approach cells. Shared by the bare-seed and walled-seed checks below.
+fn assert_every_authored_approach_reachable(map: &GridMap, fixture: &MapFixture) {
     let starts = MapFixture::team_starts();
     let reachable_slots = |team: TeamId, from: GridPos, footprint: Footprint| {
         footprint
@@ -1128,6 +1122,311 @@ fn every_authored_source_and_build_site_keeps_reachable_approaches() {
                 start.team
             );
         }
+    }
+}
+
+#[test]
+fn every_authored_source_and_build_site_keeps_reachable_approaches() {
+    let fixture = MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    seed_skirmish(&mut world, &mut map, &fixture);
+    assert_every_authored_approach_reachable(&map, &fixture);
+}
+
+/// The same approach check on the walled seed: every authored source —
+/// including all twelve exterior deposits — stays reachable for Team 1,
+/// which must cross a Gate to reach the outside clusters.
+#[test]
+fn walled_seed_keeps_every_authored_approach_reachable_through_the_gates() {
+    let fixture = MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    seed_survival(&mut world, &mut map, &fixture);
+    assert_every_authored_approach_reachable(&map, &fixture);
+}
+
+/// The completed starting wall: exactly the independent
+/// `future_wall_perimeter()` boundary, four midpoint Gates, row-major IDs
+/// 2..=397 at catalogue HP, the bare seed's state otherwise unchanged, and
+/// the first paid placement taking ID 398 at normal cost.
+#[test]
+fn survival_seed_authors_the_completed_starting_wall_ring() {
+    let fixture = MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    seed_survival(&mut world, &mut map, &fixture);
+
+    let start = MapFixture::team_starts()[0];
+    let core = Footprint::new(start.research_center_anchor, 4, 4);
+    let center = GridPos::new(
+        start.research_center_anchor.x + 2,
+        start.research_center_anchor.y + 2,
+    );
+    let expected_boundary = future_wall_perimeter();
+    let min_x = expected_boundary.iter().map(|cell| cell.x).min().unwrap();
+    let max_x = expected_boundary.iter().map(|cell| cell.x).max().unwrap();
+    let min_y = expected_boundary.iter().map(|cell| cell.y).min().unwrap();
+    let max_y = expected_boundary.iter().map(|cell| cell.y).max().unwrap();
+    assert_eq!((center.x - min_x, max_x - center.x), (50, 49));
+    assert_eq!((center.y - min_y, max_y - center.y), (50, 49));
+    let expected_gates: HashSet<GridPos> = [
+        GridPos::new(center.x, min_y),
+        GridPos::new(center.x, max_y),
+        GridPos::new(min_x, center.y),
+        GridPos::new(max_x, center.y),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        starting_wall_gates().into_iter().collect::<HashSet<_>>(),
+        expected_gates,
+        "starting_wall_gates must derive the four midpoint Gates"
+    );
+
+    // Row-major order over the independent boundary expectation: sorting
+    // by (y, x) recreates the seed's walk without reusing its helper.
+    let mut expected_row_major: Vec<GridPos> = expected_boundary.iter().copied().collect();
+    expected_row_major.sort_by_key(|cell| (cell.y, cell.x));
+    assert_eq!(expected_row_major.len(), 396);
+    let interior_cells = starting_wall_interior().perimeter_cells();
+    assert_eq!(interior_cells.len(), 396);
+    assert_eq!(
+        interior_cells.iter().copied().collect::<HashSet<_>>(),
+        expected_boundary,
+        "the interior perimeter must be exactly the authored boundary"
+    );
+    assert_eq!(
+        interior_cells.iter().copied().collect::<HashSet<_>>().len(),
+        interior_cells.len(),
+        "no boundary cell may repeat"
+    );
+    for corner in [
+        GridPos::new(min_x, min_y),
+        GridPos::new(max_x, min_y),
+        GridPos::new(min_x, max_y),
+        GridPos::new(max_x, max_y),
+    ] {
+        assert_eq!(
+            interior_cells
+                .iter()
+                .filter(|cell| **cell == corner)
+                .count(),
+            1,
+            "corner {corner:?} must occur exactly once"
+        );
+    }
+    assert_eq!(interior_cells, expected_row_major);
+
+    let index = world.resource::<BuildingIndex>();
+    assert_eq!(index.iter().count(), 397);
+    assert_eq!(survival_building_count(), 397);
+    let core_entity = index.entity(BuildingId(1)).expect("RC keeps ID 1");
+    let core_building = world.get::<Building>(core_entity).unwrap();
+    assert_eq!(core_building.kind, BuildingKind::ResearchCenter);
+    assert_eq!(core_building.team, TeamId(1));
+    assert_eq!(*world.get::<Footprint>(core_entity).unwrap(), core);
+
+    let mut walls = 0_usize;
+    let mut gates = 0_usize;
+    let mut entities = HashSet::new();
+    for (offset, cell) in expected_row_major.iter().enumerate() {
+        let id = BuildingId(offset as u32 + 2);
+        let entity = index
+            .entity(id)
+            .unwrap_or_else(|| panic!("ring ID {id:?} indexed"));
+        assert!(entities.insert(entity), "ring entity for {id:?} repeats");
+        let building = world.get::<Building>(entity).unwrap();
+        let footprint = *world.get::<Footprint>(entity).unwrap();
+        let health = *world.get::<Health>(entity).unwrap();
+        let expected_kind = if expected_gates.contains(cell) {
+            gates += 1;
+            BuildingKind::Gate
+        } else {
+            walls += 1;
+            BuildingKind::Wall
+        };
+        assert_eq!(building.id, id);
+        assert_eq!(building.team, TeamId(1));
+        assert_eq!(building.kind, expected_kind, "cell {cell:?}");
+        assert!(building.construction.complete, "cell {cell:?} incomplete");
+        assert_eq!(footprint, Footprint::new(*cell, 1, 1));
+        let spec = building_spec(expected_kind);
+        assert_eq!(
+            health,
+            Health {
+                current: spec.max_health,
+                max: spec.max_health
+            },
+            "cell {cell:?} must seed at catalogue HP"
+        );
+        assert!(!map.is_walkable(*cell), "ring cell {cell:?} unblocked");
+    }
+    assert_eq!(walls, 392);
+    assert_eq!(gates, 4);
+
+    let allocator = world.resource::<IdAllocator>();
+    assert_eq!(
+        (
+            allocator.next_unit,
+            allocator.next_building,
+            allocator.next_resource
+        ),
+        (5, 398, 31)
+    );
+
+    // No starting spend and the bare seed's state otherwise unchanged.
+    let stockpile = world.resource::<TeamEconomy>().0[&TeamId(1)].stockpile;
+    assert_eq!(
+        stockpile,
+        ResourceStockpile {
+            food: 200,
+            scrap: 300,
+            coal: 150,
+            crystals: 0,
+        }
+    );
+    assert_eq!(units_of_kind(&world, TeamId(1), UnitKind::Worker), 4);
+    let mut workers = world.query::<(&Unit, &Carry, &GatherProgress, &WorkerTask)>();
+    assert!(workers.iter(&world).all(|(unit, carry, progress, task)| {
+        unit.team == TeamId(1)
+            && unit.kind == UnitKind::Worker
+            && *carry == Carry::Empty
+            && progress.0 == 0.0
+            && *task == WorkerTask::Idle
+    }));
+    assert_eq!(
+        *world.resource::<crate::research::ResearchState>(),
+        crate::research::ResearchState::default()
+    );
+    assert_eq!(world.resource::<Underground>(), &Underground::default());
+    assert_eq!(crate::production::population_used(&world, TeamId(1)), 4);
+    assert_eq!(crate::production::population_cap(&world, TeamId(1)), 10);
+    crate::heat::step_heat(&mut world, SIM_STEP_SECONDS);
+    let heat = *world.resource::<HeatState>();
+    assert_eq!(
+        heat.supply,
+        building_spec(BuildingKind::ResearchCenter).heat_supply
+    );
+    assert_eq!(
+        heat.demand,
+        building_spec(BuildingKind::ResearchCenter).heat_demand
+    );
+    assert_eq!(crate::heat::surface_efficiency(&world), 1.0);
+
+    // The first paid placement gets ID 398 at the catalogue Wall cost.
+    let anchor = GridPos::new(
+        start.research_center_anchor.x - 8,
+        start.research_center_anchor.y - 8,
+    );
+    assert!(map.is_walkable(anchor));
+    let placed = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            kind: BuildingKind::Wall,
+            anchor,
+        },
+    );
+    assert_eq!(
+        placed.reject, None,
+        "first paid placement rejected: {placed:?}"
+    );
+    let paid = world
+        .resource::<BuildingIndex>()
+        .entity(BuildingId(398))
+        .expect("first paid building takes ID 398");
+    assert_eq!(
+        world.get::<Building>(paid).unwrap().kind,
+        BuildingKind::Wall
+    );
+    assert_eq!(world.resource::<IdAllocator>().next_building, 399);
+    let after = world.resource::<TeamEconomy>().0[&TeamId(1)].stockpile;
+    assert_eq!(
+        after.scrap,
+        stockpile.scrap - building_spec(BuildingKind::Wall).cost.scrap
+    );
+    assert_eq!(after.food, stockpile.food);
+    assert_eq!(after.coal, stockpile.coal);
+    assert_eq!(after.crystals, stockpile.crystals);
+}
+
+/// Gate passage and the seal: Team 1 crosses every Gate both ways between
+/// the clear cells on either side; neither team crosses a Wall; Team 2 has
+/// no path from any entry to a core approach while the ring is sealed.
+#[test]
+fn starting_wall_gates_pass_team_one_both_ways_but_seal_team_two_out() {
+    let fixture = MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    seed_survival(&mut world, &mut map, &fixture);
+
+    let start = MapFixture::team_starts()[0];
+    let center = GridPos::new(
+        start.research_center_anchor.x + 2,
+        start.research_center_anchor.y + 2,
+    );
+    for gate in starting_wall_gates() {
+        let step = GridPos::new((center.x - gate.x).signum(), (center.y - gate.y).signum());
+        let inside = GridPos::new(gate.x + step.x, gate.y + step.y);
+        let outside = GridPos::new(gate.x - step.x, gate.y - step.y);
+        assert!(
+            map.is_walkable(inside),
+            "inside cell {inside:?} of gate {gate:?}"
+        );
+        assert!(
+            map.is_walkable(outside),
+            "outside cell {outside:?} of gate {gate:?}"
+        );
+        assert!(!map.is_walkable(gate));
+        assert!(map.is_traversable_for(TeamId(1), gate));
+        assert!(!map.is_traversable_for(TeamId(2), gate));
+        for (from, to) in [(inside, outside), (outside, inside)] {
+            let path = map
+                .find_path(TeamId(1), from, to)
+                .unwrap_or_else(|| panic!("Team 1 cannot cross gate {gate:?} {from:?}->{to:?}"));
+            assert!(
+                path.contains(&gate),
+                "Team 1 route must use gate {gate:?}: {path:?}"
+            );
+            assert!(
+                map.find_path(TeamId(2), from, to).is_none(),
+                "Team 2 crossed sealed gate {gate:?} {from:?}->{to:?}"
+            );
+        }
+    }
+
+    let index = world.resource::<BuildingIndex>();
+    for (id, entity) in index.iter() {
+        let building = world.get::<Building>(*entity).unwrap();
+        if building.kind != BuildingKind::Wall {
+            continue;
+        }
+        let cell = world.get::<Footprint>(*entity).unwrap().anchor;
+        assert!(
+            !map.is_traversable_for(TeamId(1), cell),
+            "wall {id:?} at {cell:?} passes Team 1"
+        );
+        assert!(
+            !map.is_traversable_for(TeamId(2), cell),
+            "wall {id:?} at {cell:?} passes Team 2"
+        );
+    }
+
+    let core = Footprint::new(start.research_center_anchor, 4, 4);
+    let core_slots = approach_slots(&map, core, &HashSet::new(), usize::MAX);
+    assert!(
+        !core_slots.is_empty(),
+        "the core keeps walkable approach cells"
+    );
+    for (zone, anchor) in ENTRY_ZONES {
+        assert!(
+            core_slots
+                .iter()
+                .all(|slot| map.find_path(TeamId(2), anchor, *slot).is_none()),
+            "{zone:?} anchor {anchor:?} reached a core approach through the sealed ring"
+        );
     }
 }
 
