@@ -706,11 +706,15 @@ func _wait_until(condition: Callable, timeout_s: float, message: String, details
 	for _frame in frame_budget:
 		# Deadline-gated accept: success counts only inside the budget —
 		# a condition met during the last awaited frame, after the wall
-		# deadline crossed, is a timeout, not a pass.
+		# deadline crossed, is a timeout, not a pass. Rechecked after the
+		# predicate too: evaluating it (view + model checks) can itself
+		# cross the deadline, and that late success is also a timeout.
 		if Time.get_ticks_msec() >= wall_deadline_msec:
 			break
 		if condition.call():
-			return true
+			if Time.get_ticks_msec() < wall_deadline_msec:
+				return true
+			break
 		await get_tree().physics_frame
 	var suffix := "" if not details.is_valid() else ": %s" % details.call()
 	_fail("%s (waited %.0fs)%s" % [message, budgeted_s, suffix])
@@ -733,14 +737,15 @@ func _wait_sim_ticks(from_tick: int, ticks: int, timeout_s: float) -> bool:
 	# the budgeted seconds on a starved host.
 	var wall_deadline_msec := Time.get_ticks_msec() + int(budgeted_s * 1000.0)
 	for _frame in frame_budget:
-		# Deadline-gated accept, same as _wait_until.
+		# Deadline-gated accept, same as _wait_until: rechecked after the
+		# tick predicate before returning true.
 		if Time.get_ticks_msec() >= wall_deadline_msec:
 			break
 		if int(GrusBridge.sim_tick()) >= from_tick + ticks:
-			return true
+			return Time.get_ticks_msec() < wall_deadline_msec
 		await get_tree().physics_frame
-	return Time.get_ticks_msec() < wall_deadline_msec \
-		and int(GrusBridge.sim_tick()) >= from_tick + ticks
+	var reached := int(GrusBridge.sim_tick()) >= from_tick + ticks
+	return reached and Time.get_ticks_msec() < wall_deadline_msec
 
 func _find_view(group: String, meta: String, id: int) -> Node3D:
 	for node in get_tree().get_nodes_in_group(group):
