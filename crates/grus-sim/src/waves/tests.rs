@@ -2098,6 +2098,36 @@ fn reservation_dependent_pursuit_stamp_keeps_attack_order_across_wave_retry() {
         "wave retry searched for a reservation-dependent pursuit"
     );
 
+    // The stamp itself survives the retry boundary, still
+    // reservation-dependent, and one more combat tick while every
+    // reachable slot is still held runs no flood at all: the stamp —
+    // not the retry — is what suppresses the search.
+    assert!(
+        world
+            .get::<PursuitBlocked>(alien)
+            .is_some_and(|blocked| { blocked.revision == map.revision() && !blocked.sealed }),
+        "the reservation-dependent stamp must remain across the wave retry"
+    );
+    let calls_before_tick = map.path_call_count();
+    let nodes_before_tick = map.path_node_count();
+    step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert_eq!(
+        map.path_call_count(),
+        calls_before_tick,
+        "combat re-searched while the crowded slots were still held"
+    );
+    assert_eq!(
+        map.path_node_count(),
+        nodes_before_tick,
+        "combat expanded search nodes while the crowded slots were still held"
+    );
+    assert_eq!(
+        world.get::<CombatOrder>(alien),
+        Some(&order_before),
+        "the crowded combat tick changed the waiting attack order"
+    );
+    assert!(world.get::<MoveOrder>(alien).is_none());
+
     // The slot frees by movement: combat reopens the flood and assigns
     // the pursuit leg on the next tick, stamp cleared.
     world
@@ -2295,6 +2325,29 @@ fn sealed_wave_100_launch_on_the_starting_wall_bounds_path_searches() {
     );
     assert_eq!(marching, fallback);
 
+    // Arrange the blocked alien before the intact retry: strip the first
+    // alien's orders (the stranded-alien arrangement the retry tests
+    // already use) and stamp its failed fallback at the intact revision,
+    // so the scheduled retry below runs against it with the ring sealed
+    // and leaves it blocked. Independent of how many aliens launch-time
+    // crowding left orderless.
+    let tagged = aliens[0];
+    let tagged_entity = sealed_world.resource::<UnitIndex>().entity(tagged).unwrap();
+    let blocked_revision = sealed_map.revision();
+    {
+        let mut entity = sealed_world.entity_mut(tagged_entity);
+        entity.remove::<CombatOrder>();
+        entity.remove::<MoveOrder>();
+        entity.remove::<FallbackObjective>();
+        entity.remove::<PursuitBlocked>();
+        entity.insert(FailedFallbackRevision(blocked_revision));
+    }
+    assert_eq!(
+        sealed_world.resource::<BuildingIndex>().iter().count(),
+        397,
+        "the ring must be intact when the blocked alien is arranged"
+    );
+
     // The next scheduled retry with the ring intact: orderless aliens are
     // eligible again, but the sealed core probe still pays only the first
     // exhausted A* plus one shared component flood (the batch memo), and
@@ -2343,37 +2396,27 @@ fn sealed_wave_100_launch_on_the_starting_wall_bounds_path_searches() {
         }
     }
 
-    // Arrange the blocked alien while the ring is still intact: strip
-    // the first alien's orders (the stranded-alien arrangement the retry
-    // tests already use) and capture it as orderless at the intact
-    // revision. The march below runs no wave retries, so it stays
-    // blocked until the breach; the post-breach retry check then verifies
-    // this same alien. Independent of how many aliens launch-time
-    // crowding left orderless.
-    let tagged = aliens[0];
-    let tagged_entity = sealed_world.resource::<UnitIndex>().entity(tagged).unwrap();
-    {
-        let mut entity = sealed_world.entity_mut(tagged_entity);
-        entity.remove::<CombatOrder>();
-        entity.remove::<MoveOrder>();
-        entity.remove::<FallbackObjective>();
-        entity.remove::<FailedFallbackRevision>();
-        entity.remove::<PursuitBlocked>();
-    }
-    let blocked_revision = sealed_map.revision();
-    assert_eq!(
-        sealed_world.resource::<BuildingIndex>().iter().count(),
-        397,
-        "the ring must be intact when the blocked alien is captured"
-    );
+    // Capture the blocked state after the intact retry: the scheduled
+    // retry ran with the ring sealed and left the tagged alien orderless
+    // under its failed-fallback stamp at the unchanged intact revision.
+    // The march below runs no wave retries, so it stays blocked until
+    // the breach; the post-breach retry check then verifies this same
+    // alien becomes eligible.
+    assert_eq!(sealed_map.revision(), blocked_revision);
     assert!(
         sealed_world.get::<CombatOrder>(tagged_entity).is_none()
             && sealed_world.get::<MoveOrder>(tagged_entity).is_none(),
-        "tagged alien {tagged:?} must be orderless while the ring is intact"
+        "tagged alien {tagged:?} must stay orderless through the intact retry"
+    );
+    assert!(
+        sealed_world
+            .get::<FailedFallbackRevision>(tagged_entity)
+            .is_some_and(|failed| failed.0 == blocked_revision),
+        "tagged alien {tagged:?} must stay failed-stamped at the intact revision"
     );
     eprintln!(
-        "HPA1352 tagged blocked alien {tagged:?} captured orderless at intact revision \
-         {blocked_revision}"
+        "HPA1352 tagged blocked alien {tagged:?} captured through the intact retry at \
+         revision {blocked_revision}"
     );
 
     // March the horde naturally until a ring segment dies through combat.
