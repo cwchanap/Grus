@@ -211,7 +211,7 @@ func _run() -> void:
 	var units: Array[Node] = []
 	var buildings: Array[Node] = []
 	var resources: Array[Node] = []
-	if not await SmokeHelpers.fixture_views_settled(get_tree()):
+	if not await SmokeHelpers.fixture_views_settled(get_tree(), 600, 10.0):
 		units = get_tree().get_nodes_in_group("unit_views")
 		buildings = get_tree().get_nodes_in_group("building_views")
 		resources = get_tree().get_nodes_in_group("resource_views")
@@ -481,7 +481,7 @@ func _run() -> void:
 		_fail("reset did not return the session to Start: %s" % [session])
 		return
 
-	if not await SmokeHelpers.fixture_views_settled(get_tree()):
+	if not await SmokeHelpers.fixture_views_settled(get_tree(), 600, 10.0):
 		_fail("post-probe reset views never settled")
 		return
 	fresh_error = SmokeHelpers.fresh_start_error(get_tree())

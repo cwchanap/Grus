@@ -31,7 +31,7 @@ func _run() -> void:
 	if not GrusBridge.set_sim_speed(20.0):
 		_fail("could not accelerate the defense journey")
 		return
-	if not await SmokeHelpers.fixture_views_settled(get_tree()):
+	if not await SmokeHelpers.fixture_views_settled(get_tree(), 600, 20.0):
 		_fail("survival fixture did not settle before defense placement")
 		return
 	# The seeded outer ring (the survival fixture's Wall/Gate views),
@@ -423,17 +423,9 @@ func _run() -> void:
 	var outer_views_by_id := {}
 	for node in get_tree().get_nodes_in_group("building_views"):
 		outer_views_by_id[int(node.get_meta("building_id", -1))] = node
-	var outer_breach_state := {"damaged": false, "polls": 0}
+	var outer_breach_state := {"damaged": false}
 	if not await _wait_until(func():
 			_observe_turret(turret_id, crystals_before_wave)
-			# The 392-segment snapshot sweep runs every tenth poll: at
-			# 20x the per-physics-frame sweep saturates the frame and
-			# throttles the march being timed (the wait's sim-time budget
-			# is frame-counted either way, and outer-loss-before-inner
-			# ordering is preserved within each sweep).
-			outer_breach_state["polls"] = int(outer_breach_state["polls"]) + 1
-			if int(outer_breach_state["polls"]) % 10 != 0:
-				return false
 			var destroyed := false
 			var damaged := bool(outer_breach_state["damaged"])
 			for id in _outer_ring_ids:
@@ -448,6 +440,17 @@ func _run() -> void:
 						damaged = true
 			outer_breach_state["damaged"] = damaged
 			if destroyed:
+				# First outer-loss sample: record the authoritative inner
+				# baseline and prove nothing inner was already lost —
+				# every paid defence and the core must still exist at
+				# this sample, or outer-before-inner ordering is unproven.
+				for bid in _defense_ids:
+					if GrusBridge.building_snapshot(bid).is_empty():
+						_fail("inner defence %d was already lost at the first outer-loss sample — outer-before-inner ordering unproven" % bid)
+						return false
+				if GrusBridge.building_snapshot(1).is_empty():
+					_fail("the core was already lost at the first outer-loss sample — outer-before-inner ordering unproven")
+					return false
 				_capture_health_at_gate_breach()
 				return damaged
 			for alien in _alien_views():
@@ -468,26 +471,31 @@ func _run() -> void:
 			return false, 10.0, "no visible alien exposed an authoritative position"):
 		return
 
-	# Phase B ends when the assault is inside the turret's reach: an
-	# inner paid segment destroyed (snapshot-empty is authoritative for
-	# Team-1 buildings) or the core itself further damaged past the
-	# outer-breach capture. Inner-only damage ends neither — the aliens
-	# are still chewing the paid ring north of the turret's range, and
-	# the crystal window below must start with them in range.
-	var inner_poll := {"n": 0}
+	# Phase B1: the inner ring falls — the second breach, carrying the
+	# original breach wait's budget. Phase B2 is the original
+	# post-breach follow-on at its original 20s budget: further damage
+	# on a baseline structure that still survives (paid defence or
+	# core, snapshot present, health below its outer-breach baseline).
+	# Destruction alone never satisfies B2.
 	if not await _wait_until(func():
 			_observe_turret(turret_id, crystals_before_wave)
-			inner_poll["n"] = int(inner_poll["n"]) + 1
-			if int(inner_poll["n"]) % 5 != 0:
-				return false
-			for id in _defense_ids:
-				if GrusBridge.building_snapshot(id).is_empty():
+			for bid in _defense_ids:
+				if GrusBridge.building_snapshot(bid).is_empty():
 					return true
-			var core := _paid_views_by_id.get(1) as Node3D
-			return core != null and is_instance_valid(core) \
-				and _health_at_gate_breach.has(1) \
-				and float(core.call("health_ratio")) < float(_health_at_gate_breach[1]) - 0.001,
-			45.0, "aliens stopped attacking after the outer breach instead of destroying an inner defence or damaging the core"):
+			return false,
+			45.0, "aliens did not destroy an inner ring defence after the outer breach"):
+		return
+	if not await _wait_until(func():
+			_observe_turret(turret_id, crystals_before_wave)
+			for bid in _health_at_gate_breach:
+				if GrusBridge.building_snapshot(bid).is_empty():
+					continue
+				var view := _paid_views_by_id.get(bid) as Node3D
+				if view != null and is_instance_valid(view) \
+						and float(view.call("health_ratio")) < float(_health_at_gate_breach[bid]) - 0.001:
+					return true
+			return false,
+			20.0, "aliens dealt no further damage to a surviving inner structure or the core after the outer breach"):
 		return
 	if not await _wait_until(func():
 			_observe_turret(turret_id, crystals_before_wave)

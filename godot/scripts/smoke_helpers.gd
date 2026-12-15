@@ -74,13 +74,24 @@ static func building_ids(tree: SceneTree) -> Dictionary:
 ## unique metadata IDs on the expected buildings (the bridge survival
 ## census), exactly four Workers, and every authored resource. Views join
 ## the group at instantiation but their metadata lands a bridge update
-## later, so counts alone settle early. False on timeout.
-static func fixture_views_settled(tree: SceneTree, frames := 600) -> bool:
+## later, so counts alone settle early. Bounded by ALL of: the frame
+## count, the caller's wall-clock `timeout_s` (>0), and an absolute
+## `deadline_msec` when >0 — callers pass the budget of the time-bounded
+## wait this replaces, so no helper wait outlives its caller's envelope.
+## False on any bound expiry.
+static func fixture_views_settled(tree: SceneTree, frames := 600, timeout_s := 20.0,
+		deadline_msec := 0) -> bool:
 	var expected_buildings := survival_building_count()
 	var expected_resources := resource_count()
 	if expected_buildings <= 0 or expected_resources <= 0:
 		return false
+	var start_msec := Time.get_ticks_msec()
+	var budget_msec := int(timeout_s * 1000.0) if timeout_s > 0.0 else 0
 	for _frame in range(frames):
+		if budget_msec > 0 and Time.get_ticks_msec() - start_msec > budget_msec:
+			return false
+		if deadline_msec > 0 and Time.get_ticks_msec() >= deadline_msec:
+			return false
 		await tree.physics_frame
 		await tree.process_frame
 		var units := tree.get_nodes_in_group("unit_views")
@@ -144,10 +155,18 @@ static func fresh_start_error(tree: SceneTree) -> String:
 ## Waits for a paid placement to appear: a building-view ID absent from
 ## the pre-command `before` set, of the requested kind, at the intended
 ## footprint anchor. Returns its ID, or -1 on timeout. The seeded ring
-## can never satisfy this — its IDs are always in the baseline.
+## can never satisfy this — its IDs are always in the baseline. Bounded
+## by frame count, the caller's wall-clock `timeout_s`, and an absolute
+## `deadline_msec` when >0, exactly like `fixture_views_settled`.
 static func wait_new_building_id(tree: SceneTree, before: Dictionary, kind: String,
-		anchor: Vector2i, frames := 600) -> int:
+		anchor: Vector2i, frames := 600, timeout_s := 20.0, deadline_msec := 0) -> int:
+	var start_msec := Time.get_ticks_msec()
+	var budget_msec := int(timeout_s * 1000.0) if timeout_s > 0.0 else 0
 	for _frame in range(frames):
+		if budget_msec > 0 and Time.get_ticks_msec() - start_msec > budget_msec:
+			return -1
+		if deadline_msec > 0 and Time.get_ticks_msec() >= deadline_msec:
+			return -1
 		for node in tree.get_nodes_in_group("building_views"):
 			var id := int(node.get_meta("building_id", -1))
 			if id > 0 and not before.has(id) \
