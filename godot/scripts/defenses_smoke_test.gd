@@ -460,7 +460,11 @@ func _run() -> void:
 	if not bool(outer_breach_state["damaged"]):
 		_fail("the outer ring breach was never observed: damaged=%s" % [outer_breach_state["damaged"]])
 		return
+	# This check runs INSIDE the shared breach envelope: its polls are
+	# deducted below exactly like the outer-breach wait's, so it cannot
+	# grant the inner breach time the envelope did not have.
 	if not await _wait_until(func():
+			outer_breach_state["polls"] = int(outer_breach_state["polls"]) + 1
 			for alien in _alien_views():
 				var snapshot: Dictionary = GrusBridge.unit_position_snapshot(int(alien.get_meta("unit_id", -1)))
 				if snapshot.has("pos_x") and snapshot.has("pos_y"):
