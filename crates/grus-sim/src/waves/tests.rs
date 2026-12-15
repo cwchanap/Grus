@@ -2012,6 +2012,105 @@ fn a_pursuit_sealed_at_the_static_map_stays_retry_eligible() {
     );
 }
 
+/// A reservation-dependent pursuit stamp must not make the wave retry
+/// replace the alien's attack order across the wave/combat tick
+/// boundary: only a fully sealed stamp is retry-eligible. The alien
+/// waits for a slot to free, then combat assigns the pursuit leg.
+#[test]
+fn reservation_dependent_pursuit_stamp_keeps_attack_order_across_wave_retry() {
+    let mut world = World::new();
+    let mut map = GridMap::new(32, 64);
+    let alien = add_alien(&mut world, UnitId(1), &map, GridPos::new(4, 32));
+    add_team_one_building(
+        &mut world,
+        &mut map,
+        BuildingId(1),
+        BuildingKind::Wall,
+        GridPos::new(16, 32),
+        true,
+    );
+    // Seal the east approach slots (17, 31..=33) in a pocket, exactly as
+    // in the combat crowded-siege test.
+    for y in 0..map.height() {
+        map.set_blocked(GridPos::new(18, y), true);
+        if !(31..=33).contains(&y) {
+            map.set_blocked(GridPos::new(17, y), true);
+        }
+    }
+    map.set_blocked(GridPos::new(16, 31), true);
+    map.set_blocked(GridPos::new(16, 33), true);
+    // Team-1 workers stand on every reachable (west) approach slot, so
+    // the only unreserved candidates are the unreachable pocket slots.
+    let mut freed_blocker = None;
+    for (i, slot) in [
+        GridPos::new(15, 31),
+        GridPos::new(15, 32),
+        GridPos::new(15, 33),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let entity = spawn_unit(
+            &mut world,
+            UnitId(10 + i as u32),
+            TeamId(1),
+            map.cell_center(*slot),
+            UnitKind::Worker,
+            unit_spec(UnitKind::Worker).speed,
+        );
+        if i == 1 {
+            freed_blocker = Some(entity);
+        }
+    }
+    world.entity_mut(alien).insert(CombatOrder::AttackMove {
+        destination: GridPos::new(15, 32),
+        target: Some(CombatTarget::Building(BuildingId(1))),
+        last_target_cell: None,
+    });
+
+    step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert!(
+        world
+            .get::<PursuitBlocked>(alien)
+            .is_some_and(|blocked| { blocked.revision == map.revision() && !blocked.sealed }),
+        "the crowded pursuit stamps as reservation-dependent, not sealed"
+    );
+    assert!(world.get::<MoveOrder>(alien).is_none());
+    let order_before = world.get::<CombatOrder>(alien).unwrap().clone();
+
+    // The scheduled wave retry fires: the alien is busy on its attack
+    // order, so the retry must neither replace it nor search.
+    world.insert_resource(WaveState {
+        elapsed: 20.95,
+        next_wave: 2,
+    });
+    let calls_before = map.path_call_count();
+    step_waves(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert_eq!(
+        world.get::<CombatOrder>(alien),
+        Some(&order_before),
+        "wave retry replaced a reservation-dependent attack order"
+    );
+    assert!(world.get::<MoveOrder>(alien).is_none());
+    assert_eq!(
+        map.path_call_count(),
+        calls_before,
+        "wave retry searched for a reservation-dependent pursuit"
+    );
+
+    // The slot frees by movement: combat reopens the flood and assigns
+    // the pursuit leg on the next tick, stamp cleared.
+    world
+        .entity_mut(freed_blocker.unwrap())
+        .insert(SimPosition::new(map.cell_center(GridPos::new(4, 60))));
+    step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert!(
+        world.get::<MoveOrder>(alien).is_some(),
+        "a freed slot replans the waiting pursuit"
+    );
+    assert!(world.get::<PursuitBlocked>(alien).is_none());
+}
+
 #[test]
 fn a_recorded_fallback_failure_does_not_suppress_a_mobile_objective() {
     let mut world = World::new();
@@ -2244,6 +2343,39 @@ fn sealed_wave_100_launch_on_the_starting_wall_bounds_path_searches() {
         }
     }
 
+    // Arrange the blocked alien while the ring is still intact: strip
+    // the first alien's orders (the stranded-alien arrangement the retry
+    // tests already use) and capture it as orderless at the intact
+    // revision. The march below runs no wave retries, so it stays
+    // blocked until the breach; the post-breach retry check then verifies
+    // this same alien. Independent of how many aliens launch-time
+    // crowding left orderless.
+    let tagged = aliens[0];
+    let tagged_entity = sealed_world.resource::<UnitIndex>().entity(tagged).unwrap();
+    {
+        let mut entity = sealed_world.entity_mut(tagged_entity);
+        entity.remove::<CombatOrder>();
+        entity.remove::<MoveOrder>();
+        entity.remove::<FallbackObjective>();
+        entity.remove::<FailedFallbackRevision>();
+        entity.remove::<PursuitBlocked>();
+    }
+    let blocked_revision = sealed_map.revision();
+    assert_eq!(
+        sealed_world.resource::<BuildingIndex>().iter().count(),
+        397,
+        "the ring must be intact when the blocked alien is captured"
+    );
+    assert!(
+        sealed_world.get::<CombatOrder>(tagged_entity).is_none()
+            && sealed_world.get::<MoveOrder>(tagged_entity).is_none(),
+        "tagged alien {tagged:?} must be orderless while the ring is intact"
+    );
+    eprintln!(
+        "HPA1352 tagged blocked alien {tagged:?} captured orderless at intact revision \
+         {blocked_revision}"
+    );
+
     // March the horde naturally until a ring segment dies through combat.
     let interior = starting_wall_interior();
     let inside_interior = |cell: GridPos| {
@@ -2311,22 +2443,20 @@ fn sealed_wave_100_launch_on_the_starting_wall_bounds_path_searches() {
         "the destroyed segment left no traversable gap at {gap_cell:?}"
     );
 
-    // The next scheduled retry after the breach: a previously blocked
-    // alien is eligible again, receives a viable core order routed
-    // through the opened boundary, and makes progress. Arrange that
-    // alien explicitly — strip the first alien's orders, the stranded-
-    // alien arrangement the retry tests already use — so the check does
-    // not depend on how many aliens launch-time crowding left orderless.
-    let tagged = aliens[0];
-    let tagged_entity = sealed_world.resource::<UnitIndex>().entity(tagged).unwrap();
-    {
-        let mut entity = sealed_world.entity_mut(tagged_entity);
-        entity.remove::<CombatOrder>();
-        entity.remove::<MoveOrder>();
-        entity.remove::<FallbackObjective>();
-        entity.remove::<FailedFallbackRevision>();
-        entity.remove::<PursuitBlocked>();
-    }
+    // The next scheduled retry after the breach: the alien captured
+    // blocked while the ring was intact is eligible again, receives a
+    // viable core order routed through the opened boundary, and makes
+    // progress. It stayed orderless through the march (no wave retries
+    // run there), at a newer revision than its capture.
+    assert!(
+        sealed_world.get::<CombatOrder>(tagged_entity).is_none()
+            && sealed_world.get::<MoveOrder>(tagged_entity).is_none(),
+        "tagged alien {tagged:?} is no longer blocked at the breach freeze"
+    );
+    assert!(
+        sealed_map.revision() > blocked_revision,
+        "the breach must advance the revision past the blocked capture"
+    );
     let tagged_start = sealed_world
         .get::<SimPosition>(tagged_entity)
         .unwrap()
