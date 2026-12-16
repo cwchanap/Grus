@@ -2448,10 +2448,29 @@ fn sealed_wave_100_launch_on_the_starting_wall_bounds_path_searches() {
     // their fallback orders untouched. Bounds are by the eligible count,
     // so a repeated-search regression (one exhausted probe per alien)
     // fails here even though each individual bound looks permissive.
+    sealed_world.insert_resource(RetryAttemptLog::default());
     let before_batch = snapshot_orders(&sealed_world);
     let (batch_calls, batch_nodes) =
         step_to_next_scheduled_retry(&mut sealed_world, &mut sealed_map);
-    eprintln!("HPA1352 sealed intact batch retry: calls={batch_calls} nodes={batch_nodes}");
+    let batch_attempts = sealed_world
+        .resource_mut::<RetryAttemptLog>()
+        .0
+        .split_off(0);
+    eprintln!(
+        "HPA1352 sealed intact batch retry: attempts={} calls={batch_calls} nodes={batch_nodes}",
+        batch_attempts.len()
+    );
+    assert_eq!(
+        batch_attempts.len(),
+        blocked.len(),
+        "intact batch retry attempts: attempts={batch_attempts:?}, eligible={blocked:?}"
+    );
+    for id in &blocked {
+        assert!(
+            batch_attempts.contains(id),
+            "intact batch retry skipped eligible alien {id:?}: attempts={batch_attempts:?}"
+        );
+    }
     assert!(
         batch_calls <= blocked.len() as u64 + 2,
         "intact batch retry searches: calls={batch_calls}, eligible={}, nodes={batch_nodes}",
@@ -2499,10 +2518,20 @@ fn sealed_wave_100_launch_on_the_starting_wall_bounds_path_searches() {
     let before_isolated = snapshot_orders(&sealed_world);
     let (isolated_calls, isolated_nodes) =
         step_to_next_scheduled_retry(&mut sealed_world, &mut sealed_map);
+    let isolated_attempts = sealed_world
+        .resource_mut::<RetryAttemptLog>()
+        .0
+        .split_off(0);
     eprintln!(
-        "HPA1352 sealed intact isolated retry: calls={isolated_calls} nodes={isolated_nodes}"
+        "HPA1352 sealed intact isolated retry: attempts={isolated_attempts:?} \
+         calls={isolated_calls} nodes={isolated_nodes}"
     );
     assert_tasked_unchanged(&sealed_world, &before_isolated, "intact isolated retry");
+    assert_eq!(
+        isolated_attempts,
+        vec![tagged],
+        "isolated intact retry must attempt only the tagged alien"
+    );
     assert!(
         isolated_calls >= 1 && isolated_nodes > 0,
         "intact retry never attempted the tagged alien: calls={isolated_calls}, nodes={isolated_nodes}"
@@ -2724,7 +2753,7 @@ fn sealed_wave_100_launch_on_the_starting_wall_bounds_path_searches() {
 /// simulated seconds from the first launch. Ignored in the fast suite;
 /// run in release like the survival-balance guard.
 #[test]
-#[ignore = "thousands of fixed ticks to natural Defeat; CI runs it in --release explicitly"]
+#[ignore = "thousands of fixed ticks to natural Defeat; run manually in release: cargo test -p grus-sim --release --locked --lib starting_wall_breach_journey_ends_in_defeat_before_wave_40 -- --ignored --nocapture"]
 fn starting_wall_breach_journey_ends_in_defeat_before_wave_40() {
     let fixture = MapFixture::battlefield();
     let mut map = fixture.map.clone();
