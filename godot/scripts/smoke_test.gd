@@ -6781,42 +6781,102 @@ func _run() -> void:
 	# misses. Require the authoritative position and the view position
 	# unchanged across three process frames, click through the synchronous
 	# path so pick and projection share a moment (the same primitive batch
-	# staging uses for moving feet), and retry the real click, freshly
-	# re-projected after re-settling, while the ring stays hidden: at most
-	# three attempts inside one 10 s envelope clamped to the smoke deadline.
+	# staging uses for moving feet). Then fan the real click around the
+	# projected centre (centre first, then the ±8/±16 px cardinals, 9 max):
+	# on some hosts the preserved march endpoint / pick geometry puts the
+	# single projected point off the worker mesh or behind a building/HUD
+	# for depth arbitration. Each fan point is re-projected from the live
+	# view position and cheaply re-checked for stillness (full 3-frame
+	# re-settle only if the view moved), stopping at the first ring, all
+	# inside the same one 10 s envelope clamped to the smoke deadline.
 	var select_uid := int(unit_one.get_meta("unit_id", -1))
 	if not await _wait_until(func():
 			return int(GrusBridge.unit_task_snapshot(select_uid).get("move_goal_x", -1)) < 0,
 			30.0, "worker 1's preserved march never finished before the select click"):
 		return
 	var select_settle_deadline := mini(Time.get_ticks_msec() + 10000, _smoke_deadline_msec)
-	var select_clicked := false
-	for _attempt in range(3):
-		var last_auth_pos := Vector2(INF, INF)
-		var last_view_pos := Vector3(INF, INF, INF)
-		var stable_frames := 0
-		while Time.get_ticks_msec() < select_settle_deadline and stable_frames < 3:
-			await get_tree().process_frame
-			var task: Dictionary = GrusBridge.unit_task_snapshot(select_uid)
-			var auth_pos := Vector2(float(task.get("pos_x", 0.0)), float(task.get("pos_y", 0.0)))
-			var view_pos := unit_one.global_position
-			if int(task.get("move_goal_x", -1)) < 0 and auth_pos == last_auth_pos \
-					and view_pos == last_view_pos:
-				stable_frames += 1
-			else:
-				stable_frames = 0
-			last_auth_pos = auth_pos
-			last_view_pos = view_pos
-		if stable_frames < 3:
-			break
-		_push_sync_mouse_click(camera.unproject_position(unit_one.global_position),
-			MOUSE_BUTTON_LEFT)
+	var stable_auth_pos := Vector2(INF, INF)
+	var stable_view_pos := Vector3(INF, INF, INF)
+	var stable_frames := 0
+	while Time.get_ticks_msec() < select_settle_deadline and stable_frames < 3:
 		await get_tree().process_frame
-		if _ring(unit_one).visible:
-			select_clicked = true
-			break
+		var task: Dictionary = GrusBridge.unit_task_snapshot(select_uid)
+		var auth_pos := Vector2(float(task.get("pos_x", 0.0)), float(task.get("pos_y", 0.0)))
+		var view_pos := unit_one.global_position
+		if int(task.get("move_goal_x", -1)) < 0 and auth_pos == stable_auth_pos \
+				and view_pos == stable_view_pos:
+			stable_frames += 1
+		else:
+			stable_frames = 0
+		stable_auth_pos = auth_pos
+		stable_view_pos = view_pos
+	var select_clicked := false
+	# Diagnostics for the failure message: the last attempt's data.
+	var select_attempts := 0
+	var select_last_offset := Vector2.ZERO
+	var select_last_screen := Vector2.ZERO
+	var select_last_auth_pos := stable_auth_pos
+	var select_last_view_pos := stable_view_pos
+	var select_last_selected_ids: Array = []
+	var select_last_building_id := -1
+	var select_offsets: Array[Vector2] = [
+		Vector2.ZERO,
+		Vector2(8.0, 0.0), Vector2(-8.0, 0.0), Vector2(0.0, 8.0), Vector2(0.0, -8.0),
+		Vector2(16.0, 0.0), Vector2(-16.0, 0.0), Vector2(0.0, 16.0), Vector2(0.0, -16.0),
+	]
+	if stable_frames >= 3:
+		for offset in select_offsets:
+			if Time.get_ticks_msec() >= select_settle_deadline:
+				break
+			# Cheap stillness re-check: only a moved view (or a resumed
+			# march) pays for a full 3-frame re-settle.
+			await get_tree().process_frame
+			var check_task: Dictionary = GrusBridge.unit_task_snapshot(select_uid)
+			var check_auth_pos := Vector2(float(check_task.get("pos_x", 0.0)), float(check_task.get("pos_y", 0.0)))
+			var check_view_pos := unit_one.global_position
+			if int(check_task.get("move_goal_x", -1)) >= 0 \
+					or check_auth_pos != stable_auth_pos or check_view_pos != stable_view_pos:
+				var resettle_frames := 0
+				var resettle_auth_pos := Vector2(INF, INF)
+				var resettle_view_pos := Vector3(INF, INF, INF)
+				while Time.get_ticks_msec() < select_settle_deadline and resettle_frames < 3:
+					await get_tree().process_frame
+					var resettle_task: Dictionary = GrusBridge.unit_task_snapshot(select_uid)
+					var resettle_auth := Vector2(float(resettle_task.get("pos_x", 0.0)), float(resettle_task.get("pos_y", 0.0)))
+					var resettle_view := unit_one.global_position
+					if int(resettle_task.get("move_goal_x", -1)) < 0 and resettle_auth == resettle_auth_pos \
+							and resettle_view == resettle_view_pos:
+						resettle_frames += 1
+					else:
+						resettle_frames = 0
+					resettle_auth_pos = resettle_auth
+					resettle_view_pos = resettle_view
+				if resettle_frames < 3:
+					break
+				stable_auth_pos = resettle_auth_pos
+				stable_view_pos = resettle_view_pos
+			if Time.get_ticks_msec() >= select_settle_deadline:
+				break
+			select_last_view_pos = unit_one.global_position
+			select_last_screen = camera.unproject_position(select_last_view_pos) + offset
+			select_last_offset = offset
+			select_attempts += 1
+			_push_sync_mouse_click(select_last_screen, MOUSE_BUTTON_LEFT)
+			await get_tree().process_frame
+			var after_task: Dictionary = GrusBridge.unit_task_snapshot(select_uid)
+			select_last_auth_pos = Vector2(float(after_task.get("pos_x", 0.0)), float(after_task.get("pos_y", 0.0)))
+			select_last_view_pos = unit_one.global_position
+			select_last_selected_ids = (gesture_controller.get("selected_ids") as Array).duplicate()
+			select_last_building_id = int(gesture_controller.get("selected_building_id"))
+			if _ring(unit_one).visible:
+				select_clicked = true
+				break
 	if not select_clicked:
-		_fail("left-click input did not select friendly unit 1 after camera pan/zoom")
+		_fail("left-click input did not select friendly unit 1 after camera pan/zoom: attempts=%d offset=%s auth_pos=(%s,%s) view=%s screen=%s selected_ids=%s selected_building_id=%d" % [
+			select_attempts, select_last_offset,
+			select_last_auth_pos.x, select_last_auth_pos.y,
+			select_last_view_pos, select_last_screen,
+			select_last_selected_ids, select_last_building_id])
 		return
 
 	# HPA-698 selection detail: one live worker shows exact current/max HP
