@@ -180,6 +180,23 @@ pub struct WaveState {
 #[derive(Component)]
 struct FailedFallbackRevision(u64);
 
+/// Test-only log of aliens `retry_stranded_aliens` actually attempted, so
+/// batch-retry tests can verify the eligible set independently of how many
+/// path searches a shared reachability cache answers.
+#[cfg(test)]
+#[derive(Resource, Default)]
+pub(crate) struct RetryAttemptLog(pub Vec<UnitId>);
+
+#[cfg(test)]
+fn record_retry_attempt(world: &mut World, id: UnitId) {
+    if let Some(mut log) = world.get_resource_mut::<RetryAttemptLog>() {
+        log.0.push(id);
+    }
+}
+
+#[cfg(not(test))]
+fn record_retry_attempt(_world: &mut World, _id: UnitId) {}
+
 /// The Team-1 building an accepted reachable-structure fallback sent this
 /// alien toward. Gives the retry predicate objective identity for a
 /// targetless `AttackMove`: an alien standing on its accepted fallback
@@ -464,6 +481,7 @@ fn retry_stranded_aliens(world: &mut World, map: &mut GridMap) {
         if !failed_route && !pursuit_blocked && in_core_range {
             continue;
         }
+        record_retry_attempt(world, id);
 
         let target = objective
             .as_ref()

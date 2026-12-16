@@ -67,7 +67,7 @@ pub struct AttackCooldown(pub f32);
 /// failed route so a blocked alien is re-tasked to another structure.
 /// `cancel_unit_activity` clears it so a new command starts fresh.
 ///
-/// Building pursuits also record `slots`: the unreserved approach slots a
+/// Building pursuits also record `slots`: every static approach slot a
 /// flood proved unreachable at `revision` (reservations never affect
 /// reachability, so the proof is static even when the reachable slots are
 /// all reservation-held). The stamp holds while every current candidate
@@ -752,6 +752,12 @@ fn pursue(
             else {
                 return;
             };
+            // A still-valid full seal proves every static approach slot
+            // unreachable regardless of reservations; skip the unit scan
+            // and reservation allocations entirely.
+            if pursuit_fully_sealed(world, map, attacker, target, footprint.anchor) {
+                return;
+            }
             let start = world_to_cell(position.current);
             let Some(team) = world.get::<Unit>(attacker).map(|unit| unit.team) else {
                 return;
@@ -815,7 +821,6 @@ fn pursue(
             // the ring must not hold a found route hostage. When no
             // candidate is reached the flood exhausts the region anyway,
             // which proves every candidate unreachable at this revision.
-            let flood_candidates = candidates.clone();
             let mut pending: HashSet<GridPos> = candidates.iter().copied().collect();
             let parents = map.reachable_until(team, start, |cell| {
                 pending.remove(cell);
@@ -846,27 +851,50 @@ fn pursue(
                 return;
             }
             // No candidate was reached, so the exhausted flood proved
-            // every candidate unreachable at this revision — reservations
-            // never affect reachability, so this holds even when a
-            // reserved slot was reachable. Stamp exactly those slots:
-            // later ticks skip the flood while the candidate set stays
-            // within them, a freed slot outside the set reopens it
-            // without a map change, and a revision change reopens it
-            // regardless. `sealed` records whether every static slot was
-            // unreachable (fully sealed) or only the unreserved
-            // candidates were (reservation-dependent).
-            let sealed = approach_slots(map, footprint, &HashSet::new(), usize::MAX)
-                .iter()
-                .all(|slot| !reached(*slot));
+            // every static approach slot unreachable at this revision —
+            // reservations never affect reachability, so this holds even
+            // for currently reserved slots. Stamp every unreachable static
+            // slot (not only the unreserved candidates) so freeing a
+            // reserved unreachable slot reuses the proof, while a freed
+            // reachable slot outside the set reopens the flood. A revision
+            // change reopens it regardless. `sealed` records whether every
+            // static slot was unreachable (fully sealed) or only
+            // unreachable slots were proven (reservation-dependent).
+            let static_slots = approach_slots(map, footprint, &HashSet::new(), usize::MAX);
+            let sealed = static_slots.iter().all(|slot| !reached(*slot));
+            let unreachable_slots: Vec<GridPos> = static_slots
+                .into_iter()
+                .filter(|slot| !reached(*slot))
+                .collect();
             world.entity_mut(attacker).insert(PursuitBlocked {
                 target,
                 cell: footprint.anchor,
                 revision: map.revision(),
-                slots: flood_candidates,
+                slots: unreachable_slots,
                 sealed,
             });
         }
     }
+}
+
+/// Whether `attacker`'s recorded building-pursuit failure is a still-valid
+/// full static seal: same target, same footprint anchor, same map revision,
+/// and every static approach slot proven unreachable.
+fn pursuit_fully_sealed(
+    world: &World,
+    map: &GridMap,
+    attacker: Entity,
+    target: CombatTarget,
+    cell: GridPos,
+) -> bool {
+    world
+        .get::<PursuitBlocked>(attacker)
+        .is_some_and(|blocked| {
+            blocked.sealed
+                && blocked.target == target
+                && blocked.cell == cell
+                && blocked.revision == map.revision()
+        })
 }
 
 /// Whether `attacker`'s recorded building-pursuit failure still holds for

@@ -3202,6 +3202,16 @@ fn crowded_siege_pursuit_with_unreachable_candidates_stamps_and_recovers_on_slot
             )
         })
         .collect();
+    // A blocker also holds one unreachable pocket slot: it is excluded from
+    // the first candidate set, yet the flood still proves it unreachable, so
+    // its later release must reuse the proof instead of re-flooding.
+    let pocket_blocker = spawn_combatant(
+        &mut world,
+        UnitId(13),
+        TeamId(2),
+        map.cell_center(GridPos::new(17, 32)),
+        UnitKind::Swarmer,
+    );
     world.entity_mut(attacker).insert(CombatOrder::Attack {
         target: CombatTarget::Building(BuildingId(1)),
         last_target_cell: None,
@@ -3250,6 +3260,24 @@ fn crowded_siege_pursuit_with_unreachable_candidates_stamps_and_recovers_on_slot
         "a stamped crowded pursuit expanded nodes on a later fixed tick"
     );
 
+    // Freeing the reservation-held unreachable slot reuses the flood's
+    // proof: the candidate reappears inside the stamped set, so no new
+    // search runs and the pursuit stays blocked.
+    world
+        .entity_mut(pocket_blocker)
+        .insert(SimPosition::new(map.cell_center(GridPos::new(4, 60))));
+    step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert_eq!(
+        map.path_call_count(),
+        calls_after_first,
+        "freeing a reserved unreachable slot re-opened the flood"
+    );
+    assert!(world.get::<MoveOrder>(attacker).is_none());
+    assert!(
+        world.get::<PursuitBlocked>(attacker).is_some(),
+        "the reservation-dependent stamp must survive an unreachable slot release"
+    );
+
     // One blocker stepping aside frees a reachable slot outside the
     // stamped set: the flood runs again and assigns the pursuit leg
     // without any map revision change.
@@ -3257,6 +3285,10 @@ fn crowded_siege_pursuit_with_unreachable_candidates_stamps_and_recovers_on_slot
         .entity_mut(blockers[1])
         .insert(SimPosition::new(map.cell_center(GridPos::new(4, 60))));
     step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert!(
+        map.path_call_count() > calls_after_first,
+        "a freed reachable slot must re-flood and replan the crowded pursuit"
+    );
     assert!(
         world.get::<MoveOrder>(attacker).is_some(),
         "a freed reachable slot replans the crowded pursuit"

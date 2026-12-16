@@ -8452,7 +8452,15 @@ func _run() -> void:
 	# Seeded-Gate crossing: the settled scout crosses the live North Gate
 	# (derived from the Gate views) to an exterior objective and returns,
 	# driven only by real selection clicks, minimap camera jumps and
-	# ground right-clicks — arrival is the authoritative sim position.
+	# ground right-clicks — arrival is the authoritative sim position. Slow
+	# to 4x while sampling: at most 0.6 cell per physics frame means the
+	# 1x1 selected Gate cell cannot be skipped between occupancy samples, so
+	# recording it on both legs proves the route used that Gate (not the
+	# West Gate or a detour around the ring).
+	if not GrusBridge.set_sim_speed(4.0):
+		_fail("could not slow the sim for the seeded-Gate crossing")
+		return
+	var crossing_gate_seen := {"outbound": false, "return": false}
 	var crossing_gate: Node3D = null
 	var crossing_gate_anchor := Vector2i(-1, -1)
 	for node in get_tree().get_nodes_in_group("building_views"):
@@ -8495,8 +8503,15 @@ func _run() -> void:
 		return
 	if not await _wait_until(func():
 			var snap: Dictionary = GrusBridge.unit_task_snapshot(4)
-			return Vector2(float(snap.get("pos_x", 0.0)), float(snap.get("pos_y", 0.0))).distance_to(crossing_target) < 1.5,
+			var sim_pos := Vector2(float(snap.get("pos_x", 0.0)), float(snap.get("pos_y", 0.0)))
+			if Vector2i(floori(sim_pos.x), floori(sim_pos.y)) == crossing_gate_anchor:
+				crossing_gate_seen["outbound"] = true
+			return sim_pos.distance_to(crossing_target) < 1.5,
 			30.0, "the scout never arrived at the exterior objective past the North Gate"):
+		return
+	if not bool(crossing_gate_seen["outbound"]):
+		_fail("the outbound exterior crossing never occupied the selected North Gate cell %s: %s" % [
+			str(crossing_gate_anchor), str(GrusBridge.unit_task_snapshot(4))])
 		return
 	var exterior_snap: Dictionary = GrusBridge.unit_task_snapshot(4)
 	if float(exterior_snap.get("pos_y", 0.0)) >= float(crossing_gate_anchor.y):
@@ -8516,9 +8531,19 @@ func _run() -> void:
 		return
 	if not await _wait_until(func():
 			var snap: Dictionary = GrusBridge.unit_task_snapshot(4)
+			var sim_pos := Vector2(float(snap.get("pos_x", 0.0)), float(snap.get("pos_y", 0.0)))
+			if Vector2i(floori(sim_pos.x), floori(sim_pos.y)) == crossing_gate_anchor:
+				crossing_gate_seen["return"] = true
 			return int(snap.get("move_goal_x", -1)) < 0 \
-				and Vector2(float(snap.get("pos_x", 0.0)), float(snap.get("pos_y", 0.0))).distance_to(home_cell) < 1.5,
+				and sim_pos.distance_to(home_cell) < 1.5,
 			30.0, "the scout never returned inside the North Gate"):
+		return
+	if not bool(crossing_gate_seen["return"]):
+		_fail("the return crossing never occupied the selected North Gate cell %s: %s" % [
+			str(crossing_gate_anchor), str(GrusBridge.unit_task_snapshot(4))])
+		return
+	if not GrusBridge.set_sim_speed(20.0):
+		_fail("could not restore sim speed after the seeded-Gate crossing")
 		return
 	var clear_after_crossing := _clear_click_point(viewport_size, main)
 	if clear_after_crossing != Vector2.INF:
@@ -11016,34 +11041,16 @@ func _run() -> void:
 	# old 0.15 view-center radius while the local run passed). Accept the
 	# worker inside the Gate cell within 0.45 of the cell center — the same
 	# radius the stop-inside leg below requires, so the stop can hold — or
-	# the legacy 0.15 view-center sample, or a segment between consecutive
-	# authoritative samples that crosses the whole Gate cell (prev sample
-	# not yet north of it, current sample north): that straddle is the only
-	# evidence left when a starved host samples past cell occupancy.
+	# the legacy 0.15 view-center sample. A sample north of the cell cannot
+	# pass: stopping there would leave the worker outside the stop-inside
+	# radius, so the corridor wait must not accept a skipped cell.
 	var gate_cell_center := Vector2(float(gate_anchor.x) + 0.5, float(gate_anchor.y) + 0.5)
-	var corridor_prev := {"pos": Vector2.INF}
 	if not await _wait_until(func():
 			var snap: Dictionary = GrusBridge.unit_task_snapshot(gate_worker_id)
 			var sim_pos := Vector2(float(snap.get("pos_x", 0.0)), float(snap.get("pos_y", 0.0)))
-			var prev_pos: Vector2 = corridor_prev["pos"]
-			corridor_prev["pos"] = sim_pos
 			var in_gate_cell := Vector2i(floori(sim_pos.x), floori(sim_pos.y)) == gate_anchor
-			if in_gate_cell and sim_pos.distance_to(gate_cell_center) <= 0.45:
-				return true
-			if sim_pos.distance_to(Vector2(gate_center.x, gate_center.y)) <= 0.15:
-				return true
-			if prev_pos != Vector2.INF and prev_pos.y >= float(gate_anchor.y) \
-					and sim_pos.y < float(gate_anchor.y):
-				var gate_rect := Rect2(Vector2(gate_anchor), Vector2.ONE)
-				var corners := [gate_rect.position,
-					gate_rect.position + Vector2(1.0, 0.0),
-					gate_rect.position + Vector2.ONE,
-					gate_rect.position + Vector2(0.0, 1.0)]
-				for edge in 4:
-					if Geometry2D.segment_intersects_segment(prev_pos, sim_pos,
-							corners[edge], corners[(edge + 1) % 4]) != null:
-						return true
-			return false,
+			return (in_gate_cell and sim_pos.distance_to(gate_cell_center) <= 0.45) \
+				or sim_pos.distance_to(Vector2(gate_center.x, gate_center.y)) <= 0.15,
 			10.0, "the crossing worker never entered the Gate corridor",
 			func():
 				var view := _unit_view(gate_worker_id)
