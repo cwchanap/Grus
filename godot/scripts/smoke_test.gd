@@ -32,8 +32,11 @@ class RetryBuildingView extends "res://scripts/building_view.gd":
 
 ## Smoke-wide remaining-time budget, armed in _ready (one frame before
 ## _run). On CI the job kills this scene at 90 s (.github/workflows/ci.yml),
-## so the envelope there is 80 s — every bounded wait derives from this ONE
-## deadline and the smoke's own diagnostics fire before the external kill.
+## so the envelope there is 85 s — every bounded wait derives from this ONE
+## deadline and the smoke's own diagnostics fire before the external kill,
+## with ~5 s of the job timeout left for diagnostics/quit. (85 not 80: the
+## HPA-1352 tail legs legitimately consume the old 80 s — CI run 49612240266
+## reached the beam verdict only at the 80 s edge in both attempts.)
 ## Off CI the host may run far slower than the CI budget (this aarch64
 ## host is ~4-5x), so the envelope stays generous; waits share it as
 ## remaining wall-clock either way.
@@ -41,7 +44,7 @@ var _smoke_deadline_msec := 0
 
 func _ready() -> void:
 	_smoke_deadline_msec = Time.get_ticks_msec() \
-		+ (80000 if OS.has_environment("CI") else 600000)
+		+ (85000 if OS.has_environment("CI") else 600000)
 	call_deferred("_run")
 
 func _fail(message: String) -> void:
@@ -11090,7 +11093,10 @@ func _run() -> void:
 	if not GrusBridge.set_sim_speed(0.05):
 		_fail("could not slow the sim for the beam-overlap transit")
 		return
-	var beam_deadline := mini(Time.get_ticks_msec() + 15000, _smoke_deadline_msec)
+	# Reserve the tail: clamp to 1.5 s before the smoke deadline so a verdict
+	# landing at the deadline edge still leaves stop/idle/print some budget
+	# (the direct idle pre-check below covers an already-idle worker).
+	var beam_deadline := mini(Time.get_ticks_msec() + 15000, _smoke_deadline_msec - 1500)
 	for beam_goal in [Vector2(gate_center.x, gate_center.y - 2.0),
 			Vector2(gate_center.x, gate_center.y + 2.0)]:
 		if beam_verdict or Time.get_ticks_msec() >= beam_deadline:
@@ -11193,9 +11199,13 @@ func _run() -> void:
 		_fail("the corridor transits never produced a Worker-in-front-of-beam overlap pixel (scans=%d sampled_z=[%.2f,%.2f] gate_z=%.2f)" % [
 			beam_scans, beam_z_min, beam_z_max, gate_center.y])
 		return
-	if not await _wait_until(_unit_idle.bind(gate_worker), 10.0,
-			"the corridor worker never idled after the beam-overlap stop"):
-		return
+	# Direct pre-check first: an already-idle worker needs no budget, so a
+	# verdict on the deadline edge cannot fail here with a 0 s budget. A
+	# still-moving worker falls through to the deadline-gated _wait_until.
+	if not _unit_idle(gate_worker):
+		if not await _wait_until(_unit_idle.bind(gate_worker), 10.0,
+				"the corridor worker never idled after the beam-overlap stop"):
+			return
 
 	print("GRUS_GODOT_SMOKE_OK units=4 controls=input-derived camera=pan-zoomed framing=27_wide54_zoomout72 unreachable=feedback cadence=20hz interpolation=worst_excess_%.3f fog=scout_reveal_hide explored_persist=true markers=fog_gated recenter=command_free pre_wave=true winter_art=gltf_exact_cover_input_gather structures=painted_catalogue_hookup gate_corridor=clear wall_gate=edge_contact wall_gate_run=edge_contact push_contract=cached_once silhouette_pick=opaque_sprite_rc radius_steal=rect_scoped unstyled_fallback=center_radius overlap_pick=depth_scoped_right_click presentation_overlap=labelled_probe" % worst_excess)
 	var quit_controller = get_node("Main")
