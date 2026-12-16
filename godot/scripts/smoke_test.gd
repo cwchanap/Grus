@@ -31,20 +31,18 @@ class RetryBuildingView extends "res://scripts/building_view.gd":
 		return super._attach_model()
 
 ## Smoke-wide remaining-time budget, armed in _ready (one frame before
-## _run). On CI the job kills this scene at 90 s (.github/workflows/ci.yml),
-## so the envelope there is 85 s — every bounded wait derives from this ONE
+## _run). On CI the job kills this scene at 180 s (.github/workflows/ci.yml),
+## so the envelope there is 170 s — every bounded wait derives from this ONE
 ## deadline and the smoke's own diagnostics fire before the external kill,
-## with ~5 s of the job timeout left for diagnostics/quit. (85 not 80: the
-## HPA-1352 tail legs legitimately consume the old 80 s — CI run 49612240266
-## reached the beam verdict only at the 80 s edge in both attempts.)
+## with ~10 s of the job timeout left for diagnostics/quit.
 ## Off CI the host may run far slower than the CI budget (this aarch64
-## host is ~4-5x), so the envelope stays generous; waits share it as
+## host is ~4-5x), so the envelope stays generous (600 s); waits share it as
 ## remaining wall-clock either way.
 var _smoke_deadline_msec := 0
 
 func _ready() -> void:
 	_smoke_deadline_msec = Time.get_ticks_msec() \
-		+ (85000 if OS.has_environment("CI") else 600000)
+		+ (170000 if OS.has_environment("CI") else 600000)
 	call_deferred("_run")
 
 func _fail(message: String) -> void:
@@ -453,7 +451,7 @@ func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 		deadline_msec: int, allow_staging := true) -> Dictionary:
 	var report := PackedStringArray()
 	# Shared CI budget: the caller hands both crew picks ONE deadline — the
-	# smoke's CI timeout is 90 s, so candidate scans, stillness waits and
+	# smoke's CI timeout is 180 s, so candidate scans, stillness waits and
 	# relocation staging across both calls share the bound and a
 	# pathological crew fails loudly inside it.
 	var pick_deadline := deadline_msec

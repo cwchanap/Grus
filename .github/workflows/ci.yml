@@ -221,9 +221,11 @@ jobs:
         # former post-marker-139 tolerance is removed; the staged .so is now
         # a non-e2e build (see the build step for the hypothesis this
         # tests), so any nonzero exit is a real failure.
+        # ~82-92s observed hosted-x86 elapsed since the HPA-1352
+        # starting-wall legs; 2x + margin rounded up to 180s.
         run: |
           set -o pipefail
-          timeout 90s godot --headless --path godot res://scenes/smoke_test.tscn 2>&1 | tee bridge-smoke.log || rc=$?
+          timeout 180s godot --headless --path godot res://scenes/smoke_test.tscn 2>&1 | tee bridge-smoke.log || rc=$?
           rc=${rc:-0}
           grep -q "GRUS_GODOT_SMOKE_OK" bridge-smoke.log || exit 1
           grep -q "SMOKE_STRUCTURE_AUDIT source_bytes=editor" bridge-smoke.log || exit 1
@@ -336,9 +338,12 @@ jobs:
         # build step). The build split keeps the e2e .so out of this
         # packaged binary entirely, so contract-held + nonzero exit is a
         # real failure, never a warning.
+        # Same scene/envelope as the bridge smoke above: ~82-92s observed
+        # hosted-x86 elapsed since the HPA-1352 starting-wall legs; 2x +
+        # margin rounded up to 180s.
         run: |
           set -o pipefail
-          timeout 90s ./build/GrusSmoke.x86_64 --headless 2>&1 | tee export-smoke.log || rc=$?
+          timeout 180s ./build/GrusSmoke.x86_64 --headless 2>&1 | tee export-smoke.log || rc=$?
           rc=${rc:-0}
           grep -q "Initialize godot-rust" export-smoke.log
           if grep -Eq "Failed to load.*GDExtension|Can't open dynamic library|Cannot open dynamic library" export-smoke.log; then
@@ -425,7 +430,7 @@ jobs:
           cp target/libgrus_godot_noe2e.so godot/bin/libgrus_godot.so
           for scene in smoke_test reset_test economy_smoke_test combat_lifecycle_smoke_test wave_smoke_test defenses_smoke_test underground_smoke_test; do
             echo "=== gdb run: $scene" | tee -a gdb-teardown.log
-            timeout -k 10s 150s gdb -batch -ex run -ex 'thread apply all bt' --args godot --headless --path godot "res://scenes/$scene.tscn" 2>&1 | tee -a gdb-teardown.log || true
+            timeout -k 10s 240s gdb -batch -ex run -ex 'thread apply all bt' --args godot --headless --path godot "res://scenes/$scene.tscn" 2>&1 | tee -a gdb-teardown.log || true
           done
       - name: Upload failure diagnostics
         if: failure()
