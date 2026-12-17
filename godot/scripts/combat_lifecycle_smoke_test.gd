@@ -2844,23 +2844,15 @@ func _run() -> void:
 		return
 	# The assault reached the Research Center only through the ring:
 	# capture the first seeded segment (row-major IDs, so the north row
-	# first) the aliens damaged or destroyed, to prove Restart restores
-	# that exact segment at full health below.
+	# first) the aliens destroyed, to prove Restart recreates that exact
+	# segment at full authoritative health below.
 	var breached_segment_id := -1
-	var breached_health_before := -1.0
 	for segment_id in range(2, SmokeHelpers.survival_building_count() + 1):
-		var segment_view := _building_view(segment_id)
-		if segment_view == null:
+		if GrusBridge.building_snapshot(segment_id).is_empty():
 			breached_segment_id = segment_id
-			breached_health_before = -1.0
-			break
-		var segment_ratio := float(segment_view.call("health_ratio"))
-		if segment_ratio < 0.999:
-			breached_segment_id = segment_id
-			breached_health_before = segment_ratio
 			break
 	if breached_segment_id < 0:
-		_fail("no seeded ring segment was damaged — the assault never breached the wall")
+		_fail("no seeded ring segment was destroyed — the assault never breached the wall")
 		return
 	# The Result-phase Restart button is actually visible here, so a real
 	# click exercises the full production path — hit test, pressed signal
@@ -2878,12 +2870,12 @@ func _run() -> void:
 	if not fresh_restart_error.is_empty():
 		_fail("restart fresh Start: %s" % fresh_restart_error)
 		return
-	var restored_segment := _building_view(breached_segment_id)
-	if restored_segment == null \
-			or absf(float(restored_segment.call("health_ratio")) - 1.0) > 0.001 \
-			or not _building_complete(breached_segment_id):
-		_fail("restart did not restore breached segment %d (was health %s) at full HP: view=%s" % [
-			breached_segment_id, breached_health_before, restored_segment])
+	var restored_snapshot: Dictionary = GrusBridge.building_snapshot(breached_segment_id)
+	if restored_snapshot.is_empty() \
+			or int(restored_snapshot.get("health", -1)) != int(restored_snapshot.get("max_health", -2)) \
+			or not bool(restored_snapshot.get("complete", false)):
+		_fail("restart did not recreate breached segment %d at full authoritative HP: snapshot=%s" % [
+			breached_segment_id, restored_snapshot])
 		return
 	for unit in get_tree().get_nodes_in_group("unit_views"):
 		var id := int(unit.get_meta("unit_id", -1))

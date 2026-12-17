@@ -426,15 +426,14 @@ func _run() -> void:
 			var destroyed := false
 			var damaged := bool(outer_breach_state["damaged"])
 			for id in _outer_ring_ids:
-				if GrusBridge.building_snapshot(id).is_empty():
+				var snap: Dictionary = GrusBridge.building_snapshot(id)
+				if snap.is_empty():
 					destroyed = true
 					damaged = true
 					continue
-				if not damaged:
-					var snap: Dictionary = GrusBridge.building_snapshot(id)
-					if int(snap.get("health", -1)) >= 0 \
-							and int(snap.get("health", 0)) < int(snap.get("max_health", 0)):
-						damaged = true
+				if not damaged and int(snap.get("health", -1)) >= 0 \
+						and int(snap.get("health", 0)) < int(snap.get("max_health", 0)):
+					damaged = true
 			outer_breach_state["damaged"] = damaged
 			if destroyed:
 				# First outer-loss sample: record the authoritative inner
@@ -488,6 +487,10 @@ func _run() -> void:
 			for bid in _defense_ids:
 				if GrusBridge.building_snapshot(bid).is_empty():
 					return true
+			for alien in _alien_views():
+				if _alien_inside_ring(alien):
+					_fail("alien entered the inner ring before any inner defence was destroyed")
+					return false
 			return false,
 			breach_left_s, "aliens did not destroy an inner ring defence within the shared breach envelope"):
 		return
