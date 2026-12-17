@@ -12,7 +12,7 @@ use crate::catalog::{
     WAVE_PREPARATION_SECONDS, WAVE_SWARMER_RESERVE_DIVISOR, WAVE_THREE_ZONE_START,
     WAVE_TWO_ZONE_START, WAVE_WARNING_SECONDS, unit_spec,
 };
-use crate::combat::{CombatOrder, Health, PursuitBlocked, current_target};
+use crate::combat::{CombatOrder, CombatTarget, Health, PursuitBlocked, current_target};
 use crate::commands::{
     CommandResult, PlayerCommand, RejectReason, UnitCommand, UnitCommandKind, UnitIndex,
     apply_player_command_memoized, approach_slots, destination_slots, sorted_unit_ids, spawn_unit,
@@ -438,12 +438,24 @@ fn retry_stranded_aliens(world: &mut World, map: &mut GridMap) {
         // would clear the stamp and re-pay the flood on reacquisition.
         let combat_order = world.get::<CombatOrder>(entity);
         let ordered_target = combat_order.and_then(current_target);
-        // The stamp is evidence only against the target it recorded: combat
-        // acquisition can retarget without clearing the old component.
+        // The stamp is evidence only against the target and cell it recorded:
+        // combat acquisition can retarget without clearing the old component,
+        // and a mobile target can cross back into range at an unchanged map
+        // revision before the next combat step clears the stale stamp.
         let pursuit_blocked = world.get::<PursuitBlocked>(entity).is_some_and(|blocked| {
             blocked.revision == map.revision()
                 && blocked.sealed
                 && Some(blocked.target) == ordered_target
+                && match blocked.target {
+                    CombatTarget::Building(_) => true,
+                    CombatTarget::Unit(unit_id) => world
+                        .get_resource::<UnitIndex>()
+                        .and_then(|index| index.entity(unit_id))
+                        .and_then(|target_entity| world.get::<SimPosition>(target_entity))
+                        .is_some_and(|target_position| {
+                            map.world_to_cell(target_position.current) == blocked.cell
+                        }),
+                }
         });
         // An accepted fallback `AttackMove` stays targetless until combat
         // acquisition sees the structure: while the alien waits on the

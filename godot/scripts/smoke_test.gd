@@ -703,9 +703,10 @@ func _wait_until(condition: Callable, timeout_s: float, message: String, details
 	# Frame count alone cannot enforce the budgeted seconds: a starved host
 	# delivers physics frames far slower than the nominal rate, so the loop
 	# also carries the wall-clock deadline it was sized from.
-	var wall_deadline_msec := Time.get_ticks_msec() + int(budgeted_s * 1000.0)
-	# A fully spent shared budget can still pass without waiting when the condition already holds.
-	if frame_budget <= 0 and condition.call():
+	var wall_deadline_msec := Time.get_ticks_msec() + int(ceilf(budgeted_s * 1000.0))
+	# A zero-length leg budget inside the live smoke envelope can still pass
+	# without waiting when the condition already holds.
+	if frame_budget <= 0 and Time.get_ticks_msec() < _smoke_deadline_msec and condition.call():
 		return true
 	for _frame in frame_budget:
 		# Deadline-gated accept: success counts only inside the budget —
