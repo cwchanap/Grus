@@ -420,7 +420,7 @@ pub fn step_combat(world: &mut World, map: &mut GridMap, seconds: f32) {
 }
 
 /// Target of the order, if it holds one.
-fn current_target(order: &CombatOrder) -> Option<CombatTarget> {
+pub(crate) fn current_target(order: &CombatOrder) -> Option<CombatTarget> {
     match order {
         CombatOrder::Attack { target, .. } => Some(*target),
         CombatOrder::AttackMove { target, .. } => *target,

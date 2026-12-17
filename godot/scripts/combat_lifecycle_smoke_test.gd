@@ -96,6 +96,9 @@ func _fail(message: String) -> void:
 
 func _wait_until(condition: Callable, timeout_s: float, message: String) -> bool:
 	var frame_budget := int(ceilf(timeout_s * Engine.physics_ticks_per_second))
+	# A zero-length derived budget can still pass without waiting when the condition already holds.
+	if frame_budget <= 0 and condition.call():
+		return true
 	for _frame in frame_budget:
 		if condition.call():
 			return true
@@ -1900,11 +1903,13 @@ func _run() -> void:
 	# radius of the alien's authoritative position. All three distances
 	# read authoritative sim positions (unit_position_snapshot), never
 	# interpolated views. Poll briefly at march speed — the entrants
-	# cross that band in about a wall-second at 5x.
-	var scout_reveal_seen := false
-	for _reveal_try in range(120):
-		var scout_snap: Dictionary = GrusBridge.unit_position_snapshot(4)
-		if scout_snap.has("pos_x") and scout_snap.has("pos_y"):
+	# cross that band in about a wall-second at 5x. Budget that poll in
+	# physics frames, not render frames, so a fast headless host still
+	# spans the march instead of sampling one moment.
+	if not await _wait_until(func():
+			var scout_snap: Dictionary = GrusBridge.unit_position_snapshot(4)
+			if not scout_snap.has("pos_x") or not scout_snap.has("pos_y"):
+				return false
 			var scout_cell := Vector2i(
 				floori(float(scout_snap.get("pos_x", 0.0))),
 				floori(float(scout_snap.get("pos_y", 0.0))))
@@ -1935,13 +1940,9 @@ func _run() -> void:
 				for guard_cell in guard_cells:
 					nearest_guard = minf(nearest_guard, Vector2(cell).distance_to(Vector2(guard_cell)))
 				if nearest_guard > 10.0:
-					scout_reveal_seen = true
-					break
-		if scout_reveal_seen:
-			break
-		await get_tree().process_frame
-	if not scout_reveal_seen:
-		_fail("no alien was newly revealed outside the fresh ring band and beyond Guard vision by the scout")
+					return true
+			return false,
+			1.0, "no alien was newly revealed outside the fresh ring band and beyond Guard vision by the scout"):
 		return
 	# Settled quiet snapshot after the launch: the warning zones cleared,
 	# the controller re-armed its latch within a processed frame, and the

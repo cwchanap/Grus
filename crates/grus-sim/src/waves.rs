@@ -12,7 +12,7 @@ use crate::catalog::{
     WAVE_PREPARATION_SECONDS, WAVE_SWARMER_RESERVE_DIVISOR, WAVE_THREE_ZONE_START,
     WAVE_TWO_ZONE_START, WAVE_WARNING_SECONDS, unit_spec,
 };
-use crate::combat::{CombatOrder, Health, PursuitBlocked};
+use crate::combat::{CombatOrder, Health, PursuitBlocked, current_target};
 use crate::commands::{
     CommandResult, PlayerCommand, RejectReason, UnitCommand, UnitCommandKind, UnitIndex,
     apply_player_command_memoized, approach_slots, destination_slots, sorted_unit_ids, spawn_unit,
@@ -436,10 +436,15 @@ fn retry_stranded_aliens(world: &mut World, map: &mut GridMap) {
         // reachable) does not qualify: the alien's attack order waits
         // for the slot to free instead of being replaced here, which
         // would clear the stamp and re-pay the flood on reacquisition.
-        let pursuit_blocked = world
-            .get::<PursuitBlocked>(entity)
-            .is_some_and(|blocked| blocked.revision == map.revision() && blocked.sealed);
         let combat_order = world.get::<CombatOrder>(entity);
+        let ordered_target = combat_order.and_then(current_target);
+        // The stamp is evidence only against the target it recorded: combat
+        // acquisition can retarget without clearing the old component.
+        let pursuit_blocked = world.get::<PursuitBlocked>(entity).is_some_and(|blocked| {
+            blocked.revision == map.revision()
+                && blocked.sealed
+                && Some(blocked.target) == ordered_target
+        });
         // An accepted fallback `AttackMove` stays targetless until combat
         // acquisition sees the structure: while the alien waits on the
         // recorded destination inside the living structure's acquisition
