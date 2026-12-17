@@ -234,6 +234,8 @@ jobs:
             exit 1
           fi
       - name: Run fixture reset smoke
+        # ~2s observed hosted-x86 elapsed with the 397-building fixture;
+        # the 45s sibling bucket keeps ample runner margin.
         run: |
           set -o pipefail
           timeout 45s godot --headless --path godot res://scenes/reset_test.tscn 2>&1 | tee reset-smoke.log || rc=$?
@@ -270,9 +272,12 @@ jobs:
       - name: Run HPA-449 wave presentation and lifecycle smoke
         # Reuses the real wave lifecycle with a 20x simulation clock; this
         # separate gate also pins the HUD, minimap telegraph, and alien roles.
+        # ~48-49s observed hosted-x86 elapsed with the 397-building fixture;
+        # the added presentation probes leave the 90s combat bucket too narrow,
+        # so this gate uses the doubled 180s bucket.
         run: |
           set -o pipefail
-          timeout 90s godot --headless --path godot res://scenes/wave_smoke_test.tscn 2>&1 | tee wave-smoke.log || rc=$?
+          timeout 180s godot --headless --path godot res://scenes/wave_smoke_test.tscn 2>&1 | tee wave-smoke.log || rc=$?
           rc=${rc:-0}
           grep -q "GRUS_WAVE_SMOKE_OK" wave-smoke.log || exit 1
           if [ "$rc" -ne 0 ]; then
@@ -293,8 +298,8 @@ jobs:
           fi
       - name: Run HPA-288 underground journey smoke
         # Rust Tap+Lab feasibility: 179.65 simulated seconds; the richer
-        # Godot cold-proof journey measured ~14s locally at 20x. 2x + 10s
-        # runner margin fits the 45s sibling smoke bucket.
+        # Godot cold-proof journey measured ~15-16s hosted-x86 at 20x with
+        # the 397-building fixture. The 45s sibling bucket remains ~3x.
         run: |
           set -o pipefail
           timeout 45s godot --headless --path godot res://scenes/underground_smoke_test.tscn 2>&1 | tee underground-smoke.log || rc=$?

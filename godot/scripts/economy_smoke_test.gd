@@ -2599,7 +2599,8 @@ func _run() -> void:
 		return
 
 	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
-			"skirmish startup never settled to 4 units / 1 building / %d resources" % SmokeHelpers.resource_count()):
+			"skirmish startup never settled to 4 units / %d buildings / %d resources" % [
+				SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count()]):
 		return
 
 	# Isolated presentation-only regression: one synthetic UnitView in

@@ -704,6 +704,9 @@ func _wait_until(condition: Callable, timeout_s: float, message: String, details
 	# delivers physics frames far slower than the nominal rate, so the loop
 	# also carries the wall-clock deadline it was sized from.
 	var wall_deadline_msec := Time.get_ticks_msec() + int(budgeted_s * 1000.0)
+	# A fully spent shared budget can still pass without waiting when the condition already holds.
+	if frame_budget <= 0 and condition.call():
+		return true
 	for _frame in frame_budget:
 		# Deadline-gated accept: success counts only inside the budget —
 		# a condition met during the last awaited frame, after the wall

@@ -128,7 +128,7 @@ Godot headless smokes (each is a real end-to-end contract, not a stub):
 
 ```bash
 godot --headless --path godot res://scenes/smoke_test.tscn           # input/selection/move/HUD/cadence + fog/minimap scout leg + research HUD + story intro
-godot --headless --path godot res://scenes/reset_test.tscn           # fixture reset → 4 units / 1 building / 30 resources
+godot --headless --path godot res://scenes/reset_test.tscn           # fixture reset → 4 units / 397 buildings / 30 resources
 godot --headless --path godot res://scenes/economy_smoke_test.tscn   # full HPA-471 economy loop at 20x sim speed
 godot --headless --path godot res://scenes/combat_lifecycle_smoke_test.tscn   # HPA-472 combat/session lifecycle at 20x + HPA-188 research boundary leg
 godot --headless --path godot res://scenes/wave_smoke_test.tscn      # HPA-449 wave presentation; extends the combat lifecycle journey

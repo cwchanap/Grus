@@ -2012,6 +2012,50 @@ fn a_pursuit_sealed_at_the_static_map_stays_retry_eligible() {
     );
 }
 
+#[test]
+fn a_stale_sealed_pursuit_stamp_for_another_target_keeps_the_engaged_attack_order() {
+    let mut world = World::new();
+    let mut map = GridMap::new(16, 16);
+    let alien = add_alien(&mut world, UnitId(1), &map, GridPos::new(4, 5));
+    add_team_one_building(
+        &mut world,
+        &mut map,
+        BuildingId(1),
+        BuildingKind::Wall,
+        GridPos::new(10, 10),
+        true,
+    );
+    add_team_one_building(
+        &mut world,
+        &mut map,
+        BuildingId(2),
+        BuildingKind::Wall,
+        GridPos::new(4, 4),
+        true,
+    );
+    // The alien is already inside Swarmer range of Building 2. Its sealed
+    // stamp belongs to an earlier pursuit of Building 1, so it must not
+    // make the wave retry treat this in-range attack as a blocked pursuit.
+    let order = CombatOrder::AttackMove {
+        destination: GridPos::new(4, 5),
+        target: Some(CombatTarget::Building(BuildingId(2))),
+        last_target_cell: None,
+    };
+    world.entity_mut(alien).insert(order.clone());
+    world.entity_mut(alien).insert(PursuitBlocked {
+        target: CombatTarget::Building(BuildingId(1)),
+        cell: GridPos::new(10, 10),
+        revision: map.revision(),
+        slots: Vec::new(),
+        sealed: true,
+    });
+
+    retry_stranded_aliens(&mut world, &mut map);
+
+    assert_eq!(world.get::<CombatOrder>(alien), Some(&order));
+    assert!(world.get::<MoveOrder>(alien).is_none());
+}
+
 /// A reservation-dependent pursuit stamp must not make the wave retry
 /// replace the alien's attack order across the wave/combat tick
 /// boundary: only a fully sealed stamp is retry-eligible. The alien
