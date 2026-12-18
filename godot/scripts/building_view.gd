@@ -3,10 +3,11 @@ extends Node3D
 ## The bridge pushes building state on first sight and transitions: `complete`
 ## flips the shared painted construction-site sprite for the kind's finished
 ## presentation — a painted Sprite3D for eight kinds, the retained GLB
-## PackedScene for Wall/Gate — exactly once, `cold` toggles a reversible icy
-## tint on sprite kinds. Neither flag is polled — Rust is authoritative — and
-## pushes arriving before the stamped building_kind metadata just cache until
-## _process first sees it.
+## PackedScene for Wall/Gate — exactly once, while quantized construction
+## progress grows the painted kind's clipped sprite bottom-up over the site.
+## `cold` toggles a reversible icy tint on sprite kinds. Neither flag is
+## polled — Rust is authoritative — and pushes arriving before the stamped
+## building_kind metadata just cache until _process first sees it.
 const SITE_TEXTURE := preload("res://assets/structures/painted/construction_site.png")
 const PAINTED := {
 	"ResearchCenter": preload("res://assets/structures/painted/research_center.png"),
@@ -31,6 +32,10 @@ const MODELS := {
 ## one).
 const DEFAULT_SPRITE_PITCH_DEGREES := 54.0
 const GROUND_LIFT := 0.01
+## The rising finished-art clip sits a hair in front of the site sprite, and
+## the site clone fades out behind the finished sprite on live completion.
+const RISE_DEPTH_NUDGE := 0.005
+const SITE_FADE_SECONDS := 0.35
 ## Shared alpha threshold for the opaque-pixel cache (health bar seat and
 ## silhouette picking read the same mask).
 const ALPHA_THRESHOLD := 0.1
@@ -45,6 +50,7 @@ const COLD_TINT := Color(0.72, 0.83, 1.0, 1.0)
 ## same thresholded BitMap instead of scanning raw pixels per query.
 static var _alpha_masks := {}
 static var _opaque_tops := {}
+static var _opaque_spans := {}
 var _styled_kind := ""
 var _complete := false
 var _cold := false
@@ -115,7 +121,33 @@ static func opaque_top_pixels(texture: Texture2D) -> Vector2:
 	var cacheable := not texture.resource_path.is_empty()
 	if cacheable and _opaque_tops.has(texture):
 		return _opaque_tops[texture]
+	var measured := _measure_opaque(texture)
+	if cacheable:
+		_opaque_tops[texture] = measured[0]
+		_opaque_spans[texture] = measured[1]
+	return measured[0]
+
+## Vertical opaque extent of a texture in pixel rows: (top_row, bottom_row),
+## both inclusive, sharing the file-backed BitMap cache with
+## opaque_top_pixels (anonymous runtime ImageTextures stay uncached).
+## Returns Vector2i(-1, -1) when the texture has no opaque pixel.
+static func opaque_vertical_span(texture: Texture2D) -> Vector2i:
+	if texture == null:
+		return Vector2i(-1, -1)
+	var cacheable := not texture.resource_path.is_empty()
+	if cacheable and _opaque_spans.has(texture):
+		return _opaque_spans[texture]
+	var measured := _measure_opaque(texture)
+	if cacheable:
+		_opaque_tops[texture] = measured[0]
+		_opaque_spans[texture] = measured[1]
+	return measured[1]
+
+## One pass over the shared opaque BitMap: [top_center_row, span]. The top
+## row's horizontal centre ignores the near-transparent halo around the art.
+static func _measure_opaque(texture: Texture2D) -> Array:
 	var top := Vector2.INF
+	var span := Vector2i(-1, -1)
 	var mask := alpha_mask(texture)
 	if mask != null:
 		var size := mask.get_size()
@@ -128,17 +160,20 @@ static func opaque_top_pixels(texture: Texture2D) -> Vector2:
 						first = col
 					last = col
 			if first >= 0:
-				top = Vector2((first + last) * 0.5, row)
-				break
-	if cacheable:
-		_opaque_tops[texture] = top
-	return top
+				if span.x < 0:
+					top = Vector2((first + last) * 0.5, row)
+					span.x = row
+				span.y = row
+	return [top, span]
 
 ## Sprite-local 3D point of a texture pixel (coordinates as returned by
 ## opaque_top_pixels; image rows run top-down, sprite-local +y is up). A
-## horizontally flipped sprite (painted units facing left) mirrors columns.
+## horizontally flipped sprite (painted units facing left) mirrors columns;
+## a region-clipped sprite maps full-texture pixels into its region window.
 static func sprite_local_from_pixel(sprite: SpriteBase3D, pixel: Vector2) -> Vector3:
 	var rect := sprite.get_item_rect()
+	if sprite is Sprite3D and (sprite as Sprite3D).region_enabled:
+		pixel -= (sprite as Sprite3D).region_rect.position
 	var col := rect.size.x - pixel.x if sprite.flip_h else pixel.x
 	return Vector3(
 		sprite.pixel_size * (rect.position.x + col),
@@ -157,7 +192,10 @@ static func sprite_pixel_from_local(sprite: SpriteBase3D, local: Vector3) -> Vec
 	var row := rect.size.y - (local.y / sprite.pixel_size - rect.position.y)
 	if col < 0.0 or row < 0.0 or col >= rect.size.x or row >= rect.size.y:
 		return Vector2.INF
-	return Vector2(col, row)
+	var pixel := Vector2(col, row)
+	if sprite is Sprite3D and (sprite as Sprite3D).region_enabled:
+		pixel += (sprite as Sprite3D).region_rect.position
+	return pixel
 
 ## Whether the texel at a texture pixel coordinate is opaque under the
 ## shared threshold — the same mask that seats the health bar.
@@ -203,12 +241,51 @@ func set_state(complete: bool, cold: bool, progress: float, actively_building: b
 		# model without ever flashing the site.
 		return
 	if finishing:
+		_spawn_fading_site()
 		set_process(not _attach_model())
+	elif not complete:
+		_apply_construction_progress()
+
+## Grow the clipped finished sprite in place while the site is unfinished;
+## no Model rebuild between 5% pushes.
+func _apply_construction_progress() -> void:
+	var model := get_node_or_null("Model") as Node3D
+	if model == null:
+		return
+	var rise := model.get_node_or_null("RiseSprite") as Sprite3D
+	if rise == null:
+		return
+	_apply_rise_clip(rise)
+	_seat_health_bar()
+
+## Live false -> true handoff: leave a fading copy of the site sprite behind
+## the finished Model for a short real-time beat. Seeded/early-complete views
+## never reach this path.
+func _spawn_fading_site() -> void:
+	if not PAINTED.has(_styled_kind):
+		return
+	var model := get_node_or_null("Model") as Node3D
+	if model == null:
+		return
+	var site := model.get_node_or_null("SiteSprite") as Sprite3D
+	if site == null:
+		return
+	var holder := Node3D.new()
+	holder.name = "FadingSite"
+	holder.transform = model.transform
+	add_child(holder)
+	var clone := site.duplicate() as Sprite3D
+	clone.position = site.position - site.basis.z * RISE_DEPTH_NUDGE
+	clone.render_priority = -1
+	holder.add_child(clone)
+	var tween := create_tween().set_ignore_time_scale(true)
+	tween.tween_property(clone, "modulate:a", 0.0, SITE_FADE_SECONDS)
+	tween.tween_callback(holder.queue_free)
 
 func _attach_model() -> bool:
 	var instance: Node = null
 	if not _complete:
-		instance = _painted_sprite_node(SITE_TEXTURE)
+		instance = _site_model()
 	elif PAINTED.has(_styled_kind):
 		instance = _painted_sprite_node(PAINTED[_styled_kind])
 	elif MODELS.has(_styled_kind):
@@ -246,15 +323,17 @@ func _sprite_pitch_degrees() -> float:
 		return clampf(rad_to_deg(atan2(cam.global_basis.z.y, cam.global_basis.z.z)), 0.0, 90.0)
 	return DEFAULT_SPRITE_PITCH_DEGREES
 
+## Bottom-anchored painted quad shared by site, rise and finished sprites:
+## the image bottom edge sits on the camera-side footprint edge a hair above
+## the ground, so the clipped rise and the finished sprite line up exactly.
 func _apply_painted_sprite_layout(holder: Node3D, sprite: Sprite3D, width: float, depth: float, pitch_deg: float) -> void:
-	var pitch_rad := deg_to_rad(pitch_deg)
 	holder.scale = Vector3(1.0 / width, 1.0, 1.0 / depth)
-	sprite.pixel_size = width / float(sprite.texture.get_width())
+	var tex_w := float(sprite.texture.get_width())
+	sprite.centered = false
+	sprite.offset = Vector2(-0.5 * tex_w, 0.0)
+	sprite.pixel_size = width / tex_w
 	sprite.rotation_degrees = Vector3(-pitch_deg, 0.0, 0.0)
-	sprite.position = Vector3(
-		0.0,
-		0.5 * width * cos(pitch_rad) + GROUND_LIFT,
-		0.5 * depth - 0.5 * width * sin(pitch_rad))
+	sprite.position = Vector3(0.0, GROUND_LIFT, 0.5 * depth)
 
 func _notification(what: int) -> void:
 	if what != NOTIFICATION_TRANSFORM_CHANGED or _sprite_root_scale == Vector2.ZERO:
@@ -268,17 +347,76 @@ func _notification(what: int) -> void:
 	var model := get_node_or_null("Model") as Node3D
 	if model == null:
 		return
-	var sprites := model.find_children("*", "Sprite3D", true, false)
-	if sprites.is_empty():
+	if not _relayout_painted_sprites(model, width, depth):
 		return
-	var sprite := sprites[0] as Sprite3D
-	if sprite == null or sprite.texture == null:
-		return
-	_apply_painted_sprite_layout(model, sprite, width, depth, _sprite_pitch_degrees())
 	_sprite_root_scale = Vector2(width, depth)
 	if model.has_meta("_cached_art_bounds"):
 		model.remove_meta("_cached_art_bounds")
 	_seat_health_bar()
+
+func _relayout_painted_sprites(model: Node3D, width: float, depth: float) -> bool:
+	var sprites := model.find_children("*", "Sprite3D", true, false)
+	if sprites.is_empty():
+		return false
+	var pitch := _sprite_pitch_degrees()
+	var laid_out := false
+	for node in sprites:
+		var sprite := node as Sprite3D
+		if sprite == null or sprite.texture == null:
+			continue
+		_apply_painted_sprite_layout(model, sprite, width, depth, pitch)
+		if sprite.name == "RiseSprite":
+			sprite.position += sprite.basis.z * RISE_DEPTH_NUDGE
+			_apply_rise_clip(sprite)
+		laid_out = true
+	return laid_out
+
+func _painted_sprite(holder: Node3D, node_name: String, texture: Texture2D,
+		width: float, depth: float, pitch_deg: float) -> Sprite3D:
+	var sprite := Sprite3D.new()
+	sprite.name = node_name
+	sprite.texture = texture
+	sprite.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+	sprite.shaded = false
+	sprite.alpha_cut = SpriteBase3D.ALPHA_CUT_OPAQUE_PREPASS
+	sprite.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	sprite.modulate = COLD_TINT if _cold else Color.WHITE
+	_apply_painted_sprite_layout(holder, sprite, width, depth, pitch_deg)
+	holder.add_child(sprite)
+	return sprite
+
+## Unfinished painted kinds show the shared construction site with the
+## finished sprite clipped bottom-up on top; Wall/Gate stay site-only.
+func _site_model() -> Node3D:
+	var width := scale.x
+	var depth := scale.z
+	if width <= 0.001 or depth <= 0.001 or not is_finite(width) or not is_finite(depth):
+		return null
+	var holder := Node3D.new()
+	var pitch := _sprite_pitch_degrees()
+	var site := _painted_sprite(holder, "SiteSprite", SITE_TEXTURE, width, depth, pitch)
+	site.render_priority = 0
+	if PAINTED.has(_styled_kind):
+		var rise := _painted_sprite(holder, "RiseSprite", PAINTED[_styled_kind], width, depth, pitch)
+		rise.region_enabled = true
+		rise.render_priority = 1
+		rise.position += rise.basis.z * RISE_DEPTH_NUDGE
+		_apply_rise_clip(rise)
+	_sprite_root_scale = Vector2(width, depth)
+	return holder
+
+func _apply_rise_clip(sprite: Sprite3D) -> void:
+	if sprite == null or sprite.texture == null:
+		return
+	var span := opaque_vertical_span(sprite.texture)
+	if _progress <= 0.0 or span.x < 0:
+		sprite.visible = false
+		return
+	var tex_w := float(sprite.texture.get_width())
+	var tex_h := float(sprite.texture.get_height())
+	var cut_y := clampi(int(roundf(lerpf(float(span.y + 1), float(span.x), _progress))), span.x, span.y + 1)
+	sprite.region_rect = Rect2(0.0, float(cut_y), tex_w, tex_h - float(cut_y))
+	sprite.visible = true
 
 ## Build the painted-sprite presentation under a wrapper that cancels the
 ## Rust root's nonuniform X/Z footprint scale, so the sprite plane renders
@@ -293,16 +431,8 @@ func _painted_sprite_node(texture: Texture2D) -> Node3D:
 	if width <= 0.001 or depth <= 0.001 or not is_finite(width) or not is_finite(depth):
 		return null
 	var holder := Node3D.new()
-	var sprite := Sprite3D.new()
-	sprite.texture = texture
-	sprite.billboard = BaseMaterial3D.BILLBOARD_DISABLED
-	sprite.shaded = false
-	sprite.alpha_cut = SpriteBase3D.ALPHA_CUT_OPAQUE_PREPASS
-	sprite.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	sprite.modulate = COLD_TINT if _cold else Color.WHITE
-	_apply_painted_sprite_layout(holder, sprite, width, depth, _sprite_pitch_degrees())
+	_painted_sprite(holder, "Sprite", texture, width, depth, _sprite_pitch_degrees())
 	_sprite_root_scale = Vector2(width, depth)
-	holder.add_child(sprite)
 	return holder
 
 func _placeholder() -> Node3D:
@@ -343,13 +473,24 @@ func _seat_health_bar() -> void:
 		return
 	var sprites := model.find_children("*", "Sprite3D", true, false)
 	if not sprites.is_empty():
-		var sprite := sprites[0] as Sprite3D
-		var top := opaque_top_pixels(sprite.texture)
-		if top == Vector2.INF:
-			return
-		var view_local: Vector3 = global_transform.affine_inverse() \
-				* (sprite.global_transform * sprite_local_from_pixel(sprite, top))
-		health_bar.position = Vector3(view_local.x, view_local.y + 0.15, view_local.z)
+		var best := Vector3.INF
+		var found := false
+		for node in sprites:
+			var sprite := node as Sprite3D
+			if sprite == null or sprite.texture == null or not art_rendered(sprite, model):
+				continue
+			var top := opaque_top_pixels(sprite.texture)
+			if top == Vector2.INF:
+				continue
+			if sprite.region_enabled:
+				top = Vector2(top.x, maxf(sprite.region_rect.position.y, top.y))
+			var view_local: Vector3 = global_transform.affine_inverse() \
+					* (sprite.global_transform * sprite_local_from_pixel(sprite, top))
+			if not found or view_local.y > best.y:
+				best = view_local
+				found = true
+		if found:
+			health_bar.position = Vector3(best.x, best.y + 0.15, best.z)
 		return
 	var bounds := AABB()
 	var first := true

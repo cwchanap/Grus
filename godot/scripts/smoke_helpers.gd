@@ -750,74 +750,119 @@ static func fog_clear_color_error(fog: Node) -> String:
 		return "default clear color %s does not match the unexplored fog color %s" % [clear_color, fog_color]
 	return ""
 
-## Representation-aware model identity (HPA-697): painted kinds render their
-## preloaded painted PNG through a Sprite3D under the Model, completed
-## Wall/Gate keep their GLBs, and every incomplete kind — including
-## Wall/Gate — shows the shared construction-site sprite. A missing view
-## is an error, never a crash. Returns "" when the view matches its
-## representation, else the failure message.
+## Representation-aware model identity (HPA-697/HPA-1206): painted kinds
+## render their preloaded painted PNG through a Sprite3D under the Model —
+## unfinished ones as SiteSprite plus the region-clipped RiseSprite, finished
+## ones as a single unclipped sprite — while Wall/Gate stay site-only until
+## their retained GLB swaps in. A missing view is an error, never a crash.
+## Returns "" when the view matches its representation, else the failure
+## message.
+static func _sprite_art_error(kind: String, view: Node3D, sprite: Sprite3D,
+		expected_suffix: String, require_visible: bool) -> String:
+	# A matching texture under a hidden node is not rendered art: every
+	# ancestor through Model must be visible. The building root's own
+	# visibility stays the caller's call — the fog pass owns it, and
+	# standalone probes inspect views whose root was never shown. The clipped
+	# RiseSprite is hidden at 0% progress, so it checks only its ancestors.
+	var ancestor: Node = sprite if require_visible else sprite.get_parent()
+	while ancestor != null and ancestor != view:
+		if ancestor is Node3D and not (ancestor as Node3D).visible:
+			return "%s sprite art hidden at %s" % [kind, ancestor.name]
+		ancestor = ancestor.get_parent()
+	var texture: Texture2D = sprite.texture
+	var path: String = texture.resource_path if texture != null else ""
+	if not path.ends_with(expected_suffix):
+		return "%s sprite texture %s does not end with %s" % [kind, path, expected_suffix]
+	if sprite.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+		return "%s painted sprite cast_shadow=%d (expected SHADOW_CASTING_SETTING_OFF)" % [
+			kind, sprite.cast_shadow]
+	if sprite.shaded:
+		return "%s painted sprite must have shaded=false" % kind
+	if sprite.billboard != BaseMaterial3D.BILLBOARD_DISABLED:
+		return "%s painted sprite billboard=%d (expected BILLBOARD_DISABLED)" % [
+			kind, sprite.billboard]
+	return ""
+
+static func _unexpected_mesh_error(kind: String, model: Node3D) -> String:
+	# A painted or construction-site Model must carry no visible MeshInstance3D
+	# descendants: a leftover GLB mesh would intercept renders/clicks behind
+	# transparent sprite pixels. Hidden descendants remain ignored.
+	for node in model.find_children("*", "MeshInstance3D", true, false):
+		var art := BuildingView.art_geometry(node)
+		if art != null and BuildingView.art_rendered(art, model):
+			return "%s painted/site model carries unexpected rendered mesh %s" % [kind, node.name]
+	return ""
+
 static func building_model_error(view: Node3D, kind: String, complete: bool) -> String:
 	if view == null:
 		return "%s view is missing" % kind
 	var model := view.get_node_or_null("Model") as Node3D
 	if model == null:
 		return "%s view has no Model" % kind
-	var expected: String
-	if not complete:
-		expected = "painted/construction_site.png"
-	elif kind == "Wall" or kind == "Gate":
-		expected = "%s.glb" % kind.to_snake_case()
-	else:
-		expected = "painted/%s.png" % kind.to_snake_case()
+	var painted := kind != "Wall" and kind != "Gate"
+	var expected_sprite := "painted/%s.png" % kind.to_snake_case()
 	# Sprite3D only: AnimatedSprite3D has no texture property, so widening
 	# the query to SpriteBase3D would script-error instead of diagnosing.
 	var sprites := model.find_children("*", "Sprite3D", true, false)
-	if not sprites.is_empty():
+	if not complete:
+		var expected_site := "painted/construction_site.png"
+		if painted:
+			if sprites.size() != 2:
+				return "%s unfinished painted Model carries %d Sprite3D nodes (expected SiteSprite and RiseSprite)" % [kind, sprites.size()]
+			var site := model.get_node_or_null("SiteSprite") as Sprite3D
+			var rise := model.get_node_or_null("RiseSprite") as Sprite3D
+			if site == null or rise == null:
+				return "%s unfinished painted Model is missing SiteSprite or RiseSprite" % kind
+			var error := _sprite_art_error(kind, view, site, expected_site, true)
+			if not error.is_empty():
+				return error
+			error = _sprite_art_error(kind, view, rise, expected_sprite, false)
+			if not error.is_empty():
+				return error
+			if not rise.region_enabled:
+				return "%s RiseSprite must clip via region_enabled" % kind
+			if site.render_priority != 0 or rise.render_priority != 1:
+				return "%s site/rise render_priority %d/%d (expected 0/1)" % [
+					kind, site.render_priority, rise.render_priority]
+		else:
+			if sprites.size() != 1:
+				return "%s unfinished Wall/Gate Model carries %d Sprite3D nodes (expected single SiteSprite)" % [kind, sprites.size()]
+			var site := model.get_node_or_null("SiteSprite") as Sprite3D
+			if site == null:
+				return "%s unfinished Wall/Gate Model is missing SiteSprite" % kind
+			var error := _sprite_art_error(kind, view, site, expected_site, true)
+			if not error.is_empty():
+				return error
+		return _unexpected_mesh_error(kind, model)
+	if painted:
+		if model.get_node_or_null("SiteSprite") != null or model.get_node_or_null("RiseSprite") != null:
+			return "%s completed painted Model kept a site or rise sprite" % kind
+		if sprites.size() != 1:
+			return "%s completed painted Model carries %d Sprite3D nodes (expected one finished Sprite3D)" % [kind, sprites.size()]
 		var sprite := sprites[0] as Sprite3D
-		# A matching texture under a hidden node is not rendered art: every
-		# ancestor through Model must be visible. The building root's own
-		# visibility stays the caller's call — the fog pass owns it, and
-		# standalone probes inspect views whose root was never shown.
-		var ancestor: Node = sprite
-		while ancestor != null and ancestor != view:
-			if ancestor is Node3D and not (ancestor as Node3D).visible:
-				return "%s sprite art hidden at %s" % [kind, ancestor.name]
-			ancestor = ancestor.get_parent()
-		var texture: Texture2D = sprite.texture
-		var path: String = texture.resource_path if texture != null else ""
-		if not path.ends_with(expected):
-			return "%s sprite texture %s does not end with %s" % [kind, path, expected]
-		if sprite.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
-			return "%s painted sprite cast_shadow=%d (expected SHADOW_CASTING_SETTING_OFF)" % [
-				kind, sprite.cast_shadow]
-		if sprite.shaded:
-			return "%s painted sprite must have shaded=false" % kind
-		if sprite.billboard != BaseMaterial3D.BILLBOARD_DISABLED:
-			return "%s painted sprite billboard=%d (expected BILLBOARD_DISABLED)" % [
-				kind, sprite.billboard]
-		# A painted or construction-site Model must carry no visible MeshInstance3D
-		# descendants: a leftover GLB mesh would intercept renders/clicks behind
-		# transparent sprite pixels. Hidden descendants remain ignored.
-		for node in model.find_children("*", "MeshInstance3D", true, false):
-			var art := BuildingView.art_geometry(node)
-			if art != null and BuildingView.art_rendered(art, model):
-				return "%s painted/site model carries unexpected rendered mesh %s" % [kind, node.name]
-		return ""
+		var error := _sprite_art_error(kind, view, sprite, expected_sprite, true)
+		if not error.is_empty():
+			return error
+		if sprite.region_enabled:
+			return "%s finished painted sprite must not be region-clipped" % kind
+		return _unexpected_mesh_error(kind, model)
+	# Completed Wall/Gate keep the retained GLB; a sprite under Model fails.
+	if not sprites.is_empty():
+		return "%s completed Wall/Gate carries unexpected Sprite3D under Model" % kind
+	var expected_glb := "%s.glb" % kind.to_snake_case()
 	# Only the completed Wall/Gate GLBs may prove representation through the
 	# instanced scene path: a sprite-less painted or site model must fail,
 	# never pass on a scene_file_path that merely names the expected file.
-	if complete and (kind == "Wall" or kind == "Gate"):
-		if not model.scene_file_path.ends_with(expected):
-			return "%s model %s does not end with %s" % [kind, model.scene_file_path, expected]
-		# The scene path alone cannot prove geometry survived attachment:
-		# at least one rendered mesh must live under the live Model —
-		# the view root's own visibility stays the caller's call.
-		for node in model.find_children("*", "MeshInstance3D", true, false):
-			var art := BuildingView.art_geometry(node)
-			if art != null and BuildingView.art_rendered(art, model):
-				return ""
-		return "%s model %s carries no rendered mesh" % [kind, model.scene_file_path]
-	return "%s view carries no Sprite3D under Model" % kind
+	if not model.scene_file_path.ends_with(expected_glb):
+		return "%s model %s does not end with %s" % [kind, model.scene_file_path, expected_glb]
+	# The scene path alone cannot prove geometry survived attachment:
+	# at least one rendered mesh must live under the live Model —
+	# the view root's own visibility stays the caller's call.
+	for node in model.find_children("*", "MeshInstance3D", true, false):
+		var art := BuildingView.art_geometry(node)
+		if art != null and BuildingView.art_rendered(art, model):
+			return ""
+	return "%s model %s carries no rendered mesh" % [kind, model.scene_file_path]
 
 ## The live-view geometry contract behind `building_view_transform`: the
 ## bridge scales the view to the catalogue footprint and centers it, and
