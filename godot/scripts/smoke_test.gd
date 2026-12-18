@@ -683,6 +683,429 @@ func _art_bounds(root: Node3D) -> AABB:
 		first = false
 	return bounds
 
+## Projected screen-space rectangle of a world-space AABB's eight corners.
+func _projected_world_aabb(camera: Camera3D, bounds: AABB) -> Rect2:
+	var rect := Rect2()
+	var first := true
+	for x in [bounds.position.x, bounds.end.x]:
+		for y in [bounds.position.y, bounds.end.y]:
+			for z in [bounds.position.z, bounds.end.z]:
+				var point := camera.unproject_position(Vector3(float(x), float(y), float(z)))
+				if first:
+					rect = Rect2(point, Vector2.ZERO)
+					first = false
+				else:
+					rect = rect.expand(point)
+	return rect
+
+## The view-local point of the highest visible rendered art top, using the
+## same opaque-pixel measurement and rendered-art predicate as BuildingView's
+## bar seating. Vector3.INF when the view exposes no art.
+func _view_art_top_local(view: Node3D) -> Vector3:
+	var model := view.get_node_or_null("Model") as Node3D
+	if model == null:
+		return Vector3.INF
+	var view_script: Script = view.get_script()
+	var best := Vector3.INF
+	for node in model.find_children("*", "Sprite3D", true, false):
+		var sprite := node as Sprite3D
+		if sprite == null or sprite.texture == null or not view_script.art_rendered(sprite, model):
+			continue
+		var top: Vector2 = view_script.opaque_top_pixels(sprite.texture)
+		if top == Vector2.INF:
+			continue
+		if sprite.region_enabled:
+			top = Vector2(top.x, maxf(sprite.region_rect.position.y, top.y))
+		var seat_local: Vector3 = view.global_transform.affine_inverse() \
+				* (sprite.global_transform * view_script.sprite_local_from_pixel(sprite, top))
+		if best == Vector3.INF or seat_local.y > best.y:
+			best = seat_local
+	return best
+
+## Projected half-height of a bar box along camera-up: live world-space half
+## extents account for the view root's footprint Z scale.
+func _bar_half_up(bar: MeshInstance3D, pitch: float) -> float:
+	if bar == null or bar.mesh == null:
+		return 0.0
+	var half := bar.get_aabb().size * 0.5
+	var bar_scale := bar.global_transform.basis.get_scale()
+	return half.y * absf(bar_scale.y) * cos(pitch) \
+			+ half.z * absf(bar_scale.z) * sin(pitch)
+
+## Independent check of BuildingView's unfinished camera-up bar stack: both
+## bars sit along camera-up above `art_top_local` with their projected
+## half-up spacing, the progress bar visible.
+func _unfinished_bar_seat_error(view: Node3D, art_top_local: Vector3, kind: String) -> String:
+	var progress_bar := view.get_node_or_null("BuildProgressBar") as Node3D
+	var back := view.get_node_or_null("BuildProgressBar/Back") as MeshInstance3D
+	var health_bar := view.get_node_or_null("HealthBar") as MeshInstance3D
+	if progress_bar == null or back == null or health_bar == null:
+		return "%s unfinished bar stack nodes are missing" % kind
+	if not progress_bar.visible:
+		return "%s unfinished view hid its BuildProgressBar" % kind
+	var constants: Dictionary = (view.get_script() as Script).get_script_constant_map()
+	var art_gap := float(constants.get("BAR_ART_GAP", -1.0))
+	var stack_gap := float(constants.get("BAR_STACK_GAP", -1.0))
+	if art_gap <= 0.0 or stack_gap <= 0.0:
+		return "%s bar gaps are missing or non-positive: %s/%s" % [kind, art_gap, stack_gap]
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return "%s staged probe has no active camera" % kind
+	var pitch := deg_to_rad(clampf(rad_to_deg(atan2(cam.global_basis.z.y, cam.global_basis.z.z)), 0.0, 90.0))
+	var up_world := Vector3(0.0, cos(pitch), -sin(pitch))
+	var local_up: Vector3 = view.global_transform.affine_inverse().basis * up_world
+	var progress_half_up := _bar_half_up(back, pitch)
+	var health_half_up := _bar_half_up(health_bar, pitch)
+	var expected_progress := art_top_local + local_up * (progress_half_up + art_gap)
+	var expected_health := expected_progress + local_up * (progress_half_up + health_half_up + stack_gap)
+	if not progress_bar.position.is_equal_approx(expected_progress):
+		return "%s BuildProgressBar seat %s != camera-up stack %s above art top %s" % [
+			kind, str(progress_bar.position), str(expected_progress), str(art_top_local)]
+	if not health_bar.position.is_equal_approx(expected_health):
+		return "%s HealthBar seat %s != camera-up stack %s above BuildProgressBar %s" % [
+			kind, str(health_bar.position), str(expected_health), str(progress_bar.position)]
+	return ""
+
+## Damaged mid-build site: the live world-space AABBs of BuildProgressBar and
+## HealthBar must project to disjoint screen-space rectangles, both strictly
+## above the projected art top.
+func _damaged_bar_stack_error(camera: Camera3D, view: Node3D, kind: String) -> String:
+	var progress_bar := view.get_node_or_null("BuildProgressBar") as Node3D
+	var back := view.get_node_or_null("BuildProgressBar/Back") as MeshInstance3D
+	var fill := view.get_node_or_null("BuildProgressBar/Fill") as MeshInstance3D
+	var health_bar := view.get_node_or_null("HealthBar") as MeshInstance3D
+	if progress_bar == null or back == null or fill == null or health_bar == null:
+		return "%s damaged-site bar nodes are missing" % kind
+	if not progress_bar.visible or not back.is_visible_in_tree():
+		return "%s damaged mid-build site hid its BuildProgressBar" % kind
+	if not health_bar.visible:
+		return "%s damaged mid-build site hid its HealthBar" % kind
+	var art_top_local := _view_art_top_local(view)
+	if art_top_local == Vector3.INF:
+		return "%s damaged mid-build site exposes no rendered art top" % kind
+	var art_top_screen := camera.unproject_position(view.global_transform * art_top_local)
+	var progress_rect := _projected_world_aabb(camera, back.global_transform * back.get_aabb())
+	if fill.is_visible_in_tree():
+		progress_rect = progress_rect.merge(
+			_projected_world_aabb(camera, fill.global_transform * fill.get_aabb()))
+	var health_rect := _projected_world_aabb(camera, health_bar.global_transform * health_bar.get_aabb())
+	if progress_rect.intersects(health_rect):
+		return "%s damaged mid-build bars overlap on screen: progress=%s health=%s" % [
+			kind, str(progress_rect), str(health_rect)]
+	if progress_rect.end.y >= art_top_screen.y:
+		return "%s BuildProgressBar rect %s is not strictly above the projected art top y=%.2f" % [
+			kind, str(progress_rect), art_top_screen.y]
+	if health_rect.end.y >= art_top_screen.y:
+		return "%s HealthBar rect %s is not strictly above the projected art top y=%.2f" % [
+			kind, str(health_rect), art_top_screen.y]
+	return ""
+
+## World-space bounds of a staged view's rendered art and bars for the opt-in
+## capture framing check.
+func _staged_view_bounds(view: Node3D) -> AABB:
+	var bounds := AABB()
+	var first := true
+	for group_name in ["Model", "BuildProgressBar"]:
+		var root := view.get_node_or_null(group_name) as Node3D
+		if root == null:
+			continue
+		for node in root.find_children("*", "GeometryInstance3D", true, false):
+			var geom := node as GeometryInstance3D
+			if geom == null or not geom.is_visible_in_tree():
+				continue
+			var world_bounds: AABB = geom.global_transform * geom.get_aabb()
+			bounds = world_bounds if first else bounds.merge(world_bounds)
+			first = false
+	var health := view.get_node_or_null("HealthBar") as MeshInstance3D
+	if health != null and health.is_visible_in_tree():
+		var health_bounds: AABB = health.global_transform * health.get_aabb()
+		bounds = health_bounds if first else bounds.merge(health_bounds)
+		first = false
+	return bounds
+
+## Verified on-screen, fog-visible (explored-visible ring), HUD-clear,
+## uncrowded ground for a staged construction probe of `kind` with the given
+## catalogue footprint: valid placement preview, all footprint+ring cells
+## Visible in `vis`, no building/resource/unit crowding, and the projected
+## art silhouette inside the viewport and clear of HUD rects. Returns (-1,-1)
+## when no candidate qualifies so callers fail loudly.
+func _staged_construction_anchor(kind: String, width: int, depth: int,
+		preferred: Vector2i, vis: Dictionary, hud_rects: Array[Rect2],
+		camera: Camera3D, viewport_size: Vector2) -> Vector2i:
+	var texture := load("res://assets/structures/painted/%s.png" % kind.to_snake_case()) as Texture2D
+	if texture == null:
+		return Vector2i(-1, -1)
+	var art_height := float(width) * float(texture.get_height()) / float(texture.get_width())
+	for radius in range(0, 18):
+		for dy in range(-radius, radius + 1):
+			for dx in range(-radius, radius + 1):
+				if maxi(absi(dx), absi(dy)) != radius:
+					continue
+				var candidate := preferred + Vector2i(dx, dy)
+				if not bool(GrusBridge.placement_preview(kind, candidate.x, candidate.y).get("valid", false)):
+					continue
+				var cells_visible := true
+				for cy in range(candidate.y - 1, candidate.y + depth + 1):
+					for cx in range(candidate.x - 1, candidate.x + width + 1):
+						if _cell_state(vis, Vector2i(cx, cy)) != 2:
+							cells_visible = false
+							break
+					if not cells_visible:
+						break
+				if not cells_visible:
+					continue
+				var center := Vector2(float(candidate.x) + width * 0.5, float(candidate.y) + depth * 0.5)
+				var half := Vector2(width, depth) * 0.5
+				var crowded := false
+				for node in get_tree().get_nodes_in_group("building_views"):
+					var other_view := node as Node3D
+					if other_view == null or not is_instance_valid(other_view):
+						continue
+					var other_center := Vector2(other_view.global_position.x, other_view.global_position.z)
+					var other_half := Vector2(absf(other_view.scale.x), absf(other_view.scale.z)) * 0.5 \
+							+ Vector2(0.5, 0.5)
+					if absf(center.x - other_center.x) < half.x + other_half.x \
+							and absf(center.y - other_center.y) < half.y + other_half.y:
+						crowded = true
+						break
+				if crowded:
+					continue
+				for group_name in ["resource_views", "unit_views"]:
+					for node in get_tree().get_nodes_in_group(group_name):
+						var other_node := node as Node3D
+						if other_node == null or not is_instance_valid(other_node):
+							continue
+						var other_pos := Vector2(other_node.global_position.x, other_node.global_position.z)
+						if other_pos.distance_to(center) < maxf(half.x, half.y) + 1.5:
+							crowded = true
+							break
+					if crowded:
+						break
+				if crowded:
+					continue
+				var bottom_center := Vector3(center.x, 0.0, float(candidate.y) + depth)
+				var up := camera.global_basis.y.normalized()
+				var bottom_half := Vector3(width * 0.5, 0.0, 0.0)
+				var corners: Array[Vector3] = [
+					bottom_center - bottom_half,
+					bottom_center + bottom_half,
+					bottom_center - bottom_half + up * art_height,
+					bottom_center + bottom_half + up * art_height,
+				]
+				var rect := Rect2(camera.unproject_position(corners[0]), Vector2.ZERO)
+				for corner in corners:
+					rect = rect.expand(camera.unproject_position(corner))
+				if not Rect2(Vector2(8.0, 8.0), viewport_size - Vector2(16.0, 16.0)).encloses(rect):
+					continue
+				if hud_rects.any(func(rect_hud: Rect2) -> bool: return rect_hud.intersects(rect)):
+					continue
+				return candidate
+	return Vector2i(-1, -1)
+
+## HPA-1206 staged construction presentation probe: stages one painted kind
+## at 0.0 / 0.35 / 0.65 and a fresh already-complete view at 1.0, asserts the
+## progress bar/fill/dust/seat/damaged-stack contract, and (only when
+## SmokeHelpers.capture_enabled()) frames and writes
+## construction-<kind>-<stage> 1280x720 stills. Headless runs skip all
+## capture-only framing and render waits.
+func _run_staged_construction_probe(view_scene: PackedScene, kind: String,
+		anchor: Vector2i, camera: Camera3D, viewport_size: Vector2,
+		hud_rects: Array[Rect2]) -> bool:
+	var spec: Dictionary = GrusBridge.catalogue_snapshot().get("buildings", {}).get(kind, {})
+	var width := float(spec.get("width", 0))
+	var depth := float(spec.get("height", 0))
+	if width <= 0.0 or depth <= 0.0:
+		_fail("catalogue exposes no %s footprint for the staged construction probe" % kind)
+		return false
+	var center := Vector3(float(anchor.x) + width * 0.5, 0.0, float(anchor.y) + depth * 0.5)
+	var view := view_scene.instantiate() as Node3D
+	view.set_meta("building_kind", kind)
+	view.scale = Vector3(width, 1.0, depth)
+	view.position = center
+	add_child(view)
+	view.visible = true
+	var model := view.get_node_or_null("Model") as Node3D
+	for _frame in 4:
+		if model != null and not view.is_processing():
+			break
+		await get_tree().process_frame
+		model = view.get_node_or_null("Model") as Node3D
+	var stage_model_error := SmokeHelpers.building_model_error(view, kind, false)
+	if model == null or view.is_processing() or not stage_model_error.is_empty():
+		_fail("%s staged probe did not attach its unfinished site model: %s" % [kind, stage_model_error])
+		view.free()
+		return false
+	# Capture-only framing: zoom like the Depot capture so the footprint and
+	# full bar stack are large, centered and HUD-clear; identical camera math
+	# for every stage and kind. Headless runs leave the camera untouched.
+	var capture := SmokeHelpers.capture_enabled()
+	var saved_position := camera.position
+	var saved_size := camera.size
+	var saved_transform := camera.global_transform
+	if capture:
+		camera.size = 8.0 * width * 0.5
+		var center_screen := viewport_size * 0.5
+		var ray_origin := camera.project_ray_origin(center_screen)
+		var ray_direction := camera.project_ray_normal(center_screen)
+		if ray_direction.y >= -0.0001:
+			_fail("the %s staged capture camera ray never reaches the ground" % kind)
+			view.free()
+			return false
+		var ground := ray_origin + ray_direction * (-ray_origin.y / ray_direction.y)
+		camera.position.x += center.x - ground.x
+		camera.position.z += center.z - ground.z
+		camera.reset_physics_interpolation()
+		if not await _wait_until(func():
+				return camera.get_global_transform_interpolated().is_equal_approx(camera.global_transform),
+				2.0, "the %s staged capture camera never settled on its framed transform" % kind):
+			view.free()
+			return false
+	var progress_bar := view.get_node("BuildProgressBar") as Node3D
+	var fill := view.get_node("BuildProgressBar/Fill") as MeshInstance3D
+	var dust := view.get_node("BuildDust") as CPUParticles3D
+	var capture_name := "construction-%s" % kind.to_snake_case()
+	# --- stage 0.0: visible empty track, no rise, no dust ----------------
+	view.set_state(false, false, 0.0, false)
+	await get_tree().process_frame
+	stage_model_error = SmokeHelpers.building_model_error(view, kind, false)
+	if not stage_model_error.is_empty() or not progress_bar.visible \
+			or fill.visible or not is_equal_approx(fill.position.x, -0.5) \
+			or dust.emitting:
+		_fail("%s stage 0.0 broke the empty-track contract: model=\"%s\" visible=%s fill_visible=%s fill_x=%.3f dust=%s" % [
+			kind, stage_model_error, str(progress_bar.visible), str(fill.visible),
+			fill.position.x, str(dust.emitting)])
+		view.free()
+		return false
+	if capture:
+		var start_capture := await SmokeHelpers.capture_frame(get_tree(), "%s-0.0" % capture_name)
+		if not start_capture.is_empty():
+			_fail(start_capture)
+			view.free()
+			return false
+	# --- stage 0.35: clipped rise, filled track, active dust -------------
+	view.set_state(false, false, 0.35, true)
+	await get_tree().process_frame
+	stage_model_error = SmokeHelpers.building_model_error(view, kind, false)
+	var rise := (view.get_node("Model") as Node3D).get_node_or_null("RiseSprite") as Sprite3D
+	if not stage_model_error.is_empty() or rise == null or not rise.visible \
+			or not is_equal_approx(fill.scale.x, 0.35) \
+			or not is_equal_approx(fill.position.x, -0.325) \
+			or not fill.visible or not dust.emitting:
+		_fail("%s stage 0.35 broke the rise/progress/dust contract: model=\"%s\" rise=%s fill=%.3f@%.3f dust=%s" % [
+			kind, stage_model_error, str(rise.visible) if rise != null else "missing",
+			fill.scale.x, fill.position.x, str(dust.emitting)])
+		view.free()
+		return false
+	var stage_art_top := _view_art_top_local(view)
+	var seat_error := _unfinished_bar_seat_error(view, stage_art_top, kind)
+	if not seat_error.is_empty():
+		_fail(seat_error)
+		view.free()
+		return false
+	if capture:
+		for _frame in 10:
+			await get_tree().process_frame
+		var mid35_capture := await SmokeHelpers.capture_frame(get_tree(), "%s-0.35" % capture_name)
+		if not mid35_capture.is_empty():
+			_fail(mid35_capture)
+			view.free()
+			return false
+	# --- stage 0.65: toggling active dust and growing clip ---------------
+	view.set_state(false, false, 0.65, false)
+	await get_tree().process_frame
+	if dust.emitting:
+		_fail("%s BuildDust kept emitting with actively_building false at 0.65" % kind)
+		view.free()
+		return false
+	view.set_state(false, false, 0.65, true)
+	await get_tree().process_frame
+	stage_model_error = SmokeHelpers.building_model_error(view, kind, false)
+	rise = (view.get_node("Model") as Node3D).get_node_or_null("RiseSprite") as Sprite3D
+	if not stage_model_error.is_empty() or rise == null \
+			or not is_equal_approx(fill.scale.x, 0.65) \
+			or not is_equal_approx(fill.position.x, -0.175) \
+			or not dust.emitting:
+		_fail("%s stage 0.65 broke the rise/progress/dust contract: model=\"%s\" fill=%.3f@%.3f dust=%s" % [
+			kind, stage_model_error, fill.scale.x, fill.position.x, str(dust.emitting)])
+		view.free()
+		return false
+	stage_art_top = _view_art_top_local(view)
+	seat_error = _unfinished_bar_seat_error(view, stage_art_top, kind)
+	if not seat_error.is_empty():
+		_fail(seat_error)
+		view.free()
+		return false
+	if capture:
+		for _frame in 10:
+			await get_tree().process_frame
+		var mid65_capture := await SmokeHelpers.capture_frame(get_tree(), "%s-0.65" % capture_name)
+		if not mid65_capture.is_empty():
+			_fail(mid65_capture)
+			view.free()
+			return false
+	# Damaged mid-build stack: damaged-site probes at both footprints must
+	# project BuildProgressBar and HealthBar as disjoint screen rects strictly
+	# above the projected art top.
+	view.set_health_ratio(0.45)
+	var damage_error := _damaged_bar_stack_error(camera, view, kind)
+	if not damage_error.is_empty():
+		_fail(damage_error)
+		view.free()
+		return false
+	if capture:
+		var framed_rect := _projected_world_aabb(camera, _staged_view_bounds(view))
+		var framed_bounds := Rect2(Vector2(8.0, 8.0), viewport_size - Vector2(16.0, 16.0))
+		if not framed_bounds.encloses(framed_rect) \
+				or hud_rects.any(func(rect: Rect2) -> bool: return rect.intersects(framed_rect)):
+			_fail("the %s staged silhouette %s is not fully on-screen and HUD-clear" % [kind, str(framed_rect)])
+			view.free()
+			return false
+	view.free()
+	# --- stage 1.0: fresh view attached already complete (no fade wait) --
+	var complete_view := view_scene.instantiate() as Node3D
+	complete_view.set_meta("building_kind", kind)
+	complete_view.scale = Vector3(width, 1.0, depth)
+	complete_view.position = center
+	add_child(complete_view)
+	complete_view.visible = true
+	complete_view.set_state(true, false, 1.0, false)
+	for _frame in 4:
+		if complete_view.get_node_or_null("Model") != null and not complete_view.is_processing():
+			break
+		await get_tree().process_frame
+	var complete_error := SmokeHelpers.building_model_error(complete_view, kind, true)
+	var complete_bar := complete_view.get_node("BuildProgressBar") as Node3D
+	var complete_dust := complete_view.get_node("BuildDust") as CPUParticles3D
+	var complete_health := complete_view.get_node("HealthBar") as MeshInstance3D
+	var complete_top := _view_art_top_local(complete_view)
+	if not complete_error.is_empty() or complete_view.get_node_or_null("FadingSite") != null \
+			or complete_bar.visible or complete_dust.emitting \
+			or complete_view.is_processing() or complete_top == Vector3.INF \
+			or not complete_health.position.is_equal_approx(
+				Vector3(complete_top.x, complete_top.y + 0.15, complete_top.z)):
+		_fail("%s stage 1.0 broke the completed contract: model=\"%s\" fading=%s bar=%s dust=%s processing=%s seat=%s" % [
+			kind, complete_error, str(complete_view.get_node_or_null("FadingSite") != null),
+			str(complete_bar.visible), str(complete_dust.emitting),
+			str(complete_view.is_processing()), str(complete_health.position)])
+		complete_view.free()
+		return false
+	if capture:
+		var finished_capture := await SmokeHelpers.capture_frame(get_tree(), "%s-1.0" % capture_name)
+		if not finished_capture.is_empty():
+			_fail(finished_capture)
+			complete_view.free()
+			return false
+	complete_view.free()
+	if capture:
+		camera.size = saved_size
+		camera.position = saved_position
+		camera.reset_physics_interpolation()
+		if not await _wait_until(func():
+				return camera.get_global_transform_interpolated().is_equal_approx(saved_transform),
+				2.0, "the %s staged capture did not restore the rendered camera framing" % kind):
+			return false
+	return true
+
 ## Static imported art must never smuggle in gameplay nodes: the .import
 ## files disable name/type suffixes, and this sweep is the regression
 ## tripwire for physics bodies, colliders, navigation regions and
@@ -5450,11 +5873,18 @@ func _run() -> void:
 			return
 		var stage_seat: Vector3 = lance_probe.global_transform.affine_inverse() \
 				* (stage_sprite.global_transform * probe_view_script.sprite_local_from_pixel(stage_sprite, stage_top))
-		if not (lance_probe.get_node("HealthBar") as MeshInstance3D).position.is_equal_approx(Vector3(stage_seat.x, stage_seat.y + 0.15, stage_seat.z)) \
-				or (bool(staged_complete) and stage_top.y <= 0.0):
-			_fail("the lance probe %s health bar did not seat above the art's top opaque pixel (top row %s)" % ["finished" if bool(staged_complete) else "site", stage_top])
-			lance_probe.free()
-			return
+		if bool(staged_complete):
+			if not (lance_probe.get_node("HealthBar") as MeshInstance3D).position.is_equal_approx(Vector3(stage_seat.x, stage_seat.y + 0.15, stage_seat.z)) \
+					or stage_top.y <= 0.0:
+				_fail("the lance probe finished health bar did not seat above the art's top opaque pixel (top row %s)" % stage_top)
+				lance_probe.free()
+				return
+		else:
+			var lance_seat_error := _unfinished_bar_seat_error(lance_probe, stage_seat, "CrystalLance")
+			if not lance_seat_error.is_empty():
+				_fail(lance_seat_error)
+				lance_probe.free()
+				return
 	lance_probe.set_health_ratio(0.45)
 	if not (lance_probe.get_node("HealthBar") as MeshInstance3D).visible:
 		_fail("the damaged lance probe did not show its world health bar")
@@ -5848,10 +6278,12 @@ func _run() -> void:
 				* (rendered.global_transform * view_script.sprite_local_from_pixel(rendered, top_pixel))
 		if expected_seat == Vector3.INF or seat_local.y > expected_seat.y:
 			expected_seat = seat_local
-	if expected_seat == Vector3.INF \
-			or not (site_view.get_node("HealthBar") as MeshInstance3D).position.is_equal_approx(
-				Vector3(expected_seat.x, expected_seat.y + 0.15, expected_seat.z)):
-		_fail("the mid-build Depot health bar did not seat above the highest visible art top")
+	if expected_seat == Vector3.INF:
+		_fail("the mid-build Depot probe found no rendered art top to seat its bar stack")
+		return
+	var mid_seat_error := _unfinished_bar_seat_error(site_view, expected_seat, "Depot")
+	if not mid_seat_error.is_empty():
+		_fail("the mid-build Depot bar stack broke the camera-up seat contract: %s" % mid_seat_error)
 		return
 	# Transparent in both layers: the unmasked site quad still hits, while the
 	# alpha-aware picker and outer hit reject it.
@@ -6017,14 +6449,33 @@ func _run() -> void:
 			return
 	twin_view.free()
 	site_view.free()
+	# HPA-1206 Checkpoint C staged probes: always-on damaged-site bar-stack
+	# checks for the 2x2 Bunkhouse and 3x3 Barracks footprints plus the opt-in
+	# eight-still staged construction captures. The 2x2 reuses the Depot
+	# probe's verified visible unobstructed ground; the 3x3 scans its own.
+	if not await _run_staged_construction_probe(building_view_scene, "Bunkhouse",
+			depot_anchor, camera, viewport_size, depot_hud_rects):
+		return
+	var barracks_anchor := _staged_construction_anchor("Barracks", 3, 3,
+			depot_anchor, depot_vis, depot_hud_rects, camera, viewport_size)
+	if barracks_anchor.x < 0:
+		_fail("no on-screen, visible, unobstructed 3x3 ground pair exists for the Barracks staged probe")
+		return
+	if not await _run_staged_construction_probe(building_view_scene, "Barracks",
+			barracks_anchor, camera, viewport_size, depot_hud_rects):
+		return
 	# HPA-1206 non-goal: Wall and Gate keep the site sprite while unfinished
 	# and swap straight to their retained GLB with no rising sprite or fade.
 	for structure_kind in ["Wall", "Gate"]:
 		var structure_probe := building_view_scene.instantiate() as Node3D
 		structure_probe.set_meta("building_kind", structure_kind)
 		add_child(structure_probe)
-		await get_tree().process_frame
 		var structure_site_model := structure_probe.get_node_or_null("Model") as Node3D
+		for _frame in 4:
+			if structure_site_model != null and not structure_probe.is_processing():
+				break
+			await get_tree().process_frame
+			structure_site_model = structure_probe.get_node_or_null("Model") as Node3D
 		var structure_site_error := SmokeHelpers.building_model_error(structure_probe, structure_kind, false)
 		if structure_site_model == null or structure_probe.is_processing() \
 				or not structure_site_error.is_empty() \
