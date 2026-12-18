@@ -5455,22 +5455,6 @@ func _run() -> void:
 			_fail("the lance probe %s health bar did not seat above the art's top opaque pixel (top row %s)" % ["finished" if bool(staged_complete) else "site", stage_top])
 			lance_probe.free()
 			return
-		if not bool(staged_complete) and SmokeHelpers.capture_enabled():
-			# Checkpoint B early render risk check: one opt-in 1280x720 still
-			# of the clipped rise over the site; headless runs skip it.
-			lance_probe.set_state(false, false, 0.65, false)
-			await get_tree().process_frame
-			var rise_capture_error := SmokeHelpers.building_model_error(lance_probe, "CrystalLance", false)
-			if rise_capture_error.is_empty():
-				var rise_sprite := (lance_probe.get_node("Model") as Node3D).get_node_or_null("RiseSprite") as Sprite3D
-				if rise_sprite == null or not rise_sprite.visible or rise_sprite.region_rect.size.y <= 0.0:
-					rise_capture_error = "the mid-build lance rise sprite is not visibly clipped"
-			if rise_capture_error.is_empty():
-				rise_capture_error = await SmokeHelpers.capture_frame(get_tree(), "construction-rise-mid-build")
-			if not rise_capture_error.is_empty():
-				_fail(rise_capture_error)
-				lance_probe.free()
-				return
 	lance_probe.set_health_ratio(0.45)
 	if not (lance_probe.get_node("HealthBar") as MeshInstance3D).visible:
 		_fail("the damaged lance probe did not show its world health bar")
@@ -5586,21 +5570,123 @@ func _run() -> void:
 			return
 	early_view.free()
 
-	# The site→finished swap probe (HPA-697): a standalone Depot view at the
-	# real bridge footprint transform must style the shared site sprite,
-	# swap the whole Model node exactly once on completion, and both sprites
-	# must answer a real camera ray through the alpha-aware picker — opaque
-	# art hits, transparent corners miss.
+	# The site→finished swap probe (HPA-697/HPA-1206): a standalone Depot
+	# view at the real bridge footprint transform must style the shared site
+	# sprite with its clipped rise, grow that clip in place, swap the whole
+	# Model node exactly once on completion, and answer real camera rays
+	# through the alpha-aware picker. Stage it on-screen on explored, visible,
+	# HUD-clear ground so the same probe also serves the windowed capture.
 	var site_view := building_view_scene.instantiate() as Node3D
 	site_view.set_meta("building_kind", "Depot")
 	var depot_spec: Dictionary = GrusBridge.catalogue_snapshot().get("buildings", {}).get("Depot", {})
 	var depot_width := float(depot_spec.get("width", 0))
 	var depot_depth := float(depot_spec.get("height", 0))
-	if depot_width <= 0.0 or depot_depth <= 0.0:
-		_fail("catalogue exposes no Depot footprint for the swap probe")
+	if depot_width != 2.0 or depot_depth != 2.0:
+		_fail("catalogue exposes no 2x2 Depot footprint for the swap probe")
+		return
+	var depot_layout: Dictionary = GrusBridge.map_layout_snapshot()
+	var depot_rc_center := Vector2(
+			float(depot_layout.get("research_center_x", 0.0)),
+			float(depot_layout.get("research_center_y", 0.0)))
+	var depot_vis: Dictionary = await _settled_fog_snapshot("depot reveal probe")
+	if depot_vis.is_empty():
+		return
+	var depot_hud_rects: Array[Rect2] = SmokeHelpers.hud_rects(get_node("Main/HUD"))
+	var depot_texture := load("res://assets/structures/painted/depot.png") as Texture2D
+	if depot_texture == null:
+		_fail("the Depot painted texture is missing for the reveal probe")
+		return
+	var depot_height := depot_width * float(depot_texture.get_height()) / float(depot_texture.get_width())
+	var depot_preferred := Vector2i(
+			floori(depot_rc_center.x - depot_width * 0.5),
+			floori(depot_rc_center.y - depot_depth * 0.5 + 4.0))
+	var project_depot_rect := func(anchor: Vector2i) -> Rect2:
+		var bottom_center := Vector3(
+				float(anchor.x) + depot_width * 0.5,
+				0.0,
+				float(anchor.y) + depot_depth)
+		var up := camera.global_basis.y.normalized()
+		var bottom_half := Vector3(depot_width * 0.5, 0.0, 0.0)
+		var corners: Array[Vector3] = [
+			bottom_center - bottom_half,
+			bottom_center + bottom_half,
+			bottom_center - bottom_half + up * depot_height,
+			bottom_center + bottom_half + up * depot_height,
+		]
+		var rect := Rect2(camera.unproject_position(corners[0]), Vector2.ZERO)
+		for corner in corners:
+			rect = rect.expand(camera.unproject_position(corner))
+		return rect
+	var depot_anchor := Vector2i(-1, -1)
+	for radius in range(0, 14):
+		for dy in range(-radius, radius + 1):
+			for dx in range(-radius, radius + 1):
+				if maxi(absi(dx), absi(dy)) != radius:
+					continue
+				var candidate := depot_preferred + Vector2i(dx, dy)
+				var candidate_preview: Dictionary = GrusBridge.placement_preview("Bunkhouse", candidate.x, candidate.y)
+				if not bool(candidate_preview.get("valid", false)):
+					continue
+				var cells_visible := true
+				for cy in range(candidate.y - 1, candidate.y + int(depot_depth) + 1):
+					for cx in range(candidate.x - 1, candidate.x + int(depot_width) + 1):
+						if _cell_state(depot_vis, Vector2i(cx, cy)) != 2:
+							cells_visible = false
+							break
+					if not cells_visible:
+						break
+				if not cells_visible:
+					continue
+				var candidate_center := Vector2(
+						float(candidate.x) + depot_width * 0.5,
+						float(candidate.y) + depot_depth * 0.5)
+				var candidate_half := Vector2(depot_width, depot_depth) * 0.5
+				var too_crowded := false
+				for node in get_tree().get_nodes_in_group("building_views"):
+					var other_view := node as Node3D
+					if other_view == null or not is_instance_valid(other_view):
+						continue
+					var other_center := Vector2(other_view.global_position.x, other_view.global_position.z)
+					var other_half := Vector2(absf(other_view.scale.x), absf(other_view.scale.z)) * 0.5 \
+							+ Vector2(0.5, 0.5)
+					if absf(candidate_center.x - other_center.x) < candidate_half.x + other_half.x \
+							and absf(candidate_center.y - other_center.y) < candidate_half.y + other_half.y:
+						too_crowded = true
+						break
+				if too_crowded:
+					continue
+				for group_name in ["resource_views", "unit_views"]:
+					for node in get_tree().get_nodes_in_group(group_name):
+						var other_node := node as Node3D
+						if other_node == null or not is_instance_valid(other_node):
+							continue
+						var other_pos := Vector2(other_node.global_position.x, other_node.global_position.z)
+						if other_pos.distance_to(candidate_center) < 2.5:
+							too_crowded = true
+							break
+					if too_crowded:
+						break
+				if too_crowded:
+					continue
+				var candidate_rect: Rect2 = project_depot_rect.call(candidate)
+				if not Rect2(Vector2(8.0, 8.0), viewport_size - Vector2(16.0, 16.0)).encloses(candidate_rect):
+					continue
+				if depot_hud_rects.any(func(rect: Rect2) -> bool: return rect.intersects(candidate_rect)):
+					continue
+				depot_anchor = candidate
+				break
+			if depot_anchor.x >= 0:
+				break
+		if depot_anchor.x >= 0:
+			break
+	if depot_anchor.x < 0:
+		_fail("no on-screen, visible, unobstructed 2x2 ground pair exists for the Depot reveal probe")
 		return
 	site_view.scale = Vector3(depot_width, 1.0, depot_depth)
-	site_view.position = Vector3(4.5, 0.0, 4.5)
+	site_view.position = Vector3(
+			float(depot_anchor.x) + depot_width * 0.5,
+			0.0,
+			float(depot_anchor.y) + depot_depth * 0.5)
 	add_child(site_view)
 	site_view.visible = true
 	await get_tree().process_frame
@@ -5743,6 +5829,10 @@ func _run() -> void:
 	if not mid_art_error.is_empty():
 		_fail("the mid-build Depot art escaped its footprint: %s" % mid_art_error)
 		return
+	var mid_model_error := SmokeHelpers.building_model_error(site_view, "Depot", false)
+	if not mid_model_error.is_empty():
+		_fail("the mid-build Depot view broke the unfinished-sprite contract: %s" % mid_model_error)
+		return
 	var expected_seat := Vector3.INF
 	for node in site_model.find_children("*", "Sprite3D", true, false):
 		var rendered := node as Sprite3D
@@ -5794,6 +5884,59 @@ func _run() -> void:
 	if both_outer_hit.get("view") != null and not is_inf(float(both_outer_hit.get("depth", INF))):
 		_fail("outer _building_hit_at hit a texel transparent in both layers: %s" % str(both_outer_hit))
 		return
+	if SmokeHelpers.capture_enabled():
+		# Checkpoint B early render risk check: one opt-in 1280x720 still of
+		# the staged Depot reveal itself at 0.65, framed close-up (the 2x2
+		# footprint is ~180 px tall) with its full silhouette clear of fog,
+		# HUD and viewport edges. Headless runs skip this block entirely.
+		var capture_saved_position := camera.position
+		var capture_saved_size := camera.size
+		var capture_saved_transform := camera.global_transform
+		camera.size = 8.0
+		var capture_center_screen := viewport_size * 0.5
+		var capture_origin := camera.project_ray_origin(capture_center_screen)
+		var capture_direction := camera.project_ray_normal(capture_center_screen)
+		if capture_direction.y >= -0.0001:
+			_fail("the Depot capture camera ray never reaches the ground")
+			site_view.free()
+			return
+		var capture_ground := capture_origin + capture_direction * (-capture_origin.y / capture_direction.y)
+		var probe_center_ground := Vector3(
+				float(depot_anchor.x) + depot_width * 0.5,
+				0.0,
+				float(depot_anchor.y) + depot_depth * 0.5)
+		camera.position.x += probe_center_ground.x - capture_ground.x
+		camera.position.z += probe_center_ground.z - capture_ground.z
+		camera.reset_physics_interpolation()
+		if not await _wait_until(func():
+				return camera.get_global_transform_interpolated().is_equal_approx(camera.global_transform),
+				2.0, "the Depot capture camera never settled on its framed transform"):
+			site_view.free()
+			return
+		var framed_rect: Rect2 = project_depot_rect.call(depot_anchor)
+		var framed_bounds := Rect2(Vector2(8.0, 8.0), viewport_size - Vector2(16.0, 16.0))
+		var framed_ok := framed_bounds.encloses(framed_rect) \
+				and not depot_hud_rects.any(func(rect: Rect2) -> bool: return rect.intersects(framed_rect))
+		if not framed_ok:
+			camera.size = capture_saved_size
+			camera.position = capture_saved_position
+			camera.reset_physics_interpolation()
+			_fail("the framed Depot capture silhouette %s is not fully on-screen and HUD-clear" % str(framed_rect))
+			site_view.free()
+			return
+		var depot_capture := await SmokeHelpers.capture_frame(get_tree(), "construction-rise-depot-0.65")
+		camera.size = capture_saved_size
+		camera.position = capture_saved_position
+		camera.reset_physics_interpolation()
+		if not depot_capture.is_empty():
+			_fail(depot_capture)
+			site_view.free()
+			return
+		if not await _wait_until(func():
+				return camera.get_global_transform_interpolated().is_equal_approx(capture_saved_transform),
+				2.0, "the Depot capture did not restore the rendered camera framing"):
+			site_view.free()
+			return
 	site_view.set_state(true, false, 1.0, false)
 	var finished_model := site_view.get_node_or_null("Model") as Node3D
 	var finished_error := SmokeHelpers.building_model_error(site_view, "Depot", true)

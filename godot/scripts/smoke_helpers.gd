@@ -781,6 +781,9 @@ static func _sprite_art_error(kind: String, view: Node3D, sprite: Sprite3D,
 	if sprite.billboard != BaseMaterial3D.BILLBOARD_DISABLED:
 		return "%s painted sprite billboard=%d (expected BILLBOARD_DISABLED)" % [
 			kind, sprite.billboard]
+	if sprite.alpha_cut != SpriteBase3D.ALPHA_CUT_OPAQUE_PREPASS:
+		return "%s painted sprite alpha_cut=%d (expected ALPHA_CUT_OPAQUE_PREPASS)" % [
+			kind, sprite.alpha_cut]
 	return ""
 
 static func _unexpected_mesh_error(kind: String, model: Node3D) -> String:
@@ -821,6 +824,23 @@ static func building_model_error(view: Node3D, kind: String, complete: bool) -> 
 				return error
 			if not rise.region_enabled:
 				return "%s RiseSprite must clip via region_enabled" % kind
+			var progress_value: Variant = view.get("_progress")
+			var progress := 0.0
+			if progress_value != null:
+				progress = float(progress_value)
+			if rise.visible != (progress > 0.0):
+				return "%s RiseSprite visibility %s does not match progress %.2f" % [
+					kind, str(rise.visible), progress]
+			var span: Vector2i = BuildingView.opaque_vertical_span(rise.texture)
+			if span.x < 0 or span.y < span.x:
+				return "%s RiseSprite texture exposes no opaque vertical span" % kind
+			var cut_y := clampi(int(roundf(lerpf(float(span.y + 1),
+					float(span.x), progress))), span.x, span.y + 1)
+			var expected_rect := Rect2(0.0, float(cut_y),
+					float(rise.texture.get_width()), float(rise.texture.get_height() - cut_y))
+			if not rise.region_rect.is_equal_approx(expected_rect):
+				return "%s RiseSprite region_rect %s != expected %s at progress %.2f" % [
+					kind, str(rise.region_rect), str(expected_rect), progress]
 			if site.render_priority != 0 or rise.render_priority != 1:
 				return "%s site/rise render_priority %d/%d (expected 0/1)" % [
 					kind, site.render_priority, rise.render_priority]
