@@ -401,6 +401,13 @@ func _site_model() -> Node3D:
 		rise.region_enabled = true
 		rise.render_priority = 1
 		rise.position += rise.basis.z * RISE_DEPTH_NUDGE
+		# Sprite3D.render_priority is ignored for alpha-cut modes in Godot
+		# 4.7; transparent sorting otherwise compares AABB support depths,
+		# where the full site's taller AABB sorts in front of the clipped
+		# rise. Sort both by their shared origin so the 0.005 nudge draws the
+		# rise cleanly over the site under gl_compatibility.
+		site.sorting_use_aabb_center = false
+		rise.sorting_use_aabb_center = false
 		_apply_rise_clip(rise)
 	_sprite_root_scale = Vector2(width, depth)
 	return holder
@@ -409,14 +416,15 @@ func _apply_rise_clip(sprite: Sprite3D) -> void:
 	if sprite == null or sprite.texture == null:
 		return
 	var span := opaque_vertical_span(sprite.texture)
-	if _progress <= 0.0 or span.x < 0:
+	if span.x < 0:
 		sprite.visible = false
 		return
 	var tex_w := float(sprite.texture.get_width())
 	var tex_h := float(sprite.texture.get_height())
-	var cut_y := clampi(int(roundf(lerpf(float(span.y + 1), float(span.x), _progress))), span.x, span.y + 1)
+	var progress := clampf(_progress, 0.0, 1.0)
+	var cut_y := clampi(int(roundf(lerpf(float(span.y + 1), float(span.x), progress))), span.x, span.y + 1)
 	sprite.region_rect = Rect2(0.0, float(cut_y), tex_w, tex_h - float(cut_y))
-	sprite.visible = true
+	sprite.visible = progress > 0.0
 
 ## Build the painted-sprite presentation under a wrapper that cancels the
 ## Rust root's nonuniform X/Z footprint scale, so the sprite plane renders
