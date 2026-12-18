@@ -5455,6 +5455,22 @@ func _run() -> void:
 			_fail("the lance probe %s health bar did not seat above the art's top opaque pixel (top row %s)" % ["finished" if bool(staged_complete) else "site", stage_top])
 			lance_probe.free()
 			return
+		if not bool(staged_complete) and SmokeHelpers.capture_enabled():
+			# Checkpoint B early render risk check: one opt-in 1280x720 still
+			# of the clipped rise over the site; headless runs skip it.
+			lance_probe.set_state(false, false, 0.65, false)
+			await get_tree().process_frame
+			var rise_capture_error := SmokeHelpers.building_model_error(lance_probe, "CrystalLance", false)
+			if rise_capture_error.is_empty():
+				var rise_sprite := (lance_probe.get_node("Model") as Node3D).get_node_or_null("RiseSprite") as Sprite3D
+				if rise_sprite == null or not rise_sprite.visible or rise_sprite.region_rect.size.y <= 0.0:
+					rise_capture_error = "the mid-build lance rise sprite is not visibly clipped"
+			if rise_capture_error.is_empty():
+				rise_capture_error = await SmokeHelpers.capture_frame(get_tree(), "construction-rise-mid-build")
+			if not rise_capture_error.is_empty():
+				_fail(rise_capture_error)
+				lance_probe.free()
+				return
 	lance_probe.set_health_ratio(0.45)
 	if not (lance_probe.get_node("HealthBar") as MeshInstance3D).visible:
 		_fail("the damaged lance probe did not show its world health bar")
@@ -5486,6 +5502,11 @@ func _run() -> void:
 			Vector2(float(lance_anchor.x) + 1.0, float(lance_anchor.y) - 0.5),
 		]
 		if await _hop_worker_to_first_cell(probe_worker, behind_cells, 0.55, "lance-probe-overlap") == Vector2.INF:
+			lance_probe.free()
+			return
+		if not await _wait_until(func():
+				return lance_probe.get_node_or_null("FadingSite") == null,
+				3.0, "the lance probe FadingSite never faded before its capture"):
 			lance_probe.free()
 			return
 		var lance_capture := await SmokeHelpers.capture_frame(get_tree(), "lance-in-world-probe")
@@ -5631,7 +5652,11 @@ func _run() -> void:
 				miss_ray[0], miss_ray[1])) >= 0.0:
 			return "camera-ray picking counted a transparent %s-sprite pixel" % stage
 		return ""
-	var site_sprite: Sprite3D = site_model.find_children("*", "Sprite3D", true, false)[0]
+	var site_sprite := site_model.get_node_or_null("SiteSprite") as Sprite3D
+	var rise_sprite := site_model.get_node_or_null("RiseSprite") as Sprite3D
+	if site_sprite == null or rise_sprite == null:
+		_fail("an unfinished Depot Model is missing its SiteSprite or RiseSprite")
+		return
 	var site_pick_error: String = sprite_pick_error.call(site_sprite, "site")
 	if not site_pick_error.is_empty():
 		_fail(site_pick_error)
@@ -5645,11 +5670,150 @@ func _run() -> void:
 	if site_outer_hit.get("view") != site_view or is_inf(float(site_outer_hit.get("depth", INF))):
 		_fail("outer _building_hit_at missed the active site sprite: %s" % str(site_outer_hit))
 		return
+	# HPA-1206 mid-build reveal: a Depot-opaque, site-transparent texel whose
+	# row lies between the 0.35 and 0.65 cuts must stay unpickable before the
+	# clipped rise uncovers it and pick the same in-place Model after.
+	var view_span: Vector2i = view_script.opaque_vertical_span(rise_sprite.texture)
+	if view_span.x < 0 or view_span.y < view_span.x:
+		_fail("the Depot texture exposes no opaque vertical span for the reveal probe")
+		return
+	var cut_at := func(progress: float) -> int:
+		return clampi(int(roundf(lerpf(float(view_span.y + 1), float(view_span.x), progress))), view_span.x, view_span.y + 1)
+	var low_cut: int = cut_at.call(0.35)
+	var high_cut: int = cut_at.call(0.65)
+	if high_cut >= low_cut:
+		_fail("the Depot reveal cuts did not separate at 0.35/0.65: %d/%d" % [low_cut, high_cut])
+		return
+	var mid_depot_mask: BitMap = view_script.alpha_mask(rise_sprite.texture)
+	var mid_site_mask: BitMap = view_script.alpha_mask(site_sprite.texture)
+	var reveal_pixel := Vector2.INF
+	if mid_depot_mask != null and mid_site_mask != null:
+		var mask_size := mid_depot_mask.get_size()
+		var site_size := mid_site_mask.get_size()
+		# Keep the sampled texel a few rows clear of both cuts so the ray
+		# probe cannot graze the clip boundary.
+		var first_row := high_cut + 4
+		var last_row := low_cut - 4
+		if first_row >= last_row:
+			first_row = high_cut
+			last_row = low_cut
+		for row in range(maxi(first_row, 0), mini(last_row, int(mask_size.y))):
+			for col in range(0, int(mask_size.x)):
+				if col >= int(site_size.x) or row >= int(site_size.y):
+					continue
+				if mid_depot_mask.get_bitv(Vector2i(col, row)) \
+						and not mid_site_mask.get_bitv(Vector2i(col, row)):
+					reveal_pixel = Vector2(col, row) + Vector2(0.5, 0.5)
+					break
+			if reveal_pixel != Vector2.INF:
+				break
+	if reveal_pixel == Vector2.INF:
+		_fail("no Depot-opaque, site-transparent texel lies between the 0.35 and 0.65 reveal cuts")
+		return
+	site_view.set_state(false, false, 0.35, false)
+	await get_tree().process_frame
+	var low_rise := site_model.get_node_or_null("RiseSprite") as Sprite3D
+	if site_view.get_node("Model") != site_model or site_view.is_processing() \
+			or low_rise == null or low_rise != rise_sprite or not low_rise.visible \
+			or low_rise.region_rect.position.y != float(low_cut):
+		_fail("the Depot mid-build push at 0.35 did not clip the rise sprite in place")
+		return
+	var reveal_world: Vector3 = rise_sprite.global_transform \
+			* view_script.sprite_local_from_pixel(rise_sprite, reveal_pixel)
+	var reveal_screen := camera.unproject_position(reveal_world)
+	var low_hit: Dictionary = swap_controller.call("_building_hit_at", reveal_screen, 0)
+	if low_hit.get("view") != null and not is_inf(float(low_hit.get("depth", INF))):
+		_fail("mid-build picking hit a texel the unrevealed clipped rise does not draw: %s" % str(low_hit))
+		return
+	var low_region_height := low_rise.region_rect.size.y
+	site_view.set_state(false, false, 0.65, false)
+	await get_tree().process_frame
+	var high_rise := site_model.get_node_or_null("RiseSprite") as Sprite3D
+	if site_view.get_node("Model") != site_model or site_view.is_processing() \
+			or high_rise == null or high_rise != low_rise \
+			or high_rise.region_rect.position.y != float(high_cut) \
+			or high_rise.region_rect.size.y <= low_region_height:
+		_fail("the Depot mid-build reveal did not grow in place across 0.35 -> 0.65")
+		return
+	var high_hit: Dictionary = swap_controller.call("_building_hit_at", reveal_screen, 0)
+	if high_hit.get("view") != site_view or is_inf(float(high_hit.get("depth", INF))):
+		_fail("outer _building_hit_at missed the revealed Depot texel on the same Model: %s" % str(high_hit))
+		return
+	var mid_art_error := SmokeHelpers.view_art_error(site_view)
+	if not mid_art_error.is_empty():
+		_fail("the mid-build Depot art escaped its footprint: %s" % mid_art_error)
+		return
+	var expected_seat := Vector3.INF
+	for node in site_model.find_children("*", "Sprite3D", true, false):
+		var rendered := node as Sprite3D
+		if rendered == null or rendered.texture == null \
+				or not view_script.art_rendered(rendered, site_model):
+			continue
+		var top_pixel: Vector2 = view_script.opaque_top_pixels(rendered.texture)
+		if top_pixel == Vector2.INF:
+			continue
+		if rendered.region_enabled:
+			top_pixel = Vector2(top_pixel.x, maxf(rendered.region_rect.position.y, top_pixel.y))
+		var seat_local: Vector3 = site_view.global_transform.affine_inverse() \
+				* (rendered.global_transform * view_script.sprite_local_from_pixel(rendered, top_pixel))
+		if expected_seat == Vector3.INF or seat_local.y > expected_seat.y:
+			expected_seat = seat_local
+	if expected_seat == Vector3.INF \
+			or not (site_view.get_node("HealthBar") as MeshInstance3D).position.is_equal_approx(
+				Vector3(expected_seat.x, expected_seat.y + 0.15, expected_seat.z)):
+		_fail("the mid-build Depot health bar did not seat above the highest visible art top")
+		return
+	# Transparent in both layers: the unmasked site quad still hits, while the
+	# alpha-aware picker and outer hit reject it.
+	var transparent_in_both := Vector2.INF
+	if mid_depot_mask != null and mid_site_mask != null:
+		var both_size := mid_depot_mask.get_size()
+		for row in range(0, int(both_size.y), 2):
+			for col in range(0, int(both_size.x), 2):
+				var both_point := Vector2i(col, row)
+				if not mid_depot_mask.get_bitv(both_point) and not mid_site_mask.get_bitv(both_point):
+					transparent_in_both = Vector2(col, row) + Vector2(0.5, 0.5)
+					break
+			if transparent_in_both != Vector2.INF:
+				break
+	if transparent_in_both == Vector2.INF:
+		_fail("no texel is transparent in both the Depot and construction-site masks")
+		return
+	var both_ray: Array = ray_for_pixel.call(site_sprite, transparent_in_both)
+	var both_inverse := site_sprite.global_transform.affine_inverse()
+	var both_quad_hit: Variant = site_sprite.generate_triangle_mesh().intersect_ray(
+			both_inverse * both_ray[0], (both_inverse.basis * both_ray[1]).normalized())
+	if both_quad_hit.is_empty():
+		_fail("the transparent-in-both-layers probe ray missed the unmasked site quad")
+		return
+	if float(swap_controller.call("_model_ray_hit_depth", site_model,
+			both_ray[0], both_ray[1])) >= 0.0:
+		_fail("mid-build picking counted a texel transparent in both site and Depot layers")
+		return
+	var both_outer_hit: Dictionary = swap_controller.call("_building_hit_at", both_ray[2], 0)
+	if both_outer_hit.get("view") != null and not is_inf(float(both_outer_hit.get("depth", INF))):
+		_fail("outer _building_hit_at hit a texel transparent in both layers: %s" % str(both_outer_hit))
+		return
 	site_view.set_state(true, false, 1.0, false)
 	var finished_model := site_view.get_node_or_null("Model") as Node3D
 	var finished_error := SmokeHelpers.building_model_error(site_view, "Depot", true)
 	if finished_model == null or finished_model == site_model or not finished_error.is_empty():
 		_fail("a post-styling set_state did not swap the site sprite for the Depot sprite: %s" % finished_error)
+		return
+	if site_view.is_processing():
+		_fail("a live Depot completion re-enabled _process")
+		return
+	var fading_site := site_view.get_node_or_null("FadingSite") as Node3D
+	var fading_sprite: Sprite3D = null
+	if fading_site != null:
+		var fading_sprites := fading_site.find_children("*", "Sprite3D", true, false)
+		if not fading_sprites.is_empty():
+			fading_sprite = fading_sprites[0] as Sprite3D
+	if fading_site == null or fading_site.get_parent() != site_view or fading_sprite == null \
+			or fading_sprite.render_priority != -1 \
+			or fading_sprite.texture == null \
+			or not fading_sprite.texture.resource_path.ends_with("painted/construction_site.png"):
+		_fail("a live Depot completion did not spawn the fading sibling site sprite")
 		return
 	var finished_sprite: Sprite3D = finished_model.find_children("*", "Sprite3D", true, false)[0]
 	var finished_pick_error: String = sprite_pick_error.call(finished_sprite, "finished Depot")
@@ -5681,13 +5845,22 @@ func _run() -> void:
 	if finished_outer_hit.get("view") != site_view or is_inf(float(finished_outer_hit.get("depth", INF))):
 		_fail("outer _building_hit_at rejected newly exposed Depot art after Model swap: %s" % str(finished_outer_hit))
 		return
+	if not await _wait_until(func():
+			return site_view.get_node_or_null("FadingSite") == null,
+			3.0, "the Depot FadingSite never freed after its fade"):
+		return
+	if site_view.is_processing():
+		_fail("the Depot completion fade re-enabled _process")
+		return
 	site_view.set_state(true, false, 1.0, false)
-	if site_view.get_node("Model") != finished_model:
-		_fail("the completion swap fired more than once")
+	if site_view.get_node("Model") != finished_model \
+			or site_view.get_node_or_null("FadingSite") != null:
+		_fail("the completion swap fired more than once or respawned FadingSite")
 		return
 	var twin_view := building_view_scene.instantiate() as Node3D
 	twin_view.set_meta("building_kind", "Depot")
 	add_child(twin_view)
+	await get_tree().process_frame
 	await get_tree().process_frame
 	twin_view.set_state(true, true, 1.0, false)
 	var twin_model := twin_view.get_node_or_null("Model") as Node3D
@@ -5701,6 +5874,34 @@ func _run() -> void:
 			return
 	twin_view.free()
 	site_view.free()
+	# HPA-1206 non-goal: Wall and Gate keep the site sprite while unfinished
+	# and swap straight to their retained GLB with no rising sprite or fade.
+	for structure_kind in ["Wall", "Gate"]:
+		var structure_probe := building_view_scene.instantiate() as Node3D
+		structure_probe.set_meta("building_kind", structure_kind)
+		add_child(structure_probe)
+		await get_tree().process_frame
+		var structure_site_model := structure_probe.get_node_or_null("Model") as Node3D
+		var structure_site_error := SmokeHelpers.building_model_error(structure_probe, structure_kind, false)
+		if structure_site_model == null or structure_probe.is_processing() \
+				or not structure_site_error.is_empty() \
+				or structure_site_model.get_node_or_null("RiseSprite") != null:
+			_fail("%s unfinished view must show only the shared site sprite: %s" % [
+				structure_kind, structure_site_error])
+			structure_probe.free()
+			return
+		structure_probe.set_state(true, false, 1.0, false)
+		var structure_finished_model := structure_probe.get_node_or_null("Model") as Node3D
+		var structure_finished_error := SmokeHelpers.building_model_error(structure_probe, structure_kind, true)
+		if structure_finished_model == null or structure_finished_model == structure_site_model \
+				or structure_probe.is_processing() \
+				or structure_probe.get_node_or_null("FadingSite") != null \
+				or not structure_finished_error.is_empty():
+			_fail("%s completion must swap straight to its GLB with no fading site: %s" % [
+				structure_kind, structure_finished_error])
+			structure_probe.free()
+			return
+		structure_probe.free()
 	# Finding 14 & 15: a BuildingView whose kind lands before its footprint
 	# scale updates its holder counter-scale when the root transform changes,
 	# and its painted quad pitch matches the live Camera3D pitch.
