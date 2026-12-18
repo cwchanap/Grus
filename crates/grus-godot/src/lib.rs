@@ -16,9 +16,9 @@ use grus_sim::catalog::{
 use grus_sim::{
     ANALYZE_COST, ANALYZE_RESEARCH_GAIN, BASE_GATHER_RATE, Building, BuildingId, BuildingIndex,
     BuildingKind, CARRY_LIMIT, Carry, CombatEvent, CombatEventTotal, CombatEvents, CombatTarget,
-    CommandResult, EntryZone, Footprint, GridMap, GridPos, Health, HeatState, LastRouteReject,
-    MAP_HEIGHT, MAP_WIDTH, MapFixture, MatchPhase, MatchSession, MoveOrder, PlayerCommand,
-    ProductionJob, ProductionKind, ProductionQueue, RESEARCH_BASE_PER_SECOND,
+    CommandResult, ConstructionState, EntryZone, Footprint, GridMap, GridPos, Health, HeatState,
+    LastRouteReject, MAP_HEIGHT, MAP_WIDTH, MapFixture, MatchPhase, MatchSession, MoveOrder,
+    PlayerCommand, ProductionJob, ProductionKind, ProductionQueue, RESEARCH_BASE_PER_SECOND,
     RESEARCH_TARGET_POINTS, RESEARCH_WAVE_BOOST_PERCENT, RESOURCES, RUINS, RallyPoint,
     RejectReason, ResourceId, ResourceIndex, ResourceSource, SIM_STEP_SECONDS, SimPosition,
     TeamEconomy, TeamId, Underground, Unit, UnitCommand, UnitCommandKind, UnitId, UnitIndex,
@@ -91,11 +91,17 @@ impl Default for CommandFeedback {
 #[derive(Component)]
 struct ViewMetaInitialized;
 
+/// Quantized construction view steps: 5% bands (`0..=19` while unfinished,
+/// `20` = 1.0 on completion).
+const CONSTRUCTION_PROGRESS_STEPS: u8 = 20;
+
 /// Last state dispatched to a building view; absent until its first successful dispatch.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 struct BuildingLastViewState {
     complete: bool,
     cold: bool,
+    progress_step: u8,
+    building: bool,
 }
 
 /// Last work state dispatched to a Worker view: the world x of the source or
@@ -872,17 +878,8 @@ impl GrusBridgeNode {
             dict.set("health", i64::from(health_current));
             dict.set("max_health", i64::from(health_max));
             let spec = building_spec(kind);
-            let construction_progress = if construction.complete {
-                1.0
-            } else if spec.build_seconds == 0 {
-                0.0
-            } else {
-                construction.progress_seconds / spec.build_seconds as f32
-            };
-            dict.set(
-                "construction_progress",
-                f64::from(construction_progress.clamp(0.0, 1.0)),
-            );
+            let progress = construction_progress(&construction, spec.build_seconds);
+            dict.set("construction_progress", f64::from(progress));
             let (builder_count, working_builders) =
                 snapshot_builder_counts(world, team, id, construction.complete);
             let working_builders = working_builders.min(MAX_BUILDERS_PER_SITE);
@@ -2312,51 +2309,102 @@ fn building_is_cold(world: &World, team: TeamId, kind: BuildingKind, complete: b
         && surface_efficiency(world) < 1.0
 }
 
+/// The shared construction ratio behind the HUD snapshot and quantized view
+/// pushes: complete is 1.0, a zero build time is 0%, otherwise elapsed /
+/// build seconds clamped to 0..1.
+fn construction_progress(construction: &ConstructionState, build_seconds: u32) -> f32 {
+    if construction.complete {
+        1.0
+    } else if build_seconds == 0 {
+        0.0
+    } else {
+        (construction.progress_seconds / build_seconds as f32).clamp(0.0, 1.0)
+    }
+}
+
 /// Projects each building view's presentation state beside `update_health_bars`, never per-building
 /// GDScript snapshot polling. `complete` lets the view swap the generic
-/// construction site for its final kind model; `cold` lets it restyle.
+/// construction site for its final kind model; `cold` lets it restyle;
+/// `progress_step` is the quantized 5% construction ratio; `building` is
+/// the HUD's working-builder truth for in-world construction feedback.
 /// Transitions are value-gated here: steady-state views skip the dynamic
 /// `set_state` call entirely.
 fn update_building_view_states(world: &mut World) {
-    let mut query = world.query::<(
-        Entity,
-        &Building,
-        &GodotNodeHandle,
-        Option<&BuildingLastViewState>,
-    )>();
-    let batch: Vec<(Entity, BuildingLastViewState, GodotNodeHandle)> = query
+    let mut query = world.query_filtered::<
+        (
+            Entity,
+            &GodotNodeHandle,
+            Option<&BuildingLastViewState>,
+        ),
+        With<Building>,
+    >();
+    let batch: Vec<(Entity, GodotNodeHandle, Option<BuildingLastViewState>)> = query
         .iter(world)
-        .filter_map(|(entity, building, handle, last_state)| {
-            let state = BuildingLastViewState {
-                complete: building.construction.complete,
-                cold: building_is_cold(
-                    world,
-                    building.team,
-                    building.kind,
-                    building.construction.complete,
-                ),
-            };
-            if last_state != Some(&state) {
-                Some((entity, state, *handle))
-            } else {
-                None
-            }
-        })
+        .map(|(entity, handle, last_state)| (entity, *handle, last_state.copied()))
         .collect();
-    for (entity, state, handle) in batch {
-        if set_view_state(handle, state.complete, state.cold) {
+    for (entity, handle, last_state) in batch {
+        let Some(state) = building_view_state(world, entity) else {
+            continue;
+        };
+        if last_state == Some(state) {
+            continue;
+        }
+        let progress = f32::from(state.progress_step) / f32::from(CONSTRUCTION_PROGRESS_STEPS);
+        if set_view_state(handle, state.complete, state.cold, progress, state.building) {
             world.entity_mut(entity).insert(state);
         }
     }
 }
 
 /// Dispatch the state when the Godot node exists; the caller handles value gating.
-fn set_view_state(handle: GodotNodeHandle, complete: bool, cold: bool) -> bool {
+fn set_view_state(
+    handle: GodotNodeHandle,
+    complete: bool,
+    cold: bool,
+    progress: f32,
+    actively_building: bool,
+) -> bool {
     let Some(mut node) = node_from_handle(handle) else {
         return false;
     };
-    node.call("set_state", &[complete.to_variant(), cold.to_variant()]);
+    node.call(
+        "set_state",
+        &[
+            complete.to_variant(),
+            cold.to_variant(),
+            progress.to_variant(),
+            actively_building.to_variant(),
+        ],
+    );
     true
+}
+
+/// Pure view-state derivation for one building entity, shared by the
+/// value-gated `update_building_view_states` dispatch and unit tests.
+fn building_view_state(world: &mut World, entity: Entity) -> Option<BuildingLastViewState> {
+    let building = world.get::<Building>(entity)?;
+    let (id, team, kind, construction) = (
+        building.id,
+        building.team,
+        building.kind,
+        building.construction,
+    );
+    let complete = construction.complete;
+    let ratio = construction_progress(&construction, building_spec(kind).build_seconds);
+    let progress_step = if complete {
+        CONSTRUCTION_PROGRESS_STEPS
+    } else {
+        ((ratio * f32::from(CONSTRUCTION_PROGRESS_STEPS)) as u8)
+            .min(CONSTRUCTION_PROGRESS_STEPS - 1)
+    };
+    let building =
+        gameplay_active(world) && snapshot_builder_counts(world, team, id, complete).1 > 0;
+    Some(BuildingLastViewState {
+        complete,
+        cold: building_is_cold(world, team, kind, complete),
+        progress_step,
+        building,
+    })
 }
 
 /// The world x a Worker faces while it works: the footprint center of the
@@ -3374,6 +3422,273 @@ mod tests {
                 "{phase:?}"
             );
         }
+    }
+
+    /// HPA-1206 Checkpoint A: the shared construction ratio feeds both the
+    /// HUD snapshot and the quantized view-state push — complete wins over
+    /// a zero build time, a zero build time reports 0%, and out-of-range
+    /// elapsed seconds clamp to 0..1.
+    #[test]
+    fn construction_progress_complete_zero_build_and_clamped_ratio() {
+        let incomplete = |progress_seconds: f32| ConstructionState {
+            progress_seconds,
+            complete: false,
+        };
+        assert_eq!(construction_progress(&incomplete(0.0), 20), 0.0);
+        assert_eq!(construction_progress(&incomplete(5.0), 20), 0.25);
+        assert_eq!(construction_progress(&incomplete(20.0), 20), 1.0);
+        assert_eq!(
+            construction_progress(&incomplete(25.0), 20),
+            1.0,
+            "over-elapsed incomplete sites clamp to a 1.0 ratio, never beyond"
+        );
+        assert_eq!(construction_progress(&incomplete(-1.0), 20), 0.0);
+        assert_eq!(
+            construction_progress(
+                &ConstructionState {
+                    progress_seconds: 0.0,
+                    complete: true,
+                },
+                20
+            ),
+            1.0,
+            "complete reports 1.0 regardless of stored progress"
+        );
+        assert_eq!(
+            construction_progress(&incomplete(5.0), 0),
+            0.0,
+            "a zero build time is never complete and reports 0%"
+        );
+        assert_eq!(
+            construction_progress(
+                &ConstructionState {
+                    progress_seconds: 0.0,
+                    complete: true,
+                },
+                0
+            ),
+            1.0,
+            "complete wins over a zero build time"
+        );
+    }
+
+    fn spawn_site_for_view_state(
+        world: &mut World,
+        id: u32,
+        team: TeamId,
+        kind: BuildingKind,
+        progress_seconds: f32,
+        complete: bool,
+    ) -> Entity {
+        world
+            .spawn(Building {
+                id: BuildingId(id),
+                team,
+                kind,
+                construction: ConstructionState {
+                    progress_seconds,
+                    complete,
+                },
+            })
+            .id()
+    }
+
+    /// HPA-1206 Checkpoint A: view-state progress quantizes to 20 steps
+    /// (5% bands), with complete sites at step 20 (1.0) and every
+    /// incomplete site clamped at step 19 (0.95) even when elapsed seconds
+    /// reach or exceed build time.
+    #[test]
+    fn building_view_state_quantizes_progress_into_twenty_steps() {
+        let mut world = World::new();
+        let depot_build_seconds = building_spec(BuildingKind::Depot).build_seconds;
+        assert_eq!(depot_build_seconds, 20);
+
+        let step = |world: &mut World, progress_seconds: f32, complete: bool| -> u8 {
+            let entity = spawn_site_for_view_state(
+                world,
+                10,
+                TeamId(1),
+                BuildingKind::Depot,
+                progress_seconds,
+                complete,
+            );
+            let state = building_view_state(world, entity).expect("spawned site has a state");
+            assert_eq!(state.complete, complete);
+            state.progress_step
+        };
+
+        assert_eq!(step(&mut world, 0.0, false), 0, "0%");
+        assert_eq!(step(&mut world, 5.0, false), 5, "25%");
+        assert_eq!(step(&mut world, 10.0, false), 10, "50%");
+        assert_eq!(
+            step(&mut world, 19.999, false),
+            19,
+            "just under 100% clamps to step 19"
+        );
+        assert_eq!(
+            step(&mut world, 20.0, false),
+            19,
+            "elapsed == build_seconds while incomplete still caps at 0.95"
+        );
+        assert_eq!(
+            step(&mut world, 25.0, false),
+            19,
+            "over-elapsed incomplete sites stay capped at 0.95"
+        );
+        assert_eq!(
+            step(&mut world, 0.0, true),
+            CONSTRUCTION_PROGRESS_STEPS,
+            "completion is the exact step 20 (1.0)"
+        );
+
+        let zero_build = spawn_site_for_view_state(
+            &mut world,
+            11,
+            TeamId(1),
+            BuildingKind::ResearchCenter,
+            0.0,
+            false,
+        );
+        assert_eq!(building_spec(BuildingKind::ResearchCenter).build_seconds, 0);
+        assert_eq!(
+            building_view_state(&mut world, zero_build)
+                .expect("zero-build site has a state")
+                .progress_step,
+            0,
+            "a zero build time reports 0% until completion"
+        );
+    }
+
+    /// HPA-1206 Checkpoint A: the value gate compares the full quantized
+    /// state, so distinct elapsed seconds within one 5% band are equal and
+    /// crossing a band boundary produces a new state.
+    #[test]
+    fn building_view_state_ignores_progress_within_a_five_percent_band() {
+        let mut world = World::new();
+        world.insert_resource(MatchSession {
+            phase: MatchPhase::Playing,
+        });
+        let entity =
+            spawn_site_for_view_state(&mut world, 20, TeamId(1), BuildingKind::Depot, 5.1, false);
+        let first = building_view_state(&mut world, entity).unwrap();
+        assert_eq!(first.progress_step, 5);
+
+        world
+            .get_mut::<Building>(entity)
+            .unwrap()
+            .construction
+            .progress_seconds = 5.9;
+        let same_band = building_view_state(&mut world, entity).unwrap();
+        assert_eq!(first.progress_step, same_band.progress_step);
+        assert_eq!(
+            first, same_band,
+            "two elapsed values inside one 5% band share the same view state"
+        );
+
+        world
+            .get_mut::<Building>(entity)
+            .unwrap()
+            .construction
+            .progress_seconds = 6.1;
+        let next_band = building_view_state(&mut world, entity).unwrap();
+        assert_eq!(next_band.progress_step, 6);
+        assert_ne!(
+            first, next_band,
+            "crossing a 5% band boundary must produce a new view state"
+        );
+    }
+
+    /// HPA-1206 Checkpoint A: `actively_building` follows the same
+    /// working-builder rule as the HUD `working_builder_count` (only
+    /// arrived `Constructing` workers) and stops in every non-Playing
+    /// session phase and on completion.
+    #[test]
+    fn building_view_state_tracks_active_builder_and_session_gate() {
+        let mut world = World::new();
+        world.insert_resource(MatchSession {
+            phase: MatchPhase::Playing,
+        });
+        let site = spawn_site_for_view_state(
+            &mut world,
+            30,
+            TeamId(1),
+            BuildingKind::Bunkhouse,
+            0.0,
+            false,
+        );
+        let state =
+            |world: &mut World| building_view_state(world, site).expect("the site keeps its state");
+        assert!(!state(&mut world).building, "an idle site has no dust");
+
+        let worker = world
+            .spawn((
+                Unit {
+                    id: UnitId(50),
+                    team: TeamId(1),
+                    kind: UnitKind::Worker,
+                    speed: 6.0,
+                },
+                WorkerTask::Constructing {
+                    building: BuildingId(30),
+                    resume: None,
+                },
+            ))
+            .id();
+        assert!(
+            state(&mut world).building,
+            "an arrived Constructing worker is active"
+        );
+
+        world.entity_mut(worker).insert(WorkerTask::ToConstruction {
+            building: BuildingId(30),
+            slot: GridPos::new(0, 0),
+            resume: None,
+        });
+        assert!(
+            !state(&mut world).building,
+            "a walking builder is assigned but not actively building"
+        );
+
+        world.entity_mut(worker).insert(WorkerTask::Idle);
+        assert!(!state(&mut world).building, "an idle worker does not build");
+
+        world.entity_mut(worker).insert(WorkerTask::Constructing {
+            building: BuildingId(30),
+            resume: None,
+        });
+        for phase in [
+            MatchPhase::Start,
+            MatchPhase::Paused,
+            MatchPhase::Result(MatchResult(TeamId(2))),
+        ] {
+            world.insert_resource(MatchSession { phase });
+            assert!(
+                !state(&mut world).building,
+                "{phase:?} stops active-builder feedback"
+            );
+        }
+        world.insert_resource(MatchSession {
+            phase: MatchPhase::Playing,
+        });
+        assert!(
+            state(&mut world).building,
+            "Resume restores active-builder feedback"
+        );
+
+        // Completion short-circuits the worker census: an arrived builder
+        // still targeting the finished site never reports active.
+        world
+            .get_mut::<Building>(site)
+            .unwrap()
+            .construction
+            .complete = true;
+        let complete = state(&mut world);
+        assert!(complete.complete);
+        assert_eq!(complete.progress_step, CONSTRUCTION_PROGRESS_STEPS);
+        assert!(
+            !complete.building,
+            "completed sites never report active builders"
+        );
     }
 
     /// A visible enemy construction site may report its public construction

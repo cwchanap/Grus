@@ -2884,7 +2884,7 @@ func _assert_wall_gate_run(view_scene: PackedScene) -> bool:
 		await get_tree().process_frame
 		var triangles := []
 		for view in views:
-			view.set_state(true, false)
+			view.set_state(true, false, 1.0, false)
 			var run_triangles := SmokeHelpers.world_triangles(view)
 			if run_triangles.is_empty():
 				_fail("live %s view produced no mesh triangles for the %s-axis run" % [
@@ -4104,7 +4104,7 @@ func _run() -> void:
 		painted_muzzle_view.scale = Vector3(2.0, 1.0, 2.0)
 		painted_muzzle_view.position = Vector3(3.0, 0.0, 5.0)
 		add_child(painted_muzzle_view)
-		painted_muzzle_view.set_state(true, false)
+		painted_muzzle_view.set_state(true, false, 1.0, false)
 		await get_tree().process_frame
 		var muzzle_model := painted_muzzle_view.get_node_or_null("Model") as Node3D
 		var muzzle_sprites := muzzle_model.find_children("*", "Sprite3D", true, false) if muzzle_model != null else []
@@ -5316,7 +5316,7 @@ func _run() -> void:
 		_fail("building view did not retry its failed model attachment")
 		return
 	retry_view.failed_once = false
-	retry_view.set_state(true, false)
+	retry_view.set_state(true, false, 1.0, false)
 	if not retry_view.is_processing():
 		_fail("building view did not retry a failed completion swap")
 		return
@@ -5332,7 +5332,7 @@ func _run() -> void:
 	pending_view.set_meta("building_kind", "Depot")
 	add_child(pending_view)
 	pending_view._process(0.0)
-	pending_view.set_state(true, false)
+	pending_view.set_state(true, false, 1.0, false)
 	var pending_model := pending_view.get_node_or_null("Model") as Node3D
 	var pending_error := SmokeHelpers.building_model_error(pending_view, "Depot", true)
 	if pending_view.is_processing() or pending_model == null or not pending_error.is_empty():
@@ -5360,7 +5360,7 @@ func _run() -> void:
 		await get_tree().process_frame
 		var site_error := SmokeHelpers.building_model_error(hookup_view, kind_name, false)
 		if site_error.is_empty():
-			hookup_view.set_state(true, false)
+			hookup_view.set_state(true, false, 1.0, false)
 			site_error = SmokeHelpers.building_model_error(hookup_view, kind_name, true)
 			if not site_error.is_empty():
 				site_error = "no finished-presentation swap: %s" % site_error
@@ -5435,7 +5435,7 @@ func _run() -> void:
 	var probe_view_script: Script = lance_probe.get_script()
 	for staged_complete in [false, true]:
 		if bool(staged_complete):
-			lance_probe.set_state(true, false)
+			lance_probe.set_state(true, false, 1.0, false)
 			await get_tree().process_frame
 		var stage_error := SmokeHelpers.building_model_error(lance_probe, "CrystalLance", bool(staged_complete))
 		if not stage_error.is_empty():
@@ -5517,7 +5517,7 @@ func _run() -> void:
 	# styled while set_state keeps answering later pushes.
 	var early_view := building_view_scene.instantiate() as Node3D
 	add_child(early_view)
-	early_view.set_state(true, true)
+	early_view.set_state(true, true, 1.0, false)
 	await get_tree().process_frame
 	await get_tree().process_frame
 	if not early_view.is_processing() or early_view.get_node_or_null("Model") != null:
@@ -5546,11 +5546,11 @@ func _run() -> void:
 		_fail("building view still polls _process after metadata styling")
 		return
 	for _push in 3:
-		early_view.set_state(true, true)
+		early_view.set_state(true, true, 1.0, false)
 	if early_view.get_node("Model") != early_model:
 		_fail("a repeated identical set_state re-swapped the Depot model")
 		return
-	early_view.set_state(true, false)
+	early_view.set_state(true, false, 1.0, false)
 	if early_view.get_node("Model") != early_model:
 		_fail("a cold -> warm push re-swapped the Depot model")
 		return
@@ -5558,7 +5558,7 @@ func _run() -> void:
 		if (node as SpriteBase3D).modulate != Color.WHITE:
 			_fail("a warm push left the cold tint on the Depot sprite")
 			return
-	early_view.set_state(true, true)
+	early_view.set_state(true, true, 1.0, false)
 	for node in early_sprites:
 		if (node as SpriteBase3D).modulate != (cold_tint as Color):
 			_fail("a later cold push did not restore the shared cold tint")
@@ -5645,7 +5645,7 @@ func _run() -> void:
 	if site_outer_hit.get("view") != site_view or is_inf(float(site_outer_hit.get("depth", INF))):
 		_fail("outer _building_hit_at missed the active site sprite: %s" % str(site_outer_hit))
 		return
-	site_view.set_state(true, false)
+	site_view.set_state(true, false, 1.0, false)
 	var finished_model := site_view.get_node_or_null("Model") as Node3D
 	var finished_error := SmokeHelpers.building_model_error(site_view, "Depot", true)
 	if finished_model == null or finished_model == site_model or not finished_error.is_empty():
@@ -5681,7 +5681,7 @@ func _run() -> void:
 	if finished_outer_hit.get("view") != site_view or is_inf(float(finished_outer_hit.get("depth", INF))):
 		_fail("outer _building_hit_at rejected newly exposed Depot art after Model swap: %s" % str(finished_outer_hit))
 		return
-	site_view.set_state(true, false)
+	site_view.set_state(true, false, 1.0, false)
 	if site_view.get_node("Model") != finished_model:
 		_fail("the completion swap fired more than once")
 		return
@@ -5689,7 +5689,7 @@ func _run() -> void:
 	twin_view.set_meta("building_kind", "Depot")
 	add_child(twin_view)
 	await get_tree().process_frame
-	twin_view.set_state(true, true)
+	twin_view.set_state(true, true, 1.0, false)
 	var twin_model := twin_view.get_node_or_null("Model") as Node3D
 	if twin_model == null:
 		_fail("the repeated same-kind view attached no model")
@@ -5715,7 +5715,7 @@ func _run() -> void:
 	add_child(rescaled_view)
 	rescaled_view.visible = true
 	await get_tree().process_frame
-	rescaled_view.set_state(true, false)
+	rescaled_view.set_state(true, false, 1.0, false)
 	# Let the painted sprite draw once at 1x1, then grow the footprint and
 	# query bounds inside the stale window (the layout notification and
 	# the sprite AABB both update in deferred flushes): the pre-resize
@@ -5743,7 +5743,7 @@ func _run() -> void:
 	uncached_probe.scale = Vector3(4.0, 1.0, 4.0)
 	uncached_probe.position = Vector3(12.0, 0.0, 12.0)
 	add_child(uncached_probe)
-	uncached_probe.set_state(true, false)
+	uncached_probe.set_state(true, false, 1.0, false)
 	uncached_probe._process(0.0)
 	var early_bounds: AABB = get_node("Main").call("_view_art_bounds", uncached_probe, uncached_probe.get_node("Model"))
 	if not early_bounds.size.is_finite():

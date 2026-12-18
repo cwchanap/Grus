@@ -48,6 +48,8 @@ static var _opaque_tops := {}
 var _styled_kind := ""
 var _complete := false
 var _cold := false
+var _progress := 0.0
+var _actively_building := false
 var _health_ratio := 1.0
 var _sprite_root_scale := Vector2.ZERO
 
@@ -184,9 +186,13 @@ func _process(_delta: float) -> void:
 
 ## Rust value-gates authoritative state pushes. These flags also preserve
 ## early state and make repeated completion or cold pushes idempotent.
-func set_state(complete: bool, cold: bool) -> void:
+## `progress` is the quantized 5% construction ratio (1.0 when complete);
+## `actively_building` is true while an arrived worker constructs the site.
+func set_state(complete: bool, cold: bool, progress: float, actively_building: bool) -> void:
 	var finishing := complete and not _complete
 	_complete = complete
+	_progress = clampf(progress, 0.0, 1.0)
+	_actively_building = actively_building
 	if cold != _cold:
 		_cold = cold
 		_apply_cold()
