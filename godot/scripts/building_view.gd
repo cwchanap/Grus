@@ -36,6 +36,10 @@ const GROUND_LIFT := 0.01
 ## the site clone fades out behind the finished sprite on live completion.
 const RISE_DEPTH_NUDGE := 0.005
 const SITE_FADE_SECONDS := 0.35
+## World-space camera-up gaps in the unfinished bar stack: progress bar above
+## the highest visible art, health bar above the progress bar.
+const BAR_ART_GAP := 0.08
+const BAR_STACK_GAP := 0.08
 ## Shared alpha threshold for the opaque-pixel cache (health bar seat and
 ## silhouette picking read the same mask).
 const ALPHA_THRESHOLD := 0.1
@@ -44,6 +48,10 @@ const ALPHA_THRESHOLD := 0.1
 const COLD_TINT := Color(0.72, 0.83, 1.0, 1.0)
 
 @onready var health_bar: MeshInstance3D = $HealthBar
+@onready var build_progress_bar: Node3D = $BuildProgressBar
+@onready var build_progress_back: MeshInstance3D = $BuildProgressBar/Back
+@onready var build_progress_fill: MeshInstance3D = $BuildProgressBar/Fill
+@onready var build_dust: CPUParticles3D = $BuildDust
 
 ## One shared per-texture opaque-pixel cache (HPA-697): health-bar seating
 ## here and camera-ray hit-testing in battlefield_controller both read the
@@ -231,6 +239,7 @@ func set_state(complete: bool, cold: bool, progress: float, actively_building: b
 	_complete = complete
 	_progress = clampf(progress, 0.0, 1.0)
 	_actively_building = actively_building
+	_apply_build_feedback()
 	if cold != _cold:
 		_cold = cold
 		_apply_cold()
@@ -246,6 +255,24 @@ func set_state(complete: bool, cold: bool, progress: float, actively_building: b
 	elif not complete:
 		_apply_construction_progress()
 
+## In-world construction feedback: the progress track is visible strictly
+## while unfinished with a left-anchored fill, and dust emits only while an
+## arrived builder works the site.
+func _apply_build_feedback() -> void:
+	if build_progress_bar == null:
+		return
+	build_progress_bar.visible = not _complete
+	var ratio := clampf(_progress, 0.0, 1.0)
+	if ratio > 0.0:
+		build_progress_fill.visible = true
+		build_progress_fill.scale.x = ratio
+		build_progress_fill.position.x = -0.5 + 0.5 * ratio
+	else:
+		build_progress_fill.visible = false
+		build_progress_fill.scale.x = 1.0
+		build_progress_fill.position.x = -0.5
+	build_dust.emitting = (not _complete) and _actively_building
+
 ## Grow the clipped finished sprite in place while the site is unfinished;
 ## no Model rebuild between 5% pushes.
 func _apply_construction_progress() -> void:
@@ -253,9 +280,8 @@ func _apply_construction_progress() -> void:
 	if model == null:
 		return
 	var rise := model.get_node_or_null("RiseSprite") as Sprite3D
-	if rise == null:
-		return
-	_apply_rise_clip(rise)
+	if rise != null:
+		_apply_rise_clip(rise)
 	_seat_health_bar()
 
 ## Live false -> true handoff: leave a fading copy of the site sprite behind
@@ -313,6 +339,7 @@ func _attach_model() -> bool:
 	model.name = "Model"
 	add_child(model)
 	_apply_cold()
+	_apply_build_feedback()
 	_seat_health_bar()
 	return true
 
@@ -468,21 +495,24 @@ func _apply_cold() -> void:
 	for node in model.find_children("*", "SpriteBase3D", true, false):
 		(node as SpriteBase3D).modulate = COLD_TINT if _cold else Color.WHITE
 
-## The bar seats just above the active model's real visual top each time
-## the model swaps: painted kinds use the shared opaque-pixel cache — the
-## topmost opaque texture row's horizontal center, never the transparent
-## halo the raw quad top or Image.get_used_rect() would give — converted
-## from sprite-local into this view's local space (the root scales X/Z by
-## the footprint, so world-space coordinates must not be written directly).
-## Retained Wall/Gate GLBs keep the mesh AABB path.
+## The bar stack seats along camera-up above the active model's real visual
+## top each time the model swaps or progress changes: painted kinds use the
+## shared opaque-pixel cache — the topmost opaque texture row's horizontal
+## center, never the transparent halo the raw quad top or
+## Image.get_used_rect() would give — converted from sprite-local into this
+## view's local space (the root scales X/Z by the footprint, so world-space
+## coordinates must not be written directly). While unfinished both bars
+## project along camera-up by hy*cos(pitch) + hz_world*sin(pitch) so their
+## screen-space rectangles never overlap across footprints; completed views
+## keep the existing +0.15 health seat and hide the progress bar. Retained
+## Wall/Gate GLBs keep the mesh AABB path.
 func _seat_health_bar() -> void:
 	var model := get_node_or_null("Model") as Node3D
 	if model == null:
 		return
+	var best := Vector3.INF
 	var sprites := model.find_children("*", "Sprite3D", true, false)
 	if not sprites.is_empty():
-		var best := Vector3.INF
-		var found := false
 		for node in sprites:
 			var sprite := node as Sprite3D
 			if sprite == null or sprite.texture == null or not art_rendered(sprite, model):
@@ -494,22 +524,45 @@ func _seat_health_bar() -> void:
 				top = Vector2(top.x, maxf(sprite.region_rect.position.y, top.y))
 			var view_local: Vector3 = global_transform.affine_inverse() \
 					* (sprite.global_transform * sprite_local_from_pixel(sprite, top))
-			if not found or view_local.y > best.y:
+			if best == Vector3.INF or view_local.y > best.y:
 				best = view_local
-				found = true
-		if found:
-			health_bar.position = Vector3(best.x, best.y + 0.15, best.z)
+	else:
+		var bounds := AABB()
+		var first := true
+		for node in model.find_children("*", "MeshInstance3D", true, false):
+			var mesh := node as MeshInstance3D
+			var local: AABB = global_transform.affine_inverse() * mesh.global_transform * mesh.get_aabb()
+			bounds = local if first else bounds.merge(local)
+			first = false
+		if not first:
+			best = Vector3(bounds.get_center().x, bounds.end.y, bounds.get_center().z)
+	if best == Vector3.INF:
 		return
-	var bounds := AABB()
-	var first := true
-	for node in model.find_children("*", "MeshInstance3D", true, false):
-		var mesh := node as MeshInstance3D
-		var local: AABB = global_transform.affine_inverse() * mesh.global_transform * mesh.get_aabb()
-		bounds = local if first else bounds.merge(local)
-		first = false
-	if first:
+	if _complete or build_progress_bar == null:
+		if build_progress_bar != null:
+			build_progress_bar.visible = false
+		health_bar.position = Vector3(best.x, best.y + 0.15, best.z)
 		return
-	health_bar.position = Vector3(bounds.get_center().x, bounds.end.y + 0.15, bounds.get_center().z)
+	var pitch := deg_to_rad(_sprite_pitch_degrees())
+	var up_world := Vector3(0.0, cos(pitch), -sin(pitch))
+	var local_up: Vector3 = global_transform.affine_inverse().basis * up_world
+	var progress_half_up := _bar_half_up(build_progress_back, pitch)
+	var health_half_up := _bar_half_up(health_bar, pitch)
+	var progress_seat := best + local_up * (progress_half_up + BAR_ART_GAP)
+	build_progress_bar.position = progress_seat
+	health_bar.position = progress_seat \
+			+ local_up * (progress_half_up + health_half_up + BAR_STACK_GAP)
+
+## Projected half-height of a bar box along camera-up: the live world-space
+## half-extents account for the root's nonuniform footprint Z scale.
+func _bar_half_up(bar: MeshInstance3D, pitch: float) -> float:
+	if bar == null or bar.mesh == null:
+		return 0.0
+	var half := bar.get_aabb().size * 0.5
+	var bar_scale := bar.global_transform.basis.get_scale()
+	var hy := half.y * absf(bar_scale.y)
+	var hz := half.z * absf(bar_scale.z)
+	return hy * cos(pitch) + hz * sin(pitch)
 
 ## Called from the Rust side on Changed<Health>; the bar appears and shrinks
 ## once a building takes damage. Full health stays hidden.

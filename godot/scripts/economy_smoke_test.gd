@@ -552,6 +552,39 @@ func _building_view(id: int) -> Node3D:
 func _construction_progress(id: int) -> float:
 	return float(GrusBridge.building_snapshot(id).get("construction_progress", 0.0))
 
+## Live HPA-1206 in-world construction feedback for an unfinished Bunkhouse:
+## the progress track is visible, its left-anchored fill matches the view's
+## quantized progress, the sprite/rise contract holds, and dust emits exactly
+## while actively_building is true.
+func _construction_presentation_error(view: Node3D, actively_building: bool, where: String) -> String:
+	if not is_instance_valid(view):
+		return "%s: construction view is freed" % where
+	var model := view.get_node_or_null("Model") as Node3D
+	if model == null:
+		return "%s: construction view has no Model" % where
+	var model_error := SmokeHelpers.building_model_error(view, "Bunkhouse", false)
+	if not model_error.is_empty():
+		return "%s: %s" % [where, model_error]
+	var bar := view.get_node_or_null("BuildProgressBar") as Node3D
+	var fill := view.get_node_or_null("BuildProgressBar/Fill") as MeshInstance3D
+	var dust := view.get_node_or_null("BuildDust") as CPUParticles3D
+	if bar == null or fill == null or dust == null:
+		return "%s: BuildProgressBar or BuildDust is missing" % where
+	var progress := clampf(float(view.get("_progress")), 0.0, 1.0)
+	if not bar.visible:
+		return "%s: BuildProgressBar is hidden on the unfinished site" % where
+	if progress > 0.0:
+		if not fill.visible or not is_equal_approx(fill.scale.x, progress) \
+				or not is_equal_approx(fill.position.x, -0.5 + 0.5 * progress):
+			return "%s: BuildProgressBar fill scale/position %.3f@%.3f (visible %s) is not the left-anchored ratio %.3f" % [
+				where, fill.scale.x, fill.position.x, str(fill.visible), progress]
+	elif fill.visible or not is_equal_approx(fill.position.x, -0.5):
+		return "%s: BuildProgressBar at zero progress is not an empty left-anchored track" % where
+	if dust.emitting != actively_building:
+		return "%s: BuildDust.emitting=%s does not match actively_building=%s" % [
+			where, str(dust.emitting), str(actively_building)]
+	return ""
+
 func _queue_label(id: int) -> String:
 	return str(GrusBridge.building_snapshot(id).get("queue_label", ""))
 
@@ -2028,6 +2061,29 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			or int(fresh.get("construction_remaining_seconds", 0)) != -1:
 		_fail("fresh site did not report four en-route builders and a frozen ETA: %s" % [fresh])
 		return false
+	# HPA-1206 live construction feedback while the four builders walk in: the
+	# unfinished site shows its empty progress track and keeps dust silent
+	# until a worker actually constructs.
+	if not await _wait_until_at_1x(func():
+			if not is_instance_valid(site_a):
+				return false
+			var model := site_a.get_node_or_null("Model") as Node3D
+			if model == null:
+				return false
+			var bar := site_a.get_node_or_null("BuildProgressBar") as Node3D
+			var fill := site_a.get_node_or_null("BuildProgressBar/Fill") as MeshInstance3D
+			var dust := site_a.get_node_or_null("BuildDust") as CPUParticles3D
+			return not bool(site_a.get("_complete")) \
+				and SmokeHelpers.building_model_error(site_a, "Bunkhouse", false).is_empty() \
+				and bar != null and bar.visible \
+				and fill != null and not fill.visible \
+				and is_equal_approx(float(site_a.get("_progress")), 0.0) \
+				and dust != null and not dust.emitting,
+			10.0, "the en-route Bunkhouse site never showed its empty progress track with dust idle",
+			func(): return "model_err=\"%s\" progress=%s" % [
+				SmokeHelpers.building_model_error(site_a, "Bunkhouse", false),
+				str(site_a.get("_progress")) if is_instance_valid(site_a) else "freed"]):
+		return false
 	var job_sources := {}
 	for job in gather_jobs:
 		job_sources[job[0]] = job[1]
@@ -2217,12 +2273,35 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			return int(main.get("selected_building_id")) == site_a_id \
 				and int(rendered.get("working_builder_count", 0)) == cap \
 				and int(rendered.get("construction_remaining_seconds", -1)) >= 0 \
-				and _construction_label_error(site_a_id, cap, seconds, "four-working site").is_empty(),
-			5.0, "four-working site never rendered its exact live speed/ETA line",
-			func(): return "%s; selected=%d text=\"%s\"" % [
+				and _construction_label_error(site_a_id, cap, seconds, "four-working site").is_empty() \
+				and _construction_presentation_error(site_a, true, "four-working site").is_empty(),
+			5.0, "four-working site never rendered its exact live speed/ETA line and in-world build feedback",
+			func(): return "%s; presentation=\"%s\"; selected=%d text=\"%s\"" % [
 				_construction_label_error(site_a_id, cap, seconds, "four-working site"),
+				_construction_presentation_error(site_a, true, "four-working site"),
 				int(main.get("selected_building_id")), label.text]):
 		return false
+	# HPA-1206 live mid-build picking: an opaque site texel still resolves to
+	# the unfinished view through the controller's own building pick path.
+	var live_model := site_a.get_node("Model") as Node3D
+	var live_site_sprite := live_model.get_node_or_null("SiteSprite") as Sprite3D
+	var live_rise := live_model.get_node_or_null("RiseSprite") as Sprite3D
+	if live_site_sprite == null or live_rise == null:
+		_fail("four-working Bunkhouse Model is missing SiteSprite or RiseSprite")
+		return false
+	var building_script: Script = site_a.get_script()
+	var site_top: Vector2 = building_script.opaque_top_pixels(live_site_sprite.texture)
+	if site_top == Vector2.INF:
+		_fail("four-working Bunkhouse site sprite exposes no opaque pixel for the pick probe")
+		return false
+	var site_pick_world: Vector3 = live_site_sprite.global_transform \
+			* building_script.sprite_local_from_pixel(live_site_sprite, site_top + Vector2(0.0, 0.5))
+	var site_pick_hit: Dictionary = main.call("_building_hit_at", _camera.unproject_position(site_pick_world), 0)
+	if (site_pick_hit.get("view") as Node3D) != site_a \
+			or is_inf(float(site_pick_hit.get("depth", INF))):
+		_fail("mid-build click picking missed the live Bunkhouse site: %s" % str(site_pick_hit))
+		return false
+	var baseline_rise_cut := live_rise.region_rect.position.y
 	# Opt-in rendered evidence for the visual comparison: the selected site
 	# with four working builders and its live speed/ETA line (Board C's
 	# state, at the smoke's pinned viewport).
@@ -2236,7 +2315,20 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	if not await _wait_until(_session_phase_is.bind("Paused"), 5.0,
 			"the real Pause click never reached Paused"):
 		return false
+	if not await _wait_until_at_1x(func():
+			return _construction_presentation_error(site_a, false, "paused site").is_empty(),
+			5.0, "Paused did not stop BuildDust on the live Bunkhouse site",
+			func(): return _construction_presentation_error(site_a, false, "paused site")):
+		return false
 	var frozen_progress := _construction_progress(site_a_id)
+	var frozen_view_progress := float(site_a.get("_progress"))
+	var frozen_rise := (site_a.get_node("Model") as Node3D).get_node_or_null("RiseSprite") as Sprite3D
+	var frozen_fill := site_a.get_node("BuildProgressBar/Fill") as MeshInstance3D
+	if frozen_rise == null or frozen_fill == null:
+		_fail("paused Bunkhouse view lost its RiseSprite or BuildProgressBar fill")
+		return false
+	var frozen_rise_cut := frozen_rise.region_rect.position.y
+	var frozen_fill_scale := frozen_fill.scale.x
 	for _frame in 12:
 		await get_tree().process_frame
 	if not is_equal_approx(_construction_progress(site_a_id), frozen_progress):
@@ -2261,6 +2353,52 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		return false
 	if not await _wait_until(func(): return _construction_progress(site_a_id) > frozen_progress, 10.0,
 			"construction progress never resumed"):
+		return false
+	# HPA-1206 live resumed feedback: BuildDust restarts, the RiseSprite clip
+	# advances bottom-up and the progress fill grows past the frozen state.
+	var resume_view_probe := {"last_mid": "no mid-build sample"}
+	if not await _wait_until_at_1x(func():
+			if not is_instance_valid(site_a):
+				resume_view_probe["last_mid"] = "view freed"
+				return false
+			if bool(site_a.get("_complete")):
+				resume_view_probe["after_complete"] = "completed at progress %s" % str(site_a.get("_progress"))
+				return false
+			var view_progress := float(site_a.get("_progress"))
+			if view_progress <= frozen_view_progress:
+				resume_view_probe["last_mid"] = "progress %.3f not past frozen %.3f" % [view_progress, frozen_view_progress]
+				return false
+			var presentation := _construction_presentation_error(site_a, true, "resumed site")
+			if not presentation.is_empty():
+				resume_view_probe["last_mid"] = presentation
+				return false
+			var resumed_model := site_a.get_node_or_null("Model") as Node3D
+			var resumed_rise := resumed_model.get_node_or_null("RiseSprite") as Sprite3D if resumed_model != null else null
+			var resumed_fill := site_a.get_node_or_null("BuildProgressBar/Fill") as MeshInstance3D
+			if resumed_rise == null or resumed_fill == null:
+				resume_view_probe["last_mid"] = "missing RiseSprite or Fill at progress %.3f" % view_progress
+				return false
+			if resumed_rise.region_rect.position.y >= frozen_rise_cut:
+				resume_view_probe["last_mid"] = "cut %.1f not below frozen %.1f at progress %.3f" % [
+					resumed_rise.region_rect.position.y, frozen_rise_cut, view_progress]
+				return false
+			if resumed_rise.region_rect.position.y >= baseline_rise_cut:
+				resume_view_probe["last_mid"] = "cut %.1f not below baseline %.1f at progress %.3f" % [
+					resumed_rise.region_rect.position.y, baseline_rise_cut, view_progress]
+				return false
+			if resumed_fill.scale.x <= frozen_fill_scale:
+				resume_view_probe["last_mid"] = "fill %.3f not past frozen %.3f at progress %.3f" % [
+					resumed_fill.scale.x, frozen_fill_scale, view_progress]
+				return false
+			resume_view_probe["last_mid"] = "ok at progress %.3f cut %.1f (frozen cut %.1f fill %.3f frozen %.3f)" % [
+				view_progress, resumed_rise.region_rect.position.y, frozen_rise_cut,
+				resumed_fill.scale.x, frozen_fill_scale]
+			return true,
+			5.0, "resumed live Bunkhouse never advanced its RiseSprite clip and progress fill",
+			func(): return "probe=%s after=\"%s\" progress=%s frozen=%.3f baseline_cut=%.0f" % [
+				resume_view_probe["last_mid"], str(resume_view_probe.get("after_complete", "")),
+				str(site_a.get("_progress")) if is_instance_valid(site_a) else "freed",
+				frozen_view_progress, baseline_rise_cut]):
 		return false
 	# The live four-working line (speed and countdown) must render exactly
 	# while the site stays selected after Resume.
@@ -2315,6 +2453,22 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		_fail("four builders ran faster than the prediction: predicted %.3f, last incomplete %.3f, first complete %.3f, sample gap %.3f (remaining builder-seconds %.2f / %d)" % [
 			predicted_completion, last_incomplete, first_complete, sample_gap,
 			remaining_builder_seconds, cap])
+		return false
+	# HPA-1206 completion cleanup: the finished Bunkhouse swaps off the site
+	# Model, hides BuildProgressBar and stops BuildDust.
+	if not await _wait_until_at_1x(func():
+			if not is_instance_valid(site_a):
+				return false
+			var bar := site_a.get_node_or_null("BuildProgressBar") as Node3D
+			var dust := site_a.get_node_or_null("BuildDust") as CPUParticles3D
+			return SmokeHelpers.building_model_error(site_a, "Bunkhouse", true).is_empty() \
+				and bar != null and not bar.visible \
+				and dust != null and not dust.emitting,
+			10.0, "completed Bunkhouse left its progress bar, dust, or site model behind",
+			func(): return "model_err=\"%s\" bar=%s dust=%s" % [
+				SmokeHelpers.building_model_error(site_a, "Bunkhouse", true),
+				str((site_a.get_node("BuildProgressBar") as Node3D).visible) if is_instance_valid(site_a) else "freed",
+				str((site_a.get_node("BuildDust") as CPUParticles3D).emitting) if is_instance_valid(site_a) else "freed"]):
 		return false
 	if not await _wait_until(func():
 			return int(GrusBridge.building_snapshot(site_b_id).get("builder_count", 0)) == cap,
@@ -2405,6 +2559,10 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	var non_producer_train_error := _training_row_hidden_error("completed Bunkhouse")
 	if not non_producer_train_error.is_empty():
 		_fail(non_producer_train_error)
+		return false
+	if not await _wait_until_at_1x(func():
+			return is_instance_valid(site_a) and site_a.get_node_or_null("FadingSite") == null,
+			5.0, "completed Bunkhouse never freed its fading construction site"):
 		return false
 
 	# --- handoff site works at the handoff speed and completes ----------
@@ -2502,6 +2660,34 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			return false
 	if get_tree().get_nodes_in_group("building_views").size() != SmokeHelpers.survival_building_count():
 		_fail("production Restart did not reseed the %d-building survival fixture" % SmokeHelpers.survival_building_count())
+		return false
+	# HPA-1206 Restart cleanup: the old construction-site views are gone and
+	# every reseeded fixture view settles to a hidden progress bar with dust
+	# off and no rising sprite.
+	var restart_view_error := ""
+	if not await _wait_until_at_1x(func():
+			restart_view_error = ""
+			if SmokeHelpers.building_view(get_tree(), site_a_id) != null \
+					or SmokeHelpers.building_view(get_tree(), site_b_id) != null:
+				restart_view_error = "an old construction-site view is still alive"
+				return false
+			for node in get_tree().get_nodes_in_group("building_views"):
+				var view := node as Node3D
+				if view == null:
+					continue
+				var bar := view.get_node_or_null("BuildProgressBar") as Node3D
+				var dust := view.get_node_or_null("BuildDust") as CPUParticles3D
+				var model := view.get_node_or_null("Model") as Node3D
+				if bar == null or dust == null or model == null or bar.visible or dust.emitting \
+						or model.get_node_or_null("RiseSprite") != null:
+					restart_view_error = "fresh %s view has bar=%s dust=%s model=%s rise=%s" % [
+						str(view.get_meta("building_kind", "?")),
+						str(bar == null or bar.visible), str(dust == null or dust.emitting),
+						str(model == null), str(model != null and model.get_node_or_null("RiseSprite") != null)]
+					return false
+			return true,
+			10.0, "production Restart left construction build feedback or unsettled views",
+			func(): return restart_view_error):
 		return false
 	print("GRUS_ECONOMY_CONSTRUCTION_OK cap=%d seconds=%d scrap=%d eta=%d quarter_seconds=%.2f predicted_completion=%.2f last_incomplete=%.2f first_complete=%.2f sample_gap=%.3f staged_coal=%d" % [
 		cap, seconds, scrap_cost, eta, expected_quarter_seconds, predicted_completion,
