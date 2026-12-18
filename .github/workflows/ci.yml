@@ -215,7 +215,9 @@ jobs:
         id: godot-version
         run: godot --version
       - name: Import Godot project and load extension
-        run: timeout 30s godot --headless --path godot --editor --quit-after 120
+        # `--import` blocks until the scan/import completes; a fixed
+        # editor frame budget can expire first on a slow cold runner.
+        run: timeout 30s godot --headless --path godot --import
       - name: Run Godot bridge smoke contract
         # Strict: the contract marker must print AND godot must exit 0. The
         # former post-marker-139 tolerance is removed; the staged .so is now
