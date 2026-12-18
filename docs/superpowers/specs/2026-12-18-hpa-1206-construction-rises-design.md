@@ -12,7 +12,7 @@ An unfinished painted building currently shows only the shared `construction_sit
 - **Value-gated, coarse-step progress and active-builder state push** from the Rust bridge (`crates/grus-godot/src/lib.rs`) alongside existing `complete` and `cold` flags.
 - **In-world construction feedback** while unfinished: lightweight dust puffs while at least one worker is actively constructing (`WorkerTask::Constructing`), and a compact in-world progress bar.
 - **Correct mid-build picking and health-bar seating** across 0–100% progress, including damaged unfinished sites.
-- **Updated Godot smokes** for the site-to-finished contract and **real 1280×720 captures** at ~0%, ~33%, ~66%, and 100% for a 2×2 building and the 3×3 `Barracks`.
+- **Updated Godot smokes** for the site-to-finished contract and **real 1280×720 captures** at ~0%, ~33%, ~66%, and 100% for a 2×2 building (`Bunkhouse`) and the 3×3 `Barracks`.
 
 ### Explicit non-goals
 - **No `crates/grus-sim/` changes:** Construction rules, builder caps, and balance stay untouched.
@@ -23,16 +23,21 @@ An unfinished painted building currently shows only the shared `construction_sit
 
 ## 2. Bridge push contract (`crates/grus-godot/src/lib.rs`)
 
-Preserve the one-way Bevy → Godot presentation boundary and the existing `update_building_view_states` system (scheduled in `Update` alongside `update_health_bars` and `update_worker_view_states`).
+Preserve the one-way Bevy → Godot presentation boundary and extend the existing `update_building_view_states` system (scheduled in `Update` alongside `update_health_bars` and `update_worker_view_states`). Reuse the bridge's existing progress and working-builder rules so world presentation can never disagree with the HUD.
 
-### Quantization and active-builder derivation
-- Add `const CONSTRUCTION_PROGRESS_STEPS: u8 = 20;` (5% increments: `0.00, 0.05, ..., 0.95, 1.00`).
-- Pure helper `building_progress_step(progress_seconds: f32, build_seconds: u32, complete: bool) -> u8`:
-  - `complete == true` → `CONSTRUCTION_PROGRESS_STEPS` (`progress = 1.0`).
-  - `complete == false`: if `build_seconds == 0`, return `0`; otherwise `((progress_seconds / build_seconds as f32).clamp(0.0, 1.0) * CONSTRUCTION_PROGRESS_STEPS as f32).floor() as u8`, clamped to `0..(CONSTRUCTION_PROGRESS_STEPS - 1)` (`0..=19`, max `0.95`) so an unfinished building never looks 100% finished or triggers completion early.
-- Derive active construction once per `update_building_view_states` pass from live `(&Unit, &WorkerTask)` queries: collect `(unit.team, building)` for every `WorkerTask::Constructing { building, .. }` into a transient `HashSet<(TeamId, BuildingId)>`. Gate `actively_building` on `gameplay_active(world)` and `!complete`, so dust stops automatically during `Start`, `Paused`, `Result`, worker departure, or completion.
+### Shared ratio and active-builder derivation
+- Extract `fn construction_progress(construction: &ConstructionState, build_seconds: u32) -> f32` from `building_snapshot` (complete → `1.0`, `build_seconds == 0` → `0.0`, else `(progress_seconds / build_seconds as f32).clamp(0.0, 1.0)`), and reuse it in both `building_snapshot` and the view-state push.
+- Add `const CONSTRUCTION_PROGRESS_STEPS: u8 = 20;` (5% increments: `0.00, 0.05, ..., 0.95, 1.00`). Derive the quantized step directly from `construction_progress`:
+  - `complete == true` → `CONSTRUCTION_PROGRESS_STEPS` (`20`, pushed as `1.0`).
+  - `complete == false` → `((ratio * f32::from(CONSTRUCTION_PROGRESS_STEPS)) as u8).min(CONSTRUCTION_PROGRESS_STEPS - 1)` (`0..=19`, max `0.95`), so an unfinished site never looks 100% finished or triggers completion early.
+- Derive `actively_building` through the existing `snapshot_builder_counts(world, team, id, complete)` seam (which delegates to `grus_sim::buildings::builder_counts` and short-circuits in O(1) to `(0, 0)` for completed buildings and non-Team-1 buildings):
+  ```rust
+  let building = gameplay_active(world)
+      && snapshot_builder_counts(world, team, id, complete).1 > 0;
+  ```
+  This keeps dust strictly aligned with the HUD's `working_builder_count`, respects the Team-1 fog/leak boundary, stops dust on `Start` / `Paused` / `Result` / completion, and skips worker scans entirely for all completed buildings (including the 397 seeded survival buildings).
 
-### Value-gated dispatch
+### Pure state helper and value-gated dispatch
 - Extend `BuildingLastViewState` from `{ complete: bool, cold: bool }` to:
   ```rust
   #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,12 +48,13 @@ Preserve the one-way Bevy → Godot presentation boundary and the existing `upda
       building: bool,
   }
   ```
-- Only call Godot when `last_state != Some(&state)`:
+- Extract a pure `fn building_view_state(world: &mut World, entity: Entity) -> Option<BuildingLastViewState>` next to `worker_view_state` so unit tests can directly verify quantization, value-gate equality within a 5% band, pause gating, and active-builder derivation without needing a Godot runtime.
+- In `update_building_view_states`, collect `(Entity, GodotNodeHandle, Option<BuildingLastViewState>)`, evaluate `building_view_state(world, entity)` per building (completed buildings do no worker census), and call Godot only when `last_state != Some(state)`:
   ```gdscript
   set_state(complete: bool, cold: bool, progress: float, actively_building: bool)
   ```
   where `progress = f32::from(state.progress_step) / f32::from(CONSTRUCTION_PROGRESS_STEPS)`.
-- Steady completed buildings (including the 397 seeded survival buildings) incur zero dynamic Godot calls after their initial attach. Each building under construction triggers at most ~20 progress pushes over its entire build time.
+- Steady completed buildings incur zero dynamic Godot calls after their initial attach; each building under construction triggers at most ~20 progress pushes over its entire build time.
 
 ## 3. Building view presentation (`godot/scripts/building_view.gd` & `godot/scenes/building_view.tscn`)
 
@@ -72,27 +78,31 @@ BuildingView (Node3D, scaled (w, 1, h) by Rust)
 - **Completed painted building:** `Model` contains **exactly one** `Sprite3D` (`<kind>.png`, unclipped, `render_priority = 0`, no nudge). This keeps `sprites[0]`, `_overlay_is`, `_attacker_muzzle_position`, `_roof_pick_point`, and `SmokeHelpers.building_model_error(..., true)` working immediately on the frame `set_state(true, ...)` lands.
 - **Wall and Gate:** `Model` contains only `SiteSprite` while `!complete` and swaps to `wall.glb` / `gate.glb` on completion (no `RiseSprite`, no `FadingSite`). `BuildProgressBar` and `BuildDust` remain on `BuildingView` so unfinished Wall/Gate sites still display standard in-world build progress and active-builder dust without altering their model swap.
 
-### Bottom-up rising reveal (KISS — stock `Sprite3D` region clipping)
-- Reuse `BuildingView`'s shared file-backed `BitMap` cache (`ALPHA_THRESHOLD = 0.1`, never caching anonymous runtime `ImageTexture`s) to cache each painted texture's opaque vertical span `[opaque_top_row, opaque_bottom_row]`.
-- Configure `RiseSprite` with `centered = false` and `offset = Vector2(-0.5 * tex_w, 0.0)` (matching `unit_view.gd`), pitched `-_sprite_pitch_degrees()` around X, anchored directly at the front footprint edge `(0.0, GROUND_LIFT, 0.5 * depth) + basis.z * RISE_DEPTH_NUDGE` (`RISE_DEPTH_NUDGE = 0.005`), with `render_priority = 1`, `shaded = false`, `billboard = BILLBOARD_DISABLED`, `alpha_cut = ALPHA_CUT_OPAQUE_PREPASS`, and `cast_shadow = SHADOW_CASTING_SETTING_OFF`.
-  - Why both `RISE_DEPTH_NUDGE` and `render_priority = 1`: under `gl_compatibility` with `ALPHA_CUT_OPAQUE_PREPASS`, pixels with `alpha == 252/255 < 0.99` render in the alpha-blended pass while `>= 253/255` write prepass depth. Setting both a small camera-axis offset and higher `render_priority` guarantees `RiseSprite` cleanly covers `SiteSprite` across all texels without z-fighting.
-  - Why `centered = false`: shrinking `region_rect.size.y` keeps `local.y = 0` pinned to the front ground edge at every progress value, so the building grows strictly upward from its foundation.
-- Clip `RiseSprite` across the finished texture's **opaque span** (keeping bottom transparent padding in the region so ground alignment stays exact):
-  - `progress <= 0.0`: `RiseSprite.visible = false`.
-  - `0.0 < progress < 1.0`: `cut_y = clampi(int(roundf(lerpf(float(bottom_row + 1), float(top_row), progress))), top_row, bottom_row + 1)`, `region_enabled = true`, `region_rect = Rect2(0.0, float(cut_y), float(tex_w), float(tex_h - cut_y))`, `RiseSprite.visible = true`.
-- **In-place progress updates:** Progress changes while `!_complete` update `RiseSprite`, `BuildProgressBar`, `BuildDust`, and bar seating **in place without rebuilding `Model`**.
+### Unified bottom-anchored layout and bottom-up rising reveal
+- Switch `_apply_painted_sprite_layout` itself to the bottom-anchored form (matching `unit_view.gd`) for **every** painted sprite (`SiteSprite`, `RiseSprite`, and finished painted sprites):
+  - `centered = false`
+  - `offset = Vector2(-0.5 * tex_w, 0.0)`
+  - `pixel_size = width / float(tex_w)`
+  - `rotation_degrees = Vector3(-pitch_deg, 0.0, 0.0)`
+  - `position = Vector3(0.0, GROUND_LIFT, 0.5 * depth)`
+  - For square art this produces identical world geometry to the centered layout, keeps `_notification(NOTIFICATION_TRANSFORM_CHANGED)` to one shared relayout loop, and eliminates any seam or jump at the 95% → 100% handoff.
+- `RiseSprite` adds only three things on top of that shared layout:
+  1. Depth offset along the sprite's local normal: `position += basis.z * RISE_DEPTH_NUDGE` (`RISE_DEPTH_NUDGE = 0.005`), plus `render_priority = 1` (needed under `gl_compatibility` + `ALPHA_CUT_OPAQUE_PREPASS`, where `252/255` interiors render in the alpha-blended pass while `>= 253/255` write prepass depth).
+  2. `region_enabled = true` and `region_rect` clipped bottom-up across the finished texture's cached opaque vertical span `[top_row, bottom_row]` (extended inside `opaque_top_pixels`'s existing file-backed `BitMap` scan/cache, never caching anonymous runtime `ImageTexture`s):
+     - `progress <= 0.0`: `RiseSprite.visible = false`.
+     - `0.0 < progress < 1.0`: `cut_y = clampi(int(roundf(lerpf(float(bottom_row + 1), float(top_row), progress))), top_row, bottom_row + 1)`, `region_rect = Rect2(0.0, float(cut_y), float(tex_w), float(tex_h - cut_y))`, `RiseSprite.visible = true`.
+  3. In-place progress updates while `!_complete` update `RiseSprite`, `BuildProgressBar`, `BuildDust`, and bar seating without rebuilding `Model`.
 
 ### Completion fade-out without re-enabling `_process`
 - On a live `false -> true` transition for a painted kind (where `_styled_kind != ""` and a previous site `Model` exists):
-  1. Extract/clone the site `Sprite3D` into a sibling `FadingSite` holder positioned slightly behind the finished sprite (`-basis.z * 0.005`, `render_priority = -1`).
+  1. Clone the site `Sprite3D` into a sibling `FadingSite` holder positioned slightly behind the finished sprite (`-basis.z * 0.005`, `render_priority = -1`).
   2. Immediately attach the fresh single-sprite finished `Model` (so `finished_model != site_model` and `building_model_error(..., true)` passes synchronously).
-  3. Animate `FadingSite`'s sprite `modulate:a` from `1.0` to `0.0` over `0.35 s` using `create_tween().set_ignore_time_scale(true)` (matching `combat_fx.gd`'s corpse fade), then `queue_free()`. `set_process(false)` stays off, preserving `not view.is_processing()`.
-- **Seeded/early-complete spawns:** When the first `set_state` arrives with `complete == true` (e.g. seeded Research Center or restart), attach only the finished `Model` with no `FadingSite`.
-- **100% capture timing:** Because the `Model` swap precedes the fade-out by design, 100% screenshot capture hooks must wait for `FadingSite` to leave the tree (`view.get_node_or_null("FadingSite") == null`) before capturing the next rendered frame.
+  3. Animate `FadingSite`'s sprite `modulate:a` from `1.0` to `0.0` over `0.35 s` using `create_tween().set_ignore_time_scale(true)` (reusing `combat_fx.gd`'s corpse-fade pattern), then `queue_free()`. `set_process(false)` stays off, preserving `not view.is_processing()`.
+- **Seeded/early-complete spawns:** When the first `set_state` arrives with `complete == true` (e.g. seeded Research Center, restart, or already-complete staged capture view), attach only the finished `Model` with no `FadingSite`.
 
 ### In-world `BuildProgressBar` and `BuildDust`
 - **`BuildProgressBar` (`building_view.tscn` sibling outside `Model`):**
-  - Compact two-mesh unshaded 3D bar (`Back` dark slate `BoxMesh`, `Fill` bright Frostline amber/cyan `BoxMesh`), visible strictly while `!_complete`.
+  - Compact two-mesh unshaded 3D bar extending `HealthBar`'s `BoxMesh` and unshaded material (`Back` dark slate, `Fill` bright Frostline amber/cyan), visible strictly while `!_complete`.
   - Fill scales left-to-right with `clampf(_progress, 0.0, 1.0)` (left-anchored so 0% shows an empty dark track and 100% fills the track before hiding on completion).
 - **`BuildDust` (`building_view.tscn` sibling outside `Model`):**
   - `CPUParticles3D` using a small procedural `SphereMesh` with an unshaded transparent `StandardMaterial3D` (`cast_shadow = SHADOW_CASTING_SETTING_OFF`, pale snow/dust color fading out over ~0.6 s lifetime, ~10 particles, low upward velocity).
@@ -105,29 +115,34 @@ BuildingView (Node3D, scaled (w, 1, h) by Rust)
   - Update `sprite_pixel_from_local(sprite, local)` so when `sprite is Sprite3D and sprite.region_enabled`, the computed in-region `(col, row)` adds `sprite.region_rect.position` before returning full-texture coordinates for `pixel_opaque(sprite.texture, pixel)`.
   - Update `sprite_local_from_pixel(sprite, pixel)` symmetrically by subtracting `sprite.region_rect.position` when `region_enabled` is true.
   - Because `battlefield_controller._model_ray_hit_depth` already iterates every rendered `GeometryInstance3D` under `Model` (and skips `not BuildingView.art_rendered(...)`), an unfinished building automatically tests `SiteSprite` and (when visible) the clipped `RiseSprite`, hitting opaque art on either and rejecting transparent corners.
-  - **Isolating the reveal in tests:** A pick test on a pixel that is also opaque on `SiteSprite` (or falls back to the 20 px `depth = INF` center radius) cannot catch a broken `region_rect` offset. Test picking on a **Depot-opaque, site-transparent** texel whose row lies between two mid-build cuts: require no finite-depth hit at that screen point before the reveal crosses it, a finite-depth hit on the same `Model` instance after the reveal crosses it, and a transparent-in-both-layers miss.
+  - Note: `_view_art_bounds` already skips `_cached_art_bounds` persistence whenever a `SpriteBase3D` is present, so no bounds-cache invalidation is needed on progress updates.
+  - **Isolating the reveal in tests:** Sample a **Depot-opaque, site-transparent** texel whose row lies between two mid-build cuts: require no finite-depth `_building_hit_at` hit at that screen point before the reveal crosses it, a finite-depth hit on the same `Model` node after the reveal crosses it, and a transparent-in-both-layers miss.
 - **Transform-resize resilience (`_notification(NOTIFICATION_TRANSFORM_CHANGED)`):**
-  - Re-apply layout to all `Sprite3D` children under `Model` (preserving `RiseSprite`'s bottom-anchor, clip rect, and depth nudge), clear `_cached_art_bounds`, and re-seat bars.
+  - Re-apply the single bottom-anchored layout to all `Sprite3D` children under `Model` (reapplying `RiseSprite`'s depth nudge and region clip), and re-seat bars.
 - **Dynamic bar seating with camera-up spacing (`_seat_health_bar()`):**
   - Re-run on attach, resize, `complete` flip, and `progress` change.
-  - Scan all rendered `Sprite3D` children under `Model` to find the highest visible opaque pixel in `BuildingView`-local coordinates:
-    - For an unclipped sprite, use `opaque_top_pixels(sprite.texture)`.
-    - For a clipped `RiseSprite`, use the first opaque row at or below `cut_y` (bounded by `max(opaque_top_row, cut_y)`).
+  - Compute the active art top without any per-step pixel scan:
+    - For an unclipped sprite, use its cached `opaque_top_pixels(sprite.texture)`.
+    - For a visible clipped `RiseSprite`, use `(finished_top.x, maxf(float(cut_y), finished_top.y))` where `finished_top = opaque_top_pixels(sprite.texture)`.
+    - Convert each rendered `Model` sprite's top point into `BuildingView`-local coordinates and take the highest (`max view_local.y`).
   - **Screen-space non-overlap math:** `BuildingView` scales Z by footprint depth `d` (`2..4`), so a box mesh with local half-extents `(hy, hz)` projects along camera-up (`up_world = Vector3(0, cos(pitch), -sin(pitch))`) by:
     ```text
     half_up(hy, hz, d) = hy * cos(pitch) + (hz * d) * sin(pitch)
     ```
-    For `HealthBar` (`size = (1, 0.12, 0.16)`), `half_up` is already `0.165` at `d = 2` and `0.229` at `d = 3`, so a naive local-Y delta of `0.20` (`0.118` along camera-up) overlaps on screen.
+    For `HealthBar` (`size = (1, 0.12, 0.16)`), `half_up` is `0.165` at `d = 2` and `0.229` at `d = 3`, so a naive local-Y delta of `0.20` (`0.118` along camera-up) overlaps on screen.
   - **Seating rule:**
     - When `_complete`: hide `BuildProgressBar` and seat `HealthBar` at `Vector3(view_local.x, view_local.y + 0.15, view_local.z)` (unchanged existing contract).
-    - When `!_complete`: seat `BuildProgressBar` above the art top along `up_world` by `progress_half_up + BAR_ART_GAP`, and seat `HealthBar` above `BuildProgressBar` along `up_world` by `progress_half_up + health_half_up + BAR_STACK_GAP` (`BAR_ART_GAP` / `BAR_STACK_GAP` ≈ `0.08` world units), converting each world-space displacement into `BuildingView`-local coordinates via `global_transform.affine_inverse().basis * displacement` (dividing Z by `scale.z`).
-    - Because live sites spawn at full health (`HealthBar` hidden), damaged-site bar separation must be verified via staged 2×2 and 3×3 probes calling `set_health_ratio(0.45)` and asserting disjoint projected screen-space mesh rectangles, both strictly above the projected art top.
+    - When `!_complete`: seat `BuildProgressBar` above the art top along `up_world` by `progress_half_up + BAR_ART_GAP`, and seat `HealthBar` above `BuildProgressBar` along `up_world` by `progress_half_up + health_half_up + BAR_STACK_GAP` (`BAR_ART_GAP` / `BAR_STACK_GAP` ≈ `0.08` world units), converting each world-space displacement into `BuildingView`-local coordinates via `global_transform.affine_inverse().basis`.
+    - Because live sites spawn at full health (`HealthBar` hidden), damaged-site bar separation is verified via staged 2×2 and 3×3 probes calling `set_health_ratio(0.45)` and asserting disjoint projected screen-space mesh rectangles, both strictly above the projected art top.
 
 ## 5. Verification and acceptance summary
 
 All acceptance criteria are automated and executable via MCP / CLI on Linux x86_64 (single desktop platform; zero human testing or sign-off):
 - Zero simulation edits across the whole PR and working tree: both `git diff --exit-code <base-sha>...HEAD -- crates/grus-sim/` and `git diff --exit-code HEAD -- crates/grus-sim/` exit `0`.
-- Rust formatting, Clippy (workspace + `e2e`), workspace tests, and serialized `grus-godot --lib --features e2e` tests pass, including new unit tests for `building_progress_step`, value-gating, and pause-gated `actively_building`, plus live Godot smoke validation of the 4-argument bridge call after rebuilding and staging `libgrus_godot.so`.
+- Rust formatting, Clippy (workspace + `e2e`), workspace tests, and serialized `grus-godot --lib --features e2e` tests pass, including unit tests on pure `building_view_state` / `construction_progress`, plus live Godot smoke validation of the 4-argument bridge call after rebuilding and staging `libgrus_godot.so`.
+- Early visual check at Checkpoint B: one windowed 1280×720 capture of a staged rising view is inspected immediately under `gl_compatibility` before building Checkpoint C on top of it.
 - All seven headless Godot smokes, exported-build `e2e_boot` (`GRUS_E2E_BINARY` set), and hosted GitHub Actions CI are green.
-- Automated mid-build assertions verify rising `region_rect` progression without replacing `Model`, `BuildProgressBar` visibility/fill, `BuildDust` emission toggling with active builders and pause, isolated mid-build `RiseSprite` picking on a Depot-opaque / site-transparent texel between cuts, disjoint screen-space `BuildProgressBar` + `HealthBar` rects on staged damaged (`set_health_ratio(0.45)`) 2×2 and 3×3 sites, `FadingSite` cleanup, and unchanged Wall/Gate GLB behavior.
-- Real 1280×720 captures (via `_capture_at_1x`, waiting for `FadingSite` to free before the 100% shot) at ~0%, ~33%, ~66%, and 100% for a 2×2 building (`Bunkhouse`) and the 3×3 `Barracks` are inspected via MCP for visual parity against `construction_rising.png`.
+- Automated mid-build assertions verify:
+  - Live behavior in `economy_smoke_test.gd` (reusing the existing four-worker Pause/Resume leg): `RiseSprite` clip advances, `BuildProgressBar` shows/fills, `BuildDust` toggles across Pause/Resume, mid-build picking works, and completion/Restart clean up.
+  - Staged probes in `smoke_test.gd`: isolated Depot-opaque / site-transparent pick between two cuts without replacing `Model`, disjoint screen-space `BuildProgressBar` + `HealthBar` rects on damaged (`set_health_ratio(0.45)`) 2×2 and 3×3 sites, `FadingSite` cleanup, and unchanged Wall/Gate GLB behavior.
+- Deterministic staged 1280×720 captures (gated by `SmokeHelpers.capture_enabled()`, zero headless overhead) of a 2×2 `Bunkhouse` and 3×3 `Barracks` at `0.0`, `0.35`, `0.65`, and `1.0` (already complete) are inspected via MCP for visual parity against `construction_rising.png`.
