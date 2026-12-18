@@ -412,7 +412,7 @@ func _run() -> void:
 	# segment — wall-chewing is the intended fallback, not a
 	# Gate-specific contract) while no alien is inside the paid INNER
 	# ring; phase B then requires further damage to a surviving inner
-	# structure or the core (health captured at the outer breach).
+	# structure or the core (health captured at the first inner-ring loss).
 	# Destruction is read from the authoritative snapshot (empty exactly
 	# when the Team-1 building is gone — Team-1 buildings are never
 	# fog-hidden), not from views: a destroyed segment's view is hidden
@@ -447,7 +447,6 @@ func _run() -> void:
 				if GrusBridge.building_snapshot(1).is_empty():
 					_fail("the core was already lost at the first outer-loss sample — outer-before-inner ordering unproven")
 					return false
-				_capture_health_at_gate_breach()
 				return damaged
 			for alien in _alien_views():
 				if _alien_inside_ring(alien):
@@ -477,7 +476,7 @@ func _run() -> void:
 	# allowance. The follow-on after it is the original post-breach
 	# wait at its original 20s budget: subsequent damage on a baseline
 	# structure that still survives (snapshot present, authoritative
-	# health below its outer-breach baseline; paid defence or core).
+	# health below its inner-loss baseline; paid defence or core).
 	# Destruction alone never satisfies the follow-on.
 	var breach_budget_frames := int(ceilf(45.0 * float(Engine.physics_ticks_per_second)))
 	var breach_left_s := maxf(0.0, float(breach_budget_frames - int(outer_breach_state["polls"])) \
@@ -486,6 +485,7 @@ func _run() -> void:
 			_observe_turret(turret_id, crystals_before_wave)
 			for bid in _defense_ids:
 				if GrusBridge.building_snapshot(bid).is_empty():
+					_capture_health_at_gate_breach()
 					return true
 			for alien in _alien_views():
 				if _alien_inside_ring(alien):
@@ -503,7 +503,7 @@ func _run() -> void:
 				if int(snap.get("health", -1)) < int(_health_at_gate_breach[bid]):
 					return true
 			return false,
-			20.0, "aliens dealt no further damage to a surviving inner structure or the core after the outer breach"):
+			20.0, "aliens dealt no further damage to a surviving inner structure or the core after the first inner-ring loss"):
 		return
 	if not await _wait_until(func():
 			_observe_turret(turret_id, crystals_before_wave)
