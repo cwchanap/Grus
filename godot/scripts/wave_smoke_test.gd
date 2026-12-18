@@ -385,7 +385,8 @@ func _painted_unit_occlusion_error() -> String:
 		view.set_meta("building_kind", structure[0])
 		view.position = Vector3(60.5, 0.0, 20.5)
 		add_child(view)
-		view.call("set_state", structure[1], false)
+		var complete: bool = structure[1]
+		view.call("set_state", complete, false, 1.0 if complete else 0.0, false)
 		await get_tree().process_frame
 		var structure_model := view.get_node_or_null("Model") as Node3D
 		var label := "%s %s" % [structure[0], "complete" if structure[1] else "site"]
