@@ -248,7 +248,6 @@ func set_state(complete: bool, cold: bool, progress: float, actively_building: b
 	_complete = complete
 	_progress = clampf(progress, 0.0, 1.0)
 	_actively_building = actively_building
-	_apply_build_feedback()
 	if cold != _cold:
 		_cold = cold
 		_apply_cold()
@@ -258,6 +257,7 @@ func set_state(complete: bool, cold: bool, progress: float, actively_building: b
 		# _attach_model, so a seeded-complete building renders its final
 		# model without ever flashing the site.
 		return
+	_apply_build_feedback()
 	if finishing:
 		_spawn_fading_site()
 		set_process(not _attach_model())

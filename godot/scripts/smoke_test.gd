@@ -6055,93 +6055,11 @@ func _run() -> void:
 	if depot_vis.is_empty():
 		return
 	var depot_hud_rects: Array[Rect2] = SmokeHelpers.hud_rects(get_node("Main/HUD"))
-	var depot_texture := load("res://assets/structures/painted/depot.png") as Texture2D
-	if depot_texture == null:
-		_fail("the Depot painted texture is missing for the reveal probe")
-		return
-	var depot_height := depot_width * float(depot_texture.get_height()) / float(depot_texture.get_width())
 	var depot_preferred := Vector2i(
 			floori(depot_rc_center.x - depot_width * 0.5),
 			floori(depot_rc_center.y - depot_depth * 0.5 + 4.0))
-	var project_depot_rect := func(anchor: Vector2i) -> Rect2:
-		var bottom_center := Vector3(
-				float(anchor.x) + depot_width * 0.5,
-				0.0,
-				float(anchor.y) + depot_depth)
-		var up := camera.global_basis.y.normalized()
-		var bottom_half := Vector3(depot_width * 0.5, 0.0, 0.0)
-		var corners: Array[Vector3] = [
-			bottom_center - bottom_half,
-			bottom_center + bottom_half,
-			bottom_center - bottom_half + up * depot_height,
-			bottom_center + bottom_half + up * depot_height,
-		]
-		var rect := Rect2(camera.unproject_position(corners[0]), Vector2.ZERO)
-		for corner in corners:
-			rect = rect.expand(camera.unproject_position(corner))
-		return rect
-	var depot_anchor := Vector2i(-1, -1)
-	for radius in range(0, 14):
-		for dy in range(-radius, radius + 1):
-			for dx in range(-radius, radius + 1):
-				if maxi(absi(dx), absi(dy)) != radius:
-					continue
-				var candidate := depot_preferred + Vector2i(dx, dy)
-				var candidate_preview: Dictionary = GrusBridge.placement_preview("Bunkhouse", candidate.x, candidate.y)
-				if not bool(candidate_preview.get("valid", false)):
-					continue
-				var cells_visible := true
-				for cy in range(candidate.y - 1, candidate.y + int(depot_depth) + 1):
-					for cx in range(candidate.x - 1, candidate.x + int(depot_width) + 1):
-						if _cell_state(depot_vis, Vector2i(cx, cy)) != 2:
-							cells_visible = false
-							break
-					if not cells_visible:
-						break
-				if not cells_visible:
-					continue
-				var candidate_center := Vector2(
-						float(candidate.x) + depot_width * 0.5,
-						float(candidate.y) + depot_depth * 0.5)
-				var candidate_half := Vector2(depot_width, depot_depth) * 0.5
-				var too_crowded := false
-				for node in get_tree().get_nodes_in_group("building_views"):
-					var other_view := node as Node3D
-					if other_view == null or not is_instance_valid(other_view):
-						continue
-					var other_center := Vector2(other_view.global_position.x, other_view.global_position.z)
-					var other_half := Vector2(absf(other_view.scale.x), absf(other_view.scale.z)) * 0.5 \
-							+ Vector2(0.5, 0.5)
-					if absf(candidate_center.x - other_center.x) < candidate_half.x + other_half.x \
-							and absf(candidate_center.y - other_center.y) < candidate_half.y + other_half.y:
-						too_crowded = true
-						break
-				if too_crowded:
-					continue
-				for group_name in ["resource_views", "unit_views"]:
-					for node in get_tree().get_nodes_in_group(group_name):
-						var other_node := node as Node3D
-						if other_node == null or not is_instance_valid(other_node):
-							continue
-						var other_pos := Vector2(other_node.global_position.x, other_node.global_position.z)
-						if other_pos.distance_to(candidate_center) < 2.5:
-							too_crowded = true
-							break
-					if too_crowded:
-						break
-				if too_crowded:
-					continue
-				var candidate_rect: Rect2 = project_depot_rect.call(candidate)
-				if not Rect2(Vector2(8.0, 8.0), viewport_size - Vector2(16.0, 16.0)).encloses(candidate_rect):
-					continue
-				if depot_hud_rects.any(func(rect: Rect2) -> bool: return rect.intersects(candidate_rect)):
-					continue
-				depot_anchor = candidate
-				break
-			if depot_anchor.x >= 0:
-				break
-		if depot_anchor.x >= 0:
-			break
+	var depot_anchor := _staged_construction_anchor("Depot", int(depot_width), int(depot_depth),
+			depot_preferred, depot_vis, depot_hud_rects, camera, viewport_size)
 	if depot_anchor.x < 0:
 		_fail("no on-screen, visible, unobstructed 2x2 ground pair exists for the Depot reveal probe")
 		return
@@ -6296,21 +6214,7 @@ func _run() -> void:
 	if not mid_model_error.is_empty():
 		_fail("the mid-build Depot view broke the unfinished-sprite contract: %s" % mid_model_error)
 		return
-	var expected_seat := Vector3.INF
-	for node in site_model.find_children("*", "Sprite3D", true, false):
-		var rendered := node as Sprite3D
-		if rendered == null or rendered.texture == null \
-				or not view_script.art_rendered(rendered, site_model):
-			continue
-		var top_pixel: Vector2 = view_script.opaque_top_pixels(rendered.texture)
-		if top_pixel == Vector2.INF:
-			continue
-		if rendered.region_enabled:
-			top_pixel = Vector2(top_pixel.x, maxf(rendered.region_rect.position.y, top_pixel.y))
-		var seat_local: Vector3 = site_view.global_transform.affine_inverse() \
-				* (rendered.global_transform * view_script.sprite_local_from_pixel(rendered, top_pixel))
-		if expected_seat == Vector3.INF or seat_local.y > expected_seat.y:
-			expected_seat = seat_local
+	var expected_seat := _view_art_top_local(site_view)
 	if expected_seat == Vector3.INF:
 		_fail("the mid-build Depot probe found no rendered art top to seat its bar stack")
 		return
@@ -6323,8 +6227,11 @@ func _run() -> void:
 	var transparent_in_both := Vector2.INF
 	if mid_depot_mask != null and mid_site_mask != null:
 		var both_size := mid_depot_mask.get_size()
-		for row in range(0, int(both_size.y), 2):
+		var both_site_size := mid_site_mask.get_size()
+		for row in range(maxi(high_cut + 2, 0), int(both_size.y), 2):
 			for col in range(0, int(both_size.x), 2):
+				if col >= int(both_site_size.x) or row >= int(both_site_size.y):
+					continue
 				var both_point := Vector2i(col, row)
 				if not mid_depot_mask.get_bitv(both_point) and not mid_site_mask.get_bitv(both_point):
 					transparent_in_both = Vector2(col, row) + Vector2(0.5, 0.5)
@@ -6378,7 +6285,7 @@ func _run() -> void:
 				2.0, "the Depot capture camera never settled on its framed transform"):
 			site_view.free()
 			return
-		var framed_rect: Rect2 = project_depot_rect.call(depot_anchor)
+		var framed_rect := _projected_world_aabb(camera, _staged_view_bounds(site_view))
 		var framed_bounds := Rect2(Vector2(8.0, 8.0), viewport_size - Vector2(16.0, 16.0))
 		var framed_ok := framed_bounds.encloses(framed_rect) \
 				and not depot_hud_rects.any(func(rect: Rect2) -> bool: return rect.intersects(framed_rect))
