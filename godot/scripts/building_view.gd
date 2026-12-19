@@ -263,8 +263,9 @@ func _apply_build_feedback() -> void:
 		return
 	build_progress_bar.visible = not _complete
 	var ratio := clampf(_progress, 0.0, 1.0)
-	# Only X animates: the scene's +Z offset keeps the Fill face in front of
-	# Back at every footprint depth while the left edge stays anchored.
+	# Only X animates: the scene's +Y/+Z offsets keep Fill's camera-visible
+	# top and front faces above/in front of Back while the left edge stays
+	# anchored at -0.5.
 	if ratio > 0.0:
 		build_progress_fill.visible = true
 		build_progress_fill.scale.x = ratio

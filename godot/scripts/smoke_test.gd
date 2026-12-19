@@ -984,10 +984,12 @@ func _run_staged_construction_probe(view_scene: PackedScene, kind: String,
 	stage_model_error = SmokeHelpers.building_model_error(view, kind, false)
 	if not stage_model_error.is_empty() or not progress_bar.visible \
 			or fill.visible or not is_equal_approx(fill.position.x, -0.5) \
+			or fill.position.y <= back.position.y \
 			or fill.position.z <= back.position.z or dust.emitting:
-		_fail("%s stage 0.0 broke the empty-track contract: model=\"%s\" visible=%s fill_visible=%s fill_x=%.3f fill_z=%.3f back_z=%.3f dust=%s" % [
+		_fail("%s stage 0.0 broke the empty-track contract: model=\"%s\" visible=%s fill_visible=%s fill_x=%.3f fill_y=%.3f back_y=%.3f fill_z=%.3f back_z=%.3f dust=%s" % [
 			kind, stage_model_error, str(progress_bar.visible), str(fill.visible),
-			fill.position.x, fill.position.z, back.position.z, str(dust.emitting)])
+			fill.position.x, fill.position.y, back.position.y, fill.position.z,
+			back.position.z, str(dust.emitting)])
 		view.free()
 		return false
 	if capture:

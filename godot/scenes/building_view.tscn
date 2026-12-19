@@ -55,7 +55,7 @@ mesh = SubResource("BoxMesh_build_progress")
 material_override = SubResource("Material_build_progress_back")
 
 [node name="Fill" type="MeshInstance3D" parent="BuildProgressBar"]
-position = Vector3(-0.5, 0, 0.005)
+position = Vector3(-0.5, 0.005, 0.005)
 cast_shadow = 0
 mesh = SubResource("BoxMesh_build_progress")
 material_override = SubResource("Material_build_progress_fill")
