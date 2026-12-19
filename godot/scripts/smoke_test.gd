@@ -5,6 +5,9 @@ const TEST_VIEWPORT_SIZE := Vector2i(1280, 720)
 ## simulation so every capture lands mid fade cycle with visible puffs,
 ## independent of refresh rate or slow-renderer frame clipping.
 const STAGED_DUST_PREROLL_SECONDS := 0.35
+## Fixed only inside the capture probe, so live building dust keeps its
+## per-instance random seed.
+const STAGED_DUST_SEED := 1206
 
 ## Stable id for the fog-scouting leg; positions are read off the live view
 ## at run time, never copied from the fixture into GDScript.
@@ -906,21 +909,27 @@ func _staged_construction_anchor(kind: String, width: int, depth: int,
 				return candidate
 	return Vector2i(-1, -1)
 
-## Capture-only deterministic dust settle: restart the emitter (keeping its
-## seed), pre-roll a fixed simulation slice through Godot's capture request
-## API, then freeze internal particle processing so the rendered dust state
-## cannot drift with frame pacing. BuildDust's fixed_fps clamps the extra frame
-## deltas applied by restart/request. One rendered frame is awaited because
-## the first frame after the restart request can still draw the previous
-## cleared particle buffer; the caller restores internal processing after
-## capture.
+## Capture-only deterministic dust settle: restart with speed_scale zero so
+## the emitter's immediate first update cannot fold the current frame delta
+## into the captured state. A temporary preprocess value applies the requested
+## slice in fixed-fps steps during that restart. One rendered frame lets that
+## restart state reach the render buffer, then internal processing freezes
+## before another frame can advance the particles. The caller restores
+## internal processing after capture.
 func _settle_staged_dust(dust: CPUParticles3D) -> void:
 	if dust == null:
 		return
+	var prior_speed_scale := dust.speed_scale
+	var prior_preprocess := dust.preprocess
+	dust.use_fixed_seed = true
+	dust.seed = STAGED_DUST_SEED
+	dust.speed_scale = 0.0
+	dust.preprocess = STAGED_DUST_PREROLL_SECONDS
 	dust.restart(true)
-	dust.request_particles_process(STAGED_DUST_PREROLL_SECONDS, 0.0)
-	dust.set_process_internal(false)
 	await RenderingServer.frame_post_draw
+	dust.set_process_internal(false)
+	dust.speed_scale = prior_speed_scale
+	dust.preprocess = prior_preprocess
 
 ## HPA-1206 staged construction presentation probe: stages one painted kind
 ## at 0.0 / 0.35 / 0.65 and a fresh already-complete view at 1.0, asserts the
