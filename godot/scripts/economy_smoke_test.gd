@@ -2664,12 +2664,12 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	# HPA-1206 Restart cleanup: the old construction-site views are gone and
 	# every reseeded fixture view settles to a hidden progress bar with dust
 	# off and no rising sprite.
-	var restart_view_error := ""
+	var restart_view_probe := {"error": ""}
 	if not await _wait_until_at_1x(func():
-			restart_view_error = ""
+			restart_view_probe["error"] = ""
 			if SmokeHelpers.building_view(get_tree(), site_a_id) != null \
 					or SmokeHelpers.building_view(get_tree(), site_b_id) != null:
-				restart_view_error = "an old construction-site view is still alive"
+				restart_view_probe["error"] = "an old construction-site view is still alive"
 				return false
 			for node in get_tree().get_nodes_in_group("building_views"):
 				var view := node as Node3D
@@ -2680,14 +2680,14 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 				var model := view.get_node_or_null("Model") as Node3D
 				if bar == null or dust == null or model == null or bar.visible or dust.emitting \
 						or model.get_node_or_null("RiseSprite") != null:
-					restart_view_error = "fresh %s view has bar=%s dust=%s model=%s rise=%s" % [
+					restart_view_probe["error"] = "fresh %s view has bar=%s dust=%s model=%s rise=%s" % [
 						str(view.get_meta("building_kind", "?")),
 						str(bar == null or bar.visible), str(dust == null or dust.emitting),
 						str(model == null), str(model != null and model.get_node_or_null("RiseSprite") != null)]
 					return false
 			return true,
 			10.0, "production Restart left construction build feedback or unsettled views",
-			func(): return restart_view_error):
+			func(): return str(restart_view_probe["error"])):
 		return false
 	print("GRUS_ECONOMY_CONSTRUCTION_OK cap=%d seconds=%d scrap=%d eta=%d quarter_seconds=%.2f predicted_completion=%.2f last_incomplete=%.2f first_complete=%.2f sample_gap=%.3f staged_coal=%d" % [
 		cap, seconds, scrap_cost, eta, expected_quarter_seconds, predicted_completion,
