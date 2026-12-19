@@ -67,6 +67,7 @@ emitting = false
 amount = 10
 lifetime = 0.6
 randomness = 0.4
+fixed_fps = 30
 local_coords = true
 mesh = SubResource("SphereMesh_dust")
 material_override = SubResource("Material_dust")
