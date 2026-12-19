@@ -12,12 +12,13 @@ Run from the repository root:
     python3 art-src/2026-12-19/generate.py ruins [name ...] [--n 3]   # ruin_building, ruin_vehicle, ruin_debris
     python3 art-src/2026-12-19/generate.py gates [name ...] [--n 3]   # gate_h, gate_v, gate_destroyed
 
-`gates` feeds the processed wall tiles (`painted/wall_horizontal.png`, `painted/wall_vertical.png`)
-in as references, so run `process.py build` on the walls first. Raw candidates land in
+`gates` feeds the chosen wall and corner candidates (named in `picks.json`) in as references, so pick
+the walls first. Raw candidates land in
 `raw/<name>_<k>.png` next to this file (references in `raw/refs/`); `process.py` turns the chosen
 ones into the runtime sprites.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -57,7 +58,7 @@ WALL_RULES = (
 )
 
 # name -> (aspect, references, prompt). Reference names: 'rampart' (Start key-art crop), a painted
-# building sprite, or a processed wall tile written by process.py.
+# building sprite, or one of the picked wall candidates.
 SPECS = {
     "wall_h": (
         "a wide landscape image, 3:2",
@@ -92,36 +93,42 @@ SPECS = {
     ),
     "gate_h": (
         "a square image",
-        ["wall_h", "rampart", "gun_turret"],
-        "A fortified city gate set into the middle of the rampart wall, an east-west run. On the far left and "
-        "far right the wall continues to the image edges with exactly the same height, thickness and stone as "
-        "the first reference picture (the wall tile), and the gate sits in the middle 60% of the width. The "
-        "gate: two tall stone piers with snow caps flanking a heavy closed double steel gate with orange "
-        "hazard stripes under a stone arched lintel, a small glowing orange lantern above. It is clearly a "
-        "gate: taller than the wall, with a dark framed doorway. Bottom of the gate at the bottom of the "
-        "image. Seen from the south at the three-quarter view.",
+        ["wall_h", "wall_corner", "rampart"],
+        "A fortified city gate set into the middle of the rampart wall, an east-west run, seen from the south. "
+        "The first reference picture is the wall to continue: on the far left and far right the wall runs to the "
+        "image edges with exactly the same stone, posts, snow cap and the SAME HEIGHT as that reference wall, "
+        "bottom edges on the same line. The second reference is the corner bastion of the same ring: build the "
+        "gatehouse from the same grey stone, riveted steel bands, orange hazard stripes, snow and glowing orange "
+        "lamp. The gatehouse takes the middle 45% of the image width and stands clearly taller than the wall "
+        "(about 1.25 times its height): stone piers with snow caps flanking a heavy closed double steel gate with "
+        "orange hazard stripes in an arched, steel-framed doorway, a small glowing orange lamp above the arch. "
+        "Clearly a gate. Its bottom sits on the same bottom line as the wall.",
     ),
     "gate_v": (
         "a square image",
-        ["wall_v", "rampart", "gun_turret"],
-        "A fortified city gate set into a rampart wall that runs north-south (up and down the image). Above "
-        "and below the gate the wall continues to the top and bottom edges as the same vertical band, with "
-        "exactly the same width and stone as the first reference picture (the wall tile). Seen from above and "
-        "from the south: the gatehouse in the middle is wider than the wall band, with two tall stone piers "
-        "with snow caps at its north and south ends, a small glowing orange lantern on each pier, and between "
-        "them the heavy closed steel double gate with orange hazard stripes, a stone lintel beam crossing "
-        "from left to right. Clearly a gate, taller and wider than the wall.",
+        ["wall_v", "wall_corner", "rampart"],
+        "A fortified city gate set into a rampart wall that runs north-south (up and down the image), seen from "
+        "above and from the south. The first reference picture is the wall to continue: above and below the "
+        "gate the wall runs to the top and bottom edges as the same vertical band, with exactly the same width, "
+        "stone and steel plates as that reference. The second reference is the corner bastion of the same ring: "
+        "build the gatehouse from the same grey stone, riveted steel bands, orange hazard stripes, snow and "
+        "glowing orange lamp. The gatehouse in the middle of the image is a squat stone block about 1.4 times "
+        "wider than the wall band and about 45% of the image height, with snow-capped piers at its north and "
+        "south ends, a small glowing orange lamp on each pier, and between the piers a heavy closed double steel "
+        "gate with orange hazard stripes seen from above, under a stone lintel beam crossing left to right. "
+        "Clearly a gate, wider and taller than the wall.",
     ),
     "gate_destroyed": (
         "a square image",
-        ["wall_h", "rampart", "gun_turret"],
-        "The city gate of the rampart wall after it fell, a breach in the wall: the two flanking piers are shattered to "
-        "low jagged stumps, a heap of broken stone blocks and snow lies low between them, the steel gate "
-        "leaves are bent and lying broken in the rubble with twisted steel frame and orange hazard fragments "
-        "sticking out. Everything is low, under 40% of the wall's height, so the open gap in the wall is "
-        "obvious and units could walk over it; no standing wall. Dark scorched stone and ice. A scatter of "
-        "rubble reaching the left and right edges. Bottom of the rubble at the bottom of the image, centred, "
-        "readable when tiny. Seen from the south at the three-quarter view like the gate reference.",
+        ["wall_h", "wall_corner", "rampart"],
+        "The city gate of this rampart after it fell, a breach in the wall, seen from the south: the two flanking "
+        "stone piers are shattered to low jagged stumps, a heap of broken stone blocks and snow lies low between "
+        "them, the steel gate leaves are bent and lying broken in the rubble, twisted steel frame and orange "
+        "hazard-striped fragments sticking out. Use the same grey stone, steel bands and orange hazard stripes as "
+        "the references. Everything is low, under 45% of the reference wall's height, so the open gap in the "
+        "wall is obvious and units could walk over it; no standing wall at all. Dark scorched stone and ice. "
+        "One compact symmetric rubble heap centred in the image, the same on an east-west and a north-south "
+        "wall, its base close to the bottom of the image.",
     ),
     "ruin_building": (
         "a square image",
@@ -160,11 +167,8 @@ GROUPS = {
     "gates": ["gate_h", "gate_v", "gate_destroyed"],
 }
 
-# Processed wall tiles live under their runtime names.
-TILE_PATHS = {
-    "wall_h": f"{PAINTED}/wall_horizontal.png",
-    "wall_v": f"{PAINTED}/wall_vertical.png",
-}
+# Wall references are the raw candidates chosen in picks.json (no processing needed first).
+PICKED = {"wall_h": "wall_horizontal", "wall_v": "wall_vertical", "wall_corner": "wall_corner"}
 
 
 def reference_path(name: str) -> str:
@@ -175,7 +179,10 @@ def reference_path(name: str) -> str:
         if not out.exists():
             Image.open(KEY_ART).convert("RGB").crop((520, 500, 1120, 700)).resize((1200, 400)).save(out)
         return str(out.relative_to(REPO))
-    return TILE_PATHS.get(name, f"{PAINTED}/{name}.png")
+    if name in PICKED:
+        chosen = json.loads((HERE / "picks.json").read_text())[PICKED[name]]
+        return str((RAW / chosen).relative_to(REPO))
+    return f"{PAINTED}/{name}.png"
 
 
 def job(name: str, k: int):

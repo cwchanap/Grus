@@ -1,0 +1,8 @@
+{
+  "wall_horizontal": "wall_h_3.png",
+  "wall_vertical": "wall_v_3.png",
+  "wall_corner": "wall_corner_2.png",
+  "ruin_collapsed_building": "ruin_building_2.png",
+  "ruin_wrecked_vehicle": "ruin_vehicle_2.png",
+  "ruin_frozen_debris": "ruin_debris_1.png"
+}

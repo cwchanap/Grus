@@ -31,7 +31,8 @@ SIZE = 512
 BOTTOM = 6  # transparent rows kept under the art
 PITCH = math.radians(54.0)
 PERIOD_V = round(SIZE * math.sin(PITCH))  # 414: next cell north, in sprite pixels
-WALL_H_HEIGHT = 440  # tallest wall silhouette in the horizontal tile
+WALL_H_HEIGHT = 410  # wall silhouette height in the horizontal tile; leaves headroom for towers and gates
+MAX_SQUASH = 0.8  # the wall may be squashed to this fraction of its natural height to hit the target
 WALL_V_BAND = 290  # width of the vertical wall band
 OVERLAP = 96  # cross-fade length that closes the wrap
 EDGE = 56  # gate pieces blend this many px into the neighbouring wall
@@ -64,9 +65,9 @@ def save(arr: np.ndarray, path: Path) -> None:
     Image.fromarray((out * 255 + 0.5).astype(np.uint8), "RGBA").save(path)
 
 
-def resize(arr: np.ndarray, factor: float) -> np.ndarray:
+def resize(arr: np.ndarray, fx: float, fy: float | None = None) -> np.ndarray:
     h, w = arr.shape[:2]
-    size = (max(1, round(w * factor)), max(1, round(h * factor)))
+    size = (max(1, round(w * fx)), max(1, round(h * (fx if fy is None else fy))))
     chans = [Image.fromarray(arr[..., c]).resize(size, Image.LANCZOS) for c in range(4)]
     return np.clip(np.dstack([np.asarray(c) for c in chans]), 0, 1)
 
@@ -121,9 +122,35 @@ def periodic(src: np.ndarray, period: int, axis: int) -> np.ndarray:
 
 # ---------------------------------------------------------------------------------------- pieces
 
+def detect_period(crop: np.ndarray, axis: int, lo: int, hi: int) -> int:
+    """Smallest shift (px, along axis) after which the masonry repeats; 1.25x slack on the best match."""
+    s = np.moveaxis(crop[..., :3], axis, 0)
+    errs = {}
+    for lag in range(lo, min(hi, s.shape[0] - 64)):
+        errs[lag] = float(np.abs(s[: s.shape[0] - lag] - s[lag:]).mean())
+    best = min(errs.values())
+    return min(lag for lag, e in errs.items() if e <= best * 1.25 + 1e-4)
+
+
+def pick_scale(period: int, extent: int, tile: int, target: int) -> tuple[float, int]:
+    """Scale that fits k whole masonry periods into one tile, with k chosen so `extent` lands near `target`."""
+    best = None
+    for k in (1, 2, 3, 4):
+        f = tile / (k * period)
+        score = abs(extent * f - target)
+        if best is None or score < best[0]:
+            best = (score, f, k)
+    return best[1], best[2]
+
+
 def wall_horizontal(src: np.ndarray) -> np.ndarray:
-    x0, y0, x1, y1 = bbox(src[:, src.shape[1] // 4 : 3 * src.shape[1] // 4])
-    src = resize(src, WALL_H_HEIGHT / (y1 - y0))
+    mid = slice(src.shape[1] // 4, 3 * src.shape[1] // 4)
+    _, y0, _, y1 = bbox(src[:, mid])
+    period = detect_period(src[y0:y1], axis=1, lo=120, hi=src.shape[1] - 560)
+    f, k = pick_scale(period, y1 - y0, SIZE, WALL_H_HEIGHT)
+    fy = min(1.15 * f, max(MAX_SQUASH * f, WALL_H_HEIGHT / (y1 - y0)))
+    print(f"  wall_horizontal: masonry period {period}px, {k} per tile, scale {f:.3f}x{fy:.3f}, height {(y1 - y0) * fy:.0f}px")
+    src = resize(src, f, fy)
     _, y0, _, y1 = bbox(src[:, src.shape[1] // 4 : 3 * src.shape[1] // 4])
     tile = periodic(src[y0:y1], SIZE, axis=1)
     out = canvas()
@@ -132,18 +159,64 @@ def wall_horizontal(src: np.ndarray) -> np.ndarray:
 
 
 def wall_vertical(src: np.ndarray) -> np.ndarray:
+    mid = slice(src.shape[0] // 4, 3 * src.shape[0] // 4)
+    x0, _, x1, _ = bbox(src[mid])
+    period = detect_period(src[:, x0:x1], axis=0, lo=120, hi=src.shape[0] - 400)
+    f, k = pick_scale(period, x1 - x0, PERIOD_V, WALL_V_BAND)
+    print(f"  wall_vertical: masonry period {period}px, {k} per tile, scale {f:.3f}, band {(x1 - x0) * f:.0f}px")
+    src = resize(src, f)
     x0, _, x1, _ = bbox(src[src.shape[0] // 4 : 3 * src.shape[0] // 4])
-    src = resize(src, WALL_V_BAND / (x1 - x0))
-    x0, _, x1, _ = bbox(src[src.shape[0] // 4 : 3 * src.shape[0] // 4])
-    mid = (x0 + x1) // 2
-    src = src[:, mid - SIZE // 2 : mid + SIZE // 2]
-    if src.shape[1] < SIZE:
-        raise SystemExit("vertical wall source is too narrow")
+    centre = (x0 + x1) // 2
+    src = src[:, max(0, centre - SIZE // 2) : centre + SIZE // 2]
+    pad = SIZE - src.shape[1]
+    if pad > 0:  # band near the source edge: pad with transparent columns
+        src = np.pad(src, ((0, 0), (pad // 2, pad - pad // 2), (0, 0)))
     cycle = periodic(src, PERIOD_V, axis=0)
     out = canvas()
     for row in range(SIZE):
         out[row] = cycle[row % PERIOD_V]
     return out
+
+
+def landmark_over_wall(src: np.ndarray, wall: np.ndarray, rise: float = 1.08) -> np.ndarray:
+    """Corner tower or gatehouse: cut the part of a generated wall piece that stands above the wall stubs
+    and lay it over the real wall tile, so both tile edges are the wall's own pixels."""
+    x0, y0, x1, y1 = bbox(src)
+    def tops(a: np.ndarray) -> np.ndarray:
+        m = a[..., 3] > 0.5
+        return np.where(m.any(axis=0), m.argmax(axis=0), 10**6)
+    edge = max(8, int(0.07 * (x1 - x0)))
+    h0 = y1 - tops(src)
+    stub = float(np.median(np.concatenate([h0[x0 : x0 + edge], h0[x1 - edge : x1]])))
+    wx0, wy0, wx1, wy1 = bbox(wall)
+    wall_h = wy1 - wy0
+    f = wall_h / stub
+    # Keep the whole landmark inside the tile.
+    f = min(f, (SIZE - BOTTOM - 4) / (y1 - y0))
+    src = resize(src, f)
+    x0, y0, x1, y1 = bbox(src)
+    h = y1 - tops(src)
+    h = np.where(np.arange(h.size) < x0, 0, h)
+    h = np.where(np.arange(h.size) >= x1, 0, h)
+    k = np.ones(9) / 9
+    h = np.convolve(h, k, mode="same")
+    tall = h > rise * stub * f
+    centre = (x0 + x1) // 2
+    if not tall[centre]:
+        raise SystemExit("no landmark above the wall stubs in the middle of this picture")
+    a = b = centre
+    while a > x0 and tall[a - 1]:
+        a -= 1
+    while b < x1 - 1 and tall[b + 1]:
+        b += 1
+    a, b = max(x0, a - 8), min(x1, b + 9)
+    piece = src[y0:y1, a:b]
+    if piece.shape[1] > SIZE:
+        raise SystemExit(f"landmark is {piece.shape[1]}px wide, wider than one tile")
+    out = wall.copy()
+    layer = canvas()
+    paste_bottom(layer, piece, (SIZE - piece.shape[1]) // 2, SIZE - BOTTOM)
+    return layer + (1 - layer[..., 3:4]) * out
 
 
 def fit_width(src: np.ndarray, height_cap: int = SIZE - BOTTOM) -> np.ndarray:
@@ -195,11 +268,11 @@ def build(names: list[str]) -> None:
         elif name == "wall_vertical":
             out = wall_vertical(src)
         elif name == "gate_horizontal":
-            out = blend_into(fit_width(src), np.asarray(load_final("wall_horizontal")), axis=1)
+            out = landmark_over_wall(src, load_final("wall_horizontal"))
         elif name == "gate_vertical":
             out = blend_into(fit_width(src), np.asarray(load_final("wall_vertical")), axis=0)
-        elif name in ("wall_corner",):
-            out = fit_width(src)
+        elif name == "wall_corner":
+            out = landmark_over_wall(src, load_final("wall_horizontal"))
         else:
             out = prop(src)
         save(out, OUT / f"{name}.png")
