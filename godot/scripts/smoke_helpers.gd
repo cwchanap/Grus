@@ -844,6 +844,9 @@ static func building_model_error(view: Node3D, kind: String, complete: bool) -> 
 			if site.render_priority != 0 or rise.render_priority != 1:
 				return "%s site/rise render_priority %d/%d (expected 0/1)" % [
 					kind, site.render_priority, rise.render_priority]
+			if site.sorting_use_aabb_center or rise.sorting_use_aabb_center:
+				return "%s site/rise sorting_use_aabb_center %s/%s (expected false/false)" % [
+					kind, str(site.sorting_use_aabb_center), str(rise.sorting_use_aabb_center)]
 		else:
 			if sprites.size() != 1:
 				return "%s unfinished Wall/Gate Model carries %d Sprite3D nodes (expected single SiteSprite)" % [kind, sprites.size()]

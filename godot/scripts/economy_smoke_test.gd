@@ -2328,7 +2328,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		_fail("paused Bunkhouse view lost its RiseSprite or BuildProgressBar fill")
 		return false
 	var frozen_rise_cut := frozen_rise.region_rect.position.y
-	var frozen_fill_scale := frozen_fill.scale.x
+	var frozen_fill_scale := frozen_fill.scale.x if frozen_fill.visible else 0.0
 	for _frame in 12:
 		await get_tree().process_frame
 	if not is_equal_approx(_construction_progress(site_a_id), frozen_progress):
