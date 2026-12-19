@@ -1,6 +1,10 @@
 extends Node
 
 const TEST_VIEWPORT_SIZE := Vector2i(1280, 720)
+## Capture-only dust settle: several 60 ms CPUParticles emission intervals of
+## elapsed time, independent of refresh rate (ten rendered frames can be under
+## one emission interval on high-refresh or uncapped renderers).
+const STAGED_DUST_SETTLE_MSEC := 400
 
 ## Stable id for the fog-scouting leg; positions are read off the live view
 ## at run time, never copied from the fixture into GDScript.
@@ -902,6 +906,15 @@ func _staged_construction_anchor(kind: String, width: int, depth: int,
 				return candidate
 	return Vector2i(-1, -1)
 
+## Capture-only dust settle: wait bounded elapsed time (at least two rendered
+## frames) so the emitter produces visible puffs at any frame rate.
+func _settle_staged_dust() -> void:
+	var deadline := Time.get_ticks_msec() + STAGED_DUST_SETTLE_MSEC
+	for _frame in 2:
+		await get_tree().process_frame
+	while Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+
 ## HPA-1206 staged construction presentation probe: stages one painted kind
 ## at 0.0 / 0.35 / 0.65 and a fresh already-complete view at 1.0, asserts the
 ## progress bar/fill/dust/seat/damaged-stack contract, and (only when
@@ -962,6 +975,7 @@ func _run_staged_construction_probe(view_scene: PackedScene, kind: String,
 			return false
 	var progress_bar := view.get_node("BuildProgressBar") as Node3D
 	var fill := view.get_node("BuildProgressBar/Fill") as MeshInstance3D
+	var back := view.get_node("BuildProgressBar/Back") as MeshInstance3D
 	var dust := view.get_node("BuildDust") as CPUParticles3D
 	var capture_name := "construction-%s" % kind.to_snake_case()
 	# --- stage 0.0: visible empty track, no rise, no dust ----------------
@@ -970,10 +984,10 @@ func _run_staged_construction_probe(view_scene: PackedScene, kind: String,
 	stage_model_error = SmokeHelpers.building_model_error(view, kind, false)
 	if not stage_model_error.is_empty() or not progress_bar.visible \
 			or fill.visible or not is_equal_approx(fill.position.x, -0.5) \
-			or dust.emitting:
-		_fail("%s stage 0.0 broke the empty-track contract: model=\"%s\" visible=%s fill_visible=%s fill_x=%.3f dust=%s" % [
+			or fill.position.z <= back.position.z or dust.emitting:
+		_fail("%s stage 0.0 broke the empty-track contract: model=\"%s\" visible=%s fill_visible=%s fill_x=%.3f fill_z=%.3f back_z=%.3f dust=%s" % [
 			kind, stage_model_error, str(progress_bar.visible), str(fill.visible),
-			fill.position.x, str(dust.emitting)])
+			fill.position.x, fill.position.z, back.position.z, str(dust.emitting)])
 		view.free()
 		return false
 	if capture:
@@ -1003,8 +1017,7 @@ func _run_staged_construction_probe(view_scene: PackedScene, kind: String,
 		view.free()
 		return false
 	if capture:
-		for _frame in 10:
-			await get_tree().process_frame
+		await _settle_staged_dust()
 		var mid35_capture := await SmokeHelpers.capture_frame(get_tree(), "%s-0.35" % capture_name)
 		if not mid35_capture.is_empty():
 			_fail(mid35_capture)
@@ -1036,8 +1049,7 @@ func _run_staged_construction_probe(view_scene: PackedScene, kind: String,
 		view.free()
 		return false
 	if capture:
-		for _frame in 10:
-			await get_tree().process_frame
+		await _settle_staged_dust()
 		var mid65_capture := await SmokeHelpers.capture_frame(get_tree(), "%s-0.65" % capture_name)
 		if not mid65_capture.is_empty():
 			_fail(mid65_capture)
