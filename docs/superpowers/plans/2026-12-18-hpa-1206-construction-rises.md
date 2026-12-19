@@ -85,7 +85,7 @@ Single-PR scope on branch `jack65786656/hpa-1206-construction-rises-as-it-is-bui
   - `cargo clippy -p grus-godot --all-targets --features e2e --locked -- -D warnings`
   - `cargo test --workspace --locked`
   - `cargo test -p grus-godot --lib --features e2e --locked -- --test-threads=1`
-- [ ] **All seven headless Godot smokes:** Stage the built GDExtension, run `godot --headless --path godot --import`, and run all seven scenes requiring exit `0` and exact `*_OK` + `SMOKE_STRUCTURE_AUDIT source_bytes=editor` markers:
+- [ ] **All seven headless Godot smokes:** Stage the built GDExtension, run `godot --headless --path godot --import`, and run all seven scenes requiring exit `0` and each scene's own exact `*_OK` marker; require `SMOKE_STRUCTURE_AUDIT source_bytes=editor` only for `smoke_test.tscn`:
   - `smoke_test.tscn`, `reset_test.tscn`, `economy_smoke_test.tscn`, `combat_lifecycle_smoke_test.tscn`, `wave_smoke_test.tscn`, `defenses_smoke_test.tscn`, `underground_smoke_test.tscn`.
 - [ ] **Exported-build E2E & hosted CI (single Linux x86_64 platform):** Verify via GitHub MCP that hosted CI on the final PR head is green across `rust-build-lint`, `unit-tests`, `survival-balance`, and `e2e` (including all seven smokes, exported smoke, and `e2e_boot` with `GRUS_E2E_BINARY` pointing to the real exported binary).
 - [ ] **Real 1280×720 staged captures & MCP visual parity against `construction_rising.png`:**
