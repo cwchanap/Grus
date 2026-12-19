@@ -151,8 +151,10 @@ static func opaque_vertical_span(texture: Texture2D) -> Vector2i:
 		_opaque_spans[texture] = measured[1]
 	return measured[1]
 
-## One pass over the shared opaque BitMap: [top_center_row, span]. The top
-## row's horizontal centre ignores the near-transparent halo around the art.
+## Scan the shared opaque BitMap from both ends: [top_center_row, span]. The
+## top row's horizontal centre ignores the near-transparent halo around the
+## art, and each scan stops at the first opaque row so only the transparent
+## margin is read.
 static func _measure_opaque(texture: Texture2D) -> Array:
 	var top := Vector2.INF
 	var span := Vector2i(-1, -1)
@@ -168,10 +170,17 @@ static func _measure_opaque(texture: Texture2D) -> Array:
 						first = col
 					last = col
 			if first >= 0:
-				if span.x < 0:
-					top = Vector2((first + last) * 0.5, row)
-					span.x = row
-				span.y = row
+				top = Vector2((first + last) * 0.5, row)
+				span.x = row
+				break
+		if span.x >= 0:
+			for row in range(int(size.y) - 1, span.x - 1, -1):
+				for col in int(size.x):
+					if mask.get_bitv(Vector2i(col, row)):
+						span.y = row
+						break
+				if span.y >= 0:
+					break
 	return [top, span]
 
 ## Sprite-local 3D point of a texture pixel (coordinates as returned by
