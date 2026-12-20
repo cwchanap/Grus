@@ -70,8 +70,8 @@ func _assert_runtime_visibility(where: String) -> bool:
 		return false
 	# The starting ring's radius-10 band is Visible at Start — the live
 	# North Gate (smallest-anchor-y Gate view) and its outward band edge —
-	# while one cell beyond the band stays Unexplored, and the scout
-	# deposit (authored ResourceId 14) is still hidden: its view exists
+	# while one cell beyond the band stays Unexplored, and the exterior
+	# scout deposit (authored ResourceId 23) is still hidden: its view exists
 	# but the fog must not show it.
 	var gate_cell := Vector2i(-1, -1)
 	for node in get_tree().get_nodes_in_group("building_views"):
@@ -91,19 +91,20 @@ func _assert_runtime_visibility(where: String) -> bool:
 		return false
 	var scout_view: Node3D = null
 	for node in get_tree().get_nodes_in_group("resource_views"):
-		if int(node.get_meta("resource_id", -1)) == 14:
+		if int(node.get_meta("resource_id", -1)) == 23:
 			scout_view = node as Node3D
 			break
 	if scout_view == null or scout_view.visible:
-		_fail("%s: scout deposit 14 is not hidden at the fresh fixture" % where)
+		_fail("%s: exterior scout deposit 23 is not hidden at the fresh fixture" % where)
 		return false
-	# Nearly all of the map must still be Unexplored — an all-Visible
+	# The explored walled city covers the middle of the map, but at least
+	# two thirds of the map must still be Unexplored — an all-Visible
 	# full-info payload cannot pass.
 	var unexplored := 0
 	for value in states:
 		if value == 0:
 			unexplored += 1
-	if unexplored * 5 < states.size() * 4:
+	if unexplored * 3 < states.size() * 2:
 		_fail("%s: only %d of %d cells are Unexplored — fog is not hiding remote cells" % [where, unexplored, states.size()])
 		return false
 	# Before the warning window, zone anchors must not leak through the wave

@@ -52,8 +52,6 @@ var _depot_anchor := Vector2i(-1, -1)
 var _staging_cell := Vector2i(-1, -1)
 ## Research Center rally cell for the rally-point proof.
 var _rally_cell := Vector2i(-1, -1)
-## Northwest corridor scout cell for the fog-retarget leg.
-var _scout_cell := Vector2i(-1, -1)
 ## Real-click deselection candidates: open cells clear of every pick.
 var _deselect_cells: Array[Vector2i] = []
 ## Selection is a real click whose projected point goes stale while the
@@ -105,8 +103,8 @@ var _view_jump_saved := Transform3D()
 ## research_center_x/y is the footprint center in world units, which on the
 ## integer lattice doubles as the core cell the authored offsets were
 ## measured from. Bunkhouse (+2,+4), Depot (-24,-28), staging (-59,-1),
-## rally (-44,+10), scout corridor (-26,-24) and the five deselection
-## offsets all reproduce the original 128x96 cells exactly.
+## rally (-44,+10) and the five deselection offsets all reproduce the
+## original 128x96 cells exactly.
 func _compute_layout_anchors() -> void:
 	var rc := Vector2i(int(SmokeHelpers.research_center().x),
 		int(SmokeHelpers.research_center().y))
@@ -114,7 +112,6 @@ func _compute_layout_anchors() -> void:
 	_depot_anchor = rc + Vector2i(-24, -28)
 	_staging_cell = rc + Vector2i(-59, -1)
 	_rally_cell = rc + Vector2i(-44, 10)
-	_scout_cell = rc + Vector2i(-26, -24)
 	_deselect_cells = [
 		rc + Vector2i(-24, -42), rc + Vector2i(-58, -42),
 		rc + Vector2i(-24, -1), rc + Vector2i(-59, -1),
@@ -434,7 +431,7 @@ func _click_world_visible(point: Vector2, button: int, in_cell_offset := 0.25,
 
 ## The far northwest expansion salvage boots behind the top bar at the
 ## authored framing. This real wheel zoom-out restores the former coverage
-## for that one fog-revealed gather click, then the authored framing returns.
+## for that one explored-resource gather click, then the authored framing returns.
 ## It is not used for the opening scout/Depot targets, which clear the HUD by
 ## at least 8 px on the default view; the target, click and command path are
 ## unchanged — no camera pan, no direct gameplay write.
@@ -545,6 +542,19 @@ func _unit_view(id: int) -> Node3D:
 
 func _resource_view(id: int) -> Node3D:
 	return _find_view("resource_views", "resource_id", id)
+
+## One fog cell's state out of the live visibility snapshot (0 Unexplored /
+## 1 Explored / 2 Visible); -1 when the payload cannot cover the cell.
+func _cell_state(cell: Vector2i) -> int:
+	var snap: Dictionary = GrusBridge.visibility_snapshot()
+	var width := int(snap.get("width", 0))
+	var height := int(snap.get("height", 0))
+	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
+	if width <= 0 or height <= 0 or cell.x < 0 or cell.y < 0 \
+			or cell.x >= width or cell.y >= height \
+			or states.size() < width * height:
+		return -1
+	return states[cell.y * width + cell.x]
 
 func _building_view(id: int) -> Node3D:
 	return _find_view("building_views", "building_id", id)
@@ -2789,6 +2799,23 @@ func _run() -> void:
 				SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count()]):
 		return
 
+	# Explored city at boot (HPA-1108): the walled city's interior is
+	# Explored (state 1, not Visible) at Start, including the northwest
+	# expansion salvage the Depot delivery leg later gathers from.
+	var boot_salvage := _resource_view(FAR_SALVAGE_ID)
+	if boot_salvage == null:
+		_fail("northwest expansion salvage view is missing at boot")
+		return
+	var boot_salvage_cell := SmokeHelpers.cell_of(boot_salvage)
+	var boot_salvage_state := _cell_state(boot_salvage_cell)
+	if boot_salvage_state != 1:
+		_fail("inner salvage at %s booted fog state %d, expected Explored (1)" % [
+			boot_salvage_cell, boot_salvage_state])
+		return
+	if not boot_salvage.is_visible_in_tree():
+		_fail("boot-explored inner salvage view is hidden: %s" % [boot_salvage_cell])
+		return
+
 	# Isolated presentation-only regression: one synthetic UnitView in
 	# `unit_views` is selected by a real click and freed between the
 	# selection click's awaits. No gameplay unit, command or selection is
@@ -3419,46 +3446,28 @@ func _run() -> void:
 		_fail(art_err)
 		return
 
-	# Fog retarget (HPA-473): the Depot anchor (40,20) and the northwest
-	# expansion salvage boot Unexplored — placement validates explored
-	# footprints and gather requires explored sources, so scout the corridor
-	# first. The expansion salvage's view becoming visible is the explored
-	# proof (views are the presentation projection of the sim fog).
+	# Explored city (HPA-1108): the walled city's interior — the Depot
+	# anchor and the northwest expansion salvage included — boots Explored,
+	# so placement's explored-footprint check and gather's explored-source
+	# check both hold without scouting. The inner salvage's Explored state
+	# at Start is asserted at boot.
 	#
-	# The scout cell and Depot anchor are RC-derived layout anchors; each
-	# click point keeps its +0.25 in-cell convention and must clear every
-	# visible HUD surface by at least 8 px, so the corridor is reachable
-	# without a test-only wheel zoom.
-	var scout_point := Vector3(_scout_cell.x + 0.25, 0.0, _scout_cell.y + 0.25)
+	# The Depot anchor is an RC-derived layout anchor; its click point keeps
+	# its +0.25 in-cell convention and must clear every visible HUD surface
+	# by at least 8 px, so it stays reachable without a test-only wheel zoom.
 	var depot_point := Vector3(_depot_anchor.x + 0.25, 0.0, _depot_anchor.y + 0.25)
 	if not _camera.global_transform.is_equal_approx(_authored_camera_transform) \
 			or not is_equal_approx(_camera.size, _authored_camera_size):
 		_fail("opening accessibility probes are not on the authored camera framing: pos=%s size=%.1f" % [
 			_camera.global_transform.origin, _camera.size])
 		return
-	var opening_clearances := PackedStringArray()
-	for probe in [["northwest scout", scout_point], ["Depot placement", depot_point]]:
-		var clearance: float = SmokeHelpers.default_view_clearance(
-			_camera, get_node("Main/HUD"), probe[1])
-		opening_clearances.append("%s=%.2f" % [str(probe[0]).replace(" ", "_"), clearance])
-		if clearance < 8.0:
-			_fail("opening %s click point %s has %.1f px HUD clearance at the default view, need 8" % [
-				probe[0], probe[1], clearance])
-			return
-	print("GRUS_ECONOMY_OPENING_CLEARANCE %s" % " ".join(opening_clearances))
-	await _click_view(builder, MOUSE_BUTTON_LEFT)
-	# The scout order depends on the builder's selection surviving the
-	# click path's buffered-input drain and recenter.
-	if not await _click_world_visible(Vector2(_scout_cell), MOUSE_BUTTON_RIGHT, 0.25,
-			func() -> bool:
-				var selected := _selected_ids()
-				return selected.size() == 1 and int(selected[0]) == int(builder.get_meta("unit_id", -1))):
+	var depot_clearance: float = SmokeHelpers.default_view_clearance(
+		_camera, get_node("Main/HUD"), depot_point)
+	if depot_clearance < 8.0:
+		_fail("opening Depot placement click point %s has %.1f px HUD clearance at the default view, need 8" % [
+			depot_point, depot_clearance])
 		return
-	if not await _wait_until(
-			func(): return _resource_view(FAR_SALVAGE_ID) != null \
-					and (_resource_view(FAR_SALVAGE_ID) as Node3D).is_visible_in_tree(),
-			60.0, "scout never revealed the far expansion salvage"):
-		return
+	print("GRUS_ECONOMY_OPENING_CLEARANCE Depot_placement=%.2f" % depot_clearance)
 
 	# Step 5: Depot delivery proof. Retask worker 1 to the northwest
 	# expansion salvage (a few cells from the Depot, ~30 from the Research
@@ -3478,7 +3487,7 @@ func _run() -> void:
 	# Retask selection on the still-marching gatherer: gated stationary click.
 	if not await _select_unoccluded_unit(1, 30.0):
 		return
-	# The far salvage's view is fog-revealed: it pays the fog settle.
+	# The far salvage's view is boot-explored: it pays the fog settle.
 	await _click_view_visible(far_salvage, MOUSE_BUTTON_RIGHT, true)
 	var delivery_box := {"scrap": int(GrusBridge.economy_snapshot().get("scrap", -1))}
 	if not await _wait_until(_scrap_deposited_at_depot.bind(1, depot.global_position, delivery_box), 45.0,

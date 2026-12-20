@@ -48,7 +48,7 @@ pub use economy::{
 pub use fixture::{
     ENTRY_ZONES, EntryZone, MAP_HEIGHT, MAP_WIDTH, MapFixture, RESOURCES, RUINS, ResourceSpawn,
     TeamStart, benchmark_building_count, clear_match_world, extend_with_benchmark_workload,
-    seed_skirmish, seed_survival, survival_building_count,
+    seed_skirmish, seed_survival, starting_city_area, survival_building_count,
 };
 pub use heat::{HeatState, step_heat, surface_efficiency};
 pub use ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};
@@ -69,7 +69,8 @@ pub use session::{
 pub use tick::step_tick;
 pub use underground::{Excavation, Room, Underground, UndergroundLevel, step_underground};
 pub use visibility::{
-    CellVisibility, VisibilityMap, VisibilitySubject, explored_by, refresh_visibility, visible_to,
+    CellVisibility, VisibilityMap, VisibilitySubject, explore_area, explored_by,
+    refresh_visibility, visible_to,
 };
 pub use waves::{
     TIMER_BOUNDARY_EPSILON_SECONDS, WaveRoster, WaveState, live_alien_ids, plan_roster, step_waves,
