@@ -2,42 +2,56 @@
 
 [Linear issue](https://linear.app/cwchanap/issue/HPA-1108/playtest-fixes-gate-repair-pacing-hud-clarity-fog-sound-mix-music-and) · [Design](../specs/2026-12-20-hpa-1108-playtest-fixes-design.md)
 
-One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened as a draft. Checkpoints A–F are separate commits. A, B and C need no assets. D, E and F need `dvc pull`. Each checkpoint ends with the workspace suite green, so a later failure points at one checkpoint.
+One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened as a draft. Checkpoints A–G are separate commits. A, C and the Rust half of B need no assets. B's Godot smoke updates, and all of D, E and F, need `dvc pull` and a Godot import. Each checkpoint ends with the workspace suite green, so a later failure points at one checkpoint.
 
 - [ ] **Assets first.** Run `dvc status`, then `dvc pull -j 4`, and confirm `dvc status --json` is `{}`. The audio OGGs and the painted PNGs exist only after this step.
 
 ## A. Repair and lost Gates (`grus-sim`)
 
-- [ ] `catalog.rs`: add `REPAIR_HP_PER_BUILDER_SECOND = 25.0`, `REPAIR_HP_PER_SCRAP = 5` and `pub fn repairable(kind) -> bool` (Wall, Gate).
-- [ ] `buildings.rs`:
-  - Add the `RepairProgress(f32)` component.
+- [ ] `catalog.rs`: add `REPAIR_HP_PER_BUILDER_SECOND = 25.0`, `pub fn repairable(kind) -> bool` (Wall, Gate) and `pub fn repair_hp_per_scrap(kind) -> u32` (`max_health / cost.scrap`: Wall 240, Gate 20).
+- [ ] `buildings.rs` site validation:
+  - Split `validated_site_from_entity` into a construction-only validator, still used by `validate_resume_target` / `ResumeConstruction`, and `staffable_site`, used by `assign_builder` and `reassign_construction_legs`. `staffable_site` also admits completed, repairable, damaged buildings.
+- [ ] `buildings.rs` repair slot search:
+  - Repair assignments pick their slot with Gate cells treated as blocked. Add a gates-closed traversal flag to the `find_path` / `pick_reachable_slot` path; do not fake it with `TeamId(2)`.
+  - The repair search uses its own `ReachabilityCache`.
+  - A worker with no reachable slot on its side is skipped.
+- [ ] `buildings.rs` staffing:
   - Add `repair_sites_in_id_order` (completed, repairable, `Health.current < max`).
-  - In `sweep_idle_workers`, visit repair sites after construction sites. Use `auto_staff_candidates(.., idle_only = false)` and skip repair sites while the team's Scrap is 0.
-  - In `step_construction_tick`, heal repair sites that have working builders: pay 1 Scrap through `try_spend` per `REPAIR_HP_PER_SCRAP` of progress, and cap at max.
-  - Release builders through `release_completed_sites` when a site reaches full health or a payment fails.
-  - Construction sites keep their exact current behaviour.
-- [ ] `combat.rs` `destroy_building`: push a dying Gate's cell into `LostGates`. `buildings.rs` `claim_footprint_cells`: remove claimed cells from `LostGates`. `fixture.rs` `clear_match_world`: remove the resource. Export `LostGates` from `lib.rs`.
+  - `sweep_idle_workers` runs a repair pass after the construction pass, using `auto_staff_candidates(.., false)`.
+  - The repair pass skips only workers that already have `ToConstruction` or `Constructing` (no `is_idle_worker` re-check) and passes `resume_source(world, entity)`.
+  - Skip repair sites while the team's Scrap is 0. The construction pass is unchanged.
+- [ ] `buildings.rs` healing in `step_construction_tick`:
+  - Sort the collected buildings by `BuildingId`.
+  - Repair sites with working builders accrue `RepairProgress` and pay 1 Scrap through `try_spend` per `repair_hp_per_scrap(kind)` HP, capped at max.
+  - At full health or on a failed payment, release the builders through `release_completed_sites` and remove `RepairProgress`.
+- [ ] Lost Gates:
+  - `combat.rs` `destroy_building` pushes the cell into `LostGates` for a **completed** Gate only.
+  - `claim_footprint_cells` takes `&mut World` (update its two callers) and removes claimed cells from `LostGates`.
+  - `fixture.rs` `clear_match_world` removes the resource.
+  - Export `LostGates` from `lib.rs`.
 - [ ] Unit tests (`buildings/tests.rs`, `combat/tests.rs`):
-  - An idle worker is picked before a gatherer, and there are at most 4 builders.
-  - The heal rate scales with arrived builders up to 4. Walking builders add nothing.
-  - Each payment is exactly 1 Scrap per 5 HP, and health never goes above max.
-  - At full health, gatherers return to their remembered source.
-  - A failed payment releases the builders, and a team with 0 Scrap is never staffed.
+  - A worker inside the ring repairs the **North and West Gates and a ring corner from interior cells only**. No route passes a Gate cell, even with a 4th builder available.
+  - An idle worker is picked before a gatherer. A gatherer keeps its source and returns to it at full health. There are at most 4 builders.
+  - `ResumeConstruction` on a damaged completed Wall still rejects with `Locked`.
+  - The heal rate scales with arrived builders up to 4, and walking builders add nothing.
+  - A Wall repair pays exactly 1 Scrap per 240 HP and a Gate 1 per 20 HP. A full repair never costs more than the kind's build price, and health never goes above max.
+  - A failed payment releases the builders and removes `RepairProgress`. A team with 0 Scrap is never staffed.
+  - With 1 Scrap and two damaged sites, the lower `BuildingId` gets it.
   - Non-repairable kinds, construction sites and Team 2 are never repair sites.
   - Destroying a building mid-repair releases its builders.
-  - A Gate's death records its cell. Placing a Wall or Gate on that cell clears it. A reset clears the list.
+  - A completed Gate's death records its cell, and a destroyed Gate site does not. Placing on the cell clears it. A reset clears the list.
 - [ ] Add one `system_order.rs` case: a Gate damaged in this tick's combat heals in this tick's construction when builders are working.
 - [ ] Run `cargo test -p grus-sim`, then the llvm-cov gate.
 
 ## B. Explored city at start
 
-- [ ] `visibility.rs`: add `pub fn explore_area(world, team, area: Footprint)`. It touches the explored set only, bumps the revisions on change, and does nothing without a `VisibilityMap`. `fixture.rs`: add `pub fn starting_city_area()` (interior plus ring). Export both.
+- [ ] `visibility.rs`: add `pub fn explore_area(world, map: &GridMap, team, area: Footprint)`. It adds only `map.in_bounds` cells to the explored set, bumps the revisions on change, and does nothing without a `VisibilityMap`. `fixture.rs`: add `pub fn starting_city_area()` (interior plus ring). Export both.
 - [ ] Bridge (`crates/grus-godot/src/lib.rs`): add `seed_survival_world(world)`, which runs `seed_match_world(world, seed_survival)` and then `explore_area`. Replace the two `seed_match_world(world, seed_survival)` calls (`setup_fixture` and the reset path) with it. The benchmark seed stays as it is.
 - [ ] Tests:
-  - `visibility/tests.rs`: the area becomes Explored, not Visible, and cells outside stay Unexplored.
+  - `visibility/tests.rs`: the area becomes Explored, not Visible; cells outside stay Unexplored; an area overlapping the map edge stores only in-bounds cells, and `packed_cell_states` does not panic.
   - Walled-Start case: the inner deposits, deposit 14 included, are Explored. Deposits 20/21 and the Gates are Visible. Deposits 23 and 29 and the entry anchors are Unexplored.
   - A bridge unit test checks that boot and reset both explore the city.
-- [ ] Smokes (fog premises change on purpose):
+- [ ] Smokes (fog premises change on purpose; needs assets):
   - `smoke_test.gd`: the scout leg (`EXPANSION_SALVAGE_ID`, around line 9048) moves to an exterior Scrap deposit (23 or 29, whichever the corridor reaches), with positions read from live views.
   - `reset_test.gd` (lines 71–108): the scout deposit becomes the exterior one, and the Unexplored threshold drops to 2/3 (`unexplored * 3 >= size * 2`).
   - `economy_smoke_test.gd` HPA-473 leg (around line 3423): drop the "boots Unexplored" premise and assert the inner salvage is Explored at boot.
@@ -47,14 +61,18 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
 
 - [ ] Add `crates/grus-sim/tests/match_pacing.rs`, with both tests `#[ignore]` and run in release. A shared scripted player does the following:
   - Runs `seed_survival` with `VisibilityMap` + `explore_area`, a Start session, and `start_match`.
-  - Assigns Gather to 1 Coal and 3 Scrap workers.
-  - Trains Workers at the RC up to the starting population cap of 10, sending each new one to the nearest safe source.
-  - Excavates whenever affordable. At L3 it builds the Tap, then Labs.
-  - Once the first Lab is down, places two Gun Turrets inside each Gate, as soon as each is affordable.
+  - Gathers with 1 worker on Food, 1 on Coal and 2 on Scrap (safe sources from `MapFixture::safe_source_ids`).
+  - Trains Workers at the RC up to the starting population cap of 10, sending each to the safe source of the scarcest resource.
+  - Excavates whenever affordable, builds the L3 Tap and then Labs.
+  - Once the first Lab is down, places two Gun Turrets inside each Gate.
   - Every purchase goes through `apply_player_command`. Nothing is injected.
 - [ ] `research_greedy_wins_in_window`: Labs fill every completed slot, and digging continues. Assert Victory, and `2_280.0 <= t <= 2_700.0`.
-- [ ] `three_lab_casual_reaches_late_waves`: stop at 3 Labs on L3. Run to Result or wave 25. Assert the next wave passed 15 while Playing, and that Scrap never stayed above 10,000 for 60 continuous seconds.
-- [ ] Both tests print a timeline with `--nocapture`: research %, Scrap, live builders on repair, lost Gates, and wave.
+- [ ] `three_lab_casual_reaches_late_waves`:
+  - Stop at 3 Labs on L3.
+  - Then make one defensive purchase per 100 s wave interval, cycling the Gates: a Gun Turret, then a Flame Tower once unlocked, then a Crystal Lance once unlocked and affordable.
+  - Run to Result or wave 25.
+  - Assert the next wave passed 15 while Playing, and that Scrap never stayed above 10,000 for 60 continuous seconds.
+- [ ] Both tests print a timeline with `--nocapture`: research %, Scrap, builders on repair, lost Gates, and wave.
 - [ ] Set RC `max_health` to 3,000 and `RESEARCH_TARGET_POINTS` to 32,000. Run `cargo test -p grus-sim --release --locked --test match_pacing -- --ignored --nocapture`. Tune levers in the spec's order and re-run until both pass. Record each run's lever values and results for the PR description. If repair drains gatherers (economy stalls during waves), switch repair staffing to idle-only and record that decision.
 - [ ] `survival_balance.rs`: re-run with automatic repair, and set `SURVIVAL_DEADLINE_WAVE` and `FINAL_WAVE` to the measured outcome while keeping "falls without player input". Add the RC check: the first `CombatEvent` that hits the RC comes at least 45 s before Defeat.
 - [ ] Update the catalogue regression tests (`catalog/tests.rs`) and any research or unlock tests that pinned 800 HP or 24,000 points.
@@ -66,43 +84,58 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
 - [ ] Bridge:
   - Add `fn reject_text(RejectReason) -> &'static str`, an exhaustive match in plain words. Examples: InsufficientResources "not enough resources"; Occupied "something is in the way"; Unexplored "you haven't explored there"; PopulationFull "population is full — build a Bunkhouse or Shelter".
   - Add a camel-case `display_name` helper.
-  - Change `format_command_result`, the placement feedback (around lines 2541–2551) and `drain_route_reject_feedback` to the spec's prefixes.
-  - For an `Occupied` placement, name the building in the way.
-  - Add `reject_text` to `placement_preview`.
-  - Update the Rust tests at about lines 3897, 3925, 3938, 4022, 4067, 4488, 4835 and 5182. Add one test that walks every `RejectReason` and asserts that no `reject_text` contains a `CamelCase` identifier.
-- [ ] `action_tile.tscn` and `frostline_hud.gd` `_build_common_tiles`: add the `Name` Label strip and set `icon_max_width` to 36. Tiles stay 86×72.
+  - Add `format_placement_reject(world, kind, anchor, reason)`, shared by `placement_preview` (new `reject_text` field) and the placement command result (around lines 2530–2572). It names a blocking building only when `building_hidden_from_local_player` is false.
+  - Change `format_command_result` and `drain_route_reject_feedback` to the spec's prefixes.
+  - Update the Rust tests at about lines 3897, 3925, 3938, 4022, 4067, 4488, 4835 and 5182.
+  - Add tests that every `RejectReason`'s `reject_text` contains no `CamelCase` identifier, and that a fog-hidden blocker is not named.
+- [ ] `action_tile.tscn` and `frostline_hud.gd` `_build_common_tiles`:
+  - Add the ~18 px `Name` strip at the top.
+  - Centre the icon vertically between the strip and the 24 px `Cost` band (`icon_max_width` 28).
+  - Fill `Name` for the build tiles and the `TrainGrid` tiles.
+  - Tiles stay 86×72.
 - [ ] `frostline_theme.tres`: give `TooltipPanel/styles/panel` its own `StyleBoxFlat` (12 px content margins).
-- [ ] `main.tscn` `HUD/CommandStatus`: add a dark `StyleBoxFlat` `normal` style, and let the width follow the text.
+- [ ] `main.tscn` `HUD/CommandStatus`: add a dark `StyleBoxFlat` `normal` style, keep the left and bottom anchoring, the 24 px height and the outline, and let the width follow the text, up to 504 px.
 - [ ] `battlefield_controller.gd`:
-  - Rebuild `PlacementPreview` as a Node3D with a footprint quad, a sprite and a ring. Ring: a `ShaderMaterial` dashed circle on a `QuadMesh` (`FACE_Y`) with radius = catalogue `range`, plus a `Label3D` "Range N".
-  - Show the ghost on `_on_build_pressed`, not only after the first mouse move.
+  - Rebuild `PlacementPreview` as a Node3D. Its `Footprint` `MeshInstance3D` sits at y = 0.02 with the existing `material_override` tints, and `_preview_box` points at it.
+  - Add the sprite and the ring: a `ShaderMaterial` dashed circle on a `QuadMesh` (`FACE_Y`) with radius = catalogue `range`, plus a `Label3D` "Range N".
+  - Show the ghost on `_on_build_pressed`.
   - Use `reject_text` on the click path.
   - Use display names in the queued, armed and "Placing X: …" strings.
-  - Cache building ranges from the catalogue.
+  - Cache building ranges.
 - [ ] `building_view.gd`: extract the static `layout_painted_sprite(sprite, width, depth, pitch)` and `sprite_pitch_degrees(viewport)`. The instance path calls them, and its behaviour does not change.
 - [ ] `frostline_hud.gd` research card: while `eta_seconds >= 5400` show "N% · R.R points/s". `smoke_helpers.research_label_eta_seconds` returns -1 in that state.
 - [ ] Smoke updates. Change exact strings to the new words; keep `begins_with` checks on the new prefixes.
-  - `combat_lifecycle_smoke_test.gd`: lines 879–965 and 2496–2499 (status strings), and 899–935 (ETA vs rate).
-  - `defenses_smoke_test.gd`: lines 684 and 690.
-  - `economy_smoke_test.gd`: lines 1553, 1561, 1975, 2875–2973 and 2895.
+  - Ghost node (`PlacementPreview` is no longer a `MeshInstance3D`):
+    - `reset_test.gd:314`, `combat_lifecycle_smoke_test.gd:2392`, and `economy_smoke_test.gd:1407, 1696, 1906` (with their `material_override` reads at 1720, 1944 and 1966) now read `PlacementPreview/Footprint`.
+    - `smoke_test.gd:1624, 1697, 1716` keep `_preview_box`.
+    - `smoke_test.gd:7240–7266` expects the footprint's new y of 0.02 instead of 0.2.
+  - `smoke_test.gd:2870–2920` `_assert_command_status_above_selection`: replace the exact `size == (504, 24)` pin with checks on left and bottom position, a 24 px height, a width between the shaped text width and 504, and an outline of at least 3. Also assert the plate stylebox.
+  - `smoke_test.gd:5340–5367` synthetic research probes: pass `rate_per_second` in each probe dict, expect the rate text for ETAs of 5,400 s or more, and keep the ETA text below that. Also update `10279–10310` and `combat_lifecycle_smoke_test.gd:899–935`.
+  - Status strings:
+    - `combat_lifecycle_smoke_test.gd` lines 879–965 and 2496–2499;
+    - `defenses_smoke_test.gd` lines 684 and 690;
+    - `economy_smoke_test.gd` lines 1553, 1561, 1975, 2875–2973 and 2895;
+    - `smoke_test.gd` lines 8754, 9841, 9927, 10049, 10466, 10644 and 10687;
+    - `underground_smoke_test.gd` line 567.
   - `smoke_test.gd`:
-    - status strings at lines 8754, 9841, 9927, 10049, 10466, 10644 and 10687;
-    - tile assertions at lines 2108–2178 (`Name` label equals the display name and fits the tile; `icon_max_width >= 36`);
+    - tile assertions at lines 2108–2178: `Name` equals the display name and fits the tile, the icon rect overlaps neither `Name` nor `Cost`, and `icon_max_width >= 28`. Check the train tiles too.
     - menu layout at lines 2236+ (unchanged geometry);
-    - research ETA probes at lines 5340–5367 and 10279–10310 (rate text above 90 minutes, ETA below);
     - the tooltip theme (a `StyleBoxFlat` with content margins of 12 or more);
-    - a ghost leg: arm a Gun Turret, and assert the sprite texture path, the ring radius of 8, valid and blocked tints, and the hidden state after Esc.
-  - `underground_smoke_test.gd`: line 567.
+    - a ghost leg: arm a Gun Turret, and assert the sprite texture path, the ring radius of 8, the valid and blocked tints, and the hidden state after Esc.
 
 ## E. Sound variety, position, mix and music
 
-- [ ] `combat_fx.gd`:
-  - Wrap combat one-shots in `AudioStreamRandomizer` (`random_pitch = 1.06`, `random_volume_offset_db = 1.5`).
-  - Change the signature to `play_cue(cue_id, at := Vector2.INF)`.
+- [ ] `combat_fx.gd` `_ready`:
+  - Set `loop` on the inner `AudioStreamOggVorbis` first (this replaces the line-84 cast).
+  - Then wrap combat one-shots in `AudioStreamRandomizer` (`random_pitch = 1.06`, `random_volume_offset_db = 1.5`).
+- [ ] `combat_fx.gd` playback:
+  - Change the signature to `play_cue(cue_id, at := Vector2.INF)`. Every `play()` sets `volume_db` from `CUES` plus `distance_db(at)`.
   - Add `listener_focus`, `listener_radius`, a pure `distance_db(at)` and `FAR_DB = -12.0`.
   - Add the `prep_theme` and `wave_theme` rows (loop, no throttle, polyphony 1).
-  - Add `set_music(phase, wave)` with a 1.5 s fade on track change, and duck by 10 dB for the horn's length inside `play_cue("wave_horn")`.
-  - `clear_all` and `stop_and_drain` also kill the music tweens.
+- [ ] `combat_fx.gd` music:
+  - `set_music(phase, wave)` drives an explicit `_music_target`. A 1.5 s fade starts only when the target changes.
+  - Fade and duck are separate tweens, both `set_ignore_time_scale(true)`. A fade kills any duck. `play_cue("wave_horn")` ducks by 10 dB for the horn's length.
+  - `clear_all` and `stop_and_drain` kill both tweens and restore every player's table `volume_db`.
 - [ ] Measure loudness. For each cue file, run `ffmpeg -nostats -i <file> -af ebur128 -f null -` and set `volume_db = tier target − file LUFS` using the spec's tiers. Record the measured LUFS and final `volume_db` in `godot/assets/audio/README.md`, replacing "In-game levels are for HPA-1108".
 - [ ] `battlefield_controller.gd`:
   - Pass the event's `Vector2(x, y)` to combat cues.
@@ -113,7 +146,13 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
     - `_players.size()` becomes 20, with `EXPECTED_CUE_STREAMS` gaining both music rows (loop true).
     - Path checks read `stream.get_stream(0)` for randomized rows. Assert that every combat one-shot is an `AudioStreamRandomizer` with `random_pitch > 1.0`.
     - Assert `distance_db(focus) == 0`, `distance_db(far gate) < distance_db(on-screen point)`, and `distance_db(map corner) >= FAR_DB`.
-    - Music during the journey: the prep theme plays in Playing before wave 1, the wave theme plays and the prep theme stops after wave 1, the track is paused in Paused, nothing plays on Result, and nothing plays after restart until START.
+    - After a duck and a `clear_all`, every player is back at its table `volume_db`.
+    - Music during the journey:
+      - the prep theme plays in Playing before wave 1;
+      - after wave 1 the smoke waits out the real-time 1.5 s fade, then the wave theme plays and the prep theme has stopped;
+      - repeated `set_music` calls during the fade do not restart it;
+      - the track is paused in Paused;
+      - nothing plays on Result, or after restart until START.
   - `smoke_test.gd` START leg: the prep theme starts after the intro closes and not during the intro.
   - `shutdown_quit_test.gd`: re-run unchanged. The drain covers the 20 players.
 
@@ -121,19 +160,21 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
 
 - [ ] `building_view.gd`:
   - Remove `MODELS` and the GLB branch.
-  - Add Wall and Gate to the painted textures, keyed by `wall_shape` (default `horizontal`), and add `set_wall_shape(shape)`.
+  - Add the static `painted_texture_path(kind, shape)` and `set_wall_shape(shape)`.
+  - The finished sprite and an unfinished site's `RiseSprite` both use the shape texture. `set_wall_shape` swaps textures in place and re-runs the rise clip and the health-bar seat, without replacing `Model`.
   - The health bar uses the sprite path.
-- [ ] `battlefield_controller.gd` `_index_views`: when the Wall/Gate id signature (count plus id sum) changes, compute shapes with the spec's neighbour rule and call `set_wall_shape`. Add a focused GDScript unit check of the rule (straight run, corner, T-junction, lone wall, E/W and N/S Gates) in the main smoke.
-- [ ] Add `godot/scripts/lost_gates.gd` as a node in `main.tscn` under the battlefield. Each frame it reconciles `GrusBridge.lost_gate_cells()` into one `gate_destroyed.png` sprite per cell. Add the bridge `#[func] lost_gate_cells()` with a Rust unit test.
-- [ ] `ruins.gd`: use the three ruin PNG sprites at 4×4 through `layout_painted_sprite`, keeping one child per rect and the same cycle order.
-- [ ] Delete `godot/assets/structures/wall.glb`, `gate.glb` and `godot/assets/winter/{collapsed_building,wrecked_vehicle,frozen_debris}.glb` (with their `.dvc` and `.import` files) once `grep` finds no references. Update `godot/assets/structures/README.md`.
+- [ ] `battlefield_controller.gd` `_index_views`: keep a signature of the live Wall/Gate view nodes (count plus sum of `get_instance_id()`), and clear it in `_clear_reset_state()`. When it changes, compute shapes with the spec's neighbour rule and call `set_wall_shape`. Add a focused GDScript unit check of the rule (straight run, corner, T-junction, lone wall, E/W and N/S Gates) in the main smoke, plus a restart check: after `restart_match`, the ring's vertical walls and corners have their shapes again.
+- [ ] Add `godot/scripts/lost_gates.gd` as a `LostGates` node in `godot/scenes/battlefield.tscn` beside `Ruins` and `FogOfWar`. Each frame it reconciles `GrusBridge.lost_gate_cells()` into one `gate_destroyed.png` sprite per cell. Add the bridge `#[func] lost_gate_cells()` with a Rust unit test.
+- [ ] `ruins.gd`: use the three ruin PNG sprites at 4×4 through `layout_painted_sprite`, delete the `ruin.scale = Vector3(cells.x, 1.0, cells.y)` line, and keep one child per rect and the same cycle order.
+- [ ] Delete `godot/assets/structures/{wall.glb,gate.glb,structure_albedo.png}` and `godot/assets/winter/{collapsed_building,wrecked_vehicle,frozen_debris}.glb` (with their `.dvc` and `.import` files) once `grep` finds no references. Update `godot/assets/structures/README.md`.
 - [ ] Smokes:
-  - `smoke_helpers.gd` `building_model_error`: every kind is painted.
+  - `smoke_helpers.gd` `building_model_error` (lines 799–891): every kind is painted, and the expected sprite comes from `BuildingView.painted_texture_path(kind, view shape)`, not `kind.to_snake_case()`. Unfinished Wall/Gate sites need `SiteSprite` + `RiseSprite`.
   - `smoke_test.gd`:
     - import checks at lines 5797–5810 and 5969–5976 become `_assert_painted_import` for the nine new PNGs;
     - delete `_assert_gate_corridor`, `_assert_wall_gate_contact` and `_assert_wall_gate_run`;
     - keep the `SMOKE_STRUCTURE_AUDIT source_bytes=editor` line, which CI greps;
-    - the ruin checks at lines 5684–5720 assert one `Sprite3D` per rect with a ruin texture and quad width = `cells.x`.
+    - lines 6012–6020 (no `Model` replacement) also cover `set_wall_shape`;
+    - the ruin checks at lines 5684–5720 assert one `Sprite3D` per rect with a ruin texture, a quad width of `cells.x` and node scale 1.
   - `economy_smoke_test.gd` `_overlay_is`: Wall/Gate sprites are WHITE.
   - `wave_smoke_test.gd` `_painted_unit_occlusion_error`: put the behind probe on the north cell edge and set the overlap threshold to what the 488 px art really covers. It must still assert depth order both ways. Do not stretch the art to pass.
   - `combat_lifecycle_smoke_test.gd` at Defeat: at least one lost Gate exists, and every `lost_gate_cells()` entry has exactly one `gate_destroyed` sprite at its cell.
@@ -142,7 +183,7 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
 
 - [ ] Update `README.md`:
   - the new research target and RC HP;
-  - repair (staffing, rate, cost);
+  - repair (staffing, interior-side slots, rate, cost);
   - the explored city at start;
   - the HUD changes;
   - audio tiers and music;
@@ -164,7 +205,7 @@ Every check runs through Bash, GitHub MCP and image inspection. There are no man
   - greedy Victory in [2,280, 2,700] s;
   - casual past wave 15 with no 60 s stretch above 10,000 Scrap;
   - the RC lasts at least 45 s from first hit to Defeat;
-  - the timelines show Gates repaired (HP rising with Scrap spent).
+  - the timelines show Gates repaired (HP rising with Scrap spent) with no builder outside the ring.
 - [ ] **Godot smokes:** stage the library, run `godot --headless --path godot --import`, then run all seven scenes (`smoke_test`, `reset_test`, `economy_smoke_test`, `combat_lifecycle_smoke_test`, `wave_smoke_test`, `defenses_smoke_test`, `underground_smoke_test`). Each must exit 0 and print its `*_OK` marker. `SMOKE_STRUCTURE_AUDIT source_bytes=editor` must still print. Re-run `shutdown_quit_test` too.
 - [ ] **Exported-build E2E:** export `Linux x86_64` and run `GRUS_E2E_BINARY=<path> cargo test -p grus-godot --features e2e --test e2e_boot --locked -- --test-threads=1` in CI. Use GitHub MCP to confirm `rust-build-lint`, `unit-tests`, `survival-balance` and `e2e` are green on the PR head.
 - [ ] **Loudness check:** a Bash one-off measures each cue file with ffmpeg `ebur128`, adds its `volume_db` from `combat_fx.gd`, and asserts all of the following:
@@ -180,7 +221,7 @@ Every check runs through Bash, GitHub MCP and image inspection. There are no man
     - Board B: a Gun Turret armed near the North Gate showing the ghost, range ring, plate and research rate.
   - Run the smoke windowed at `--resolution 1280x720` and again at `1920x1080` (four PNGs).
   - Inspect each PNG with an image MCP tool against the board image and confirm each pin:
-    - Board A pin 1: tile names. Pin 2: the tooltip's last line is inside its frame with padding. Pin 3: the dark plate with plain words.
+    - Board A pin 1: tile names, with the icon clear of name and cost. Pin 2: the tooltip's last line is inside its frame with padding. Pin 3: the dark plate with plain words.
     - Board B pin 1: Defense tile names. Pin 2: the sprite ghost on its footprint. Pin 3: the dashed ring reaching 8 cells, with a "Range 8" chip. Pin 4: the plate. Pin 5: "points/s".
 - [ ] **Screenshot check, world art:** capture at default zoom and 1920×1080:
   - the North Gate run;
@@ -188,13 +229,14 @@ Every check runs through Bash, GitHub MCP and image inspection. There are no man
   - the west (vertical) Gate;
   - a ruin cluster;
   - the city interior at Start;
-  - one lost Gate (combat lifecycle journey, Defeat frame).
+  - one lost Gate (combat lifecycle journey, Defeat frame);
+  - the ring after a restart.
 
   Inspect them via MCP and confirm:
   - painted seamless walls with no checkered film strip;
-  - correct horizontal, vertical and corner tiles;
+  - correct horizontal, vertical and corner tiles, including after a restart;
   - a gatehouse on each Gate;
   - an obvious broken-Gate sprite;
-  - textured ruins;
+  - textured 4×4 ruins;
   - no black fog inside the ring.
 - [ ] **PR record:** the PR description lists the tuning runs (lever values and measured times), every command run with its result, CI links, and the capture-to-board verdicts.
