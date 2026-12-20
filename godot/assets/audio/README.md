@@ -119,3 +119,73 @@ these lines in the game.
 
 The intro's video clips (panels 1 to 4) are in
 `godot/assets/ui/frostline/intro/video/`; their notes are in the README there.
+
+# HPA-1106 prep and wave music loops
+
+These two instrumental loops were generated on 2026-12-20 with ElevenLabs Music,
+model `eleven_music_v2_5`, instrumental on, MP3 source (48 kHz stereo). Each track
+has one take: the owner asked for one take per track to save credits, so the pick
+the ticket describes was not made between takes. The takes are in the ElevenLabs
+flow `NiHwr81GxvdNeVLCDvBv` (nodes are named after the files). Cost is the credit
+figure the flow reported for each take.
+
+| Asset | Prompt | Duration | Loop | Cost | Take |
+| --- | --- | --- | --- | --- | --- |
+| `music/prep_theme_loop.ogg` | Sparse, cold, lonely ambient cinematic score with a faint warm lift of hope. Very slow tempo around 60 BPM, minor key. Soft felt piano playing a simple low-register melody with long pauses, slow sustained cello and string pads, glassy synth pad underneath, airy and spacious. No drums. Steady even energy with no build, no climax and no ending. Gentle dynamics, no sharp hits, no heavy sub-bass. Instrumental. | 64.0 s (cut from a 96 s take) | true | 720 credits | only take |
+| `music/wave_theme_loop.ogg` | Tense, driving cinematic score at a steady 96 BPM in a minor key. Constant low frame drum and muted taiko pulse, repeating low cello and pizzicato string ostinato, dark synth pad and sparse felt piano notes, the same cold palette as a calm ambient piece. Steady even energy with no build, no climax and no ending. Room left in the midrange for gunfire and effects. No cymbal crashes, no sharp hits, no heavy sub-bass. Instrumental. | 65.0 s (cut from a 100 s take) | true | 750 credits | only take |
+
+**Neither take loops as generated.** The wave take is silent for its first 10 s and
+the prep take fades in over its first 6 s, both fade out at the end, and neither
+repeats itself, so playing a raw take end to start would drop from silence to a
+drum hit or a piano note. Each loop was cut from the steady part of its take with
+an equal-power dissolve instead. With start S, length N and dissolve length X, the
+loop is the take from S for N seconds, except that its first X seconds are the take
+at S to S+X fading in (sine curve) while the take at S+N to S+N+X, the music that
+followed the cut, fades out (cosine curve). The last sample of the loop is then
+followed by the take's own next sample, so the wrap has no waveform step, and the
+music dissolves into the opening over X seconds. S, N and X came from a search for
+the spot where the two dissolve passages sound most alike (log-mel and chroma
+distance and onset pattern), and N was then nudged so the drum hits of the two
+passages line up. N is a multiple of 128 samples on purpose: FFmpeg's native Vorbis
+encoder pads a stream to a multiple of 128 samples, and the padding would put a
+short gap at the wrap (20 to 44 samples when it was tried).
+
+| Asset | S | N | X | Samples |
+| --- | --- | --- | --- | --- |
+| `music/prep_theme_loop.ogg` | 5.995 s | 64.000 s | 5 s | 3,072,000 |
+| `music/wave_theme_loop.ogg` | 16.501 s | 64.997 s | 4 s | 3,119,872 |
+
+The OGGs were encoded from the cut loop (a 32-bit float WAV) without gain or
+filters, so the loudness is the take's own: prep -24.9 LUFS (true peak -4.9 dBFS,
+0.03% of its energy below 60 Hz), wave -20.5 LUFS (true peak -3.7 dBFS, 0.5% below
+60 Hz, 88% below 120 Hz from the low drum). In-game levels are for HPA-1108.
+
+```sh
+ffmpeg -i LOOP.wav -c:a vorbis -strict experimental -q:a 4 OUTPUT.ogg
+```
+
+Both `.import` files set `loop=true` (Godot writes `false`), so the streams repeat
+without any code. Measurements of the shipped OGGs, played end to start. The seam
+zone runs from 0.5 s before the wrap to 0.5 s after the dissolve; "percentile" says
+how rough it is next to every other stretch of the same length in the loop (near 100
+would be rougher than anywhere else, 50 is typical):
+
+| Measure | Prep | Wave |
+| --- | --- | --- |
+| Waveform step at the wrap, as a multiple of the 99th percentile sample step | 1.7 | 0.6 |
+| Seam zone, mean spectral step, percentile | 45 | 49 |
+| Seam zone, largest spectral step, percentile | 72 | 14 |
+| Seam zone, largest level step, percentile | 44 | 17 |
+| Dissolve passages, log-mel distance (median over all candidate pairs) | 10.9 dB (11.4) | 4.7 dB (9.5) |
+| Dissolve passages, chroma distance (0 = same harmony) | 0.35 | 0.03 |
+
+The wave loop's two dissolve passages are close in harmony and rhythm. The prep take
+never repeats, so its dissolve blends two different passages (a dense stretch at
+about 70 s of the take into the sparse opening); it is gradual and has no step, but
+it is a change of texture, not a repeat. A piano note also lands on the prep wrap, as
+it does in the take. The ticket asks for a listening check of each seam; Claude cannot
+listen, so these measurements stand in for it until the owner has played each loop end
+to start, on speakers and headphones. The measuring and
+cutting script (`loopkit.py`) is kept with the project files, not in this repo. The
+owner confirmed on 2026-11-28 that their ElevenLabs rights cover shipping these files
+in the game and the repository.
