@@ -4,5 +4,8 @@
   "wall_corner": "wall_corner_2.png",
   "ruin_collapsed_building": "ruin_building_2.png",
   "ruin_wrecked_vehicle": "ruin_vehicle_2.png",
-  "ruin_frozen_debris": "ruin_debris_1.png"
+  "ruin_frozen_debris": "ruin_debris_1.png",
+  "gate_horizontal": "gate_h_2.png",
+  "gate_vertical": "gate_v_3.png",
+  "gate_destroyed": "gate_destroyed_3.png"
 }
