@@ -156,6 +156,7 @@ fn frozen_movement_collapses_interpolation_and_keeps_the_order() {
             goal: GridPos::new(20, 2),
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine: None,
         });
         world.insert_resource(MatchSession { phase });
 

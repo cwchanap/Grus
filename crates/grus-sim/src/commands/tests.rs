@@ -37,6 +37,7 @@ fn test_order(map: &GridMap, waypoint: Vec2) -> MoveOrder {
         goal: map.world_to_cell(waypoint),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     }
 }
 
@@ -422,6 +423,7 @@ fn rejected_unit_keeps_its_destination_reserved_from_accepted_sibling() {
         goal: target_cell,
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
 
     let outcome = apply_player_command(
@@ -1043,6 +1045,7 @@ fn hidden_enemy_move_goal_does_not_reserve_a_visible_destination() {
         goal: GridPos::new(8, 8),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     world.insert_resource(VisibilityMap::default());
     refresh_visibility(&mut world, &map);

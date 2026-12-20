@@ -3840,6 +3840,7 @@ mod tests {
                 goal: GridPos::new(8, 8),
                 map_revision: map.revision(),
                 last_failed_replan: None,
+                confine: None,
             },
         ));
         let gathering = spawn_unit(

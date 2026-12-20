@@ -5,7 +5,7 @@ use crate::catalog::UnitKind;
 use crate::commands::RejectReason;
 use crate::economy::{WorkerTask, idle_worker_on_route_failure};
 use crate::ids::{TeamId, UnitId};
-use crate::map::{GridMap, GridPos};
+use crate::map::{Footprint, GridMap, GridPos};
 use crate::session::gameplay_active;
 
 pub const SIM_STEP_SECONDS: f32 = 0.05;
@@ -47,6 +47,9 @@ pub struct MoveOrder {
     /// re-running A* and waits for a map change instead of recomputing a
     /// path that is already known to be unreachable.
     pub last_failed_replan: Option<u64>,
+    /// When `Some`, the route stays inside this footprint: replans, the
+    /// route candidate and separation pushes all reject cells outside it.
+    pub confine: Option<Footprint>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +113,10 @@ pub fn step_movement(world: &mut World, map: &GridMap, delta_seconds: f32) {
 
         if let Some(active_order) = snapshot.order.as_ref() {
             let team = snapshot.unit.team;
+            let allowed = |cell: GridPos| {
+                map.is_traversable_for(team, cell)
+                    && active_order.confine.is_none_or(|area| area.contains(cell))
+            };
             if let Some(mut candidate_order) =
                 refresh_route(active_order, snapshot.position.current, team, map)
             {
@@ -119,11 +126,10 @@ pub fn step_movement(world: &mut World, map: &GridMap, delta_seconds: f32) {
                     snapshot.unit.speed * delta_seconds.max(0.0),
                 );
 
-                if map.is_traversable_for(team, map.world_to_cell(route_candidate)) {
+                if allowed(map.world_to_cell(route_candidate)) {
                     let separation = separation_for(snapshot, &snapshots);
                     let separated = route_candidate + separation;
-                    position.current = if map.is_traversable_for(team, map.world_to_cell(separated))
-                    {
+                    position.current = if allowed(map.world_to_cell(separated)) {
                         separated
                     } else {
                         route_candidate
@@ -147,9 +153,13 @@ pub fn step_movement(world: &mut World, map: &GridMap, delta_seconds: f32) {
                     // recorded so we do not re-run A* on every step while the
                     // map is unchanged.
                     if active_order.last_failed_replan != Some(map.revision()) {
-                        if let Some(forced_order) =
-                            compute_route(active_order.goal, snapshot.position.current, team, map)
-                        {
+                        if let Some(forced_order) = compute_route(
+                            active_order.goal,
+                            snapshot.position.current,
+                            team,
+                            map,
+                            active_order.confine,
+                        ) {
                             order = Some(forced_order);
                         } else if snapshot.active_worker_task {
                             // The worker's required route is impossible: idle
@@ -222,24 +232,32 @@ fn refresh_route(
         return Some(order.clone());
     }
 
-    compute_route(order.goal, current, team, map)
+    compute_route(order.goal, current, team, map, order.confine)
 }
 
-fn compute_route(goal: GridPos, current: Vec2, team: TeamId, map: &GridMap) -> Option<MoveOrder> {
+fn compute_route(
+    goal: GridPos,
+    current: Vec2,
+    team: TeamId,
+    map: &GridMap,
+    confine: Option<Footprint>,
+) -> Option<MoveOrder> {
     // Standing on the goal cell is arrival, not a route failure: a revision
     // replan for a unit already at its goal produces an empty path, which
     // must not record `last_failed_replan` or the unit waits out the next
     // map change for a route it already finished.
-    if map.world_to_cell(current) == goal {
+    let start = map.world_to_cell(current);
+    if start == goal && confine.is_none_or(|area| area.contains(goal)) {
         return Some(MoveOrder {
             waypoints: Vec::new(),
             next: 0,
             goal,
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine,
         });
     }
-    let path = map.find_path(team, map.world_to_cell(current), goal)?;
+    let path = map.find_path_within(team, start, goal, confine)?;
     let waypoints = path
         .into_iter()
         .skip(1)
@@ -255,6 +273,7 @@ fn compute_route(goal: GridPos, current: Vec2, team: TeamId, map: &GridMap) -> O
         goal,
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine,
     })
 }
 

@@ -569,6 +569,7 @@ fn reserved_goal_on_last_free_perimeter_cell_blocks_spawn() {
         goal: GridPos::new(29, 29),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
 
     for _ in 0..301 {

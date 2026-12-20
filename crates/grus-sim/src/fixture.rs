@@ -4,7 +4,7 @@ use crate::buildings::{Building, BuildingIndex, ConstructionState, spawn_complet
 use crate::catalog::{
     BuildingKind, ResourceKind, UnitKind, building_spec, resource_amount, unit_spec,
 };
-use crate::combat::{CombatEventTotal, CombatEvents, Health};
+use crate::combat::{CombatEventTotal, CombatEvents, Health, LostGates};
 use crate::commands::{
     PlayerCommand, UnitCommand, UnitCommandKind, UnitIndex, apply_player_command, sorted_unit_ids,
     spawn_unit,
@@ -482,6 +482,7 @@ pub fn clear_match_world(world: &mut World) {
     // Start.
     world.remove_resource::<CombatEvents>();
     world.remove_resource::<CombatEventTotal>();
+    world.remove_resource::<LostGates>();
     world.remove_resource::<WaveState>();
     // Heat dies with the match: a stale supply/demand between clear and
     // reseed would read wrong, while absence reads neutral full efficiency.

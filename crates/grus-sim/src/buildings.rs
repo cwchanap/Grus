@@ -7,17 +7,21 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::{Component, Entity, Resource, World};
 
-use crate::catalog::{BuildingKind, MAX_BUILDERS_PER_SITE, UnitKind, building_spec};
-use crate::combat::{AttackCooldown, CombatOrder, Health, with_destination};
+use crate::catalog::{
+    BuildingKind, Cost, MAX_BUILDERS_PER_SITE, REPAIR_HP_PER_BUILDER_SECOND, UnitKind,
+    building_spec, repair_hp_per_scrap, repairable,
+};
+use crate::combat::{AttackCooldown, CombatOrder, Health, LostGates, with_destination};
 use crate::commands::{
     CommandResult, RejectReason, UnitIndex, approach_slots, owned_unit_entity, release_slot,
     reserve_slot,
 };
 use crate::economy::{
     Dropoff, ResourceIndex, TeamEconomy, WorkerTask, cancel_unit_activity, is_idle_worker,
-    pick_reachable_slot_memoized, resume_source, return_worker_to_source,
+    pick_reachable_slot_memoized_within, resume_source, return_worker_to_source,
     seed_assignment_reservations, try_spend,
 };
+use crate::fixture::starting_wall_interior;
 use crate::ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};
 use crate::map::{Footprint, GridMap, GridPos, ReachabilityCache};
 use crate::movement::{MoveOrder, SimPosition, Unit};
@@ -39,6 +43,12 @@ pub struct ConstructionState {
     pub progress_seconds: f32,
     pub complete: bool,
 }
+
+/// Fractional repair healing accumulated by a damaged Wall or Gate; whole
+/// `repair_hp_per_scrap(kind)` chunks spend 1 Scrap each. Removed when the
+/// repair ends so no leftover progress can bank free HP.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct RepairProgress(pub f32);
 
 /// Stable lookup from `BuildingId` to its entity, mirroring `UnitIndex`.
 #[derive(Debug, Default, Resource)]
@@ -80,6 +90,9 @@ pub(crate) struct BuilderCensus {
     /// one census, so every candidate it assigns shares the component a
     /// failed route search already proved; it dies with the census.
     reachability: ReachabilityCache,
+    /// The confined repair search's own memo, never mixed with the
+    /// unconfined component cache above.
+    repair_reachability: ReachabilityCache,
 }
 
 impl BuilderCensus {
@@ -153,15 +166,17 @@ pub fn builder_counts(world: &mut World, team: TeamId, building: BuildingId) -> 
     )
 }
 
-/// A site already resolved against one team and confirmed owned and
-/// incomplete, with its footprint read once. Batch commands resolve their
-/// target into this value once per command and reuse it for every candidate;
-/// `assign_builder` builds one for callers that still start from an unchecked
-/// id so a stale id can never be staffed across teams.
+/// A site already resolved against one team and confirmed owned, with its
+/// footprint read once. `repair` marks a completed, repairable, damaged
+/// building staffed through the confined repair path. Batch commands resolve
+/// their target into this value once per command and reuse it for every
+/// candidate; `assign_builder` builds one for callers that still start from an
+/// unchecked id so a stale id can never be staffed across teams.
 #[derive(Clone, Copy)]
 pub(crate) struct ValidatedSite {
     id: BuildingId,
     footprint: Footprint,
+    repair: bool,
 }
 
 fn validated_site_from_entity(
@@ -185,10 +200,13 @@ fn validated_site_from_entity(
     Ok(ValidatedSite {
         id: site,
         footprint,
+        repair: false,
     })
 }
 
-fn validated_site(
+/// The automatic staffing resolver: incomplete owned construction sites plus
+/// completed, repairable, damaged Team-1 Walls and Gates (repair sites).
+fn staffable_site(
     world: &World,
     team: TeamId,
     site: BuildingId,
@@ -197,10 +215,34 @@ fn validated_site(
         .get_resource::<BuildingIndex>()
         .and_then(|index| index.entity(site))
         .ok_or(RejectReason::BuildingMissing)?;
-    validated_site_from_entity(world, team, site, entity)
+    let building = world
+        .get::<Building>(entity)
+        .ok_or(RejectReason::BuildingMissing)?;
+    if building.team != team {
+        return Err(RejectReason::NotOwned);
+    }
+    let repair = building.construction.complete;
+    if repair
+        && !(building.team == TeamId(1)
+            && repairable(building.kind)
+            && world
+                .get::<Health>(entity)
+                .is_some_and(|health| health.current < health.max))
+    {
+        return Err(RejectReason::Locked);
+    }
+    let footprint = *world
+        .get::<Footprint>(entity)
+        .ok_or(RejectReason::BuildingMissing)?;
+    Ok(ValidatedSite {
+        id: site,
+        footprint,
+        repair,
+    })
 }
 
-/// Assigns one worker to an incomplete owned site: capacity, a free
+/// Assigns one worker to a staffable owned site (an incomplete construction
+/// site or a damaged completed repair site): capacity, a free
 /// immediate-perimeter slot, then a route. Only a fully validated assignment
 /// cancels the old task; a rejection leaves the old task, its reservation, the
 /// site's progress and `Carry` untouched. The worker must not already be
@@ -228,13 +270,15 @@ pub(crate) fn assign_builder(
         .get::<Unit>(worker)
         .map(|unit| unit.team)
         .ok_or(RejectReason::UnknownUnit)?;
-    let site = validated_site(world, team, site)?;
+    let site = staffable_site(world, team, site)?;
     assign_builder_at_site(world, map, worker, site, resume, used, census)
 }
 
 /// The shared assignment body for an already validated site: capacity, a free
 /// immediate-perimeter slot, then a route, followed by the atomic task/order
 /// swap and reservation/census updates. Never re-reads or rechecks the site.
+/// Repair sites confine the worker, slots, route and its own reachability memo
+/// to the city interior.
 fn assign_builder_at_site(
     world: &mut World,
     map: &GridMap,
@@ -251,6 +295,12 @@ fn assign_builder_at_site(
         return Err(RejectReason::UnknownUnit);
     };
     let start = map.world_to_cell(position.current);
+    let confine = site.repair.then(starting_wall_interior);
+    if let Some(area) = confine
+        && !area.contains(start)
+    {
+        return Err(RejectReason::Unreachable);
+    }
     let old_task = world.get::<WorkerTask>(worker).cloned();
     let old_goal = world.get::<MoveOrder>(worker).map(|order| order.goal);
     release_slot(used, start);
@@ -263,16 +313,24 @@ fn assign_builder_at_site(
             return Err(RejectReason::Crowded);
         }
         let keys: HashSet<GridPos> = used.keys().copied().collect();
-        let candidates = approach_slots(
+        let mut candidates = approach_slots(
             map,
             site.footprint,
             &keys,
             site.footprint.perimeter_cells().len(),
         );
+        if let Some(area) = confine {
+            candidates.retain(|cell| area.contains(*cell));
+        }
         if candidates.is_empty() {
             return Err(RejectReason::Crowded);
         }
-        pick_reachable_slot_memoized(map, team, start, &candidates, &mut census.reachability)
+        let memo = if confine.is_some() {
+            &mut census.repair_reachability
+        } else {
+            &mut census.reachability
+        };
+        pick_reachable_slot_memoized_within(map, team, start, &candidates, confine, memo)
     })();
 
     match assignment {
@@ -292,6 +350,7 @@ fn assign_builder_at_site(
                     goal: slot,
                     map_revision: map.revision(),
                     last_failed_replan: None,
+                    confine,
                 });
             }
             if let Some(old) = old_task {
@@ -598,14 +657,24 @@ pub fn validate_placement(
 
 /// Claims a footprint's cells on the map: Gate cells become the
 /// human-passable flag `is_traversable_for` honours for `TeamId(1)`, every
-/// other building blocks its cells outright.
-fn claim_footprint_cells(map: &mut GridMap, kind: BuildingKind, footprint: Footprint) {
-    for cell in footprint.cells() {
+/// other building blocks its cells outright. A claimed cell is cleared from
+/// `LostGates`, so building on a destroyed Gate's cell removes its mark.
+fn claim_footprint_cells(
+    world: &mut World,
+    map: &mut GridMap,
+    kind: BuildingKind,
+    footprint: Footprint,
+) {
+    let claimed: HashSet<GridPos> = footprint.cells().into_iter().collect();
+    for cell in &claimed {
         if kind == BuildingKind::Gate {
-            map.set_gate(cell);
+            map.set_gate(*cell);
         } else {
-            map.set_blocked(cell, true);
+            map.set_blocked(*cell, true);
         }
+    }
+    if let Some(mut lost) = world.get_resource_mut::<LostGates>() {
+        lost.0.retain(|cell| !claimed.contains(cell));
     }
 }
 
@@ -711,7 +780,7 @@ pub(crate) fn apply_place_building(
     let mut construction_legs = displace_footprint_occupants(world, map, &landings);
     construction_legs.extend(retarget_footprint_goals(world, map, footprint));
 
-    claim_footprint_cells(map, kind, footprint);
+    claim_footprint_cells(world, map, kind, footprint);
     // Sites use full owning-building health from placement; construction
     // progress does not scale it.
     spawn_building(
@@ -1290,7 +1359,7 @@ pub(crate) fn step_construction_tick(
 
     // The census is transient and derives every count from live tasks.
     let census = BuilderCensus::new(world);
-    let buildings: Vec<(Entity, BuildingId, BuildingKind, TeamId, ConstructionState)> = {
+    let mut buildings: Vec<(Entity, BuildingId, BuildingKind, TeamId, ConstructionState)> = {
         let mut query = world.query::<(Entity, &Building)>();
         query
             .iter(world)
@@ -1305,10 +1374,61 @@ pub(crate) fn step_construction_tick(
             })
             .collect()
     };
+    buildings.sort_by_key(|(_, id, _, _, _)| *id);
 
     let mut completions = Vec::new();
+    let mut finished_repairs: HashSet<BuildingId> = HashSet::new();
     for (building_entity, id, kind, team, state) in buildings {
         if state.complete {
+            if team != TeamId(1) || !repairable(kind) {
+                continue;
+            }
+            let Some(health) = world.get::<Health>(building_entity).copied() else {
+                continue;
+            };
+            if health.current >= health.max {
+                if world.get::<RepairProgress>(building_entity).is_some() {
+                    world.entity_mut(building_entity).remove::<RepairProgress>();
+                    if census.assigned(team, id) > 0 {
+                        finished_repairs.insert(id);
+                    }
+                }
+                continue;
+            }
+            let working = census.working(team, id).min(MAX_BUILDERS_PER_SITE);
+            if working == 0 {
+                continue;
+            }
+            let mut progress = world
+                .get::<RepairProgress>(building_entity)
+                .map_or(0.0, |repair| repair.0)
+                + REPAIR_HP_PER_BUILDER_SECOND * working as f32 * seconds;
+            let hp_per_scrap = repair_hp_per_scrap(kind);
+            let scrap_cost = Cost {
+                scrap: 1,
+                ..Cost::default()
+            };
+            let mut current = health.current;
+            let mut failed_payment = false;
+            while current < health.max && progress >= hp_per_scrap as f32 {
+                if !try_spend(world, team, scrap_cost) {
+                    failed_payment = true;
+                    break;
+                }
+                progress -= hp_per_scrap as f32;
+                current = current.saturating_add(hp_per_scrap).min(health.max);
+            }
+            if let Some(mut state) = world.get_mut::<Health>(building_entity) {
+                state.current = current;
+            }
+            if failed_payment || current >= health.max {
+                world.entity_mut(building_entity).remove::<RepairProgress>();
+                finished_repairs.insert(id);
+            } else {
+                world
+                    .entity_mut(building_entity)
+                    .insert(RepairProgress(progress));
+            }
             continue;
         }
         let working = census.working(team, id).min(MAX_BUILDERS_PER_SITE);
@@ -1325,18 +1445,20 @@ pub(crate) fn step_construction_tick(
         }
     }
 
-    if !completions.is_empty() {
+    if !completions.is_empty() || !finished_repairs.is_empty() {
         // Mark and grant every completion before any release, so grants happen
         // exactly once and a finishing worker cannot be handed to a site that
         // completes on the same tick.
-        let completed: HashSet<BuildingId> = completions.iter().map(|(_, id, _, _)| *id).collect();
+        let mut released: HashSet<BuildingId> =
+            completions.iter().map(|(_, id, _, _)| *id).collect();
         for (building_entity, _, kind, team) in completions {
             if let Some(mut building) = world.get_mut::<Building>(building_entity) {
                 building.construction.complete = true;
             }
             grant_completion(world, building_entity, kind, team);
         }
-        release_completed_sites(world, map, &completed);
+        released.extend(finished_repairs);
+        release_completed_sites(world, map, &released);
     }
 
     if sweep_due {
@@ -1344,10 +1466,11 @@ pub(crate) fn step_construction_tick(
     }
 }
 
-/// Clears every construction assignment referencing a completed site, then
-/// releases each worker — walking or working — to another site or its
-/// remembered gathering source in stable `UnitId` order. Clearing all first
-/// frees the soon-replaced goals before the shared reservation map is seeded.
+/// Clears every construction assignment referencing a completed construction
+/// or finished repair site, then releases each worker — walking or working —
+/// to another site or its remembered gathering source in stable `UnitId`
+/// order. Clearing all first frees the soon-replaced goals before the shared
+/// reservation map is seeded.
 fn release_completed_sites(world: &mut World, map: &GridMap, completed: &HashSet<BuildingId>) {
     let mut releases: Vec<(UnitId, Entity, TeamId, Option<ResourceId>)> = Vec::new();
     {
@@ -1383,14 +1506,18 @@ fn release_completed_sites(world: &mut World, map: &GridMap, completed: &HashSet
 /// explicit move/combat order. A full site is skipped before any candidate
 /// scan, and the shared assignment helper tests approach slots before A*, so a
 /// batch with no room or no free perimeter cell runs no path search at all.
+/// The repair pass then visits damaged Team-1 Walls and Gates in `BuildingId`
+/// order, taking idle workers first and then gatherers, skipping sites while
+/// the team has no Scrap.
 fn sweep_idle_workers(world: &mut World, map: &GridMap) {
-    let sites = incomplete_sites_in_id_order(world);
-    if sites.is_empty() {
+    let construction_sites = incomplete_sites_in_id_order(world);
+    let repair_sites = repair_sites_in_id_order(world);
+    if construction_sites.is_empty() && repair_sites.is_empty() {
         return;
     }
     let mut census = BuilderCensus::new(world);
     let mut used_by_team: HashMap<TeamId, HashMap<GridPos, usize>> = HashMap::new();
-    for (site, team, footprint) in sites {
+    for (site, team, footprint) in construction_sites {
         if !census.has_room(team, site) {
             continue;
         }
@@ -1409,6 +1536,36 @@ fn sweep_idle_workers(world: &mut World, map: &GridMap) {
             let _ = assign_builder(world, map, entity, site, None, used, &mut census);
         }
     }
+    for (site, team, footprint) in repair_sites {
+        if team_scrap(world, team) == 0 || !census.has_room(team, site) {
+            continue;
+        }
+        for entity in auto_staff_candidates(world, team, footprint, false) {
+            if !census.has_room(team, site) {
+                break;
+            }
+            // An earlier site in this sweep may already have taken the worker;
+            // gatherers are valid repair candidates, so only skip builders.
+            if matches!(
+                world.get::<WorkerTask>(entity),
+                Some(WorkerTask::ToConstruction { .. } | WorkerTask::Constructing { .. })
+            ) {
+                continue;
+            }
+            let used = used_by_team
+                .entry(team)
+                .or_insert_with(|| seed_assignment_reservations(world, map, team, &[]));
+            let resume = resume_source(world, entity);
+            let _ = assign_builder(world, map, entity, site, resume, used, &mut census);
+        }
+    }
+}
+
+fn team_scrap(world: &World, team: TeamId) -> u32 {
+    world
+        .get_resource::<TeamEconomy>()
+        .and_then(|economy| economy.0.get(&team))
+        .map_or(0, |state| state.stockpile.scrap)
 }
 
 /// Every incomplete site with its owner and footprint, ordered by stable
@@ -1423,6 +1580,33 @@ fn incomplete_sites_in_id_order(world: &World) -> Vec<(BuildingId, TeamId, Footp
         .filter_map(|(id, entity)| {
             let building = world.get::<Building>(*entity)?;
             if building.construction.complete {
+                return None;
+            }
+            Some((*id, building.team, *world.get::<Footprint>(*entity)?))
+        })
+        .collect();
+    sites.sort_by_key(|(id, _, _)| *id);
+    sites
+}
+
+/// Every completed, repairable, damaged Team-1 building with its owner and
+/// footprint, ordered by stable `BuildingId` — the sweep's repair sites.
+fn repair_sites_in_id_order(world: &World) -> Vec<(BuildingId, TeamId, Footprint)> {
+    let Some(index) = world.get_resource::<BuildingIndex>() else {
+        return Vec::new();
+    };
+    let mut sites: Vec<(BuildingId, TeamId, Footprint)> = index
+        .iter()
+        .filter_map(|(id, entity)| {
+            let building = world.get::<Building>(*entity)?;
+            if building.team != TeamId(1)
+                || !building.construction.complete
+                || !repairable(building.kind)
+            {
+                return None;
+            }
+            let health = world.get::<Health>(*entity)?;
+            if health.current >= health.max {
                 return None;
             }
             Some((*id, building.team, *world.get::<Footprint>(*entity)?))
@@ -1487,7 +1671,7 @@ pub fn spawn_completed_building(
     }
 
     let id = world.resource_mut::<IdAllocator>().allocate_building();
-    claim_footprint_cells(map, kind, footprint);
+    claim_footprint_cells(world, map, kind, footprint);
     let entity = spawn_building(
         world,
         id,

@@ -419,6 +419,7 @@ fn apply_unit_command(
                         goal,
                         map_revision: map.revision(),
                         last_failed_replan: None,
+                        confine: None,
                     });
                 }
                 world.entity_mut(entity).insert(CombatOrder::AttackMove {
@@ -571,6 +572,7 @@ fn apply_unit_command(
                         goal: slot,
                         map_revision: map.revision(),
                         last_failed_replan: None,
+                        confine: None,
                     });
                 }
                 outcome.accepted_units.push(id);
@@ -621,6 +623,7 @@ pub(crate) fn assign_move_toward(
             goal,
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine: None,
         });
     }
     Some(goal)

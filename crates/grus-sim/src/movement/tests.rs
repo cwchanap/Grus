@@ -24,6 +24,7 @@ fn test_order(map: &GridMap, waypoint: Vec2) -> MoveOrder {
         goal: map.world_to_cell(waypoint),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     }
 }
 
@@ -96,6 +97,7 @@ fn human_replans_and_moves_from_inside_a_gate() {
         goal,
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     map.set_blocked(GridPos::new(0, 0), true);
 
@@ -166,6 +168,7 @@ fn blocked_cached_step_replans_around_obstacle() {
         goal: GridPos::new(3, 1),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
 
     step_movement(&mut world, &map, SIM_STEP_SECONDS);
@@ -221,6 +224,7 @@ fn failed_forced_replan_waits_for_map_change_instead_of_recomputing() {
         goal: GridPos::new(5, 5),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     let failed_revision = map.revision();
 
@@ -292,6 +296,7 @@ fn failed_revision_replan_preserves_order_until_route_reopens() {
         goal,
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
 
     // An occupancy change walls the unit in: the revision bumps and the
@@ -560,6 +565,7 @@ fn a_replan_while_standing_on_the_goal_completes_instead_of_failing() {
         goal: cell,
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     map.set_blocked(GridPos::new(0, 0), true);
 
@@ -573,4 +579,165 @@ fn a_replan_while_standing_on_the_goal_completes_instead_of_failing() {
         world.get::<SimPosition>(entity).unwrap().current,
         map.cell_center(cell),
     );
+}
+
+#[test]
+fn confined_move_order_replans_inside_the_area_and_preserves_its_confine() {
+    let mut world = World::new();
+    let mut map = GridMap::new(10, 6);
+    let area = Footprint::new(GridPos::new(1, 1), 8, 3);
+    let start = GridPos::new(1, 2);
+    let goal = GridPos::new(8, 2);
+    let entity = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        map.cell_center(start),
+        UnitKind::Worker,
+        6.0,
+    );
+    let order = compute_route(goal, map.cell_center(start), TeamId(1), &map, Some(area))
+        .expect("confined route");
+    assert_eq!(order.confine, Some(area));
+    assert!(
+        order
+            .waypoints
+            .iter()
+            .all(|point| area.contains(map.world_to_cell(*point)))
+    );
+    let arrived = compute_route(
+        GridPos::new(2, 2),
+        map.cell_center(GridPos::new(2, 2)),
+        TeamId(1),
+        &map,
+        Some(area),
+    )
+    .expect("standing on a confined goal is arrival");
+    assert!(arrived.waypoints.is_empty());
+    assert_eq!(arrived.confine, Some(area));
+    assert!(
+        compute_route(
+            GridPos::new(0, 0),
+            map.cell_center(GridPos::new(0, 0)),
+            TeamId(1),
+            &map,
+            Some(area),
+        )
+        .is_none(),
+        "a goal outside the confine is rejected even when standing on it"
+    );
+    world.entity_mut(entity).insert(order);
+
+    // Walk a few ticks, then block the next column cell: the revision replan
+    // must detour while staying inside `area`.
+    for _ in 0..8 {
+        step_movement(&mut world, &map, SIM_STEP_SECONDS);
+    }
+    let before = map.world_to_cell(world.get::<SimPosition>(entity).unwrap().current);
+    assert!(area.contains(before));
+    map.set_blocked(GridPos::new(before.x + 1, before.y), true);
+    step_movement(&mut world, &map, SIM_STEP_SECONDS);
+    let replanned = world.get::<MoveOrder>(entity).expect("replanned order");
+    assert_eq!(replanned.confine, Some(area));
+    assert_eq!(replanned.map_revision, map.revision());
+    assert!(
+        replanned
+            .waypoints
+            .iter()
+            .all(|point| area.contains(map.world_to_cell(*point)))
+    );
+    for _ in 0..200 {
+        step_movement(&mut world, &map, SIM_STEP_SECONDS);
+        let cell = map.world_to_cell(world.get::<SimPosition>(entity).unwrap().current);
+        assert!(
+            area.contains(cell),
+            "confined unit left the area at {cell:?}"
+        );
+        if world.get::<MoveOrder>(entity).is_none() {
+            break;
+        }
+    }
+    assert_vec2_near(
+        world.get::<SimPosition>(entity).unwrap().current,
+        map.cell_center(goal),
+    );
+}
+
+#[test]
+fn confined_route_step_and_separation_reject_cells_outside_the_area() {
+    let mut world = World::new();
+    let map = GridMap::new(8, 6);
+    let area = Footprint::new(GridPos::new(1, 1), 4, 4);
+    let entity = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        Vec2::new(1.1, 2.5),
+        UnitKind::Worker,
+        6.0,
+    );
+    // A stale cached route whose next waypoint lies outside the area: the
+    // route step rejects it and the forced replan stays confined.
+    world.entity_mut(entity).insert(MoveOrder {
+        waypoints: vec![
+            map.cell_center(GridPos::new(0, 2)),
+            map.cell_center(GridPos::new(3, 2)),
+        ],
+        next: 0,
+        goal: GridPos::new(3, 2),
+        map_revision: map.revision(),
+        last_failed_replan: None,
+        confine: Some(area),
+    });
+    step_movement(&mut world, &map, SIM_STEP_SECONDS);
+    let order = world.get::<MoveOrder>(entity).expect("replanned order");
+    assert_eq!(order.confine, Some(area));
+    assert!(
+        order
+            .waypoints
+            .iter()
+            .all(|point| area.contains(map.world_to_cell(*point))),
+        "the route step left the area: {:?}",
+        order.waypoints
+    );
+    let cell = map.world_to_cell(world.get::<SimPosition>(entity).unwrap().current);
+    assert!(
+        area.contains(cell),
+        "unit stepped outside the area: {cell:?}"
+    );
+
+    // Separation from a neighbour inside the area would push the unit into
+    // the out-of-area cell (0, 1); the confined separation check rejects it.
+    let mut sep_world = World::new();
+    let sep_map = GridMap::new(6, 4);
+    let sep_area = Footprint::new(GridPos::new(1, 1), 3, 2);
+    let mover = spawn_unit(
+        &mut sep_world,
+        UnitId(1),
+        TeamId(1),
+        Vec2::new(1.05, 1.5),
+        UnitKind::Worker,
+        0.0,
+    );
+    spawn_unit(
+        &mut sep_world,
+        UnitId(2),
+        TeamId(1),
+        Vec2::new(1.09, 1.5),
+        UnitKind::Worker,
+        0.0,
+    );
+    let goal = GridPos::new(1, 1);
+    sep_world.entity_mut(mover).insert(MoveOrder {
+        waypoints: vec![sep_map.cell_center(goal)],
+        next: 0,
+        goal,
+        map_revision: sep_map.revision(),
+        last_failed_replan: None,
+        confine: Some(sep_area),
+    });
+    step_movement(&mut sep_world, &sep_map, SIM_STEP_SECONDS);
+    let position = sep_world.get::<SimPosition>(mover).unwrap().current;
+    assert_eq!(position, Vec2::new(1.05, 1.5));
+    assert!(sep_area.contains(sep_map.world_to_cell(position)));
 }

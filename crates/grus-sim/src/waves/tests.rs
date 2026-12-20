@@ -2469,6 +2469,7 @@ fn sealed_wave_100_launch_on_the_starting_wall_bounds_path_searches() {
                 goal: freed_goal,
                 map_revision: blocked_revision,
                 last_failed_replan: None,
+                confine: None,
             });
             blocked.push(source);
             source

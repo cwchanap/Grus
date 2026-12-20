@@ -34,7 +34,7 @@ pub use catalog::{
 };
 pub use combat::{
     AttackCooldown, CombatEvent, CombatEventTotal, CombatEvents, CombatOrder, CombatTarget, Health,
-    resolve_target, step_combat, target_eligible,
+    LostGates, resolve_target, step_combat, target_eligible,
 };
 pub use commands::{
     CommandResult, PlayerCommand, RejectReason, UnitCommand, UnitCommandKind, UnitIndex,

@@ -241,3 +241,86 @@ fn humans_cross_gate_intermediate_cells_but_both_teams_stop_at_walls() {
         );
     }
 }
+
+/// `find_path_within(.., None)` delegates to the same unconfined search as
+/// `find_path` on every existing pathing scenario.
+#[test]
+fn find_path_within_none_matches_find_path_on_existing_pathing_scenarios() {
+    let mut blocked = GridMap::new(8, 8);
+    blocked.set_blocked(GridPos::new(2, 2), true);
+    for (start, goal) in [
+        (GridPos::new(2, 2), GridPos::new(6, 6)),
+        (GridPos::new(0, 0), GridPos::new(2, 2)),
+        (GridPos::new(0, 0), GridPos::new(6, 6)),
+    ] {
+        assert_eq!(
+            blocked.find_path(TeamId(1), start, goal),
+            blocked.find_path_within(TeamId(1), start, goal, None)
+        );
+    }
+
+    let mut gated = GridMap::new(5, 3);
+    let gate = GridPos::new(2, 1);
+    let start = GridPos::new(2, 0);
+    let goal = GridPos::new(2, 2);
+    for x in 0..5 {
+        if x != gate.x {
+            gated.set_blocked(GridPos::new(x, 1), true);
+        }
+    }
+    gated.set_gate(gate);
+    for team in [TeamId(1), TeamId(2)] {
+        for (from, to) in [(gate, goal), (start, gate), (start, goal)] {
+            assert_eq!(
+                gated.find_path(team, from, to),
+                gated.find_path_within(team, from, to, None)
+            );
+        }
+    }
+}
+
+#[test]
+fn find_path_within_and_reachable_until_within_confine_expansion_to_the_area() {
+    let mut map = GridMap::new(5, 5);
+    let area = Footprint::new(GridPos::new(1, 1), 3, 3);
+    for y in 1..=3 {
+        map.set_blocked(GridPos::new(2, y), true);
+    }
+    let start = GridPos::new(1, 2);
+    let goal = GridPos::new(3, 2);
+    assert!(
+        map.find_path(TeamId(1), start, goal).is_some(),
+        "the unconfined route detours outside the area"
+    );
+    assert_eq!(
+        map.find_path_within(TeamId(1), start, goal, Some(area)),
+        None,
+        "the confined route cannot leave the area"
+    );
+    assert_eq!(
+        map.find_path_within(TeamId(1), start, GridPos::new(0, 0), Some(area)),
+        None,
+        "a goal outside the area is rejected"
+    );
+    assert_eq!(
+        map.find_path_within(TeamId(1), GridPos::new(0, 0), start, Some(area)),
+        None,
+        "a start outside the area is rejected"
+    );
+    let reached = map.reachable_until_within(TeamId(1), start, Some(area), |_| false);
+    assert!(
+        !reached.is_empty() && reached.keys().all(|cell| area.contains(*cell)),
+        "the confined flood visits only cells inside the area"
+    );
+    assert!(
+        map.reachable_until_within(TeamId(1), GridPos::new(0, 0), Some(area), |_| false)
+            .is_empty(),
+        "a flood outside the area is empty"
+    );
+
+    map.set_blocked(GridPos::new(2, 2), false);
+    let path = map
+        .find_path_within(TeamId(1), start, goal, Some(area))
+        .expect("opening the middle cell reconnects the confined route");
+    assert!(path.iter().all(|cell| area.contains(*cell)));
+}

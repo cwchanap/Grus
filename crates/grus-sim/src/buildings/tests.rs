@@ -8,9 +8,11 @@ use crate::commands::{
 };
 use crate::economy::{
     Carry, GatherProgress, LastRouteReject, ResourceIndex, ResourceSource, ResourceStockpile,
-    TeamEconomy, spawn_resource_source,
+    TeamEconomy, pick_reachable_slot_memoized, spawn_resource_source,
 };
-use crate::fixture::clear_match_world;
+use crate::fixture::{
+    MapFixture, clear_match_world, seed_survival, starting_wall_gates, starting_wall_interior,
+};
 use crate::heat::HeatState;
 use crate::ids::IdAllocator;
 use crate::movement::{SIM_STEP_SECONDS, step_movement};
@@ -189,6 +191,7 @@ fn gate_placement_routes_humans_and_replans_aliens_until_destruction() {
                 goal: slot,
                 map_revision: map.revision(),
                 last_failed_replan: None,
+                confine: None,
             });
             entity
         })
@@ -1990,6 +1993,7 @@ fn resume_batch_restores_a_rejected_candidates_claim_before_the_next() {
         goal: only_slot,
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     let next = spawn_test_worker(&mut world, 3, Vec2::new(35.5, 35.5), WorkerTask::Idle);
 
@@ -2076,6 +2080,7 @@ fn completion_releases_en_route_builders_in_unit_id_order() {
             goal: walker_slot,
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine: None,
         },
     ));
     let active_entity = world.resource::<BuildingIndex>().entity(active).unwrap();
@@ -2456,6 +2461,7 @@ fn unexplored_footprint_rejects_unexplored_never_occupied() {
         goal: GridPos::new(25, 11),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     reveal(&mut world, &map);
     assert!(
@@ -2564,6 +2570,7 @@ fn hidden_enemy_goal_inside_footprint_is_retargeted_on_acceptance() {
         goal: GridPos::new(14, 11),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
 
     assert!(validate_placement(&world, &map, TeamId(1), BuildingKind::Bunkhouse, anchor).is_ok());
@@ -2619,6 +2626,7 @@ fn hidden_enemy_goal_on_visible_ground_does_not_reject_placement() {
         goal: GridPos::new(14, 11),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     assert!(!visible_to(&world, TeamId(1), GridPos::new(50, 50)));
 
@@ -2688,6 +2696,7 @@ fn hidden_attack_move_destination_retargets_with_the_route() {
         goal: GridPos::new(14, 11),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     world.entity_mut(enemy).insert(CombatOrder::AttackMove {
         destination: GridPos::new(14, 11),
@@ -3155,6 +3164,7 @@ fn placement_rejects_a_footprint_over_a_reserved_goal() {
         goal: GridPos::new(13, 10),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
 
     let result = apply_player_command(
@@ -3197,6 +3207,7 @@ fn own_move_goal_reserves_the_footprint() {
         goal: anchor,
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
 
     let result = apply_player_command(
@@ -4259,6 +4270,7 @@ fn retargeted_construction_goals_use_the_committed_map() {
                 goal: slot,
                 map_revision: map.revision(),
                 last_failed_replan: None,
+                confine: None,
             },
         ));
     }
@@ -4559,6 +4571,7 @@ fn placement_retargets_a_hidden_workers_task_slot_off_the_footprint() {
             goal: slot,
             map_revision: revision,
             last_failed_replan: None,
+            confine: None,
         }),
     );
     assert!(site_footprint.is_immediately_adjacent(slot));
@@ -5256,6 +5269,7 @@ fn destruction_releases_builders_to_site_source_and_idle_in_unit_id_order() {
                 goal,
                 map_revision: map.revision(),
                 last_failed_replan: None,
+                confine: None,
             });
         }
     }
@@ -5427,6 +5441,7 @@ fn failed_construction_release_sees_a_later_movers_writeback() {
         goal: destination,
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
 
     let active_slot = match world.get::<WorkerTask>(builder) {
@@ -5521,6 +5536,7 @@ fn failed_construction_routes_release_in_unit_id_order() {
             goal,
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine: None,
         });
     }
     for goal in blocked_goals {
@@ -6007,6 +6023,7 @@ fn idle_sweep_never_steals_gatherers_or_explicit_moves() {
         goal,
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
 
     let base = map.path_call_count();
@@ -6488,4 +6505,1106 @@ fn placement_rejects_before_spending_when_a_hidden_occupant_has_nowhere_to_land(
         "the hidden unit keeps its cell"
     );
     assert!(map.is_walkable(anchor), "the unit's cell was never blocked");
+}
+
+// ---- Automatic repair ----------------------------------------------------
+
+/// A bare battlefield grid plus a Team-1 economy holding `scrap` — the
+/// focused repair fixture.
+fn repair_test_world(scrap: u32) -> (World, GridMap) {
+    let mut world = World::new();
+    let mut economy = TeamEconomy::default();
+    economy.insert_team(
+        TeamId(1),
+        ResourceStockpile {
+            scrap,
+            ..ResourceStockpile::default()
+        },
+    );
+    world.insert_resource(economy);
+    world.insert_resource(IdAllocator::new(1, 1, 1));
+    (world, MapFixture::battlefield().map)
+}
+
+fn survival_ring_world() -> (World, GridMap) {
+    let fixture = MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    seed_survival(&mut world, &mut map, &fixture);
+    (world, map)
+}
+
+/// A walkable 1×1 cell well inside the city interior whose whole perimeter
+/// is walkable interior ground.
+fn open_interior_site(map: &GridMap) -> GridPos {
+    let interior = starting_wall_interior();
+    for y in (interior.anchor.y + 10)..(interior.anchor.y + i32::from(interior.height) - 10) {
+        for x in (interior.anchor.x + 10)..(interior.anchor.x + i32::from(interior.width) - 10) {
+            let cell = GridPos::new(x, y);
+            let perimeter = Footprint::new(cell, 1, 1).perimeter_cells();
+            if map.is_walkable(cell)
+                && perimeter
+                    .iter()
+                    .all(|candidate| map.is_walkable(*candidate) && interior.contains(*candidate))
+            {
+                return cell;
+            }
+        }
+    }
+    panic!("no open interior site");
+}
+
+fn spawn_damaged_completed(
+    world: &mut World,
+    map: &mut GridMap,
+    kind: BuildingKind,
+    anchor: GridPos,
+    current: u32,
+) -> (BuildingId, Entity) {
+    let id = spawn_completed_building(world, map, TeamId(1), kind, anchor);
+    let entity = world
+        .resource::<BuildingIndex>()
+        .entity(id)
+        .expect("completed building indexed");
+    world.get_mut::<Health>(entity).unwrap().current = current;
+    (id, entity)
+}
+
+fn building_at_cell(world: &World, cell: GridPos) -> (BuildingId, Entity) {
+    let index = world.resource::<BuildingIndex>();
+    for (id, entity) in index.iter() {
+        if world
+            .get::<Footprint>(*entity)
+            .is_some_and(|footprint| footprint.anchor == cell)
+        {
+            return (*id, *entity);
+        }
+    }
+    panic!("no building at {cell:?}");
+}
+
+fn damage_building(world: &mut World, entity: Entity, current: u32) {
+    world
+        .get_mut::<Health>(entity)
+        .expect("building health")
+        .current = current;
+}
+
+fn assert_repair_stays_inside(world: &World, map: &GridMap, site: BuildingId, interior: Footprint) {
+    for (_, entity) in world.resource::<UnitIndex>().iter() {
+        let cell = map.world_to_cell(
+            world
+                .get::<SimPosition>(*entity)
+                .expect("indexed unit position")
+                .current,
+        );
+        assert!(
+            interior.contains(cell),
+            "Team-1 worker cell {cell:?} left the city interior"
+        );
+        let assigned = matches!(
+            world.get::<WorkerTask>(*entity),
+            Some(
+                WorkerTask::ToConstruction { building, .. }
+                    | WorkerTask::Constructing { building, .. }
+            ) if *building == site
+        );
+        if assigned && let Some(order) = world.get::<MoveOrder>(*entity) {
+            assert_eq!(
+                order.confine,
+                Some(interior),
+                "repair MoveOrder must carry the city-interior confine"
+            );
+        }
+    }
+}
+
+/// Drives one staffed repair to full health, asserting every tick that every
+/// builder's actual cell stays inside the interior. Returns `(walked,
+/// arrived)`.
+fn drive_confined_repair(
+    world: &mut World,
+    map: &GridMap,
+    site: BuildingId,
+    interior: Footprint,
+) -> (bool, bool) {
+    let mut walking = false;
+    let mut arrived = false;
+    for _ in 0..1500 {
+        step_movement(world, map, SIM_STEP_SECONDS);
+        step_construction(world, map, SIM_STEP_SECONDS);
+        assert_repair_stays_inside(world, map, site, interior);
+        for id in assigned_builders(world, site) {
+            let entity = world.resource::<UnitIndex>().entity(id).unwrap();
+            match world.get::<WorkerTask>(entity) {
+                Some(WorkerTask::ToConstruction { .. }) => walking = true,
+                Some(WorkerTask::Constructing { .. }) => arrived = true,
+                _ => {}
+            }
+        }
+        let entity = world.resource::<BuildingIndex>().entity(site).unwrap();
+        let health = *world.get::<Health>(entity).unwrap();
+        if health.current == health.max && assigned_builders(world, site).is_empty() {
+            return (walking, arrived);
+        }
+    }
+    panic!("confined repair of {site:?} did not finish in 1500 ticks");
+}
+
+fn run_ring_repair_case(site_cell: GridPos) {
+    let (mut world, map) = survival_ring_world();
+    let idle_workers = world
+        .resource::<UnitIndex>()
+        .iter()
+        .filter(|(_, entity)| world.get::<WorkerTask>(**entity) == Some(&WorkerTask::Idle))
+        .count();
+    assert_eq!(idle_workers, 4, "four builders are available");
+    let (site, entity) = building_at_cell(&world, site_cell);
+    let max = world.get::<Health>(entity).unwrap().max;
+    damage_building(&mut world, entity, max - 20);
+    let interior = starting_wall_interior();
+    step_construction_tick(&mut world, &map, 0.0, true);
+    assert!(
+        !assigned_builders(&world, site).is_empty(),
+        "repair site {site:?} at {site_cell:?} was not staffed"
+    );
+    let (walked, arrived) = drive_confined_repair(&mut world, &map, site, interior);
+    assert!(walked, "no builder walked to {site:?}");
+    assert!(arrived, "no builder arrived at {site:?}");
+    let entity = world.resource::<BuildingIndex>().entity(site).unwrap();
+    let health = *world.get::<Health>(entity).unwrap();
+    assert_eq!(
+        health.current, max,
+        "repair site {site:?} did not heal fully"
+    );
+}
+
+#[test]
+fn north_gate_and_west_gate_repair_builders_stay_inside_the_city_interior() {
+    let gates = starting_wall_gates();
+    run_ring_repair_case(gates[0]); // North Gate
+    run_ring_repair_case(gates[2]); // West Gate
+}
+
+#[test]
+fn ring_corner_repair_builders_stay_inside_the_city_interior() {
+    let interior = starting_wall_interior();
+    let corner = GridPos::new(interior.anchor.x - 1, interior.anchor.y - 1);
+    run_ring_repair_case(corner);
+}
+
+#[test]
+fn breach_adjacent_wall_repair_builders_stay_inside_the_city_interior() {
+    let (mut world, mut map) = survival_ring_world();
+    let north_gate = starting_wall_gates()[0];
+    let (_, gate_entity) = building_at_cell(&world, north_gate);
+    destroy_building(&mut world, &mut map, gate_entity);
+    assert!(
+        map.is_walkable(north_gate),
+        "the destroyed Gate opens its breach cell"
+    );
+    let wall_cell = GridPos::new(north_gate.x + 1, north_gate.y);
+    let (wall, wall_entity) = building_at_cell(&world, wall_cell);
+    assert_eq!(
+        world.get::<Building>(wall_entity).unwrap().kind,
+        BuildingKind::Wall
+    );
+    let max = world.get::<Health>(wall_entity).unwrap().max;
+    damage_building(&mut world, wall_entity, max - 20);
+    let interior = starting_wall_interior();
+    step_construction_tick(&mut world, &map, 0.0, true);
+    assert!(
+        !assigned_builders(&world, wall).is_empty(),
+        "the wall beside the breach was not staffed"
+    );
+    let (walked, arrived) = drive_confined_repair(&mut world, &map, wall, interior);
+    assert!(
+        walked && arrived,
+        "the breach-adjacent wall repair did not run"
+    );
+    let health = *world.get::<Health>(wall_entity).unwrap();
+    assert_eq!(health.current, max);
+}
+
+#[test]
+fn repair_replan_mid_walk_stays_inside_the_city_interior() {
+    let (mut world, mut map) = survival_ring_world();
+    let gate_cell = starting_wall_gates()[0];
+    let (site, site_entity) = building_at_cell(&world, gate_cell);
+    let max = world.get::<Health>(site_entity).unwrap().max;
+    damage_building(&mut world, site_entity, max - 40);
+    let interior = starting_wall_interior();
+    step_construction_tick(&mut world, &map, 0.0, true);
+    assert!(!assigned_builders(&world, site).is_empty());
+
+    for _ in 0..10 {
+        step_movement(&mut world, &map, SIM_STEP_SECONDS);
+        step_construction(&mut world, &map, SIM_STEP_SECONDS);
+        assert_repair_stays_inside(&world, &map, site, interior);
+    }
+
+    let occupied: HashSet<GridPos> = world
+        .resource::<UnitIndex>()
+        .iter()
+        .flat_map(|(_, entity)| {
+            let mut cells = Vec::new();
+            if let Some(position) = world.get::<SimPosition>(*entity) {
+                cells.push(map.world_to_cell(position.current));
+            }
+            if let Some(order) = world.get::<MoveOrder>(*entity) {
+                cells.push(order.goal);
+            }
+            cells
+        })
+        .collect();
+    let mut blocker = None;
+    'outer: for (_, entity) in world.resource::<UnitIndex>().iter() {
+        let Some(WorkerTask::ToConstruction { building, .. }) = world.get::<WorkerTask>(*entity)
+        else {
+            continue;
+        };
+        if *building != site {
+            continue;
+        }
+        let Some(order) = world.get::<MoveOrder>(*entity) else {
+            continue;
+        };
+        for waypoint in order.waypoints.iter().skip(order.next + 2) {
+            let cell = map.world_to_cell(*waypoint);
+            if cell != order.goal
+                && !occupied.contains(&cell)
+                && map.is_walkable(cell)
+                && interior.contains(cell)
+            {
+                blocker = Some(cell);
+                break 'outer;
+            }
+        }
+    }
+    let blocker = blocker.expect("a builder route cell ahead of the walkers");
+    let placed = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            kind: BuildingKind::Wall,
+            anchor: blocker,
+        },
+    );
+    assert_eq!(
+        placed.reject, None,
+        "the blocking Wall placement was rejected: {placed:?}"
+    );
+    let revision = map.revision();
+    let mut replanned = false;
+    for _ in 0..1500 {
+        step_movement(&mut world, &map, SIM_STEP_SECONDS);
+        step_construction(&mut world, &map, SIM_STEP_SECONDS);
+        assert_repair_stays_inside(&world, &map, site, interior);
+        for id in assigned_builders(&world, site) {
+            let entity = world.resource::<UnitIndex>().entity(id).unwrap();
+            if let Some(order) = world.get::<MoveOrder>(entity) {
+                assert_eq!(order.confine, Some(interior));
+                if order.map_revision == revision {
+                    assert!(
+                        !order
+                            .waypoints
+                            .iter()
+                            .any(|point| map.world_to_cell(*point) == blocker),
+                        "the replanned route still crosses the new Wall"
+                    );
+                    replanned = true;
+                }
+            }
+        }
+        let health = *world.get::<Health>(site_entity).unwrap();
+        if health.current == health.max && assigned_builders(&world, site).is_empty() {
+            break;
+        }
+    }
+    assert!(replanned, "no repair order replanned on the map revision");
+    let health = *world.get::<Health>(site_entity).unwrap();
+    assert_eq!(health.current, health.max);
+}
+
+#[test]
+fn repair_site_with_no_free_interior_slot_is_skipped_and_worker_keeps_task() {
+    let (mut world, mut map) = survival_ring_world();
+    let interior = starting_wall_interior();
+    let corner = GridPos::new(interior.anchor.x - 1, interior.anchor.y - 1);
+    let (site, entity) = building_at_cell(&world, corner);
+    let max = world.get::<Health>(entity).unwrap().max;
+    damage_building(&mut world, entity, max - 20);
+    let only_interior_slot = interior.anchor;
+    assert!(
+        Footprint::new(corner, 1, 1)
+            .perimeter_cells()
+            .contains(&only_interior_slot),
+        "the corner's only interior perimeter cell is the interior anchor"
+    );
+    spawn_completed_building(
+        &mut world,
+        &mut map,
+        TeamId(1),
+        BuildingKind::Wall,
+        only_interior_slot,
+    );
+    let worker = world
+        .resource::<UnitIndex>()
+        .entity(UnitId(1))
+        .expect("seeded worker");
+    let source = MapFixture::safe_source_ids(TeamId(1))[0];
+    world
+        .entity_mut(worker)
+        .insert(WorkerTask::Gathering { source });
+    let health_before = world.get::<Health>(entity).unwrap().current;
+
+    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+
+    assert!(
+        assigned_builders(&world, site).is_empty(),
+        "no builder may be assigned when every interior slot is occupied"
+    );
+    assert_eq!(
+        world.get::<WorkerTask>(worker),
+        Some(&WorkerTask::Gathering { source }),
+        "the gatherer keeps its old task when the repair site has no slot"
+    );
+    assert_eq!(world.get::<Health>(entity).unwrap().current, health_before);
+    for id in [UnitId(2), UnitId(3), UnitId(4)] {
+        let entity = world.resource::<UnitIndex>().entity(id).unwrap();
+        assert_eq!(world.get::<WorkerTask>(entity), Some(&WorkerTask::Idle));
+    }
+}
+
+#[test]
+fn repair_candidates_must_stand_inside_the_city_interior() {
+    let (mut world, map) = survival_ring_world();
+    let interior = starting_wall_interior();
+    let gate_cell = starting_wall_gates()[0];
+    let (gate, entity) = building_at_cell(&world, gate_cell);
+    let max = world.get::<Health>(entity).unwrap().max;
+    damage_building(&mut world, entity, max - 20);
+
+    // Put the nearest worker outside the ring, right beside the Gate.
+    let outsider = world
+        .resource::<UnitIndex>()
+        .entity(UnitId(1))
+        .expect("seeded worker");
+    let outside = GridPos::new(gate_cell.x, gate_cell.y - 1);
+    assert!(!interior.contains(outside) && map.is_walkable(outside));
+    world
+        .entity_mut(outsider)
+        .insert(SimPosition::new(map.cell_center(outside)));
+
+    step_construction_tick(&mut world, &map, 0.0, true);
+
+    assert_eq!(
+        world.get::<WorkerTask>(outsider),
+        Some(&WorkerTask::Idle),
+        "a worker outside the interior is not a repair candidate"
+    );
+    assert!(world.get::<MoveOrder>(outsider).is_none());
+    let builders = assigned_builders(&world, gate);
+    assert!(!builders.is_empty());
+    assert!(
+        !builders.contains(&UnitId(1)),
+        "the outside worker took a repair slot"
+    );
+}
+
+#[test]
+fn repair_staffing_picks_an_idle_worker_before_a_nearer_gatherer() {
+    let (mut world, mut map) = repair_test_world(100);
+    let site = open_interior_site(&map);
+    let max = building_spec(BuildingKind::Wall).max_health;
+    let (wall, _) =
+        spawn_damaged_completed(&mut world, &mut map, BuildingKind::Wall, site, max - 20);
+    let slot = leave_one_approach_cell(&mut map, site);
+    assert!(starting_wall_interior().contains(slot));
+    let near = GridPos::new(site.x, site.y - 5);
+    let far = GridPos::new(site.x, site.y + 10);
+    assert!(map.is_walkable(near) && map.is_walkable(far));
+    let gatherer = spawn_test_worker(
+        &mut world,
+        1,
+        map.cell_center(near),
+        WorkerTask::Gathering {
+            source: ResourceId(7),
+        },
+    );
+    let idle = spawn_test_worker(&mut world, 2, map.cell_center(far), WorkerTask::Idle);
+
+    step_construction_tick(&mut world, &map, 0.0, true);
+
+    assert_eq!(
+        assigned_builders(&world, wall),
+        vec![UnitId(2)],
+        "the idle worker wins over the nearer gatherer"
+    );
+    assert_eq!(
+        world.get::<WorkerTask>(gatherer),
+        Some(&WorkerTask::Gathering {
+            source: ResourceId(7)
+        })
+    );
+    assert!(matches!(
+        world.get::<WorkerTask>(idle),
+        Some(WorkerTask::ToConstruction { building, .. }) if *building == wall
+    ));
+}
+
+#[test]
+fn a_gatherer_repair_builder_keeps_its_source_and_returns_at_full_health() {
+    let (mut world, mut map) = repair_test_world(100);
+    let site = open_interior_site(&map);
+    let max = building_spec(BuildingKind::Gate).max_health;
+    let (gate, gate_entity) =
+        spawn_damaged_completed(&mut world, &mut map, BuildingKind::Gate, site, max - 20);
+    let source = ResourceId(1);
+    let source_cell = GridPos::new(site.x + 5, site.y + 5);
+    let worker_cell = GridPos::new(site.x, site.y + 5);
+    let interior = starting_wall_interior();
+    assert!(
+        interior.contains(source_cell)
+            && interior.contains(worker_cell)
+            && map.is_walkable(source_cell)
+            && map.is_walkable(worker_cell)
+    );
+    spawn_test_source(
+        &mut world,
+        &mut map,
+        source,
+        ResourceKind::Food,
+        source_cell,
+        100,
+    );
+    let worker = spawn_test_worker(
+        &mut world,
+        1,
+        map.cell_center(worker_cell),
+        WorkerTask::Gathering { source },
+    );
+
+    step_construction_tick(&mut world, &map, 0.0, true);
+    assert!(
+        matches!(
+            world.get::<WorkerTask>(worker),
+            Some(WorkerTask::ToConstruction {
+                building,
+                resume: Some(remembered),
+                ..
+            }) if *building == gate && *remembered == source
+        ),
+        "the gatherer must be staffed with its remembered source"
+    );
+
+    let mut returned = false;
+    for _ in 0..600 {
+        step_movement(&mut world, &map, SIM_STEP_SECONDS);
+        step_construction(&mut world, &map, SIM_STEP_SECONDS);
+        assert_repair_stays_inside(&world, &map, gate, interior);
+        let health = *world.get::<Health>(gate_entity).unwrap();
+        if health.current == health.max
+            && matches!(
+                world.get::<WorkerTask>(worker),
+                Some(WorkerTask::ToSource { source: remembered, .. }) if *remembered == source
+            )
+        {
+            returned = true;
+            break;
+        }
+    }
+    assert!(
+        returned,
+        "the gatherer did not return to its source at full health"
+    );
+    assert_eq!(
+        world.get::<Health>(gate_entity).unwrap().current,
+        max,
+        "the Gate did not heal fully"
+    );
+}
+
+#[test]
+fn a_repair_site_takes_at_most_four_builders() {
+    let (mut world, mut map) = repair_test_world(100);
+    let site = open_interior_site(&map);
+    let max = building_spec(BuildingKind::Gate).max_health;
+    let (gate, _) =
+        spawn_damaged_completed(&mut world, &mut map, BuildingKind::Gate, site, max - 100);
+    let interior = starting_wall_interior();
+    let mut workers = Vec::new();
+    for (index, (dx, dy)) in [(0, -4), (0, -6), (4, 0), (6, 0), (0, 4), (0, 6)]
+        .into_iter()
+        .enumerate()
+    {
+        let cell = GridPos::new(site.x + dx, site.y + dy);
+        assert!(interior.contains(cell) && map.is_walkable(cell));
+        workers.push(spawn_test_worker(
+            &mut world,
+            index as u32 + 1,
+            map.cell_center(cell),
+            WorkerTask::Idle,
+        ));
+    }
+
+    step_construction_tick(&mut world, &map, 0.0, true);
+
+    assert_eq!(
+        assigned_builders(&world, gate).len(),
+        4,
+        "a repair site takes at most four builders"
+    );
+    let idle = workers
+        .iter()
+        .filter(|worker| world.get::<WorkerTask>(**worker) == Some(&WorkerTask::Idle))
+        .count();
+    assert_eq!(idle, 2, "the extra workers stay unassigned");
+}
+
+#[test]
+fn resume_construction_on_a_damaged_completed_wall_still_rejects_locked() {
+    let (mut world, mut map) = repair_test_world(100);
+    let site = open_interior_site(&map);
+    let (wall, _) = spawn_damaged_completed(&mut world, &mut map, BuildingKind::Wall, site, 2_000);
+    let worker = spawn_test_worker(
+        &mut world,
+        1,
+        map.cell_center(GridPos::new(site.x, site.y + 3)),
+        WorkerTask::Idle,
+    );
+    let result = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::ResumeConstruction {
+            issuer: TeamId(1),
+            workers: vec![UnitId(1)],
+            building: wall,
+        },
+    );
+    assert_eq!(result.reject, Some(RejectReason::Locked));
+    assert!(result.accepted_units.is_empty());
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+}
+
+fn gate_heal_probe(arrived: u32, walking: u32) -> (u32, u32, Option<f32>) {
+    let (mut world, mut map) = repair_test_world(100);
+    let site = open_interior_site(&map);
+    let (gate, entity) =
+        spawn_damaged_completed(&mut world, &mut map, BuildingKind::Gate, site, 50);
+    let interior = starting_wall_interior();
+    let mut next_id = 1;
+    for _ in 0..arrived {
+        let cell = GridPos::new(site.x - 4, site.y + 5);
+        assert!(interior.contains(cell) && map.is_walkable(cell));
+        spawn_test_worker(
+            &mut world,
+            next_id,
+            map.cell_center(cell),
+            WorkerTask::Constructing {
+                building: gate,
+                resume: None,
+            },
+        );
+        next_id += 1;
+    }
+    for _ in 0..walking {
+        let cell = GridPos::new(site.x, site.y + 6);
+        assert!(interior.contains(cell) && map.is_walkable(cell));
+        spawn_test_worker(
+            &mut world,
+            next_id,
+            map.cell_center(cell),
+            WorkerTask::ToConstruction {
+                building: gate,
+                slot: GridPos::new(site.x + 2, site.y + 2),
+                resume: None,
+            },
+        );
+        next_id += 1;
+    }
+    let scrap_before = world.resource::<TeamEconomy>().0[&TeamId(1)]
+        .stockpile
+        .scrap;
+    let health_before = world.get::<Health>(entity).unwrap().current;
+    step_construction(&mut world, &map, 4.0);
+    let health_after = world.get::<Health>(entity).unwrap().current;
+    let scrap_after = world.resource::<TeamEconomy>().0[&TeamId(1)]
+        .stockpile
+        .scrap;
+    (
+        health_after - health_before,
+        scrap_before - scrap_after,
+        world
+            .get::<RepairProgress>(entity)
+            .map(|progress| progress.0),
+    )
+}
+
+#[test]
+fn repair_heal_rate_scales_with_arrived_builders_up_to_four_and_walkers_add_nothing() {
+    for arrived in 1..=4 {
+        let (healed, spent, _) = gate_heal_probe(arrived, 0);
+        assert_eq!(
+            healed,
+            arrived * 100,
+            "{arrived} builders heal 25 HP/s each over 4 s"
+        );
+        assert_eq!(spent, arrived * 5);
+    }
+    let (healed, spent, _) = gate_heal_probe(5, 0);
+    assert_eq!(healed, 400, "a fifth builder adds nothing past the cap");
+    assert_eq!(spent, 20);
+
+    let (healed, spent, progress) = gate_heal_probe(0, 4);
+    assert_eq!(healed, 0, "walking builders add nothing");
+    assert_eq!(spent, 0);
+    assert_eq!(progress, None);
+    let (healed_mixed, spent_mixed, _) = gate_heal_probe(2, 3);
+    assert_eq!(
+        healed_mixed, 200,
+        "walkers beside arrived builders add nothing"
+    );
+    assert_eq!(spent_mixed, 10);
+}
+
+#[test]
+fn wall_and_gate_repairs_pay_one_scrap_per_chunk_and_never_exceed_build_price_or_max_health() {
+    // Wall: exactly 240 HP for 1 Scrap.
+    let (mut world, mut map) = repair_test_world(1000);
+    let site = open_interior_site(&map);
+    let wall_max = building_spec(BuildingKind::Wall).max_health;
+    let (wall, wall_entity) = spawn_damaged_completed(
+        &mut world,
+        &mut map,
+        BuildingKind::Wall,
+        site,
+        wall_max - 240,
+    );
+    spawn_test_worker(
+        &mut world,
+        1,
+        map.cell_center(GridPos::new(site.x, site.y + 5)),
+        WorkerTask::Constructing {
+            building: wall,
+            resume: None,
+        },
+    );
+    let scrap_before = world.resource::<TeamEconomy>().0[&TeamId(1)]
+        .stockpile
+        .scrap;
+    step_construction(&mut world, &map, 10.0);
+    let scrap_after = world.resource::<TeamEconomy>().0[&TeamId(1)]
+        .stockpile
+        .scrap;
+    assert_eq!(
+        world.get::<Health>(wall_entity).unwrap().current,
+        wall_max,
+        "the 240 HP Wall chunk restores exactly 240 HP"
+    );
+    assert_eq!(scrap_before - scrap_after, 1, "240 HP costs 1 Scrap");
+
+    // Gate: 20 HP for 1 Scrap.
+    let (mut world, mut map) = repair_test_world(1000);
+    let site = open_interior_site(&map);
+    let gate_max = building_spec(BuildingKind::Gate).max_health;
+    let (gate, gate_entity) = spawn_damaged_completed(
+        &mut world,
+        &mut map,
+        BuildingKind::Gate,
+        site,
+        gate_max - 40,
+    );
+    spawn_test_worker(
+        &mut world,
+        1,
+        map.cell_center(GridPos::new(site.x, site.y + 5)),
+        WorkerTask::Constructing {
+            building: gate,
+            resume: None,
+        },
+    );
+    let scrap_before = world.resource::<TeamEconomy>().0[&TeamId(1)]
+        .stockpile
+        .scrap;
+    step_construction(&mut world, &map, 1.0);
+    let scrap_after = world.resource::<TeamEconomy>().0[&TeamId(1)]
+        .stockpile
+        .scrap;
+    assert_eq!(
+        world.get::<Health>(gate_entity).unwrap().current,
+        gate_max - 20,
+        "the 20 HP Gate chunk restores exactly 20 HP"
+    );
+    assert_eq!(scrap_before - scrap_after, 1, "20 HP costs 1 Scrap");
+
+    // A full repair from 1 HP with a huge tick never spends past the build
+    // price and never heals past max.
+    for kind in [BuildingKind::Wall, BuildingKind::Gate] {
+        let (mut world, mut map) = repair_test_world(1000);
+        let site = open_interior_site(&map);
+        let spec = building_spec(kind);
+        let (id, entity) = spawn_damaged_completed(&mut world, &mut map, kind, site, 1);
+        let worker = spawn_test_worker(
+            &mut world,
+            1,
+            map.cell_center(GridPos::new(site.x, site.y + 5)),
+            WorkerTask::Constructing {
+                building: id,
+                resume: None,
+            },
+        );
+        let scrap_before = world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap;
+        step_construction(&mut world, &map, 10_000.0);
+        let scrap_after = world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap;
+        let health = *world.get::<Health>(entity).unwrap();
+        assert_eq!(health.current, spec.max_health, "{kind:?} healed past max");
+        assert_eq!(
+            scrap_before - scrap_after,
+            spec.cost.scrap,
+            "a full {kind:?} repair costs exactly its build price"
+        );
+        assert!(scrap_before - scrap_after <= spec.cost.scrap);
+        assert!(
+            world.get::<RepairProgress>(entity).is_none(),
+            "a completed {kind:?} repair drops RepairProgress"
+        );
+        assert!(assigned_builders(&world, id).is_empty());
+        assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    }
+}
+
+#[test]
+fn failed_repair_payment_releases_builders_and_removes_progress() {
+    let (mut world, mut map) = repair_test_world(1);
+    let site = open_interior_site(&map);
+    let gate_max = building_spec(BuildingKind::Gate).max_health;
+    let (gate, gate_entity) = spawn_damaged_completed(
+        &mut world,
+        &mut map,
+        BuildingKind::Gate,
+        site,
+        gate_max - 100,
+    );
+    let worker = spawn_test_worker(
+        &mut world,
+        1,
+        map.cell_center(GridPos::new(site.x, site.y + 5)),
+        WorkerTask::Constructing {
+            building: gate,
+            resume: None,
+        },
+    );
+
+    step_construction(&mut world, &map, 2.0);
+
+    assert_eq!(
+        world.get::<Health>(gate_entity).unwrap().current,
+        gate_max - 100 + 20,
+        "only the one affordable 20 HP chunk was paid and applied"
+    );
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap,
+        0
+    );
+    assert!(
+        world.get::<RepairProgress>(gate_entity).is_none(),
+        "a failed payment removes RepairProgress"
+    );
+    assert!(
+        assigned_builders(&world, gate).is_empty(),
+        "a failed payment releases the builders"
+    );
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+}
+
+#[test]
+fn a_broke_team_never_staffs_a_repair_site_until_scrap_exists() {
+    let (mut world, mut map) = repair_test_world(0);
+    let site = open_interior_site(&map);
+    let wall_max = building_spec(BuildingKind::Wall).max_health;
+    let (wall, _) = spawn_damaged_completed(
+        &mut world,
+        &mut map,
+        BuildingKind::Wall,
+        site,
+        wall_max - 20,
+    );
+    let worker = spawn_test_worker(
+        &mut world,
+        1,
+        map.cell_center(GridPos::new(site.x, site.y + 5)),
+        WorkerTask::Idle,
+    );
+
+    step_construction_tick(&mut world, &map, 0.0, true);
+
+    assert!(
+        assigned_builders(&world, wall).is_empty(),
+        "a team with zero Scrap never staffs a repair site"
+    );
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+
+    world
+        .resource_mut::<TeamEconomy>()
+        .0
+        .get_mut(&TeamId(1))
+        .unwrap()
+        .stockpile
+        .scrap = 5;
+    step_construction_tick(&mut world, &map, 0.0, true);
+    assert_eq!(
+        assigned_builders(&world, wall),
+        vec![UnitId(1)],
+        "the sweep restaffs the broke site once Scrap exists"
+    );
+}
+
+#[test]
+fn one_scrap_goes_to_the_lower_building_id_repair_site() {
+    let (mut world, mut map) = repair_test_world(1);
+    let interior = starting_wall_interior();
+    let first_site = open_interior_site(&map);
+    let second_site = GridPos::new(first_site.x + 10, first_site.y + 10);
+    assert!(interior.contains(second_site) && map.is_walkable(second_site));
+    let wall_max = building_spec(BuildingKind::Wall).max_health;
+    let (first_id, first_entity) = spawn_damaged_completed(
+        &mut world,
+        &mut map,
+        BuildingKind::Wall,
+        first_site,
+        wall_max - 500,
+    );
+    let (second_id, second_entity) = spawn_damaged_completed(
+        &mut world,
+        &mut map,
+        BuildingKind::Wall,
+        second_site,
+        wall_max - 500,
+    );
+    assert!(first_id < second_id);
+    spawn_test_worker(
+        &mut world,
+        1,
+        map.cell_center(GridPos::new(first_site.x, first_site.y + 5)),
+        WorkerTask::Constructing {
+            building: first_id,
+            resume: None,
+        },
+    );
+    spawn_test_worker(
+        &mut world,
+        2,
+        map.cell_center(GridPos::new(second_site.x, second_site.y + 5)),
+        WorkerTask::Constructing {
+            building: second_id,
+            resume: None,
+        },
+    );
+
+    step_construction(&mut world, &map, 10.0);
+
+    assert_eq!(
+        world.get::<Health>(first_entity).unwrap().current,
+        wall_max - 500 + 240,
+        "the lower BuildingId paid the one Scrap"
+    );
+    assert_eq!(
+        world.get::<Health>(second_entity).unwrap().current,
+        wall_max - 500,
+        "the higher BuildingId's payment failed"
+    );
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap,
+        0
+    );
+    assert_eq!(assigned_builders(&world, first_id), vec![UnitId(1)]);
+    assert!(assigned_builders(&world, second_id).is_empty());
+    assert!(world.get::<RepairProgress>(second_entity).is_none());
+}
+
+#[test]
+fn non_repairable_construction_sites_and_team_two_are_never_repair_sites() {
+    let (mut world, mut map) = repair_test_world(100);
+    let base = open_interior_site(&map);
+    let interior = starting_wall_interior();
+    let bunkhouse_cell = base;
+    let construction_cell = GridPos::new(base.x + 8, base.y);
+    let enemy_cell = GridPos::new(base.x, base.y + 8);
+    let wall_cell = GridPos::new(base.x + 8, base.y + 8);
+    for cell in [construction_cell, enemy_cell, wall_cell] {
+        assert!(interior.contains(cell) && map.is_walkable(cell));
+    }
+
+    let (bunkhouse, bunkhouse_entity) = spawn_damaged_completed(
+        &mut world,
+        &mut map,
+        BuildingKind::Bunkhouse,
+        bunkhouse_cell,
+        100,
+    );
+    let construction_site = spawn_incomplete_site(
+        &mut world,
+        &mut map,
+        BuildingId(1000),
+        BuildingKind::Wall,
+        construction_cell,
+    );
+    damage_building(&mut world, construction_site, 100);
+    // Seal the construction site's perimeter so the sweep's construction pass
+    // cannot consume the idle worker before the repair pass runs.
+    for cell in Footprint::new(construction_cell, 1, 1).perimeter_cells() {
+        map.set_blocked(cell, true);
+    }
+    let enemy = spawn_completed_building(
+        &mut world,
+        &mut map,
+        TeamId(2),
+        BuildingKind::Wall,
+        enemy_cell,
+    );
+    let enemy_entity = world.resource::<BuildingIndex>().entity(enemy).unwrap();
+    damage_building(&mut world, enemy_entity, 100);
+    let wall_max = building_spec(BuildingKind::Wall).max_health;
+    let (wall, _) = spawn_damaged_completed(
+        &mut world,
+        &mut map,
+        BuildingKind::Wall,
+        wall_cell,
+        wall_max - 20,
+    );
+
+    let sites = repair_sites_in_id_order(&world);
+    assert_eq!(
+        sites.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+        vec![wall],
+        "only the completed damaged Team-1 Wall is a repair site"
+    );
+
+    let idle = spawn_test_worker(
+        &mut world,
+        1,
+        map.cell_center(GridPos::new(wall_cell.x, wall_cell.y + 4)),
+        WorkerTask::Idle,
+    );
+    step_construction_tick(&mut world, &map, 0.0, true);
+    assert_eq!(assigned_builders(&world, wall), vec![UnitId(1)]);
+    assert!(assigned_builders(&world, bunkhouse).is_empty());
+    assert!(assigned_builders(&world, BuildingId(1000)).is_empty());
+    assert!(assigned_builders(&world, enemy).is_empty());
+    assert!(matches!(
+        world.get::<WorkerTask>(idle),
+        Some(WorkerTask::ToConstruction { building, .. }) if *building == wall
+    ));
+
+    // Non-repairable kinds and Team 2 never heal even with working builders.
+    spawn_test_worker(
+        &mut world,
+        2,
+        map.cell_center(GridPos::new(bunkhouse_cell.x, bunkhouse_cell.y + 4)),
+        WorkerTask::Constructing {
+            building: bunkhouse,
+            resume: None,
+        },
+    );
+    let enemy_worker = spawn_unit(
+        &mut world,
+        UnitId(3),
+        TeamId(2),
+        map.cell_center(GridPos::new(enemy_cell.x, enemy_cell.y + 4)),
+        UnitKind::Worker,
+        unit_spec(UnitKind::Worker).speed,
+    );
+    world.entity_mut(enemy_worker).insert((
+        Carry::Empty,
+        GatherProgress::default(),
+        WorkerTask::Constructing {
+            building: enemy,
+            resume: None,
+        },
+    ));
+    let bunkhouse_health = world.get::<Health>(bunkhouse_entity).unwrap().current;
+    let enemy_health = world.get::<Health>(enemy_entity).unwrap().current;
+    step_construction(&mut world, &map, 10.0);
+    assert_eq!(
+        world.get::<Health>(bunkhouse_entity).unwrap().current,
+        bunkhouse_health,
+        "non-repairable kinds never heal"
+    );
+    assert_eq!(
+        world.get::<Health>(enemy_entity).unwrap().current,
+        enemy_health,
+        "Team-2 buildings never heal"
+    );
+}
+
+#[test]
+fn destroying_a_building_mid_repair_releases_its_builders() {
+    let (mut world, mut map) = repair_test_world(100);
+    let site = open_interior_site(&map);
+    let wall_max = building_spec(BuildingKind::Wall).max_health;
+    let (wall, wall_entity) = spawn_damaged_completed(
+        &mut world,
+        &mut map,
+        BuildingKind::Wall,
+        site,
+        wall_max - 500,
+    );
+    let source = ResourceId(1);
+    let source_cell = GridPos::new(site.x, site.y + 8);
+    let worker_cell = GridPos::new(site.x, site.y + 5);
+    let interior = starting_wall_interior();
+    assert!(
+        interior.contains(source_cell)
+            && interior.contains(worker_cell)
+            && map.is_walkable(source_cell)
+            && map.is_walkable(worker_cell)
+    );
+    spawn_test_source(
+        &mut world,
+        &mut map,
+        source,
+        ResourceKind::Scrap,
+        source_cell,
+        100,
+    );
+    let worker = spawn_test_worker(
+        &mut world,
+        1,
+        map.cell_center(worker_cell),
+        WorkerTask::Constructing {
+            building: wall,
+            resume: Some(source),
+        },
+    );
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    assert!(
+        world.get::<RepairProgress>(wall_entity).is_some(),
+        "the Wall must have repair progress before it is destroyed"
+    );
+
+    destroy_building(&mut world, &mut map, wall_entity);
+
+    assert!(
+        world.resource::<BuildingIndex>().entity(wall).is_none(),
+        "the destroyed building left the index"
+    );
+    assert!(assigned_builders(&world, wall).is_empty());
+    match world.get::<WorkerTask>(worker) {
+        Some(WorkerTask::ToSource {
+            source: remembered, ..
+        }) => {
+            assert_eq!(*remembered, source);
+        }
+        other => panic!("destroyed repair site must release its builder to source: {other:?}"),
+    }
 }

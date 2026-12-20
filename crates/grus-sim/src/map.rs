@@ -116,7 +116,8 @@ impl Footprint {
             && cell.y <= self.anchor.y + i32::from(self.height)
     }
 
-    fn contains(&self, cell: GridPos) -> bool {
+    /// True when `cell` lies inside the inclusive rectangle.
+    pub(crate) fn contains(&self, cell: GridPos) -> bool {
         cell.x >= self.anchor.x
             && cell.x < self.anchor.x + i32::from(self.width)
             && cell.y >= self.anchor.y
@@ -268,11 +269,28 @@ impl GridMap {
     }
 
     pub fn find_path(&self, team: TeamId, start: GridPos, goal: GridPos) -> Option<Vec<GridPos>> {
+        self.find_path_within(team, start, goal, None)
+    }
+
+    /// `find_path` restricted to `area`: when `Some`, start, goal and every
+    /// expanded neighbour must lie inside the footprint (a bounds check).
+    pub fn find_path_within(
+        &self,
+        team: TeamId,
+        start: GridPos,
+        goal: GridPos,
+        area: Option<Footprint>,
+    ) -> Option<Vec<GridPos>> {
         #[cfg(test)]
         self.path_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        if !self.is_traversable_for(team, start) || !self.is_walkable(goal) {
+        let allowed = |cell: GridPos| area.is_none_or(|area| area.contains(cell));
+        if !self.is_traversable_for(team, start)
+            || !self.is_walkable(goal)
+            || !allowed(start)
+            || !allowed(goal)
+        {
             return None;
         }
 
@@ -289,7 +307,9 @@ impl GridMap {
                     GridPos::new(pos.x, pos.y - 1),
                 ]
                 .into_iter()
-                .filter(|candidate| self.is_traversable_for(team, *candidate))
+                .filter(|candidate| {
+                    allowed(*candidate) && self.is_traversable_for(team, *candidate)
+                })
                 .map(|candidate| (candidate, 1_u32))
                 .collect::<Vec<_>>()
             },
@@ -309,13 +329,26 @@ impl GridMap {
         &self,
         team: TeamId,
         start: GridPos,
+        stop: impl FnMut(&GridPos) -> bool,
+    ) -> HashMap<GridPos, (GridPos, u32)> {
+        self.reachable_until_within(team, start, None, stop)
+    }
+
+    /// `reachable_until` restricted to `area`: when `Some`, the start and
+    /// every expanded neighbour must lie inside the footprint.
+    pub fn reachable_until_within(
+        &self,
+        team: TeamId,
+        start: GridPos,
+        area: Option<Footprint>,
         mut stop: impl FnMut(&GridPos) -> bool,
     ) -> HashMap<GridPos, (GridPos, u32)> {
         #[cfg(test)]
         self.path_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        if !self.is_traversable_for(team, start) {
+        let allowed = |cell: GridPos| area.is_none_or(|area| area.contains(cell));
+        if !self.is_traversable_for(team, start) || !allowed(start) {
             return HashMap::new();
         }
 
@@ -332,7 +365,9 @@ impl GridMap {
                     GridPos::new(pos.x, pos.y - 1),
                 ]
                 .into_iter()
-                .filter(|candidate| self.is_traversable_for(team, *candidate))
+                .filter(|candidate| {
+                    allowed(*candidate) && self.is_traversable_for(team, *candidate)
+                })
                 .map(|candidate| (candidate, 1_u32))
                 .collect::<Vec<_>>()
             },

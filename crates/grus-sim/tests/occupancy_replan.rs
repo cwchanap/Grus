@@ -90,6 +90,7 @@ fn arrived_worker_is_not_idled_by_a_revision_bump() {
         goal: slot,
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
 
     step_economy(&mut world, &mut map, SIM_STEP_SECONDS);

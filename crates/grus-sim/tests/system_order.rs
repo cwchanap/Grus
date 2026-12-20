@@ -16,18 +16,18 @@ use bevy::math::Vec2;
 use bevy::prelude::{Entity, World};
 use grus_sim::catalog::{ANALYZE_COST, building_spec, unit_spec};
 use grus_sim::{
-    AttackCooldown, Building, BuildingId, BuildingIndex, BuildingKind, Carry, CombatOrder,
-    CombatTarget, ConstructionState, Dropoff, EntryZone, Footprint, GatherProgress, GridMap,
-    GridPos, Health, HeatState, MIN_SURFACE_EFFICIENCY, MapFixture, MatchPhase, MatchResult,
-    MatchSession, MoveOrder, PlayerCommand, ProductionJob, ProductionKind, ProductionQueue,
-    RESEARCH_BASE_PER_SECOND, RESEARCH_TARGET_POINTS, RESEARCH_WAVE_BOOST_DENOMINATOR,
-    RESEARCH_WAVE_BOOST_NUMERATOR, RESEARCH_WAVE_BOOST_PERCENT, RESOURCES, ResearchState,
-    ResourceId, ResourceKind, Room, RoomKind, SIM_STEP_SECONDS, SimPosition, TeamEconomy, TeamId,
-    Underground, UndergroundLevel, UnitCommand, UnitCommandKind, UnitId, UnitIndex, UnitKind,
-    VisibilityMap, WaveState, WorkerTask, apply_player_command, explored_by, live_alien_ids,
-    plan_roster, population_used, refresh_visibility, research_rate, room_spec, seed_skirmish,
-    spawn_unit, step_combat, step_construction, step_production, step_tick, step_waves,
-    unlock_points, visible_to, wave_budget,
+    AttackCooldown, Building, BuildingId, BuildingIndex, BuildingKind, Carry, CombatEvents,
+    CombatOrder, CombatTarget, ConstructionState, Dropoff, EntryZone, Footprint, GatherProgress,
+    GridMap, GridPos, Health, HeatState, MIN_SURFACE_EFFICIENCY, MapFixture, MatchPhase,
+    MatchResult, MatchSession, MoveOrder, PlayerCommand, ProductionJob, ProductionKind,
+    ProductionQueue, RESEARCH_BASE_PER_SECOND, RESEARCH_TARGET_POINTS,
+    RESEARCH_WAVE_BOOST_DENOMINATOR, RESEARCH_WAVE_BOOST_NUMERATOR, RESEARCH_WAVE_BOOST_PERCENT,
+    RESOURCES, ResearchState, ResourceId, ResourceKind, Room, RoomKind, SIM_STEP_SECONDS,
+    SimPosition, TeamEconomy, TeamId, Underground, UndergroundLevel, UnitCommand, UnitCommandKind,
+    UnitId, UnitIndex, UnitKind, VisibilityMap, WaveState, WorkerTask, apply_player_command,
+    explored_by, live_alien_ids, plan_roster, population_used, refresh_visibility, research_rate,
+    room_spec, seed_skirmish, seed_survival, spawn_unit, step_combat, step_construction,
+    step_production, step_tick, step_waves, unlock_points, visible_to, wave_budget,
 };
 
 const TEAM: TeamId = TeamId(1);
@@ -144,6 +144,7 @@ fn production_completion_spawns_after_movement_so_the_rallied_unit_marches_next_
                     goal: slot,
                     map_revision: map.revision(),
                     last_failed_replan: None,
+                    confine: None,
                 },
             ));
         }
@@ -853,6 +854,7 @@ fn movement_arrival_is_visible_to_construction_and_economy_in_the_same_tick() {
             goal: gather_slot,
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine: None,
         },
     ));
 
@@ -870,6 +872,7 @@ fn movement_arrival_is_visible_to_construction_and_economy_in_the_same_tick() {
             goal: build_slot,
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine: None,
         },
     ));
 
@@ -1315,5 +1318,81 @@ fn a_wave_launched_before_this_ticks_research_gain_stays_unboosted() {
         live_alien_ids(&world, TeamId(2)).len() as u64,
         plan_roster(1, wave_budget(1)).total_units() + boosted_two.total_units(),
         "the next launch saw the crossed threshold and spent the boost"
+    );
+}
+
+/// A Gate damaged in this tick's combat heals in the same tick's construction
+/// when builders are working. The prefilled repair progress is one tiny
+/// builder step short of a 20-HP Gate chunk; if construction ran before
+/// combat, the Gate would heal to full and release its builders before the
+/// hit, ending at 590 instead of 600.
+#[test]
+fn combat_damaged_gate_heals_in_the_same_ticks_construction_when_builders_work() {
+    let fixture = MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    seed_survival(&mut world, &mut map, &fixture);
+    world.insert_resource(MatchSession {
+        phase: MatchPhase::Playing,
+    });
+
+    let (gate_id, gate_entity) = world
+        .resource::<BuildingIndex>()
+        .iter()
+        .find_map(|(id, entity)| {
+            (world.get::<Building>(*entity)?.kind == BuildingKind::Gate).then_some((*id, *entity))
+        })
+        .expect("the seeded ring has Gates");
+    world.get_mut::<Health>(gate_entity).unwrap().current = 595;
+    world
+        .entity_mut(gate_entity)
+        .insert(grus_sim::buildings::RepairProgress(19.0));
+    for id in [UnitId(1), UnitId(2), UnitId(3)] {
+        let worker = world.resource::<UnitIndex>().entity(id).unwrap();
+        world.entity_mut(worker).insert(WorkerTask::Constructing {
+            building: gate_id,
+            resume: None,
+        });
+    }
+
+    let gate_cell = world.get::<Footprint>(gate_entity).unwrap().anchor;
+    let attacker_cell = Footprint::new(gate_cell, 1, 1)
+        .perimeter_cells()
+        .into_iter()
+        .find(|cell| map.is_walkable(*cell))
+        .expect("a Gate perimeter cell is walkable");
+    let attacker = spawn_unit(
+        &mut world,
+        UnitId(100),
+        TeamId(2),
+        map.cell_center(attacker_cell),
+        UnitKind::Guard,
+        unit_spec(UnitKind::Guard).speed,
+    );
+    world.entity_mut(attacker).insert(CombatOrder::Attack {
+        target: CombatTarget::Building(gate_id),
+        last_target_cell: None,
+    });
+
+    let scrap_before = world.resource::<TeamEconomy>().0[&TEAM].stockpile.scrap;
+    step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+
+    assert!(
+        world
+            .resource::<CombatEvents>()
+            .0
+            .iter()
+            .any(|event| event.target == CombatTarget::Building(gate_id) && event.damage > 0),
+        "combat must have damaged the Gate inside this tick"
+    );
+    assert_eq!(
+        world.get::<Health>(gate_entity).unwrap().current,
+        building_spec(BuildingKind::Gate).max_health,
+        "this tick's construction must heal the Gate combat just damaged"
+    );
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TEAM].stockpile.scrap,
+        scrap_before - 1,
+        "the same tick's construction spent 1 Scrap on the 20 HP chunk"
     );
 }
