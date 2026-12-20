@@ -193,6 +193,25 @@ pub(crate) fn reveal_for_team(world: &mut World, map: &GridMap, team: TeamId, or
     }
 }
 
+/// Marks every in-bounds cell of `area` as Explored for `team` — never
+/// Visible — and bumps the revisions only when the explored set changed.
+/// `packed_cell_states` indexes its cells without a bounds check, so
+/// out-of-bounds cells are dropped here. No-op without a `VisibilityMap`.
+pub fn explore_area(world: &mut World, map: &GridMap, team: TeamId, area: Footprint) {
+    let Some(mut visibility) = world.get_resource_mut::<VisibilityMap>() else {
+        return;
+    };
+    let vision = visibility.teams.entry(team).or_default();
+    let explored_before = vision.explored.len();
+    vision
+        .explored
+        .extend(area.cells().into_iter().filter(|cell| map.in_bounds(*cell)));
+    if vision.explored.len() != explored_before {
+        vision.revision = vision.revision.wrapping_add(1);
+        visibility.revision = visibility.revision.wrapping_add(1);
+    }
+}
+
 /// Whether a unit of `unit_team` standing on `cell` counts as occupancy to
 /// `issuer`: units the issuer owns always do; any other unit only while
 /// that cell is currently visible. The one rule behind every

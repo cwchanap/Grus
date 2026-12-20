@@ -24,11 +24,11 @@ use grus_sim::{
     TeamEconomy, TeamId, Underground, Unit, UnitCommand, UnitCommandKind, UnitId, UnitIndex,
     UnitKind, VisibilityMap, WAVE_INTERVAL_SECONDS, WAVE_PREPARATION_SECONDS, WaveState,
     WorkerTask, active_phase, apply_player_command, benchmark_building_count, builder_counts,
-    clear_match_world, explored_by, extend_with_benchmark_workload, gameplay_active,
+    clear_match_world, explore_area, explored_by, extend_with_benchmark_workload, gameplay_active,
     idle_worker_ids, live_alien_ids, population_cap, population_used, produces, refresh_visibility,
     research_points, research_rate, resolve_target, seed_skirmish, seed_survival, set_paused,
-    start_match, step_tick, surface_efficiency, survival_building_count, target_eligible,
-    unlock_points, validate_placement, visible_to,
+    start_match, starting_city_area, step_tick, surface_efficiency, survival_building_count,
+    target_eligible, unlock_points, validate_placement, visible_to,
 };
 
 #[cfg(feature = "e2e")]
@@ -1873,10 +1873,19 @@ fn setup_fixture(world: &mut World) {
     if world.get_resource::<UnitIndex>().is_some() {
         return;
     }
-    seed_match_world(world, seed_survival);
+    seed_survival_world(world);
     // Normal Godot setup boots into Start; start_match opens gameplay.
     world.insert_resource(MatchSession {
         phase: MatchPhase::Start,
+    });
+}
+
+/// The normal survival seed: the walled city seed with its interior (the
+/// ring included) marked Explored without granting extra current vision.
+fn seed_survival_world(world: &mut World) {
+    seed_match_world(world, seed_survival);
+    world.resource_scope(|world, map: Mut<GridMap>| {
+        explore_area(world, &map, TeamId(1), starting_city_area());
     });
 }
 
@@ -2467,7 +2476,7 @@ fn update_worker_view_states(world: &mut World) {
 
 fn reset_fixture_world(world: &mut World) {
     clear_gameplay_world(world);
-    seed_match_world(world, seed_survival);
+    seed_survival_world(world);
     // A normal-skirmish restart returns the session to Start — fogged with a
     // fresh exploration state, same as a first boot.
     world.insert_resource(MatchSession {
@@ -3057,9 +3066,9 @@ mod tests {
     }
 
     /// Runtime setup fog: the fixture boots with a fresh `VisibilityMap`, an
-    /// initial refresh (revision >= 1), the enemy start Unexplored and the
-    /// own start Visible. Restarts and the benchmark reset re-fog the same
-    /// way through the shared seed path.
+    /// initial refresh (revision >= 1), the alien entry anchors Unexplored
+    /// and the own start Visible. Restarts and the benchmark reset re-fog
+    /// the same way through the shared seed path.
     #[test]
     fn runtime_setup_and_resets_manage_the_visibility_resource() {
         let mut world = World::new();
@@ -3106,6 +3115,63 @@ mod tests {
         // Layout agreement across this test's boot -> restart -> benchmark
         // transition, on the benchmark reset it already runs.
         assert_layout_entries_agree(&world, "benchmark");
+    }
+
+    /// Boot and restart both explore the walled city: the inner expansion
+    /// deposit 14 is Explored while exterior deposits 23/29 and the alien
+    /// entry anchors stay Unexplored. The benchmark seed stays untouched.
+    #[test]
+    fn boot_and_reset_explore_the_walled_city() {
+        let resource_cell = |id: u32| {
+            RESOURCES
+                .iter()
+                .find(|spawn| spawn.id.0 == id)
+                .unwrap_or_else(|| panic!("authored deposit {id}"))
+                .cell
+        };
+        let state_at = |world: &World, cell: GridPos| {
+            let map = world.resource::<GridMap>();
+            let states = world.resource::<VisibilityMap>().packed_cell_states(
+                TeamId(1),
+                map.width(),
+                map.height(),
+            );
+            states[(cell.y * map.width() + cell.x) as usize]
+        };
+        let assert_city_explored = |world: &World, where_: &str| {
+            assert_eq!(
+                state_at(world, resource_cell(14)),
+                1,
+                "{where_}: inner deposit 14 must boot Explored"
+            );
+            assert_eq!(
+                state_at(world, resource_cell(23)),
+                0,
+                "{where_}: exterior deposit 23 must stay Unexplored"
+            );
+            assert_eq!(
+                state_at(world, resource_cell(29)),
+                0,
+                "{where_}: exterior deposit 29 must stay Unexplored"
+            );
+            assert_eq!(
+                state_at(world, EntryZone::North.anchor()),
+                0,
+                "{where_}: alien entry anchor must stay Unexplored"
+            );
+        };
+
+        let mut world = World::new();
+        setup_fixture(&mut world);
+        assert_city_explored(&world, "boot");
+        reset_fixture_world(&mut world);
+        assert_city_explored(&world, "reset");
+        reset_benchmark_world(&mut world);
+        assert_eq!(
+            state_at(&world, resource_cell(14)),
+            0,
+            "the benchmark seed must not explore the survival city"
+        );
     }
 
     /// Runtime boot seeds the one authored human core and no passive enemy

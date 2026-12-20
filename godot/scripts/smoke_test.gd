@@ -9,9 +9,13 @@ const STAGED_DUST_PREROLL_SECONDS := 0.35
 ## per-instance random seed.
 const STAGED_DUST_SEED := 1206
 
-## Stable id for the fog-scouting leg; positions are read off the live view
-## at run time, never copied from the fixture into GDScript.
+## Stable id for the fog-scouting leg (an interior expansion salvage used
+## by the research-panel overlap probes); positions are read off the live
+## view at run time, never copied from the fixture into GDScript.
 const EXPANSION_SALVAGE_ID := 14
+## Exterior Scrap deposit the scout leg targets — outside the explored
+## walled city and its ring vision band, so it starts Unexplored.
+const EXTERIOR_SALVAGE_ID := 23
 
 ## HPA-1350 framing contracts on the authored scene, never on copied fixture
 ## coordinates: the authored opening is 27.0 and the legacy coverage legs run
@@ -1223,11 +1227,13 @@ func _building_view(id: int) -> Node3D:
 func _resource_view(id: int) -> Node3D:
 	return _find_view("resource_views", "resource_id", id)
 
-## The explored sources inside the seeded starting ring: visible resource
-## views whose cell lies within the Wall/Gate view bounds derived live.
-## The ring's vision band also exposes exterior deposits just outside
-## the wall; those are not starting safe sources.
+## The six starting safe sources: currently-Visible resource views whose
+## cell lies within the Wall/Gate view bounds derived live. The walled
+## city's explored-only inner deposits and the ring band's exterior
+## deposits are shown resource views too, but only the currently-Visible
+## safe-ring sources are safe starting sources.
 func _visible_safe_sources() -> Array[Node3D]:
+	var vis: Dictionary = GrusBridge.visibility_snapshot()
 	var ring_min := Vector2i(1000000, 1000000)
 	var ring_max := Vector2i(-1000000, -1000000)
 	for node in get_tree().get_nodes_in_group("building_views"):
@@ -1248,7 +1254,8 @@ func _visible_safe_sources() -> Array[Node3D]:
 			continue
 		var cell := SmokeHelpers.cell_of(source)
 		if cell.x >= ring_min.x and cell.x <= ring_max.x \
-				and cell.y >= ring_min.y and cell.y <= ring_max.y:
+				and cell.y >= ring_min.y and cell.y <= ring_max.y \
+				and _cell_state(vis, cell) == 2:
 			sources.append(source)
 	return sources
 
@@ -8042,6 +8049,28 @@ func _run() -> void:
 		SmokeHelpers.research_center().x - 23.5, 0.0,
 		SmokeHelpers.research_center().y - 3.5)
 	var stop_cell := Vector2i(floori(stop_target.x), floori(stop_target.z))
+	# A unit standing on or already routed to the clicked cell reserves it,
+	# and the sim assigns a neighbour slot instead; wait out any transient
+	# passer-by so the accepted goal is the clicked cell itself.
+	if not await _wait_until(func():
+			for node in get_tree().get_nodes_in_group("unit_views"):
+				var unit_id := int(node.get_meta("unit_id", -1))
+				if unit_id <= 0:
+					continue
+				var task: Dictionary = GrusBridge.unit_task_snapshot(unit_id)
+				if task.is_empty():
+					continue
+				var cell := Vector2i(
+					floori(float(task.get("pos_x", 0.0))),
+					floori(float(task.get("pos_y", 0.0))))
+				if cell == stop_cell:
+					return false
+				if int(task.get("move_goal_x", -1)) == stop_cell.x \
+						and int(task.get("move_goal_y", -1)) == stop_cell.y:
+					return false
+			return true,
+			10.0, "the stop probe's target cell never became unreserved"):
+		return
 	var setup_move_revision := int(GrusBridge.command_feedback_revision())
 	_mouse_click(camera.unproject_position(stop_target), MOUSE_BUTTON_RIGHT)
 	var stop_start_task: Dictionary = GrusBridge.unit_task_snapshot(stop_worker_id)
@@ -9074,19 +9103,24 @@ func _run() -> void:
 				else "%dx%d" % [minimap_image.get_width(), minimap_image.get_height()]])
 		return
 
-	# The expansion target derives from its live view so the choreography
-	# tracks the authored layout instead of a copied coordinate list.
-	var salvage_cell := Vector2i(int(salvage_view.global_position.x), int(salvage_view.global_position.z))
-	# March beside the expansion ruin (its own cell is blocked), then back
+	# The exterior scout target derives from its live view so the choreography
+	# tracks the authored layout instead of a copied coordinate list. It sits
+	# beyond the ring's vision band, so it starts Unexplored.
+	var exterior_salvage := _resource_view(EXTERIOR_SALVAGE_ID)
+	if exterior_salvage == null:
+		_fail("exterior scout deposit %d view is missing" % [EXTERIOR_SALVAGE_ID])
+		return
+	var salvage_cell := Vector2i(int(exterior_salvage.global_position.x), int(exterior_salvage.global_position.z))
+	# March beside the exterior deposit (its own cell is blocked), then back
 	# toward the live home base so its explored fog remains out of vision.
-	var salvage_vantage := Vector2(salvage_view.global_position.x + 1.5, salvage_view.global_position.z + 1.5)
+	var salvage_vantage := Vector2(exterior_salvage.global_position.x + 1.5, exterior_salvage.global_position.z + 1.5)
 	var home := _building_view(1)
 	if home == null:
 		_fail("home Research Center view is missing before the scout leg")
 		return
 	var home_cell := Vector2(home.global_position.x - 18.5, home.global_position.z - 3.5)
 
-	# Pre-scout baseline: the expansion salvage remains Unexplored and hidden;
+	# Pre-scout baseline: the exterior salvage remains Unexplored and hidden;
 	# no wave has launched and the fog-gated enemy marker set stays empty.
 	var pre_snap: Dictionary = GrusBridge.visibility_snapshot()
 	var pre_states: PackedInt32Array = pre_snap.get("states", PackedInt32Array())
@@ -9095,10 +9129,10 @@ func _run() -> void:
 			bitmap_dims.x, bitmap_dims.y, pre_states.size()])
 		return
 	if _cell_state(pre_snap, salvage_cell) != 0:
-		_fail("expansion salvage did not stay Unexplored before the leg")
+		_fail("exterior salvage did not stay Unexplored before the leg")
 		return
-	if not _hidden(_resource_view(EXPANSION_SALVAGE_ID)):
-		_fail("expansion salvage view was not hidden before the scout leg")
+	if not _hidden(exterior_salvage):
+		_fail("exterior salvage view was not hidden before the scout leg")
 		return
 	var wave_error := SmokeHelpers.no_launched_wave_error("general smoke before scout")
 	if not wave_error.is_empty():
@@ -9118,11 +9152,11 @@ func _run() -> void:
 	if fog_snap_pre.is_empty() or not _assert_fog_overlay("pre-scout", fog_snap_pre):
 		return
 
-	# Scout leg 1: reveal the expansion salvage.
+	# Scout leg 1: reveal the exterior salvage.
 	if not await _move_scout(4, salvage_vantage, "salvage scout"):
 		return
-	if not await _wait_until(func(): return _shown(_resource_view(EXPANSION_SALVAGE_ID)), 60.0,
-			"scout never revealed the expansion salvage"):
+	if not await _wait_until(func(): return _shown(exterior_salvage), 60.0,
+			"scout never revealed the exterior salvage"):
 		return
 
 	# Reveal transition: the compacted buffers must track the live states
@@ -9139,10 +9173,10 @@ func _run() -> void:
 			var states: PackedInt32Array = snap.get("states", PackedInt32Array())
 			return states.size() == bitmap_dims.x * bitmap_dims.y \
 				and _cell_state(snap, salvage_cell) == 1,
-			60.0, "the scouted expansion salvage never returned to Explored"):
+			60.0, "the scouted exterior salvage never returned to Explored"):
 		return
-	if not _shown(_resource_view(EXPANSION_SALVAGE_ID)):
-		_fail("explored expansion salvage lost its persistent view after the scout left")
+	if not _shown(exterior_salvage):
+		_fail("explored exterior salvage lost its persistent view after the scout left")
 		return
 	# The return wait above proves the explored state persisted, not that the
 	# scout arrived: `_move_scout` only waits for command acceptance, and a

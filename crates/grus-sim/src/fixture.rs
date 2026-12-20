@@ -161,6 +161,18 @@ pub(crate) fn starting_wall_interior() -> Footprint {
     )
 }
 
+/// The full starting-city square: the 98×98 wall interior plus the one-cell
+/// ring the Wall/Gate perimeter occupies, derived from
+/// [`starting_wall_interior`] so it follows the anchored layout.
+pub fn starting_city_area() -> Footprint {
+    let interior = starting_wall_interior();
+    Footprint::new(
+        GridPos::new(interior.anchor.x - 1, interior.anchor.y - 1),
+        interior.width + 2,
+        interior.height + 2,
+    )
+}
+
 /// The four starting-wall Gates: the higher midpoint cell of each boundary
 /// side, facing an entry lane — north/south share the center column,
 /// east/west share the center row. Order is north, south, west, east.

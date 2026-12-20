@@ -7,7 +7,7 @@ use crate::catalog::{BuildingKind, unit_spec};
 use crate::commands::spawn_unit;
 use crate::fixture::{
     ENTRY_ZONES, MAP_HEIGHT, MAP_WIDTH, MapFixture, RESOURCES, ResourceSpawn, seed_skirmish,
-    seed_survival, starting_wall_gates,
+    seed_survival, starting_city_area, starting_wall_gates,
 };
 use crate::ids::{ResourceId, UnitId};
 
@@ -67,11 +67,13 @@ fn initial_reveal_shows_the_human_core_and_hides_entry_zones() {
 }
 
 /// The walled Start case: the completed perimeter reveals its band at
-/// Start — the Research Center, a Gate with both sides of its vision band,
-/// and the north exterior deposits 20/21 are Visible, while the scout
-/// deposit 14 and every entry anchor stay Unexplored.
+/// Start and the explored city marks its interior Explored — the Research
+/// Center, every Gate with both sides of its vision band, and the north
+/// exterior deposits 20/21 are Visible; the inner deposits (deposit 14
+/// included) are Explored; exterior deposits 23/29 and every entry anchor
+/// stay Unexplored.
 #[test]
-fn walled_start_reveal_shows_the_ring_band_but_hides_scout_and_entries() {
+fn walled_start_explores_the_city_and_reveals_the_ring_band() {
     let fixture = MapFixture::battlefield();
     let mut map = fixture.map.clone();
     let mut world = World::new();
@@ -82,6 +84,7 @@ fn walled_start_reveal_shows_the_ring_band_but_hides_scout_and_entries() {
     world.insert_resource(VisibilityMap::default());
 
     refresh_visibility(&mut world, &map);
+    explore_area(&mut world, &map, TeamId(1), starting_city_area());
 
     let visibility = world.resource::<VisibilityMap>();
     let own_start = MapFixture::team_starts()[0];
@@ -90,6 +93,14 @@ fn walled_start_reveal_shows_the_ring_band_but_hides_scout_and_entries() {
         CellVisibility::Visible,
         "the Research Center is visible at the walled Start"
     );
+
+    for gate in starting_wall_gates() {
+        assert_eq!(
+            visibility.cell_state(TeamId(1), gate),
+            CellVisibility::Visible,
+            "starting Gate {gate:?} is Visible"
+        );
+    }
 
     let gate = starting_wall_gates()[0];
     let center = GridPos::new(
@@ -142,6 +153,13 @@ fn walled_start_reveal_shows_the_ring_band_but_hides_scout_and_entries() {
             .unwrap_or_else(|| panic!("authored deposit {id}"))
             .cell
     };
+    for id in 7..=18 {
+        assert_eq!(
+            visibility.cell_state(TeamId(1), resource(id)),
+            CellVisibility::Explored,
+            "inner deposit {id} (deposit 14 included) is Explored at Start"
+        );
+    }
     for id in [20, 21] {
         assert_eq!(
             visibility.cell_state(TeamId(1), resource(id)),
@@ -149,11 +167,13 @@ fn walled_start_reveal_shows_the_ring_band_but_hides_scout_and_entries() {
             "north exterior deposit {id} sits inside the ring band"
         );
     }
-    assert_eq!(
-        visibility.cell_state(TeamId(1), resource(14)),
-        CellVisibility::Unexplored,
-        "the northwest scout deposit stays hidden at Start"
-    );
+    for id in [23, 29] {
+        assert_eq!(
+            visibility.cell_state(TeamId(1), resource(id)),
+            CellVisibility::Unexplored,
+            "exterior deposit {id} stays Unexplored at Start"
+        );
+    }
     for (zone, anchor) in ENTRY_ZONES {
         assert_eq!(
             visibility.cell_state(TeamId(1), anchor),
@@ -161,6 +181,103 @@ fn walled_start_reveal_shows_the_ring_band_but_hides_scout_and_entries() {
             "{zone:?} entry anchor stays Unexplored at the walled Start"
         );
     }
+}
+
+/// `explore_area` marks only its in-bounds cells Explored (never Visible),
+/// bumps the revisions only on change, clips away out-of-bounds cells so
+/// `packed_cell_states` stays safe, and is a no-op without a `VisibilityMap`.
+#[test]
+fn explore_area_marks_only_explored_in_bounds_cells() {
+    let mut world = World::new();
+    let map = GridMap::new(8, 8);
+    world.insert_resource(VisibilityMap::default());
+
+    let interior = Footprint::new(GridPos::new(2, 2), 3, 2);
+    explore_area(&mut world, &map, TeamId(1), interior);
+
+    let visibility = world.resource::<VisibilityMap>();
+    let vision = &visibility.teams[&TeamId(1)];
+    assert_eq!(vision.explored.len(), 6);
+    assert!(
+        vision.visible.is_empty(),
+        "explore_area must never mark cells Visible"
+    );
+    assert_eq!(
+        visibility.cell_state(TeamId(1), GridPos::new(2, 2)),
+        CellVisibility::Explored
+    );
+    assert_eq!(
+        visibility.cell_state(TeamId(1), GridPos::new(4, 3)),
+        CellVisibility::Explored
+    );
+    assert_eq!(
+        visibility.cell_state(TeamId(1), GridPos::new(5, 2)),
+        CellVisibility::Unexplored,
+        "a cell outside the area stays Unexplored"
+    );
+    assert_eq!(
+        visibility.cell_state(TeamId(2), GridPos::new(2, 2)),
+        CellVisibility::Unexplored,
+        "exploration is scoped to the named team"
+    );
+    assert_eq!(visibility.team_revision(TeamId(1)), 1);
+    assert_eq!(visibility.revision(), 1);
+
+    // Re-exploring an already-explored area changes nothing.
+    explore_area(&mut world, &map, TeamId(1), interior);
+    let visibility = world.resource::<VisibilityMap>();
+    assert_eq!(visibility.team_revision(TeamId(1)), 1);
+    assert_eq!(visibility.revision(), 1);
+
+    // Areas overlapping the top-left and bottom-right map edges store only
+    // their in-bounds cells, and packing never panics.
+    explore_area(
+        &mut world,
+        &map,
+        TeamId(1),
+        Footprint::new(GridPos::new(-2, -1), 4, 3),
+    );
+    let visibility = world.resource::<VisibilityMap>();
+    let vision = &visibility.teams[&TeamId(1)];
+    assert!(
+        vision.explored.iter().all(|cell| map.in_bounds(*cell)),
+        "no out-of-bounds cell may enter the explored set"
+    );
+    assert_eq!(vision.explored.len(), 10, "the 2×2 clipped corner adds 4");
+    assert_eq!(
+        visibility.cell_state(TeamId(1), GridPos::new(0, 0)),
+        CellVisibility::Explored
+    );
+    assert_eq!(
+        visibility.cell_state(TeamId(1), GridPos::new(1, 1)),
+        CellVisibility::Explored
+    );
+    assert_eq!(visibility.team_revision(TeamId(1)), 2);
+    assert_eq!(visibility.revision(), 2);
+
+    explore_area(
+        &mut world,
+        &map,
+        TeamId(1),
+        Footprint::new(GridPos::new(6, 6), 4, 4),
+    );
+    let visibility = world.resource::<VisibilityMap>();
+    let vision = &visibility.teams[&TeamId(1)];
+    assert_eq!(vision.explored.len(), 14);
+    assert_eq!(
+        visibility.cell_state(TeamId(1), GridPos::new(7, 7)),
+        CellVisibility::Explored
+    );
+    assert_eq!(visibility.team_revision(TeamId(1)), 3);
+    assert_eq!(visibility.revision(), 3);
+    let states = visibility.packed_cell_states(TeamId(1), map.width(), map.height());
+    assert_eq!(states.len(), 64);
+    assert_eq!(states[(7 * map.width() + 7) as usize], 1);
+
+    // Without a VisibilityMap the call is a no-op.
+    let mut world = World::new();
+    explore_area(&mut world, &map, TeamId(1), interior);
+    assert!(world.get_resource::<VisibilityMap>().is_none());
 }
 
 #[test]
