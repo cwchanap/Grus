@@ -20,6 +20,34 @@ sprite kinds — Wall/Gate GLBs never take it and no overlay material exists.
 | `wall.glb` | 228 | 1x1 | Four-side barricade; band and rail reach every edge |
 | `gate.glb` | 276 | 1x1 | Corner-pier portal frame with high ring beam |
 
+Both GLBs are authored at their true 1×1 catalogue footprint in Blender
+world units (`export()` divides authored horizontal extents by the
+footprint), exported into the normalized ±0.5 cell with a grounded base,
+under 4,000 triangles, tinted by COLOR_0 vertex colors over the shared
+`structure_albedo.png` grain. Wall and Gate meet neighboring tiles at
+±0.5 in either axis, so straight and Wall–Gate–Wall runs read continuous
+without rotations or neighbor masks. Imported models are
+presentation-only: no physics, collision, navigation or occluder nodes.
+
+Also committed: `structure_albedo.png` (the generated 64x64 neutral grain
+both GLBs reference).
+
+Models were authored for this repository using [the Blender
+source](../../../scripts/build_winter_assets.py), exported with Blender
+5.2.1 LTS. To regenerate from the repository root (the same run also
+refreshes the winter props under `assets/winter/`):
+
+```sh
+blender --background --factory-startup --python-exit-code 1 --python scripts/build_winter_assets.py
+```
+
+`--python-exit-code 1` makes a failed export check fail the whole
+command instead of leaving a mixed stale/fresh GLB set under a success
+status. Each GLB is validated before it replaces the previous file; the
+exporter checks bounds, triangle budgets and external texture references. Commit the
+`.glb.import` and PNG `.import` settings; Godot recreates the ignored
+`.godot/` cache.
+
 ## Painted wall, gate and ruin sprites (HPA-1105)
 
 Nine more painted PNGs sit next to the building sprites in `painted/`. They are art only: nothing in
@@ -53,31 +81,3 @@ wide (40 px at 1080p, 26.7 px at 720p) but its cell is only `sin(54°)` of that 
 the part of the art above the cell is what hides a unit standing just north of the wall: about 6 px at 1080p
 and 4 px at 720p, a unit's feet and shadow. A 512-px tile cannot cover more; hiding more means drawing the
 Wall quad taller than one cell in HPA-1108. `process.py mockup` renders this check.
-
-Both GLBs are authored at their true 1×1 catalogue footprint in Blender
-world units (`export()` divides authored horizontal extents by the
-footprint), exported into the normalized ±0.5 cell with a grounded base,
-under 4,000 triangles, tinted by COLOR_0 vertex colors over the shared
-`structure_albedo.png` grain. Wall and Gate meet neighboring tiles at
-±0.5 in either axis, so straight and Wall–Gate–Wall runs read continuous
-without rotations or neighbor masks. Imported models are
-presentation-only: no physics, collision, navigation or occluder nodes.
-
-Also committed: `structure_albedo.png` (the generated 64x64 neutral grain
-both GLBs reference).
-
-Models were authored for this repository using [the Blender
-source](../../../scripts/build_winter_assets.py), exported with Blender
-5.2.1 LTS. To regenerate from the repository root (the same run also
-refreshes the winter props under `assets/winter/`):
-
-```sh
-blender --background --factory-startup --python-exit-code 1 --python scripts/build_winter_assets.py
-```
-
-`--python-exit-code 1` makes a failed export check fail the whole
-command instead of leaving a mixed stale/fresh GLB set under a success
-status. Each GLB is validated before it replaces the previous file; the
-exporter checks bounds, triangle budgets and external texture references. Commit the
-`.glb.import` and PNG `.import` settings; Godot recreates the ignored
-`.godot/` cache.

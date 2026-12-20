@@ -2,7 +2,7 @@
 """HPA-1105: turn the chosen raw Codex candidates into the nine runtime sprites and prove they tile.
 
     python3 art-src/2026-12-19/process.py sheet            # contact sheets of every raw candidate
-    python3 art-src/2026-12-19/process.py build [name ...] # picks.json -> godot/assets/structures/painted/
+    python3 art-src/2026-12-19/process.py build [name ...] # picks.json -> godot/assets/structures/painted/ (a wall also rebuilds the corner and gates on it)
     python3 art-src/2026-12-19/process.py verify           # format + seam checks, writes contact_sheets/
     python3 art-src/2026-12-19/process.py mockup           # units standing behind and before the wall at 1080p
 
@@ -36,7 +36,6 @@ WALL_H_HEIGHT = 490  # wall silhouette height in the horizontal tile; the rest o
 MAX_SQUASH = 0.8  # the wall may be squashed to this fraction of its natural height to hit the target
 WALL_V_BAND = 290  # width of the vertical wall band
 OVERLAP = 96  # cross-fade length that closes the wrap
-EDGE = 56  # gate pieces blend this many px into the neighbouring wall
 
 NAMES = [
     "wall_horizontal", "wall_vertical", "wall_corner",
@@ -168,10 +167,9 @@ def wall_vertical(src: np.ndarray) -> np.ndarray:
     src = resize(src, f)
     x0, _, x1, _ = bbox(src[src.shape[0] // 4 : 3 * src.shape[0] // 4])
     centre = (x0 + x1) // 2
-    src = src[:, max(0, centre - SIZE // 2) : centre + SIZE // 2]
-    pad = SIZE - src.shape[1]
-    if pad > 0:  # band near the source edge: pad with transparent columns
-        src = np.pad(src, ((0, 0), (pad // 2, pad - pad // 2), (0, 0)))
+    lo, hi = max(0, centre - SIZE // 2), min(src.shape[1], centre + SIZE // 2)
+    # Band near the source edge: pad the clipped side with transparent columns so the band stays centred.
+    src = np.pad(src[:, lo:hi], ((0, 0), (lo - (centre - SIZE // 2), (centre + SIZE // 2) - hi), (0, 0)))
     cycle = periodic(src, PERIOD_V, axis=0)
     out = canvas()
     for row in range(SIZE):
@@ -226,20 +224,28 @@ def landmark_over_wall(src: np.ndarray, wall: np.ndarray, rise: float = 1.08) ->
 GATE_V_ROWS = {"gate_v_3.png": (250, 816)}
 
 
+def shifted(mask: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    """`mask` moved by (dy, dx) rows and columns, with zeros shifted in (np.roll would wrap round the edges)."""
+    out = np.zeros_like(mask)
+    h, w = mask.shape
+    out[max(0, dy) : h + min(0, dy), max(0, dx) : w + min(0, dx)] = mask[max(0, -dy) : h - max(0, dy), max(0, -dx) : w - max(0, dx)]
+    return out
+
+
 def lamp_mask(src: np.ndarray, rows: tuple[int, int], centre: int, grow: int = 9) -> np.ndarray:
     """Soft mask (rows x all columns) of the glowing lamp near `centre` plus its metal cap and rim."""
     a = src[rows[0] : rows[1]]
     rgb = a[..., :3] / np.maximum(a[..., 3:4], 1e-4)
     glow = (rgb[..., 0] > 0.85) & (rgb[..., 1] > 0.45) & (rgb[..., 1] < 0.85) & (rgb[..., 2] < 0.3) & (a[..., 3] > 0.5)
-    glow[:, : centre - 120] = False
+    glow[:, : max(0, centre - 120)] = False
     glow[:, centre + 120 :] = False
     mask = glow.astype(np.float32)
     grown = mask.copy()
-    for dy in range(-3 * grow, grow + 1):  # ellipse dilation by shifting (no scipy): the cap sits above the glow
-        ry = 3 * grow if dy < 0 else grow
+    for dy in range(-4 * grow, grow + 1):  # ellipse dilation by shifting (no scipy): the cap sits above the glow
+        ry = 4 * grow if dy < 0 else grow
         for dx in range(-grow, grow + 1):
             if (dx / grow) ** 2 + (dy / ry) ** 2 <= 1.0:
-                grown = np.maximum(grown, np.roll(np.roll(mask, dy, axis=0), dx, axis=1))
+                grown = np.maximum(grown, shifted(mask, dy, dx))
     k = np.ones(5, np.float32) / 5  # soften the edge
     for axis in (0, 1):
         grown = np.apply_along_axis(lambda v: np.convolve(v, k, mode="same"), axis, grown)
@@ -285,31 +291,11 @@ def gatehouse_vertical(src: np.ndarray, wall: np.ndarray, rise: float = 1.15, ro
     return layer + (1 - layer[..., 3:4]) * wall
 
 
-def fit_width(src: np.ndarray, height_cap: int = SIZE - BOTTOM) -> np.ndarray:
-    """Tower or gate: content spans the full tile width, art sits on the bottom row."""
-    x0, y0, x1, y1 = bbox(src)
-    src = src[y0:y1, x0:x1]
-    f = min(SIZE / src.shape[1], height_cap / src.shape[0])
-    src = resize(src, f)
-    out = canvas()
-    paste_bottom(out, src, (SIZE - src.shape[1]) // 2, SIZE - BOTTOM)
-    return out
-
-
-def blend_into(piece: np.ndarray, wall: np.ndarray, axis: int) -> np.ndarray:
-    """Cross-fade the first and last EDGE columns (axis 1) or rows (axis 0) of `piece` into `wall`."""
-    w = np.zeros(SIZE, np.float32)
-    ramp = 1 - smooth(EDGE)
-    w[:EDGE], w[-EDGE:] = ramp, ramp[::-1]
-    w = w[None, :, None] if axis == 1 else w[:, None, None]
-    return w * wall + (1 - w) * piece
-
-
 def prop(src: np.ndarray, bottom: int = SIZE - BOTTOM - 4) -> np.ndarray:
     """Compact prop: crop to content, fit inside the tile with a margin, centred, its last row on `bottom`."""
     x0, y0, x1, y1 = bbox(src)
     src = src[y0:y1, x0:x1]
-    f = min((SIZE - 24) / src.shape[1], (SIZE - 16) / src.shape[0])
+    f = min((SIZE - 24) / src.shape[1], min(SIZE - 16, bottom - 8) / src.shape[0])
     src = resize(src, f)
     out = canvas()
     paste_bottom(out, src, (SIZE - src.shape[1]) // 2, bottom)
@@ -322,9 +308,20 @@ def picks() -> dict:
     return json.loads((HERE / "picks.json").read_text())
 
 
+# Pieces laid over a wall tile: rebuilding the wall rebuilds them too, so the set never mixes two wall versions.
+DEPENDANTS = {"wall_horizontal": ["wall_corner", "gate_horizontal"], "wall_vertical": ["gate_vertical"]}
+
+
+def with_dependants(names: list[str]) -> list[str]:
+    wanted = set(names or NAMES)
+    for name in list(wanted):
+        wanted.update(DEPENDANTS.get(name, []))
+    return [n for n in NAMES if n in wanted]
+
+
 def build(names: list[str]) -> None:
     chosen = picks()
-    for name in names or NAMES:
+    for name in with_dependants(names):
         if name not in chosen:
             print(f"skip {name}: no pick")
             continue
@@ -386,7 +383,7 @@ def verify() -> int:
             continue
         img = Image.open(path)
         a = np.asarray(img.convert("RGBA"), dtype=np.float32) / 255.0
-        ok = img.size == (SIZE, SIZE) and img.mode == "RGBA" and a[0, 0, 3] == 0 and a[0, -1, 3] == 0 and a[-1, 0, 3] == 0
+        ok = img.size == (SIZE, SIZE) and img.mode == "RGBA" and a[0, 0, 3] == 0 and a[0, -1, 3] == 0 and a[-1, 0, 3] == 0 and a[-1, -1, 3] == 0
         ok = ok and 0.02 < (a[..., 3] > 0.5).mean() < 0.98
         print(f"{'ok  ' if ok else 'BAD '} {name} {img.size} {img.mode} opaque={(a[..., 3] > 0.5).mean():.2f}")
         bad += not ok
@@ -403,8 +400,9 @@ def verify() -> int:
         overlap = float(np.abs(v[: SIZE - PERIOD_V] - v[PERIOD_V:]).max())
         print(f"wall_vertical seam jump {join:.4f} vs typical {inner:.4f}; overlap mismatch {overlap:.4f}")
         bad += join > 2.5 * inner + 0.01 or overlap > 0.01
-    SHEETS.mkdir(exist_ok=True)
-    strips()
+    if all((OUT / f"{n}.png").exists() for n in NAMES):  # the test composites need every wall and gate sprite
+        SHEETS.mkdir(exist_ok=True)
+        strips()
     return int(bad > 0)
 
 
