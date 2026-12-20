@@ -11,10 +11,12 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
 - [ ] `catalog.rs`: add `REPAIR_HP_PER_BUILDER_SECOND = 25.0`, `pub fn repairable(kind) -> bool` (Wall, Gate) and `pub fn repair_hp_per_scrap(kind) -> u32` (`max_health / cost.scrap`: Wall 240, Gate 20).
 - [ ] `buildings.rs` site validation:
   - Split `validated_site_from_entity` into a construction-only validator, still used by `validate_resume_target` / `ResumeConstruction`, and `staffable_site`, used by `assign_builder` and `reassign_construction_legs`. `staffable_site` also admits completed, repairable, damaged buildings.
-- [ ] `buildings.rs` repair slot search:
-  - Repair assignments pick their slot with Gate cells treated as blocked. Add a gates-closed traversal flag to the `find_path` / `pick_reachable_slot` path; do not fake it with `TeamId(2)`.
-  - The repair search uses its own `ReachabilityCache`.
-  - A worker with no reachable slot on its side is skipped.
+- [ ] Repair confinement (`map.rs`, `economy.rs`, `movement.rs`, `buildings.rs`):
+  - `GridMap::find_path_within` and `reachable_until_within` take `area: Option<Footprint>` and expand only cells inside it (a bounds check). `find_path` and `reachable_until` delegate with `None`.
+  - `pick_reachable_slot_inner` passes the area to its fast-path route and to its flood.
+  - `MoveOrder` gains `confine: Option<Footprint>`, and every existing constructor passes `None`. `compute_route` and `refresh_route` route within it. The route-candidate and separation checks in `step_movement` reject cells outside it.
+  - Repair assignments use `starting_wall_interior()`. Candidates must stand inside it, slots must be inside it, and the issued `MoveOrder` carries it. The repair search uses its own `ReachabilityCache`.
+  - A worker with no reachable interior slot is skipped.
 - [ ] `buildings.rs` staffing:
   - Add `repair_sites_in_id_order` (completed, repairable, `Health.current < max`).
   - `sweep_idle_workers` runs a repair pass after the construction pass, using `auto_staff_candidates(.., false)`.
@@ -30,7 +32,12 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
   - `fixture.rs` `clear_match_world` removes the resource.
   - Export `LostGates` from `lib.rs`.
 - [ ] Unit tests (`buildings/tests.rs`, `combat/tests.rs`):
-  - A worker inside the ring repairs the **North and West Gates and a ring corner from interior cells only**. No route passes a Gate cell, even with a 4th builder available.
+  - Repair builders stay inside `starting_wall_interior()`. Each case checks every builder's actual cell on every tick until arrival or release:
+    - the North Gate, the West Gate and a ring corner, with 4 builders available;
+    - an adjacent breach: the North Gate destroyed and the Wall beside it damaged;
+    - a map revision mid-walk (a building placed across the route) that forces a replan;
+    - no free interior slot: the site is skipped and the worker keeps its old task.
+  - `find_path_within(.., None)` matches `find_path` on the existing pathing tests.
   - An idle worker is picked before a gatherer. A gatherer keeps its source and returns to it at full health. There are at most 4 builders.
   - `ResumeConstruction` on a damaged completed Wall still rejects with `Locked`.
   - The heal rate scales with arrived builders up to 4, and walking builders add nothing.
@@ -69,10 +76,21 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
 - [ ] `research_greedy_wins_in_window`: Labs fill every completed slot, and digging continues. Assert Victory, and `2_280.0 <= t <= 2_700.0`.
 - [ ] `three_lab_casual_reaches_late_waves`:
   - Stop at 3 Labs on L3.
-  - Then make one defensive purchase per 100 s wave interval, cycling the Gates: a Gun Turret, then a Flame Tower once unlocked, then a Crystal Lance once unlocked and affordable.
+  - Then make one defensive purchase per 100 s wave interval, cycling the Gates. Buy a Crystal Lance if it is unlocked and affordable, else a Flame Tower if it is unlocked and affordable, else a Gun Turret.
   - Run to Result or wave 25.
-  - Assert the next wave passed 15 while Playing, and that Scrap never stayed above 10,000 for 60 continuous seconds.
-- [ ] Both tests print a timeline with `--nocapture`: research %, Scrap, builders on repair, lost Gates, and wave.
+  - Assert:
+    - the session is Playing on the tick wave 16 launches;
+    - there are exactly three completed Labs, all on L3, read through `completed_rooms()` the way `underground_journey` reads them;
+    - every scheduled purchase returned `Ok`;
+    - repair restored HP at least once, and no repair builder's cell ever left `starting_wall_interior()`;
+    - Scrap never stayed above 10,000 for 60 continuous seconds.
+- [ ] Both tests print a timeline every 10 simulated seconds with `--nocapture`. It logs:
+  - the wave and research %;
+  - the Scrap stock;
+  - Scrap gathered (the drop in deposits' `remaining`);
+  - Scrap spent on purchases (the costs of `Ok` commands);
+  - Scrap spent on repair (HP restored ÷ `repair_hp_per_scrap`);
+  - each Gate's HP, lost Gates and repair builder cells.
 - [ ] Set RC `max_health` to 3,000 and `RESEARCH_TARGET_POINTS` to 32,000. Run `cargo test -p grus-sim --release --locked --test match_pacing -- --ignored --nocapture`. Tune levers in the spec's order and re-run until both pass. Record each run's lever values and results for the PR description. If repair drains gatherers (economy stalls during waves), switch repair staffing to idle-only and record that decision.
 - [ ] `survival_balance.rs`: re-run with automatic repair, and set `SURVIVAL_DEADLINE_WAVE` and `FINAL_WAVE` to the measured outcome while keeping "falls without player input". Add the RC check: the first `CombatEvent` that hits the RC comes at least 45 s before Defeat.
 - [ ] Update the catalogue regression tests (`catalog/tests.rs`) and any research or unlock tests that pinned 800 HP or 24,000 points.
@@ -110,7 +128,8 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
     - `smoke_test.gd:1624, 1697, 1716` keep `_preview_box`.
     - `smoke_test.gd:7240–7266` expects the footprint's new y of 0.02 instead of 0.2.
   - `smoke_test.gd:2870–2920` `_assert_command_status_above_selection`: replace the exact `size == (504, 24)` pin with checks on left and bottom position, a 24 px height, a width between the shaped text width and 504, and an outline of at least 3. Also assert the plate stylebox.
-  - `smoke_test.gd:5340–5367` synthetic research probes: pass `rate_per_second` in each probe dict, expect the rate text for ETAs of 5,400 s or more, and keep the ETA text below that. Also update `10279–10310` and `combat_lifecycle_smoke_test.gd:899–935`.
+  - `smoke_test.gd:5340–5367` synthetic research probes: pass `rate_per_second` in each probe dict, expect the rate text for ETAs of 5,400 s or more, and keep the ETA text below that. Add probes at exactly 5,399 s (ETA text) and 5,400 s (rate text). Also update `10279–10310` and `combat_lifecycle_smoke_test.gd:899–935`.
+  - `smoke_test.gd:5458–5465` restored live card: at Start the ETA is far above 5,400 s, so assert the live rate text instead of `"ETA "`.
   - Status strings:
     - `combat_lifecycle_smoke_test.gd` lines 879–965 and 2496–2499;
     - `defenses_smoke_test.gd` lines 684 and 690;
@@ -129,13 +148,17 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
   - Set `loop` on the inner `AudioStreamOggVorbis` first (this replaces the line-84 cast).
   - Then wrap combat one-shots in `AudioStreamRandomizer` (`random_pitch = 1.06`, `random_volume_offset_db = 1.5`).
 - [ ] `combat_fx.gd` playback:
-  - Change the signature to `play_cue(cue_id, at := Vector2.INF)`. Every `play()` sets `volume_db` from `CUES` plus `distance_db(at)`.
+  - `_players[cue_id]` becomes an Array of single-voice players: `max_polyphony` voices (2) for combat cues, one for every other row. `play_cue` keeps the per-cue throttle and takes the voices in turn.
+  - Change the signature to `play_cue(cue_id, at := Vector2.INF)`. Each `play()` sets only the chosen voice's `volume_db`, from `CUES` plus `distance_db(at)`.
   - Add `listener_focus`, `listener_radius`, a pure `distance_db(at)` and `FAR_DB = -12.0`.
-  - Add the `prep_theme` and `wave_theme` rows (loop, no throttle, polyphony 1).
+  - Add the `prep_theme` and `wave_theme` rows (loop, no throttle, one voice).
+  - `clear_all`, `stop_and_drain` and `_exit_tree` walk every voice.
 - [ ] `combat_fx.gd` music:
   - `set_music(phase, wave)` drives an explicit `_music_target`. A 1.5 s fade starts only when the target changes.
   - Fade and duck are separate tweens, both `set_ignore_time_scale(true)`. A fade kills any duck. `play_cue("wave_horn")` ducks by 10 dB for the horn's length.
-  - `clear_all` and `stop_and_drain` kill both tweens and restore every player's table `volume_db`.
+  - Paused pauses the fade tween along with the tracks. Resume plays both.
+  - A target of none (Result, Start, Intro) kills both tweens and stops both tracks at once.
+  - `clear_all` and `stop_and_drain` kill both tweens, restore every voice's table `volume_db` and clear `_music_target`.
 - [ ] Measure loudness. For each cue file, run `ffmpeg -nostats -i <file> -af ebur128 -f null -` and set `volume_db = tier target − file LUFS` using the spec's tiers. Record the measured LUFS and final `volume_db` in `godot/assets/audio/README.md`, replacing "In-game levels are for HPA-1108".
 - [ ] `battlefield_controller.gd`:
   - Pass the event's `Vector2(x, y)` to combat cues.
@@ -143,9 +166,10 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
   - Cache the wave number from `wave_snapshot`, and call `_fx.set_music(_wind_phase(), wave)` beside `set_wind_phase` in `_process`.
 - [ ] Smokes:
   - `combat_lifecycle_smoke_test.gd`:
-    - `_players.size()` becomes 20, with `EXPECTED_CUE_STREAMS` gaining both music rows (loop true).
-    - Path checks read `stream.get_stream(0)` for randomized rows. Assert that every combat one-shot is an `AudioStreamRandomizer` with `random_pitch > 1.0`.
+    - `_players.size()` counts logical cues and becomes 20, with `EXPECTED_CUE_STREAMS` gaining both music rows (loop true). Each combat cue has 2 voices and every other row 1.
+    - Stream checks read each cue's first voice, and `stream.get_stream(0)` for randomized rows. Assert that every combat one-shot is an `AudioStreamRandomizer` with `random_pitch > 1.0`.
     - Assert `distance_db(focus) == 0`, `distance_db(far gate) < distance_db(on-screen point)`, and `distance_db(map corner) >= FAR_DB`.
+    - Per-voice gain: play one combat cue near the focus, wait past the 150 ms throttle but not past the end of the sound, then play it again far away. The first voice keeps its near `volume_db`, and the second has the far one.
     - After a duck and a `clear_all`, every player is back at its table `volume_db`.
     - Music during the journey:
       - the prep theme plays in Playing before wave 1;
@@ -153,8 +177,12 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
       - repeated `set_music` calls during the fade do not restart it;
       - the track is paused in Paused;
       - nothing plays on Result, or after restart until START.
+    - Music interruptions:
+      - Pause halfway through the prep-to-wave fade: the wave theme stays stopped until Resume, then starts.
+      - Result halfway through a fade: both tracks stop at once, and the wave theme never starts.
+      - `reset_fixture` and `start_match` in the same frame: the prep theme plays.
   - `smoke_test.gd` START leg: the prep theme starts after the intro closes and not during the intro.
-  - `shutdown_quit_test.gd`: re-run unchanged. The drain covers the 20 players.
+  - `shutdown_quit_test.gd`: re-run unchanged. The drain covers every voice.
 
 ## F. Painted Walls, Gates, lost Gates and ruins
 
@@ -173,7 +201,10 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
     - import checks at lines 5797–5810 and 5969–5976 become `_assert_painted_import` for the nine new PNGs;
     - delete `_assert_gate_corridor`, `_assert_wall_gate_contact` and `_assert_wall_gate_run`;
     - keep the `SMOKE_STRUCTURE_AUDIT source_bytes=editor` line, which CI greps;
-    - lines 6012–6020 (no `Model` replacement) also cover `set_wall_shape`;
+    - lines 6407–6437, the HPA-1206 Wall/Gate probe, today forbid a `RiseSprite` and a fading site. Replace it with checks that:
+      - unfinished Walls and Gates show `SiteSprite` + `RiseSprite` with the shape texture;
+      - a mid-rise `set_wall_shape("vertical")` keeps the same `Model` and the rise clip;
+      - completion shows the painted sprite and cleans up the fading site;
     - the ruin checks at lines 5684–5720 assert one `Sprite3D` per rect with a ruin texture, a quad width of `cells.x` and node scale 1.
   - `economy_smoke_test.gd` `_overlay_is`: Wall/Gate sprites are WHITE.
   - `wave_smoke_test.gd` `_painted_unit_occlusion_error`: put the behind probe on the north cell edge and set the overlap threshold to what the 488 px art really covers. It must still assert depth order both ways. Do not stretch the art to pass.
@@ -183,7 +214,7 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
 
 - [ ] Update `README.md`:
   - the new research target and RC HP;
-  - repair (staffing, interior-side slots, rate, cost);
+  - repair (staffing, builders confined to the city interior, rate, cost);
   - the explored city at start;
   - the HUD changes;
   - audio tiers and music;
@@ -205,7 +236,8 @@ Every check runs through Bash, GitHub MCP and image inspection. There are no man
   - greedy Victory in [2,280, 2,700] s;
   - casual past wave 15 with no 60 s stretch above 10,000 Scrap;
   - the RC lasts at least 45 s from first hit to Defeat;
-  - the timelines show Gates repaired (HP rising with Scrap spent) with no builder outside the ring.
+  - the casual run is Playing at wave 16's launch with exactly three L3 Labs, and every scheduled purchase returned `Ok`;
+  - the timelines show Gates repaired (HP rising with repair Scrap spent), with no repair builder outside the city interior.
 - [ ] **Godot smokes:** stage the library, run `godot --headless --path godot --import`, then run all seven scenes (`smoke_test`, `reset_test`, `economy_smoke_test`, `combat_lifecycle_smoke_test`, `wave_smoke_test`, `defenses_smoke_test`, `underground_smoke_test`). Each must exit 0 and print its `*_OK` marker. `SMOKE_STRUCTURE_AUDIT source_bytes=editor` must still print. Re-run `shutdown_quit_test` too.
 - [ ] **Exported-build E2E:** export `Linux x86_64` and run `GRUS_E2E_BINARY=<path> cargo test -p grus-godot --features e2e --test e2e_boot --locked -- --test-threads=1` in CI. Use GitHub MCP to confirm `rust-build-lint`, `unit-tests`, `survival-balance` and `e2e` are green on the PR head.
 - [ ] **Loudness check:** a Bash one-off measures each cue file with ffmpeg `ebur128`, adds its `volume_db` from `combat_fx.gd`, and asserts all of the following:

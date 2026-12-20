@@ -31,7 +31,7 @@ Both blockers are merged. HPA-1106 added `godot/assets/audio/music/{prep,wave}_t
 - No new player command, and no new `RejectReason`. Repair is automatic, so the numeric reject codes are unchanged. `ResumeConstruction` stays construction-only.
 - No audio buses, no `AudioStreamPlayer3D`, no crossfade engine.
 - No stretched wall quads. Units centred behind a wall stay visible above it (see part 6).
-- No repair for buildings other than Walls and Gates, and no repair UI.
+- No repair for buildings other than Walls and Gates, and no repair UI. Repair builders never leave the city interior, so Walls built outside the city are not repaired.
 - No two-colour status text or bold tooltip titles. Both would need a `RichTextLabel`, and the smokes read `Label.text`.
 - No hardening beyond what the tests below need. Old models and code paths are deleted outright, with no fallback.
 
@@ -47,12 +47,16 @@ The current code needs these changes:
   - Today `validated_site_from_entity` rejects every completed building with `Locked`. Split it into two validators:
     - a construction-only one, still used by `validate_resume_target` / `ResumeConstruction`;
     - a `staffable_site` one, used by `assign_builder` and `reassign_construction_legs`. It admits incomplete sites and also completed, repairable, damaged buildings.
-- **Builders stay on their own side of the wall.**
-  - Approach slots come in row-major order. The slot picker's fast path takes the first one, and Team 1 may walk through Gates. A builder sent to the North or West Gate, or to a Wall next to one, would therefore walk out through the Gate to the exterior row.
-  - Sorting by distance and capping builders is not enough. At a ring corner, only one interior cell is free.
-  - Instead, repair assignments search for a slot with **Gates closed**: the same path search with Gate cells treated as blocked. A builder only repairs from cells it can reach without crossing a Gate.
-  - The repair search keeps its own `ReachabilityCache`, so its component memo never mixes with the construction one.
-  - Workers inside the city repair from inside. A segment with no reachable slot on the worker's side is skipped for that worker.
+- **Repair builders stay inside the city.**
+  - Approach slots come in row-major order, the slot picker takes the first reachable one, and Team 1 may walk through Gates. A builder sent to the North or West Gate would walk out to the exterior row.
+  - Closing Gates in the search is not enough. A destroyed Gate leaves open ground, so a worker can walk out through the gap to repair the Wall beside it. Movement replans also use normal team traversal again.
+  - So every repair leg is **confined to the city interior**, the existing `fixture::starting_wall_interior()`. That rectangle stops one cell short of the ring, so it excludes the ring line, its Gates and any breach gap.
+    - Only workers standing inside the interior are candidates.
+    - Only perimeter slots inside the interior are offered.
+    - The slot search, its reachability flood and the route expand only cells inside the interior. `GridMap` gains `find_path_within` and `reachable_until_within`, which take `area: Option<Footprint>`. `find_path` and `reachable_until` delegate with `None`, so their callers do not change.
+    - `MoveOrder` gains `confine: Option<Footprint>`. Revision replans, the route step and the separation push all honour it, so a map change mid-walk cannot route a builder out. Every existing constructor passes `None`; the compiler lists them.
+  - The repair search keeps its own `ReachabilityCache`, so its component memo never mixes with the unconfined one.
+  - A Wall or Gate with no free interior slot that the worker can reach is skipped for that worker. Ordinary movement and construction do not change.
 - **Staffing.**
   - The whole-second `sweep_idle_workers` visits repair sites after construction sites, in `BuildingId` order.
   - A repair site takes idle workers first, then the nearest gatherers (the `auto_staff_candidates(.., false)` order), up to `MAX_BUILDERS_PER_SITE`.
@@ -107,9 +111,21 @@ The scripted policies are fixture code and may be adjusted to make a test meanin
 
 - **`research_greedy_wins_in_window`**: keeps digging and fills every completed slot with Labs. It must reach **Victory between 2,280 and 2,700 simulated seconds**.
 - **`three_lab_casual_reaches_late_waves`**: stops at 3 Labs on L3, then keeps fortifying like a casual player.
-  - It makes one defensive purchase per wave interval, cycling through the Gates: a Gun Turret, then a Flame Tower once unlocked, then a Crystal Lance once unlocked and affordable.
-  - It must survive past **wave 15**, and Scrap must **never stay above 10,000 for 60 s**.
-  - The run continues to Defeat or Victory, whichever comes first, or to wave 25.
+  - It makes one defensive purchase per wave interval, cycling through the Gates. It buys a Crystal Lance if unlocked and affordable, else a Flame Tower if unlocked and affordable, else a Gun Turret.
+  - It must still be **Playing when wave 16 launches**, so wave 15 is fully survived. `next_wave` passes 15 as wave 15 launches, so a loss during that wave would pass a "past wave 15" check.
+  - It must have **exactly three completed Labs, all on L3**, read through `Underground::completed_rooms()`.
+  - **Every scheduled purchase must return `Ok`.** A stalled economy also keeps Scrap low, so the Scrap bound alone cannot catch it.
+  - Scrap must **never stay above 10,000 for 60 s**.
+  - Repair must restore HP at least once, and no repair builder's cell may leave the city interior.
+  - The run continues to Defeat or Victory, or to wave 25, for the timeline.
+
+Both journeys log a timeline every 10 simulated seconds. Total Scrap mixes gathering, purchases and repair, so each is logged separately:
+
+- Scrap gathered: the drop in deposits' `remaining`.
+- Scrap spent on purchases: the costs of `Ok` commands.
+- Scrap spent on repair: HP restored ÷ `repair_hp_per_scrap`. Only repair raises building HP.
+
+The timeline also logs the wave, research %, each Gate's HP, lost Gates and repair builder cells.
 
 `survival_balance.rs` keeps its role: a fixed defense that falls with no player input. Repair now runs automatically on its idle workers, so its bounds are re-measured and updated. It also gains an RC check: Defeat must come at least **45 s** after the RC's first damage.
 
@@ -166,7 +182,11 @@ All changes are in `combat_fx.gd`, which stays the single audio node.
 - **Position.** `play_cue(cue_id, at := Vector2.INF)`. Combat cues pass the event's sim `x`/`y`.
   - Every frame the controller sets `_fx.listener_focus` to the camera's ground focus (the `_clamp_camera_to_map` formula, extracted into `_camera_focus()`), and `_fx.listener_radius` to half the visible ground width.
   - A pure `distance_db(at)` returns 0 dB within the radius and falls linearly to `FAR_DB = -12` dB at three radii, then holds there, so a far fight is never silent.
-  - Every `play()` sets `volume_db = CUES[cue_id].volume_db + distance_db(at)` from the table, never from the player's current value. `clear_all` restores every player to its table value.
+  - Godot applies a player's `volume_db` to every playback still sounding on it, so a far shot would turn down a near one already playing.
+    - Each combat cue therefore gets `max_polyphony` (2) single-voice players, used in turn. Alerts, music and wind keep one voice.
+    - `_players[cue_id]` holds the cue's voices, so `_players.size()` still counts logical cues. The 150 ms throttle stays per cue.
+    - Each `play()` sets only the chosen voice's `volume_db = CUES[cue_id].volume_db + distance_db(at)`, from the table and never from the voice's current value.
+    - `clear_all` restores every voice to its table value.
 - **Mix.** Each `volume_db` is set so the cue's effective loudness (file LUFS + `volume_db`) lands on its tier:
 
 | Tier | Cues | Target LUFS |
@@ -187,9 +207,15 @@ The two loops become two more rows in `CUES`: `prep_theme` and `wave_theme`, wit
 
 - In **Playing**, the target is `prep_theme` while `wave_snapshot().wave == 0`, and `wave_theme` after that.
 - In **Start**, **Intro**, **Result** or before the first refresh, the target is none.
-- In **Paused**, the target is unchanged, and the playing track's `stream_paused` is set.
+- In **Paused**, the target is unchanged.
 
 A transition starts **only when the target changes**, never because of the players' current state, so per-frame calls cannot restart it. The old track fades out over 1.5 s and then stops, and the new track starts at its table volume.
+
+Interruptions:
+
+- **Pause** sets `stream_paused` on the tracks and pauses the fade tween. Resume plays both again. A pending fade end therefore cannot start the next track during Pause.
+- **Target none** (Result, Start, Intro) kills both tweens and stops both tracks at once, with table volumes restored. No pending start survives.
+- **Reset**: `clear_all` also clears `_music_target`. When a reset and START land in the same frame, the next call starts `prep_theme`. The per-frame wind reconcile already handles this case the same way.
 
 The fade and the wave-horn duck (−10 dB for the horn's length, then 1 s back up) are separate tweens. Both use `set_ignore_time_scale(true)`, like the existing `combat_fx.gd` tweens, so smokes at 20× still see real-time fades. Starting a fade kills any duck. `clear_all` and `stop_and_drain` kill both tweens and restore table volumes.
 
@@ -227,11 +253,12 @@ The `.import` files already set `loop=true`, and HPA-1106 verified the loop seam
 | Surface | Change |
 | --- | --- |
 | `catalog.rs` | `REPAIR_HP_PER_BUILDER_SECOND`, `repairable()`, `repair_hp_per_scrap()`, RC HP, research target (plus any measured pacing levers) |
-| `buildings.rs` | `staffable_site` split; gates-closed repair slot search; repair pass in the sweep; id-sorted construction tick; `RepairProgress`; `claim_footprint_cells(&mut World, …)` clears `LostGates` |
+| `buildings.rs` | `staffable_site` split; interior-confined repair search; repair pass in the sweep; id-sorted construction tick; `RepairProgress`; `claim_footprint_cells(&mut World, …)` clears `LostGates` |
+| `map.rs` / `movement.rs` / `economy.rs` | `find_path_within` / `reachable_until_within`; `MoveOrder.confine`, honoured by replans, the route step and separation; the slot picker passes the area |
 | `combat.rs` / `fixture.rs` | `LostGates` push on a completed Gate's death; removed in `clear_match_world`; `starting_city_area()` |
 | `visibility.rs` | `explore_area(world, map, team, area)` with an in-bounds filter |
 | Bridge | `reject_text`, `format_placement_reject` (fog-gated), `placement_preview.reject_text`, `lost_gate_cells()`, `seed_survival_world`, plain-word status text |
-| GDScript | Tiles, tooltip theme, ghost and ring, status plate, research rate, audio randomizer, position and volume restore, music target state, painted Wall/Gate/ruin/lost-Gate sprites |
+| GDScript | Tiles, tooltip theme, ghost and ring, status plate, research rate, audio randomizer, per-voice combat players, position and volume restore, music target state and interruptions, painted Wall/Gate/ruin/lost-Gate sprites |
 | Tests and CI | `match_pacing.rs` added to the release balance job; `survival_balance` bounds; every smoke that asserted old status strings, ghost mesh, status size, GLBs, fog or 18 players |
 
 ## Risks
