@@ -209,14 +209,43 @@ def landmark_over_wall(src: np.ndarray, wall: np.ndarray, rise: float = 1.08) ->
         a -= 1
     while b < x1 - 1 and tall[b + 1]:
         b += 1
-    a, b = max(x0, a - 8), min(x1, b + 9)
+    a, b = max(x0, a - 2), min(x1, b + 3)
     piece = src[y0:y1, a:b]
-    if piece.shape[1] > SIZE:
-        raise SystemExit(f"landmark is {piece.shape[1]}px wide, wider than one tile")
+    if piece.shape[1] > SIZE - 8:  # wider than the tile: shrink it, it stays on the wall's bottom line
+        piece = resize(piece, (SIZE - 8) / piece.shape[1])
     out = wall.copy()
     layer = canvas()
     paste_bottom(layer, piece, (SIZE - piece.shape[1]) // 2, SIZE - BOTTOM)
     return layer + (1 - layer[..., 3:4]) * out
+
+
+def gatehouse_vertical(src: np.ndarray, wall: np.ndarray, rise: float = 1.15) -> np.ndarray:
+    """Gatehouse for a north-south wall: cut the rows where the piece is wider than the wall band, fit it
+    into the tile and lay it over the real vertical wall tile, so the band runs on above and below."""
+    x0, y0, x1, y1 = bbox(src)
+    m = src[..., 3] > 0.5
+    cols = np.where(m.any(axis=1), m.shape[1] - 1 - m[:, ::-1].argmax(axis=1) - m.argmax(axis=1) + 1, 0).astype(float)
+    cols = np.convolve(cols, np.ones(9) / 9, mode="same")
+    edge = max(8, int(0.07 * (y1 - y0)))
+    stub = float(np.median(np.concatenate([cols[y0 : y0 + edge], cols[y1 - edge : y1]])))
+    tall = cols > rise * stub
+    centre = (y0 + y1) // 2
+    if not tall[centre]:
+        raise SystemExit("no gatehouse wider than the wall band in the middle of this picture")
+    a = b = centre
+    while a > y0 and tall[a - 1]:
+        a -= 1
+    while b < y1 - 1 and tall[b + 1]:
+        b += 1
+    piece = src[max(y0, a - 2) : min(y1, b + 3)]
+    px0, _, px1, _ = bbox(piece)
+    piece = piece[:, px0:px1]
+    # The next cell south starts PERIOD_V rows down and draws in front, so keep the whole gate above that line.
+    f = min((PERIOD_V - 4) / piece.shape[0], (SIZE - 56) / piece.shape[1])
+    piece = resize(piece, f)
+    layer = canvas()
+    paste_bottom(layer, piece, (SIZE - piece.shape[1]) // 2, PERIOD_V)
+    return layer + (1 - layer[..., 3:4]) * wall
 
 
 def fit_width(src: np.ndarray, height_cap: int = SIZE - BOTTOM) -> np.ndarray:
@@ -270,7 +299,7 @@ def build(names: list[str]) -> None:
         elif name == "gate_horizontal":
             out = landmark_over_wall(src, load_final("wall_horizontal"))
         elif name == "gate_vertical":
-            out = blend_into(fit_width(src), np.asarray(load_final("wall_vertical")), axis=0)
+            out = gatehouse_vertical(src, load_final("wall_vertical"))
         elif name == "wall_corner":
             out = landmark_over_wall(src, load_final("wall_horizontal"))
         else:

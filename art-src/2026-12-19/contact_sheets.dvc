@@ -1,0 +1,6 @@
+outs:
+- md5: c3022203bc4eb1cc2428446c49f7f597.dir
+  size: 6243585
+  nfiles: 13
+  hash: md5
+  path: contact_sheets

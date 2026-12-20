@@ -20,6 +20,34 @@ sprite kinds — Wall/Gate GLBs never take it and no overlay material exists.
 | `wall.glb` | 228 | 1x1 | Four-side barricade; band and rail reach every edge |
 | `gate.glb` | 276 | 1x1 | Corner-pier portal frame with high ring beam |
 
+## Painted wall, gate and ruin sprites (HPA-1105)
+
+Nine more painted PNGs sit next to the building sprites in `painted/`. They are art only: nothing in
+`building_view.gd` or `ruins.gd` loads them yet (the swap-in is HPA-1108), so Walls, Gates and ruins
+still render the GLBs above until then. All nine are 512×512 RGBA with a transparent background,
+generated with Codex from the Frostline references and processed by
+`art-src/2026-12-19/process.py` (sources, prompts and the `picks.json` of chosen candidates are there).
+
+| File | Shows | Tiling and placement |
+| --- | --- | --- |
+| `wall_horizontal.png` | One 1×1 Wall in an east–west run | Seamless across left and right edges (512-px period); wall occupies rows 98–505 |
+| `wall_vertical.png` | One 1×1 Wall in a north–south run | Seamless vertically with a **414-px** period (see below), band centred |
+| `wall_corner.png` | The ring's corner bastion | Symmetric, so one sprite serves all four corners; sits on a wall tile, edges match `wall_horizontal.png` |
+| `gate_horizontal.png` | Intact Gate in an east–west wall | Sits on a wall tile, edges match `wall_horizontal.png` |
+| `gate_vertical.png` | Intact Gate in a north–south wall | Sits on a wall tile, wall band runs on above and below |
+| `gate_destroyed.png` | Rubble and a broken frame, a clear breach | Low heap, 220 px at its highest point (about half the wall height, most of it far lower), symmetric, usable in either wall direction |
+| `ruin_collapsed_building.png` | Collapsed building prop | Compact, bottom-centred; scaled to each 4×4 ruin rectangle |
+| `ruin_wrecked_vehicle.png` | Snow-covered wrecked truck prop | as above |
+| `ruin_frozen_debris.png` | Frozen debris pile prop | as above |
+
+Placement contract, the same as for the building sprites: the quad is one cell wide and square, pitched
+to the 54° camera, with its bottom edge on the cell's camera-side edge (`_apply_painted_sprite_layout`).
+Cells further north therefore sit `sin(54°) × 512 ≈ 414` px higher on screen, which is why
+`wall_vertical.png` repeats every 414 px: the 98 px of one sprite that overlap its northern neighbour show
+identical pixels, so a straight run has no seam. `gate_vertical.png` keeps its whole gatehouse above that
+414-px line so the next wall segment south does not cover it. Wall height is 408 of 512 px, leaving
+headroom for the corner bastion and the gatehouses (the tallest pieces).
+
 Both GLBs are authored at their true 1×1 catalogue footprint in Blender
 world units (`export()` divides authored horizontal extents by the
 footprint), exported into the normalized ±0.5 cell with a grounded base,
