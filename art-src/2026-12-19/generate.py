@@ -205,7 +205,7 @@ def job(name: str, k: int):
     return out, paths, lead
 
 
-def run(j) -> str:
+def run(j) -> tuple[bool, str]:
     out, refs, prompt = j
     LOGS.mkdir(parents=True, exist_ok=True)
     log = LOGS / f"{out.stem}.log"
@@ -218,10 +218,10 @@ def run(j) -> str:
         rc = subprocess.run(cmd, input=prompt, text=True, cwd=REPO, stdout=fh, stderr=subprocess.STDOUT).returncode
     path = REPO / out
     ok = rc == 0 and path.exists() and path.stat().st_mtime >= start
-    return f"{'OK  ' if ok else 'FAIL'} {out} rc={rc} {time.time() - start:.0f}s log={log}"
+    return ok, f"{'OK  ' if ok else 'FAIL'} {out} rc={rc} {time.time() - start:.0f}s log={log}"
 
 
-def main(argv):
+def main(argv) -> int:
     if not argv or argv[0] not in GROUPS:
         sys.exit(__doc__)
     n = 3
@@ -234,9 +234,14 @@ def main(argv):
     jobs = [job(name, k) for name in names for k in range(1, n + 1)]
     print(jobs[0][2], "\n---", flush=True)
     with ThreadPoolExecutor(max_workers=int(os.environ.get("JOBS", "6"))) as pool:
-        for line in pool.map(run, jobs):
-            print(line, flush=True)
+        results = list(pool.map(run, jobs))
+    for _, line in results:
+        print(line, flush=True)
+    failed = sum(not ok for ok, _ in results)
+    if failed:
+        print(f"{failed} of {len(results)} jobs failed", file=sys.stderr)
+    return int(failed > 0)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))
