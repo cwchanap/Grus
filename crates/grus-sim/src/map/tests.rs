@@ -242,22 +242,47 @@ fn humans_cross_gate_intermediate_cells_but_both_teams_stop_at_walls() {
     }
 }
 
-/// `find_path_within(.., None)` delegates to the same unconfined search as
-/// `find_path` on every existing pathing scenario.
+/// `find_path_within(.., None)` is the unconfined search: assert concrete
+/// routes on maps where the shortest path is unambiguous, plus the blocked
+/// endpoint and team-gate rejections.
 #[test]
-fn find_path_within_none_matches_find_path_on_existing_pathing_scenarios() {
-    let mut blocked = GridMap::new(8, 8);
-    blocked.set_blocked(GridPos::new(2, 2), true);
-    for (start, goal) in [
-        (GridPos::new(2, 2), GridPos::new(6, 6)),
-        (GridPos::new(0, 0), GridPos::new(2, 2)),
-        (GridPos::new(0, 0), GridPos::new(6, 6)),
-    ] {
-        assert_eq!(
-            blocked.find_path(TeamId(1), start, goal),
-            blocked.find_path_within(TeamId(1), start, goal, None)
-        );
-    }
+fn find_path_within_none_routes_without_an_area() {
+    let corridor = GridMap::new(4, 1);
+    assert_eq!(
+        corridor.find_path_within(TeamId(1), GridPos::new(0, 0), GridPos::new(3, 0), None),
+        Some(vec![
+            GridPos::new(0, 0),
+            GridPos::new(1, 0),
+            GridPos::new(2, 0),
+            GridPos::new(3, 0),
+        ])
+    );
+
+    let mut detour = GridMap::new(5, 3);
+    detour.set_blocked(GridPos::new(2, 0), true);
+    detour.set_blocked(GridPos::new(2, 1), true);
+    assert_eq!(
+        detour.find_path_within(TeamId(1), GridPos::new(1, 0), GridPos::new(3, 0), None),
+        Some(vec![
+            GridPos::new(1, 0),
+            GridPos::new(1, 1),
+            GridPos::new(1, 2),
+            GridPos::new(2, 2),
+            GridPos::new(3, 2),
+            GridPos::new(3, 1),
+            GridPos::new(3, 0),
+        ])
+    );
+    assert_eq!(
+        detour.find_path_within(TeamId(1), GridPos::new(2, 0), GridPos::new(3, 0), None),
+        None,
+        "a blocked start cell has no path"
+    );
+    assert_eq!(
+        detour.find_path_within(TeamId(1), GridPos::new(1, 0), GridPos::new(2, 0), None),
+        None,
+        "a blocked goal cell has no path"
+    );
 
     let mut gated = GridMap::new(5, 3);
     let gate = GridPos::new(2, 1);
@@ -269,14 +294,21 @@ fn find_path_within_none_matches_find_path_on_existing_pathing_scenarios() {
         }
     }
     gated.set_gate(gate);
-    for team in [TeamId(1), TeamId(2)] {
-        for (from, to) in [(gate, goal), (start, gate), (start, goal)] {
-            assert_eq!(
-                gated.find_path(team, from, to),
-                gated.find_path_within(team, from, to, None)
-            );
-        }
-    }
+    assert_eq!(
+        gated.find_path_within(TeamId(1), start, goal, None),
+        Some(vec![start, gate, goal]),
+        "Team 1 crosses the Gate"
+    );
+    assert_eq!(
+        gated.find_path_within(TeamId(2), start, goal, None),
+        None,
+        "Team 2 cannot cross the Gate"
+    );
+    assert_eq!(
+        gated.find_path_within(TeamId(1), start, gate, None),
+        None,
+        "a Gate is not a walkable goal"
+    );
 }
 
 #[test]
