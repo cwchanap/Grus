@@ -77,7 +77,16 @@ identical pixels, so a straight run has no seam. `gate_vertical.png` keeps its w
 
 Wall height is 488 of 512 px (rows 18–505), as tall as the tile allows while the corner bastion and the
 east–west gatehouse still stand a little above it (rows 4–505). On screen a wall tile is as tall as it is
-wide (40 px at 1080p, 26.7 px at 720p) but its cell is only `sin(54°)` of that deep (32.4 px at 1080p), so
-the part of the art above the cell is what hides a unit standing just north of the wall: about 6 px at 1080p
-and 4 px at 720p, a unit's feet and shadow. A 512-px tile cannot cover more; hiding more means drawing the
-Wall quad taller than one cell in HPA-1108. `process.py mockup` renders this check.
+wide (40 px at 1080p, 26.7 px at 720p) but its cell is only `sin(54°)` of that deep (32.4 px at 1080p,
+21.6 px at 720p). The sprite's bottom edge is the wall cell's south edge, so the art stands 38.6 px above it
+at 1080p (25.7 px at 720p), and a unit is hidden only where its feet are lower than that:
+
+| Unit position | Feet above the sprite bottom | 1080p | 720p |
+| --- | --- | --- | --- |
+| On the next cell's south edge | 1 cell depth | lowest ~6 px hidden | lowest ~4 px hidden |
+| Centred in the next cell (where the sim puts units, `Map::cell_center`) | 1.5 cell depths (48.6 px at 1080p) | clears the wall by ~10 px: nothing hidden | clears it by ~7 px: nothing hidden |
+
+A 512-px tile cannot do more. If HPA-1108 wants units centred in the cell north of a wall to be partly
+hidden, the Wall quad has to be drawn taller than one cell: at least 1.26× its current height for the wall
+top to reach their feet, about 1.4× to hide their lowest 6 px at 1080p. `process.py mockup` renders both
+positions with guide lines (`contact_sheets/units_behind_wall_4x.png`).
