@@ -4,7 +4,7 @@ use bevy::math::Vec2;
 use bevy::prelude::World;
 
 use super::*;
-use crate::buildings::{Building, BuildingIndex, ConstructionState};
+use crate::buildings::{Building, BuildingIndex, ConstructionState, spawn_completed_building};
 use crate::catalog::{
     BuildingKind, MIN_SURFACE_EFFICIENCY, ResourceKind, UnitKind, building_spec, unit_spec,
 };
@@ -15,7 +15,7 @@ use crate::commands::{
 use crate::economy::{
     Carry, Dropoff, GatherProgress, LastRouteReject, ResourceStockpile, TeamEconomy, WorkerTask,
 };
-use crate::fixture::{MapFixture, seed_skirmish};
+use crate::fixture::{MapFixture, clear_match_world, seed_skirmish};
 use crate::heat::{HeatState, step_heat, surface_efficiency};
 use crate::ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};
 use crate::movement::{SIM_STEP_SECONDS, SimPosition, step_movement};
@@ -1025,6 +1025,7 @@ fn destroying_a_construction_site_cancels_every_tasking_worker() {
             goal: GridPos::new(11, 10),
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine: None,
         },
     ));
     let builder = spawn_combatant(
@@ -1105,6 +1106,7 @@ fn destroying_a_building_cancels_task_only_fixture_entities() {
                 goal: GridPos::new(11, 10),
                 map_revision: map.revision(),
                 last_failed_replan: None,
+                confine: None,
             },
         ))
         .id();
@@ -1329,6 +1331,7 @@ fn attack_move_rejects_walled_off_destinations_without_disturbing_prior_orders()
         goal: GridPos::new(6, 5),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     let order_before = world.get::<CombatOrder>(attacker).cloned().unwrap();
     let route_before = world.get::<MoveOrder>(attacker).cloned().unwrap();
@@ -2392,6 +2395,7 @@ fn attack_move_drops_a_stale_route_once_the_unit_stands_on_the_destination() {
         goal: GridPos::new(8, 12),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
     assert!(
@@ -2406,6 +2410,7 @@ fn attack_move_drops_a_stale_route_once_the_unit_stands_on_the_destination() {
         goal: GridPos::new(20, 5),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
     assert_eq!(
@@ -2442,6 +2447,7 @@ fn attack_move_drops_a_stale_route_when_the_destination_replan_fails() {
         goal: GridPos::new(8, 12),
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
 
     step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
@@ -3693,4 +3699,112 @@ fn fuel_dependent_cold_scales_advanced_tower_cooldown_drain() {
             "{kind:?} must drain at the fueled full rate"
         );
     }
+}
+
+#[test]
+fn lost_gates_record_completed_gate_deaths_and_clear_on_placement_and_reset() {
+    let mut world = World::new();
+    let mut map = GridMap::new(32, 64);
+    let mut economy = TeamEconomy::default();
+    economy.insert_team(
+        TeamId(1),
+        ResourceStockpile {
+            food: 1000,
+            scrap: 1000,
+            coal: 1000,
+            crystals: 0,
+        },
+    );
+    world.insert_resource(economy);
+    world.insert_resource(IdAllocator::new(1, 1, 1));
+
+    let gate_cell = GridPos::new(5, 5);
+    let gate = spawn_completed_building(
+        &mut world,
+        &mut map,
+        TeamId(1),
+        BuildingKind::Gate,
+        gate_cell,
+    );
+    let gate_entity = world.resource::<BuildingIndex>().entity(gate).unwrap();
+    destroy_building(&mut world, &mut map, gate_entity);
+    assert_eq!(
+        world.resource::<LostGates>().0,
+        vec![gate_cell],
+        "a completed Gate's death records its cell"
+    );
+    assert!(map.is_walkable(gate_cell));
+
+    let placed = issue(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            kind: BuildingKind::Wall,
+            anchor: gate_cell,
+        },
+    );
+    assert_eq!(
+        placed.reject, None,
+        "placement on the destroyed Gate's cell rejected: {placed:?}"
+    );
+    assert!(
+        world.resource::<LostGates>().0.is_empty(),
+        "placing on the cell clears the lost Gate"
+    );
+
+    // A destroyed Gate site (incomplete) leaves no broken gatehouse mark.
+    let site_cell = GridPos::new(8, 5);
+    let site_placed = issue(
+        &mut world,
+        &mut map,
+        PlayerCommand::PlaceBuilding {
+            issuer: TeamId(1),
+            kind: BuildingKind::Gate,
+            anchor: site_cell,
+        },
+    );
+    assert_eq!(
+        site_placed.reject, None,
+        "Gate site placement rejected: {site_placed:?}"
+    );
+    let site_entity = world
+        .resource::<BuildingIndex>()
+        .iter()
+        .find_map(|(_, entity)| {
+            world
+                .get::<Footprint>(*entity)
+                .is_some_and(|footprint| footprint.anchor == site_cell)
+                .then_some(*entity)
+        })
+        .expect("placed Gate site indexed");
+    assert!(
+        !world
+            .get::<Building>(site_entity)
+            .unwrap()
+            .construction
+            .complete
+    );
+    destroy_building(&mut world, &mut map, site_entity);
+    assert!(
+        world.resource::<LostGates>().0.is_empty(),
+        "a destroyed Gate site leaves no mark"
+    );
+
+    let second_cell = GridPos::new(11, 5);
+    let second = spawn_completed_building(
+        &mut world,
+        &mut map,
+        TeamId(1),
+        BuildingKind::Gate,
+        second_cell,
+    );
+    let second_entity = world.resource::<BuildingIndex>().entity(second).unwrap();
+    destroy_building(&mut world, &mut map, second_entity);
+    assert_eq!(world.resource::<LostGates>().0, vec![second_cell]);
+    clear_match_world(&mut world);
+    assert!(
+        world.get_resource::<LostGates>().is_none(),
+        "reset clears the lost Gate list"
+    );
 }

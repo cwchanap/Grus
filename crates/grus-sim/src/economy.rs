@@ -323,6 +323,7 @@ pub(crate) fn reroute_dropoff_worker(
                     goal: slot,
                     map_revision: map.revision(),
                     last_failed_replan: None,
+                    confine: None,
                 });
             }
             true
@@ -530,6 +531,7 @@ pub(crate) fn apply_gather(
                 goal: slot,
                 map_revision: map.revision(),
                 last_failed_replan: None,
+                confine: None,
             });
         }
         reserve_slot(&mut used, slot);
@@ -551,7 +553,7 @@ pub(crate) fn pick_reachable_slot(
     start: GridPos,
     candidates: &[GridPos],
 ) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
-    pick_reachable_slot_inner(map, team, start, candidates, None)
+    pick_reachable_slot_inner(map, team, start, candidates, None, None)
 }
 
 /// Picks the first reachable candidate in the caller's deterministic order
@@ -572,7 +574,20 @@ pub(crate) fn pick_reachable_slot_memoized(
     candidates: &[GridPos],
     memo: &mut ReachabilityCache,
 ) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
-    pick_reachable_slot_inner(map, team, start, candidates, Some(memo))
+    pick_reachable_slot_inner(map, team, start, candidates, None, Some(memo))
+}
+
+/// The memoized picker restricted to `area` (a `None` area is the unconfined
+/// picker): the fast path, flood and memoized component all stay inside it.
+pub(crate) fn pick_reachable_slot_memoized_within(
+    map: &GridMap,
+    team: TeamId,
+    start: GridPos,
+    candidates: &[GridPos],
+    area: Option<Footprint>,
+    memo: &mut ReachabilityCache,
+) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
+    pick_reachable_slot_inner(map, team, start, candidates, area, Some(memo))
 }
 
 /// The shared body. `memo` is `None` for one-shot callers that cannot reuse a
@@ -584,12 +599,18 @@ fn pick_reachable_slot_inner(
     team: TeamId,
     start: GridPos,
     candidates: &[GridPos],
+    area: Option<Footprint>,
     mut memo: Option<&mut ReachabilityCache>,
 ) -> Result<(GridPos, Vec<Vec2>), RejectReason> {
     if candidates.is_empty() {
         return Err(RejectReason::Crowded);
     }
     if !map.is_traversable_for(team, start) {
+        return Err(RejectReason::Unreachable);
+    }
+    if let Some(area) = area
+        && !area.contains(start)
+    {
         return Err(RejectReason::Unreachable);
     }
     let waypoints = |path: Vec<GridPos>| -> Vec<Vec2> {
@@ -622,7 +643,7 @@ fn pick_reachable_slot_inner(
     // common case and must not pay for a lower-ranked disconnected corner.
     let (first, rest) = reachable.split_first().expect("candidates are nonempty");
     if map.is_walkable(*first)
-        && let Some(path) = map.find_path(team, start, *first)
+        && let Some(path) = map.find_path_within(team, start, *first, area)
     {
         return Ok((*first, waypoints(path)));
     }
@@ -638,12 +659,12 @@ fn pick_reachable_slot_inner(
         if memoized.is_none()
             && let Some(cache) = memo.as_deref_mut()
         {
-            let parents = map.reachable_until(team, start, |_| false);
+            let parents = map.reachable_until_within(team, start, area, |_| false);
             cache.store(map, team, start, &parents);
         }
         return Err(RejectReason::Unreachable);
     };
-    let parents = map.reachable_until(team, start, |cell| *cell == target);
+    let parents = map.reachable_until_within(team, start, area, |cell| *cell == target);
     if target == start || parents.contains_key(&target) {
         let path = map
             .flood_path(start, &parents, target)
@@ -791,6 +812,7 @@ pub fn step_economy(world: &mut World, map: &mut GridMap, seconds: f32) {
                         goal: slot,
                         map_revision: map.revision(),
                         last_failed_replan: None,
+                        confine: None,
                     });
                 }
             }
@@ -854,6 +876,7 @@ pub fn step_economy(world: &mut World, map: &mut GridMap, seconds: f32) {
                             goal: slot,
                             map_revision: map.revision(),
                             last_failed_replan: None,
+                            confine: None,
                         });
                     }
                 }
@@ -1044,6 +1067,7 @@ fn install_source_task(
             goal: slot,
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine: None,
         });
     }
 }
@@ -1201,6 +1225,7 @@ pub(crate) fn return_worker_to_source(
                     goal: slot,
                     map_revision: map.revision(),
                     last_failed_replan: None,
+                    confine: None,
                 });
             }
         }

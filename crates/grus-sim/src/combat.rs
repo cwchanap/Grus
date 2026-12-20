@@ -119,6 +119,12 @@ pub struct CombatEvents(pub Vec<CombatEvent>);
 #[derive(Debug, Default, Resource)]
 pub struct CombatEventTotal(pub u64);
 
+/// Cells of completed Team-1 Gates destroyed in combat, in destruction order.
+/// Placing on a cell clears its mark and `clear_match_world` removes the whole
+/// resource.
+#[derive(Debug, Default, Resource)]
+pub struct LostGates(pub Vec<GridPos>);
+
 #[derive(Clone, Copy)]
 struct AttackerContext {
     entity: Entity,
@@ -841,6 +847,7 @@ fn pursue(
                             goal: slot,
                             map_revision: map.revision(),
                             last_failed_replan: None,
+                            confine: None,
                         });
                         world
                             .entity_mut(attacker)
@@ -1133,7 +1140,16 @@ pub(crate) fn destroy_building(world: &mut World, map: &mut GridMap, entity: Ent
     let Some(footprint) = world.get::<Footprint>(entity).copied() else {
         return;
     };
-    let building_id = world.get::<Building>(entity).map(|building| building.id);
+    let building = world
+        .get::<Building>(entity)
+        .map(|building| (building.id, building.kind, building.construction.complete));
+    let building_id = building.map(|(id, _, _)| id);
+    if building.is_some_and(|(_, kind, complete)| kind == BuildingKind::Gate && complete) {
+        world
+            .get_resource_or_insert_with(LostGates::default)
+            .0
+            .push(footprint.anchor);
+    }
 
     for cell in footprint.cells() {
         map.set_blocked(cell, false);

@@ -712,6 +712,22 @@ fn excavation_prices_and_durations_match_the_design_table() {
 }
 
 #[test]
+fn repair_tuning_is_catalogued_for_walls_and_gates_only() {
+    assert_eq!(REPAIR_HP_PER_BUILDER_SECOND, 25.0);
+    for kind in BuildingKind::ALL {
+        let expected = matches!(kind, BuildingKind::Wall | BuildingKind::Gate);
+        assert_eq!(repairable(kind), expected, "{kind:?}");
+    }
+    assert_eq!(repair_hp_per_scrap(BuildingKind::Wall), 240);
+    assert_eq!(repair_hp_per_scrap(BuildingKind::Gate), 20);
+    assert_eq!(
+        repair_hp_per_scrap(BuildingKind::ResearchCenter),
+        0,
+        "kinds without a Scrap price have no repair rate"
+    );
+}
+
+#[test]
 fn very_deep_excavation_prices_saturate_instead_of_overflowing() {
     // Level 38 (100 × 1.6^37 ≈ 3.57e9 Scrap) is the last price below
     // u32::MAX; from level 39 (≈ 5.71e9) on, the saturating `f64 as u32`

@@ -906,6 +906,7 @@ fn gather_rejects_foreign_and_non_worker_workers_without_touching_them() {
             goal: GridPos::new(18, 6),
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine: None,
         },
     ));
     world.entity_mut(foreign).insert((
@@ -920,6 +921,7 @@ fn gather_rejects_foreign_and_non_worker_workers_without_touching_them() {
             goal: GridPos::new(3, 3),
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine: None,
         },
     ));
 
@@ -1064,6 +1066,7 @@ fn gather_replaces_an_active_move_order_and_frees_its_goal() {
         goal: old_goal,
         map_revision: map.revision(),
         last_failed_replan: None,
+        confine: None,
     });
     spawn_resource_source(
         &mut world,
@@ -1365,6 +1368,7 @@ fn cancel_unit_activity_drops_combat_orders_and_preserves_carry() {
             goal: GridPos::new(5, 4),
             map_revision: map.revision(),
             last_failed_replan: None,
+            confine: None,
         },
     ));
 

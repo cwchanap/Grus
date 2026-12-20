@@ -202,6 +202,8 @@ pub const BASE_GATHER_RATE: f32 = 2.0;
 /// Most workers that may contribute to one construction site at once; the
 /// site advances at `min(working builders, this)` times real time.
 pub const MAX_BUILDERS_PER_SITE: usize = 4;
+/// Hit points one arrived repair builder restores per simulated second.
+pub const REPAIR_HP_PER_BUILDER_SECOND: f32 = 25.0;
 pub const MAX_POPULATION: u32 = 100;
 pub const WAVE_PREPARATION_SECONDS: u32 = 300;
 pub const WAVE_INTERVAL_SECONDS: u32 = 100;
@@ -579,6 +581,19 @@ pub fn building_spec(kind: BuildingKind) -> BuildingSpec {
             team1_only: true,
         },
     }
+}
+
+/// The only building kinds that automatic repair restores: Walls and Gates.
+pub fn repairable(kind: BuildingKind) -> bool {
+    matches!(kind, BuildingKind::Wall | BuildingKind::Gate)
+}
+
+/// Hit points restored per 1 Scrap spent repairing `kind`:
+/// `max_health / cost.scrap`, so a full repair from zero never costs more
+/// than the kind's Scrap build price. Zero for kinds with no repair price.
+pub fn repair_hp_per_scrap(kind: BuildingKind) -> u32 {
+    let spec = building_spec(kind);
+    spec.max_health.checked_div(spec.cost.scrap).unwrap_or(0)
 }
 
 /// The underground room table. Scrap costs and build times are provisional
