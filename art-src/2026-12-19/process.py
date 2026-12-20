@@ -4,6 +4,7 @@
     python3 art-src/2026-12-19/process.py sheet            # contact sheets of every raw candidate
     python3 art-src/2026-12-19/process.py build [name ...] # picks.json -> godot/assets/structures/painted/
     python3 art-src/2026-12-19/process.py verify           # format + seam checks, writes contact_sheets/
+    python3 art-src/2026-12-19/process.py mockup           # units standing behind and before the wall at 1080p
 
 `picks.json` maps each output name to the raw file chosen for it, e.g. {"wall_horizontal": "wall_h_2.png"}.
 
@@ -31,7 +32,7 @@ SIZE = 512
 BOTTOM = 6  # transparent rows kept under the art
 PITCH = math.radians(54.0)
 PERIOD_V = round(SIZE * math.sin(PITCH))  # 414: next cell north, in sprite pixels
-WALL_H_HEIGHT = 410  # wall silhouette height in the horizontal tile; leaves headroom for towers and gates
+WALL_H_HEIGHT = 490  # wall silhouette height in the horizontal tile; the rest of the 512 px is headroom for towers and gates
 MAX_SQUASH = 0.8  # the wall may be squashed to this fraction of its natural height to hit the target
 WALL_V_BAND = 290  # width of the vertical wall band
 OVERLAP = 96  # cross-fade length that closes the wrap
@@ -219,9 +220,37 @@ def landmark_over_wall(src: np.ndarray, wall: np.ndarray, rise: float = 1.08) ->
     return layer + (1 - layer[..., 3:4]) * out
 
 
-def gatehouse_vertical(src: np.ndarray, wall: np.ndarray, rise: float = 1.15) -> np.ndarray:
+# Rows (top, bottom) of the chosen gate_v picture to keep: the top is the top of the roof lamp, the bottom is the
+# foot of the doors. The generated gatehouse also has a lamp on a front porch below the doors; with both lamps it
+# reads as two stacked towers, so the porch is dropped and the doors stand on the wall run.
+GATE_V_ROWS = {"gate_v_3.png": (250, 816)}
+
+
+def lamp_mask(src: np.ndarray, rows: tuple[int, int], centre: int, grow: int = 9) -> np.ndarray:
+    """Soft mask (rows x all columns) of the glowing lamp near `centre` plus its metal cap and rim."""
+    a = src[rows[0] : rows[1]]
+    rgb = a[..., :3] / np.maximum(a[..., 3:4], 1e-4)
+    glow = (rgb[..., 0] > 0.85) & (rgb[..., 1] > 0.45) & (rgb[..., 1] < 0.85) & (rgb[..., 2] < 0.3) & (a[..., 3] > 0.5)
+    glow[:, : centre - 120] = False
+    glow[:, centre + 120 :] = False
+    mask = glow.astype(np.float32)
+    grown = mask.copy()
+    for dy in range(-3 * grow, grow + 1):  # ellipse dilation by shifting (no scipy): the cap sits above the glow
+        ry = 3 * grow if dy < 0 else grow
+        for dx in range(-grow, grow + 1):
+            if (dx / grow) ** 2 + (dy / ry) ** 2 <= 1.0:
+                grown = np.maximum(grown, np.roll(np.roll(mask, dy, axis=0), dx, axis=1))
+    k = np.ones(5, np.float32) / 5  # soften the edge
+    for axis in (0, 1):
+        grown = np.apply_along_axis(lambda v: np.convolve(v, k, mode="same"), axis, grown)
+    return grown
+
+
+def gatehouse_vertical(src: np.ndarray, wall: np.ndarray, rise: float = 1.15, rows: tuple[int, int] | None = None) -> np.ndarray:
     """Gatehouse for a north-south wall: cut the rows where the piece is wider than the wall band, fit it
-    into the tile and lay it over the real vertical wall tile, so the band runs on above and below."""
+    into the tile and lay it over the real vertical wall tile, so the band runs on above and below.
+    `rows` keeps a larger part of the picture: the roof lamp that pokes above the roof edge (only the lamp, the
+    band around it is the wall's) and everything down to the foot of the doors."""
     x0, y0, x1, y1 = bbox(src)
     m = src[..., 3] > 0.5
     cols = np.where(m.any(axis=1), m.shape[1] - 1 - m[:, ::-1].argmax(axis=1) - m.argmax(axis=1) + 1, 0).astype(float)
@@ -237,9 +266,17 @@ def gatehouse_vertical(src: np.ndarray, wall: np.ndarray, rise: float = 1.15) ->
         a -= 1
     while b < y1 - 1 and tall[b + 1]:
         b += 1
-    piece = src[max(y0, a - 2) : min(y1, b + 3)]
-    px0, _, px1, _ = bbox(piece)
-    piece = piece[:, px0:px1]
+    top, bottom = max(y0, a - 2), min(y1, b + 3)
+    px0, _, px1, _ = bbox(src[top:bottom])
+    if rows is not None:
+        lamp_top, bottom = rows
+        bottom = min(bottom, y1)
+        piece = src[lamp_top:bottom, px0:px1].copy()
+        cx = (px0 + px1) // 2
+        keep = lamp_mask(src, (lamp_top, top), cx)[:, px0:px1]  # rows above the roof edge: the lamp only
+        piece[: top - lamp_top] *= keep[..., None]
+    else:
+        piece = src[top:bottom, px0:px1]
     # The next cell south starts PERIOD_V rows down and draws in front, so keep the whole gate above that line.
     f = min((PERIOD_V - 4) / piece.shape[0], (SIZE - 56) / piece.shape[1])
     piece = resize(piece, f)
@@ -268,14 +305,14 @@ def blend_into(piece: np.ndarray, wall: np.ndarray, axis: int) -> np.ndarray:
     return w * wall + (1 - w) * piece
 
 
-def prop(src: np.ndarray) -> np.ndarray:
-    """Compact prop: crop to content, fit inside the tile with a margin, centred, on the bottom row."""
+def prop(src: np.ndarray, bottom: int = SIZE - BOTTOM - 4) -> np.ndarray:
+    """Compact prop: crop to content, fit inside the tile with a margin, centred, its last row on `bottom`."""
     x0, y0, x1, y1 = bbox(src)
     src = src[y0:y1, x0:x1]
     f = min((SIZE - 24) / src.shape[1], (SIZE - 16) / src.shape[0])
     src = resize(src, f)
     out = canvas()
-    paste_bottom(out, src, (SIZE - src.shape[1]) // 2, SIZE - BOTTOM - 4)
+    paste_bottom(out, src, (SIZE - src.shape[1]) // 2, bottom)
     return out
 
 
@@ -299,9 +336,14 @@ def build(names: list[str]) -> None:
         elif name == "gate_horizontal":
             out = landmark_over_wall(src, load_final("wall_horizontal"))
         elif name == "gate_vertical":
-            out = gatehouse_vertical(src, load_final("wall_vertical"))
+            out = gatehouse_vertical(src, load_final("wall_vertical"), rows=GATE_V_ROWS.get(chosen[name]))
         elif name == "wall_corner":
             out = landmark_over_wall(src, load_final("wall_horizontal"))
+        elif name == "gate_destroyed":
+            # In a north-south wall the next wall segment south draws over every row below PERIOD_V, so the heap
+            # sits just under that line: it is hidden by at most its last rows there, and in an east-west wall it
+            # still reads as a heap in the middle of the gap.
+            out = prop(src, PERIOD_V + 26)
         else:
             out = prop(src)
         save(out, OUT / f"{name}.png")
@@ -416,11 +458,61 @@ def ring(px: int) -> Image.Image:
     return img
 
 
+UNITS = HERE.parent.parent / "godot/assets/units/painted"
+FEET_FROM_BOTTOM = 24 / 512  # unit_view.gd: feet row above the bottom of a unit canvas
+FIGURE_UNITS = {"worker": 1.9, "guard": 1.9, "rifleman": 1.9, "swarmer": 1.5, "spitter": 1.8, "brute": 2.5, "behemoth": 3.8}
+
+
+def unit_sprite(kind: str, px_per_unit: float, flip: bool = False) -> tuple[Image.Image, int]:
+    """A unit pose scaled as unit_view.gd scales it (figure height in world units), and its feet row."""
+    img = Image.open(UNITS / f"{kind}.png").convert("RGBA")
+    a = np.asarray(img)[..., 3] > 127
+    feet = round(img.height * (1 - FEET_FROM_BOTTOM))
+    top = int(np.where(a.any(axis=1))[0].min())
+    f = FIGURE_UNITS[kind] * px_per_unit / (feet - top)
+    img = img.resize((round(img.width * f), round(img.height * f)), Image.LANCZOS)
+    if flip:
+        img = img.transpose(Image.FLIP_LEFT_RIGHT)
+    return img, round(feet * f)
+
+
+def mockup(px: int = 40) -> None:
+    """The ticket asks the wall to partly hide units standing behind it. On screen a wall tile is `px` wide and
+    its cell is px * sin(54 deg) deep, so only the part of the art above that depth covers a unit one cell north.
+    Units north of the wall are drawn first (behind it), units south of it after (in front)."""
+    if not (UNITS / "swarmer.png").exists():
+        print("mockup skipped: restore godot/assets/units/painted (dvc pull) first")
+        return
+    cell_depth = px * math.sin(PITCH)
+    cols, margin = 9, 3 * px
+    img = bg(cols * px + 2 * px, round(margin + 2.6 * px + 1.2 * px))
+    base = margin + 1.3 * px  # screen row of the wall's camera-side edge
+    kinds = ["wall_corner"] + ["wall_horizontal"] * 3 + ["gate_horizontal"] + ["wall_horizontal"] * 3 + ["wall_corner"]
+    # (kind, column centre in cells, feet offset north of the wall's north edge in cells, flip)
+    behind = [("swarmer", 1.5, 0.0, False), ("brute", 3.5, 0.0, True), ("worker", 5.5, 0.0, False),
+              ("rifleman", 6.5, 0.6, False), ("spitter", 7.5, 0.0, True)]
+    for kind, cx, off, flip in behind:
+        spr, feet = unit_sprite(kind, px, flip)
+        fy = base - cell_depth * (1 + off)
+        img.paste(spr, (round(px + cx * px - spr.width / 2), round(fy - feet)), spr)
+    for i, name in enumerate(kinds):
+        spr = sprite(name, px)
+        img.paste(spr, (px + i * px, round(base - px)), spr)
+    spr, feet = unit_sprite("guard", px)
+    img.paste(spr, (round(px + 2.5 * px - spr.width / 2), round(base + 0.35 * px - feet + px * 0.1)), spr)
+    img.save(SHEETS / "units_behind_wall.png")
+    img.resize((img.width * 4, img.height * 4), Image.NEAREST).save(SHEETS / "units_behind_wall_4x.png")
+    print("wrote", SHEETS / "units_behind_wall.png")
+
+
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] not in ("sheet", "build", "verify"):
+    if not argv or argv[0] not in ("sheet", "build", "verify", "mockup"):
         sys.exit(__doc__)
     if argv[0] == "sheet":
         sheet()
+    elif argv[0] == "mockup":
+        SHEETS.mkdir(exist_ok=True)
+        mockup()
     elif argv[0] == "build":
         build(argv[1:])
     else:
