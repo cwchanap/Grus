@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -474,24 +474,30 @@ def unit_sprite(kind: str, px_per_unit: float, flip: bool = False) -> tuple[Imag
     return img, round(feet * f)
 
 
-def mockup(px: int = 40) -> None:
+def mockup(px: int = 40) -> dict:
     """The ticket asks the wall to partly hide units standing behind it. On screen a wall tile is `px` wide and
-    its cell is px * sin(54 deg) deep, so only the part of the art above that depth covers a unit one cell north.
+    its cell is px * sin(54 deg) deep. The sprite's bottom edge is the wall cell's south edge, so a unit's feet
+    are `depth` above it with the unit on the next cell's south edge (edge contact) and `1.5 * depth` above it
+    when the unit is centred in that cell, which is where the sim puts it (`Map::cell_center`).
     Units north of the wall are drawn first (behind it), units south of it after (in front)."""
     if not (UNITS / "swarmer.png").exists():
         print("mockup skipped: restore godot/assets/units/painted (dvc pull) first")
-        return
-    cell_depth = px * math.sin(PITCH)
+        return {}
+    depth = px * math.sin(PITCH)
+    wall = np.asarray(Image.open(OUT / "wall_horizontal.png").convert("RGBA"))[..., 3] > 127
+    wall_px = (SIZE - int(np.where(wall.any(axis=1))[0].min())) / SIZE * px  # wall art height above the sprite bottom
+    numbers = {"wall_px": wall_px, "edge_cover_px": wall_px - depth, "centre_clear_px": 1.5 * depth - wall_px,
+               "centre_wall_px_needed": 1.5 * depth + 6}
     cols, margin = 9, 3 * px
     img = bg(cols * px + 2 * px, round(margin + 2.6 * px + 1.2 * px))
     base = margin + 1.3 * px  # screen row of the wall's camera-side edge
     kinds = ["wall_corner"] + ["wall_horizontal"] * 3 + ["gate_horizontal"] + ["wall_horizontal"] * 3 + ["wall_corner"]
     # (kind, column centre in cells, feet offset north of the wall's north edge in cells, flip)
-    behind = [("swarmer", 1.5, 0.0, False), ("brute", 3.5, 0.0, True), ("worker", 5.5, 0.0, False),
-              ("rifleman", 6.5, 0.6, False), ("spitter", 7.5, 0.0, True)]
+    behind = [("swarmer", 1.5, 0.0, False), ("brute", 3.5, 0.0, True),
+              ("worker", 5.5, 0.5, False), ("rifleman", 6.5, 0.5, False), ("spitter", 7.5, 0.5, True)]
     for kind, cx, off, flip in behind:
         spr, feet = unit_sprite(kind, px, flip)
-        fy = base - cell_depth * (1 + off)
+        fy = base - depth * (1 + off)
         img.paste(spr, (round(px + cx * px - spr.width / 2), round(fy - feet)), spr)
     for i, name in enumerate(kinds):
         spr = sprite(name, px)
@@ -499,8 +505,25 @@ def mockup(px: int = 40) -> None:
     spr, feet = unit_sprite("guard", px)
     img.paste(spr, (round(px + 2.5 * px - spr.width / 2), round(base + 0.35 * px - feet + px * 0.1)), spr)
     img.save(SHEETS / "units_behind_wall.png")
-    img.resize((img.width * 4, img.height * 4), Image.NEAREST).save(SHEETS / "units_behind_wall_4x.png")
+    # Annotated 4x copy: guide lines across the scene, labels in a margin on the right.
+    z, side = 4, 520
+    big = Image.new("RGB", (img.width * z + side, img.height * z), (214, 222, 232))
+    big.paste(img.resize((img.width * z, img.height * z), Image.NEAREST), (0, 0))
+    d = ImageDraw.Draw(big)
+    font = ImageFont.load_default(size=22)
+    right = img.width * z
+    for y1, colour, text in ((base - wall_px, (0, 0, 0), f"wall top, {wall_px:.1f} px"),
+                             (base - depth, (200, 40, 40), "feet on the next cell's south edge"),
+                             (base - 1.5 * depth, (30, 90, 200), "feet at the next cell's centre")):
+        y = round(y1 * z)
+        d.line([(0, y), (right, y)], fill=colour, width=2)
+        d.text((right + 12, y - 12), text, fill=colour, font=font)
+    d.text((12, 8), f"{px} px per cell (1080p). Left two units: edge contact. Right three: centred in the cell, where the sim puts them.", fill=(0, 0, 0), font=font)
+    big.save(SHEETS / "units_behind_wall_4x.png")
+    print(f"wall {numbers['wall_px']:.1f} px tall at {px} px/cell, cell depth {depth:.1f}: edge contact hides "
+          f"{numbers['edge_cover_px']:.1f} px, a unit centred in the next cell clears the wall by {numbers['centre_clear_px']:.1f} px")
     print("wrote", SHEETS / "units_behind_wall.png")
+    return numbers
 
 
 def main(argv: list[str]) -> int:
