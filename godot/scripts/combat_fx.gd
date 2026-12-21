@@ -96,7 +96,10 @@ var _music_target := ""
 var _music_active := ""
 var _music_paused := false
 var _music_fade: Tween = null
+var _music_fade_cue := ""
+var _music_fade_progress := 0.0
 var _music_duck: Tween = null
+var _music_duck_db := 0.0
 
 func _ready() -> void:
 	add_to_group("combat_fx")
@@ -234,15 +237,24 @@ func _set_music_target(target: String) -> void:
 	if outgoing != "":
 		var old_player := _first_voice(outgoing)
 		if old_player != null:
+			_music_fade_cue = outgoing
+			_music_fade_progress = 0.0
+			_apply_music_volumes()
 			var tween := create_tween().set_ignore_time_scale(true)
 			_music_fade = tween
-			tween.tween_property(old_player, "volume_db", MUSIC_FADE_OUT_DB, MUSIC_FADE_SECONDS)
+			tween.tween_method(_set_music_fade_progress, 0.0, 1.0, MUSIC_FADE_SECONDS)
 			tween.finished.connect(func() -> void: _finish_music_fade(outgoing, target))
 			return
 	_start_music_track(target)
 
+func _set_music_fade_progress(progress: float) -> void:
+	_music_fade_progress = progress
+	_apply_music_volumes()
+
 func _finish_music_fade(outgoing: String, incoming: String) -> void:
 	_music_fade = null
+	_music_fade_cue = ""
+	_music_fade_progress = 0.0
 	if _music_target != incoming:
 		return
 	var old_player := _first_voice(outgoing)
@@ -256,13 +268,28 @@ func _start_music_track(cue_id: String) -> void:
 	var player := _first_voice(cue_id)
 	if player == null:
 		return
-	player.volume_db = _table_db(cue_id)
+	player.volume_db = _table_db(cue_id) + _music_duck_db
 	if not player.playing:
 		player.play()
 	player.stream_paused = _music_paused
 	_music_active = cue_id
 	_has_played_audio = true
 	cue_counts[cue_id] = int(cue_counts.get(cue_id, 0)) + 1
+
+## One place composes the fade and duck envelopes onto whichever music voice
+## is audible: the fading outgoing track (including a duck started mid-fade)
+## or the active track once handed over. Stopped tracks are never touched.
+func _apply_music_volumes() -> void:
+	if _music_fade_cue != "":
+		var fading := _first_voice(_music_fade_cue)
+		if fading != null:
+			var fade_db := lerpf(_table_db(_music_fade_cue), MUSIC_FADE_OUT_DB,
+				_music_fade_progress)
+			fading.volume_db = fade_db + _music_duck_db
+	if _music_active != "" and _music_active != _music_fade_cue:
+		var active := _first_voice(_music_active)
+		if active != null:
+			active.volume_db = _table_db(_music_active) + _music_duck_db
 
 func _stop_music_tracks() -> void:
 	for cue_id in MUSIC_CUES:
@@ -289,30 +316,42 @@ func _set_music_paused(paused: bool) -> void:
 
 func _duck_music() -> void:
 	_kill_duck_tween()
-	if _music_active == "":
+	if _music_active == "" and _music_fade_cue == "":
 		return
-	var player := _first_voice(_music_active)
-	if player == null:
-		return
-	var table_db := _table_db(_music_active)
-	player.volume_db = table_db - MUSIC_DUCK_DB
+	# Duck the audible track now and carry the envelope to the incoming track
+	# when a fade hands over, so a horn during a fade stays effective after
+	# the old track stops without touching its restored gain.
+	_music_duck_db = -MUSIC_DUCK_DB
+	_apply_music_volumes()
 	var horn_seconds := float((CUES["wave_horn"]["stream"] as AudioStream).get_length())
 	var tween := create_tween().set_ignore_time_scale(true)
 	_music_duck = tween
 	tween.tween_interval(maxf(horn_seconds, 0.0))
-	tween.tween_property(player, "volume_db", table_db, MUSIC_DUCK_RECOVER_SECONDS)
-	tween.finished.connect(func() -> void: _music_duck = null)
+	tween.tween_method(_set_music_duck_db, _music_duck_db, 0.0, MUSIC_DUCK_RECOVER_SECONDS)
+	tween.finished.connect(func() -> void:
+		if _music_duck == tween:
+			_music_duck = null
+			_music_duck_db = 0.0
+			_apply_music_volumes()
+	)
+
+func _set_music_duck_db(value: float) -> void:
+	_music_duck_db = value
+	_apply_music_volumes()
 
 func _kill_music_tweens() -> void:
 	if _music_fade != null and _music_fade.is_valid():
 		_music_fade.kill()
 	_music_fade = null
+	_music_fade_cue = ""
+	_music_fade_progress = 0.0
 	_kill_duck_tween()
 
 func _kill_duck_tween() -> void:
 	if _music_duck != null and _music_duck.is_valid():
 		_music_duck.kill()
 	_music_duck = null
+	_music_duck_db = 0.0
 
 func spawn_tracer(from: Vector3, to: Vector3) -> void:
 	var span := to - from
