@@ -122,7 +122,7 @@ The minimap is a **256x192 runtime `ImageTexture`** (1 px per cell, dimensions f
 
 ### Runtime setup
 
-The runtime match is a **human Team 1 survival battle against alien waves**. It starts with one Research Center, four Workers, and the authored resource stockpile; aliens attack after the 300-second preparation period. Fog of war, the minimap, combat, Defeat, restart and the session-free benchmark remain operational. Restart returns the match to a fresh **Start** state: initial fog (the walled city back to Explored; the initial vision bands — the ring's band on both sides of the perimeter, the Research Center's and Workers' own vision, and deposits inside those bands — back to Visible; everything beyond them Unexplored; aliens hidden again).
+The runtime match is a **human Team 1 survival battle against alien waves**. It starts with one Research Center, four Workers, and the authored resource stockpile; aliens attack after the 300-second preparation period. Fog of war, the minimap, combat, Defeat, restart and the session-free benchmark remain operational. Restart returns the match to a fresh **Start** state: initial fog (the walled city back to Explored; the initial vision bands — the ring's band on both sides of the perimeter, the Research Center's and Workers' own vision, and deposits inside those bands — back to Visible; the exterior beyond those bands Unexplored; aliens hidden again).
 
 ## HPA-181 heat and cold: surface efficiency
 
