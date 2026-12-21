@@ -158,7 +158,36 @@ short gap at the wrap (20 to 44 samples when it was tried).
 The OGGs were encoded from the cut loop (a 32-bit float WAV) without gain or
 filters, so the loudness is the take's own: prep -24.9 LUFS (true peak -4.9 dBFS,
 0.03% of its energy below 60 Hz), wave -20.5 LUFS (true peak -3.7 dBFS, 0.5% below
-60 Hz, 88% below 120 Hz from the low drum). In-game levels are for HPA-1108.
+60 Hz, 88% below 120 Hz from the low drum).
+
+For HPA-1108 every cue file was measured with
+`ffmpeg -nostats -i <file> -af ebur128 -f null -`, and each `volume_db` is its
+tier target minus that measured loudness so `file LUFS + volume_db` lands on
+the tier. The wave loop reads -20.4 LUFS on the shipped OGG versus the -20.5
+above measured before encoding; the wind keeps its existing -25.0 dB setting.
+
+| Cue | File | Tier (target LUFS) | Measured LUFS | `volume_db` |
+| --- | --- | --- | ---: | ---: |
+| `gun_turret_fire` | `combat/gun_turret_fire.ogg` | Combat (-27) | -19.3 | -7.7 |
+| `flame_tower_fire` | `combat/flame_tower_fire.ogg` | Combat (-27) | -22.9 | -4.1 |
+| `crystal_lance_fire` | `combat/crystal_lance_fire.ogg` | Combat (-27) | -18.4 | -8.6 |
+| `guard_attack` | `combat/guard_attack.ogg` | Combat (-27) | -15.5 | -11.5 |
+| `rifleman_shot` | `combat/rifleman_shot.ogg` | Combat (-27) | -18.8 | -8.2 |
+| `swarmer_attack` | `combat/swarmer_attack.ogg` | Combat (-27) | -17.9 | -9.1 |
+| `spitter_attack` | `combat/spitter_attack.ogg` | Combat (-27) | -18.0 | -9.0 |
+| `swarmer_death` | `combat/swarmer_death.ogg` | Combat (-27) | -9.2 | -17.8 |
+| `spitter_death` | `combat/spitter_death.ogg` | Combat (-27) | -24.7 | -2.3 |
+| `brute_attack` | `combat/brute_attack.ogg` | Heavy combat (-25) | -12.1 | -12.9 |
+| `behemoth_attack` | `combat/behemoth_attack.ogg` | Heavy combat (-25) | -11.7 | -13.3 |
+| `brute_death` | `combat/brute_death.ogg` | Heavy combat (-25) | -13.3 | -11.7 |
+| `behemoth_death` | `combat/behemoth_death.ogg` | Heavy combat (-25) | -12.0 | -13.0 |
+| `wave_horn` | `alerts/wave_horn.ogg` | Alert (-20) | -12.2 | -7.8 |
+| `freeze_warning` | `alerts/freeze_warning.ogg` | Alert (-20) | -19.2 | -0.8 |
+| `victory` | `alerts/victory.ogg` | Alert (-20) | -13.1 | -6.9 |
+| `defeat` | `alerts/defeat.ogg` | Alert (-20) | -14.0 | -6.0 |
+| `prep_theme` | `music/prep_theme_loop.ogg` | Music bed (-32) | -24.9 | -7.1 |
+| `wave_theme` | `music/wave_theme_loop.ogg` | Music bed (-32) | -20.4 | -11.6 |
+| `winter_wind` | `ambience/winter_wind_loop.ogg` | Ambience (-45.5) | -20.5 | -25.0 (unchanged) |
 
 ```sh
 ffmpeg -i LOOP.wav -c:a vorbis -strict experimental -q:a 4 OUTPUT.ogg

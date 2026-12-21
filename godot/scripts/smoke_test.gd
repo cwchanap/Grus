@@ -4371,7 +4371,7 @@ func _assert_story_intro() -> bool:
 	var controls := get_node("Main/HUD/SessionPanel/ControlsLabel") as Control
 	var drawer := get_node("Main/HUD/UndergroundPanel") as Control
 	var fx := get_node("Main/CombatFx")
-	var wind := (fx.get("_players") as Dictionary).get("winter_wind") as AudioStreamPlayer
+	var wind := ((fx.get("_players") as Dictionary).get("winter_wind") as Array)[0] as AudioStreamPlayer
 	if intro == null or story == null:
 		_fail("Start is missing the STORY button or the story intro overlay")
 		return false
@@ -4532,7 +4532,8 @@ func _assert_start_plays_intro() -> bool:
 	var start_button := get_node("Main/HUD/SessionPanel/StartButton") as Button
 	var backdrop := get_node("Main/HUD/SessionBackdrop") as Control
 	var fx := get_node("Main/CombatFx")
-	var wind := (fx.get("_players") as Dictionary).get("winter_wind") as AudioStreamPlayer
+	var wind := ((fx.get("_players") as Dictionary).get("winter_wind") as Array)[0] as AudioStreamPlayer
+	var prep_theme := ((fx.get("_players") as Dictionary).get("prep_theme") as Array)[0] as AudioStreamPlayer
 	if bool(main.get("intro_on_start")):
 		_fail("a smoke scene plays the intro on START by default")
 		return false
@@ -4549,6 +4550,9 @@ func _assert_start_plays_intro() -> bool:
 			or wind.stream_paused:
 		_fail("the winter wind loop did not start under the intro after START")
 		return false
+	if prep_theme.playing or str(fx.get("_music_target")) != "":
+		_fail("the prep theme started during the intro before the match began")
+		return false
 	# Real time, not frames: the first wave countdown would have moved by now
 	# if the match had started under the intro.
 	await get_tree().create_timer(0.4, true, false, true).timeout
@@ -4562,6 +4566,11 @@ func _assert_start_plays_intro() -> bool:
 	await get_tree().process_frame
 	if intro.visible or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
 		_fail("SKIP after START did not begin the match")
+		return false
+	if not await _wait_until(func():
+			return prep_theme.playing and not prep_theme.stream_paused \
+				and str(fx.get("_music_target")) == "prep_theme",
+			5.0, "the prep theme did not start when the intro handed over to Playing"):
 		return false
 	if backdrop.visible or not wind.playing or wind.stream_paused \
 			or int((fx.get("cue_counts") as Dictionary).get("winter_wind", 0)) != winds_before + 1:

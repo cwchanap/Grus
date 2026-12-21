@@ -1,9 +1,22 @@
 extends Node3D
 
-## Transient tracer/hit/death flashes and the 18 preloaded OGG sound cues:
-## combat one-shots, wave/cold alerts, result stingers and the winter wind.
+## Transient tracer/hit/death flashes and the 20 preloaded OGG sound cues:
+## combat one-shots, wave/cold alerts, result stingers, the winter wind and
+## the prep/wave music loops.
 
 const CUE_THROTTLE_MS := 150
+## Pitch and level spread on each combat one-shot playback.
+const RANDOM_PITCH := 1.06
+const RANDOM_VOLUME_OFFSET_DB := 1.5
+## Positional attenuation: 0 dB inside the listener radius, falling linearly
+## to FAR_DB at three radii, then held there so a far fight is never silent.
+const FAR_DB := -12.0
+## Music hand-off, and the wave horn's temporary music duck.
+const MUSIC_FADE_SECONDS := 1.5
+const MUSIC_FADE_OUT_DB := -80.0
+const MUSIC_DUCK_DB := 10.0
+const MUSIC_DUCK_RECOVER_SECONDS := 1.0
+const MUSIC_CUES := ["prep_theme", "wave_theme"]
 ## Best-effort shutdown drain tuning. Two internal mixer blocks (the pinned
 ## engine mixes in 512-frame blocks) of observed driver-callback time is the
 ## target, and the deadline bounds a stalled or never-started driver.
@@ -14,24 +27,26 @@ const DRAIN_TIMEOUT_MS := 500
 ## stop it just gets a real-time pause to reclaim the playbacks.
 const DUMMY_SETTLE_SECONDS := 0.1
 const CUES := {
-	"gun_turret_fire": {"stream": preload("res://assets/audio/combat/gun_turret_fire.ogg"), "volume_db": -12.0, "max_polyphony": 2},
-	"flame_tower_fire": {"stream": preload("res://assets/audio/combat/flame_tower_fire.ogg"), "volume_db": -14.0, "max_polyphony": 2},
-	"crystal_lance_fire": {"stream": preload("res://assets/audio/combat/crystal_lance_fire.ogg"), "volume_db": -14.0, "max_polyphony": 2},
-	"guard_attack": {"stream": preload("res://assets/audio/combat/guard_attack.ogg"), "volume_db": -14.0, "max_polyphony": 2},
-	"rifleman_shot": {"stream": preload("res://assets/audio/combat/rifleman_shot.ogg"), "volume_db": -14.0, "max_polyphony": 2},
-	"swarmer_attack": {"stream": preload("res://assets/audio/combat/swarmer_attack.ogg"), "volume_db": -14.0, "max_polyphony": 2},
-	"spitter_attack": {"stream": preload("res://assets/audio/combat/spitter_attack.ogg"), "volume_db": -14.0, "max_polyphony": 2},
-	"brute_attack": {"stream": preload("res://assets/audio/combat/brute_attack.ogg"), "volume_db": -14.0, "max_polyphony": 2},
-	"behemoth_attack": {"stream": preload("res://assets/audio/combat/behemoth_attack.ogg"), "volume_db": -12.0, "max_polyphony": 2},
-	"swarmer_death": {"stream": preload("res://assets/audio/combat/swarmer_death.ogg"), "volume_db": -12.0, "max_polyphony": 2},
-	"spitter_death": {"stream": preload("res://assets/audio/combat/spitter_death.ogg"), "volume_db": -12.0, "max_polyphony": 2},
-	"brute_death": {"stream": preload("res://assets/audio/combat/brute_death.ogg"), "volume_db": -14.0, "max_polyphony": 2},
-	"behemoth_death": {"stream": preload("res://assets/audio/combat/behemoth_death.ogg"), "volume_db": -12.0, "max_polyphony": 2},
-	"wave_horn": {"stream": preload("res://assets/audio/alerts/wave_horn.ogg"), "volume_db": -10.0, "max_polyphony": 1, "throttle": false},
-	"freeze_warning": {"stream": preload("res://assets/audio/alerts/freeze_warning.ogg"), "volume_db": -10.0, "max_polyphony": 1, "throttle": false},
-	"victory": {"stream": preload("res://assets/audio/alerts/victory.ogg"), "volume_db": -10.0, "max_polyphony": 1, "throttle": false},
-	"defeat": {"stream": preload("res://assets/audio/alerts/defeat.ogg"), "volume_db": -10.0, "max_polyphony": 1, "throttle": false},
+	"gun_turret_fire": {"stream": preload("res://assets/audio/combat/gun_turret_fire.ogg"), "volume_db": -7.7, "max_polyphony": 2},
+	"flame_tower_fire": {"stream": preload("res://assets/audio/combat/flame_tower_fire.ogg"), "volume_db": -4.1, "max_polyphony": 2},
+	"crystal_lance_fire": {"stream": preload("res://assets/audio/combat/crystal_lance_fire.ogg"), "volume_db": -8.6, "max_polyphony": 2},
+	"guard_attack": {"stream": preload("res://assets/audio/combat/guard_attack.ogg"), "volume_db": -11.5, "max_polyphony": 2},
+	"rifleman_shot": {"stream": preload("res://assets/audio/combat/rifleman_shot.ogg"), "volume_db": -8.2, "max_polyphony": 2},
+	"swarmer_attack": {"stream": preload("res://assets/audio/combat/swarmer_attack.ogg"), "volume_db": -9.1, "max_polyphony": 2},
+	"spitter_attack": {"stream": preload("res://assets/audio/combat/spitter_attack.ogg"), "volume_db": -9.0, "max_polyphony": 2},
+	"brute_attack": {"stream": preload("res://assets/audio/combat/brute_attack.ogg"), "volume_db": -12.9, "max_polyphony": 2},
+	"behemoth_attack": {"stream": preload("res://assets/audio/combat/behemoth_attack.ogg"), "volume_db": -13.3, "max_polyphony": 2},
+	"swarmer_death": {"stream": preload("res://assets/audio/combat/swarmer_death.ogg"), "volume_db": -17.8, "max_polyphony": 2},
+	"spitter_death": {"stream": preload("res://assets/audio/combat/spitter_death.ogg"), "volume_db": -2.3, "max_polyphony": 2},
+	"brute_death": {"stream": preload("res://assets/audio/combat/brute_death.ogg"), "volume_db": -11.7, "max_polyphony": 2},
+	"behemoth_death": {"stream": preload("res://assets/audio/combat/behemoth_death.ogg"), "volume_db": -13.0, "max_polyphony": 2},
+	"wave_horn": {"stream": preload("res://assets/audio/alerts/wave_horn.ogg"), "volume_db": -7.8, "max_polyphony": 1, "throttle": false},
+	"freeze_warning": {"stream": preload("res://assets/audio/alerts/freeze_warning.ogg"), "volume_db": -0.8, "max_polyphony": 1, "throttle": false},
+	"victory": {"stream": preload("res://assets/audio/alerts/victory.ogg"), "volume_db": -6.9, "max_polyphony": 1, "throttle": false},
+	"defeat": {"stream": preload("res://assets/audio/alerts/defeat.ogg"), "volume_db": -6.0, "max_polyphony": 1, "throttle": false},
 	"winter_wind": {"stream": preload("res://assets/audio/ambience/winter_wind_loop.ogg"), "volume_db": -25.0, "max_polyphony": 1, "loop": true},
+	"prep_theme": {"stream": preload("res://assets/audio/music/prep_theme_loop.ogg"), "volume_db": -7.1, "max_polyphony": 1, "loop": true, "throttle": false},
+	"wave_theme": {"stream": preload("res://assets/audio/music/wave_theme_loop.ogg"), "volume_db": -11.6, "max_polyphony": 1, "loop": true, "throttle": false},
 }
 
 ## Attacker kind → attack cue. Kinds without a row (Worker, other
@@ -67,48 +82,101 @@ const FREED_UNIT_FRAMES := 10
 var cue_counts: Dictionary = {}
 ## Unit corpses spawned since the last clear_all (smoke telemetry).
 var corpses_spawned := 0
+## Positional-listener state written every frame by the controller.
+var listener_focus := Vector2.ZERO
+var listener_radius := 1.0
 var _freed_units: Dictionary = {}
 var _live: Array[Node] = []
+## cue_id -> Array[AudioStreamPlayer]: one voice per entry in max_polyphony.
 var _players: Dictionary = {}
 var _last_cue_ms: Dictionary = {}
+var _voice_cursors: Dictionary = {}
 var _has_played_audio := false
+var _music_target := ""
+var _music_active := ""
+var _music_paused := false
+var _music_fade: Tween = null
+var _music_duck: Tween = null
 
 func _ready() -> void:
 	add_to_group("combat_fx")
 	for cue_id in CUES:
 		var spec: Dictionary = CUES.get(cue_id, {})
-		var player := AudioStreamPlayer.new()
-		player.stream = spec.get("stream", null) as AudioStream
-		# The table owns looping: it overrides the import sidecar for the wind
-		# loop and keeps every one-shot non-looping.
-		(player.stream as AudioStreamOggVorbis).loop = bool(spec.get("loop", false))
-		player.volume_db = float(spec.get("volume_db", 0.0))
-		player.max_polyphony = maxi(int(spec.get("max_polyphony", 1)), 1)
-		_players[cue_id] = player
-		add_child(player)
+		var stream := spec.get("stream", null) as AudioStream
+		# The table owns looping: set it on the inner OGG first so the cast
+		# keeps working before a randomizer wraps combat one-shots.
+		(stream as AudioStreamOggVorbis).loop = bool(spec.get("loop", false))
+		var voice_count := maxi(int(spec.get("max_polyphony", 1)), 1)
+		if voice_count > 1:
+			# Combat one-shots vary pitch and level per playback; alerts,
+			# stingers, loops and music keep their exact stream.
+			var randomizer := AudioStreamRandomizer.new()
+			randomizer.streams_count = 1
+			randomizer.set_stream(0, stream)
+			randomizer.random_pitch = RANDOM_PITCH
+			randomizer.random_volume_offset_db = RANDOM_VOLUME_OFFSET_DB
+			stream = randomizer
+		var voices: Array = []
+		for _voice in voice_count:
+			var player := AudioStreamPlayer.new()
+			player.stream = stream
+			player.max_polyphony = 1
+			player.volume_db = float(spec.get("volume_db", 0.0))
+			voices.append(player)
+			add_child(player)
+		_players[cue_id] = voices
 	for cue_id in ATTACK_CUES.values() + DEATH_CUES.values():
 		assert(CUES.has(cue_id), "cue map names a missing CUES entry: %s" % str(cue_id))
 
-func _exit_tree() -> void:
-	for cue_id in _players:
-		var player := _players[cue_id] as AudioStreamPlayer
-		player.stop()
-		player.stream = null
+func _first_voice(cue_id: String) -> AudioStreamPlayer:
+	var voices: Array = _players.get(cue_id, [])
+	if voices.is_empty():
+		return null
+	return voices[0] as AudioStreamPlayer
 
-func play_cue(cue_id: String) -> void:
-	var player := _players.get(cue_id) as AudioStreamPlayer
-	if player == null:
+func _table_db(cue_id: String) -> float:
+	return float(CUES.get(cue_id, {}).get("volume_db", 0.0))
+
+func _exit_tree() -> void:
+	_kill_music_tweens()
+	for cue_id in _players:
+		for node in _players[cue_id]:
+			var player := node as AudioStreamPlayer
+			player.stop()
+			player.stream = null
+
+## 0 dB inside the listener radius, falling linearly to FAR_DB at three
+## radii, then held there. Vector2.INF (no position) stays at 0 dB so alerts,
+## stingers and loops are never attenuated.
+func distance_db(at: Vector2) -> float:
+	if at == Vector2.INF or listener_radius <= 0.0:
+		return 0.0
+	var radii := listener_focus.distance_to(at) / listener_radius
+	if radii <= 1.0:
+		return 0.0
+	return lerpf(0.0, FAR_DB, minf((radii - 1.0) * 0.5, 1.0))
+
+func play_cue(cue_id: String, at := Vector2.INF) -> void:
+	var voices: Array = _players.get(cue_id, [])
+	if voices.is_empty():
 		return
-	# Combat one-shots share the 150 ms wall-clock throttle; the alert and
-	# result rows (throttle: false) always fire.
-	if bool(CUES.get(cue_id, {}).get("throttle", true)):
+	var spec: Dictionary = CUES.get(cue_id, {})
+	# Combat one-shots share the 150 ms wall-clock throttle; the alert, result
+	# and music rows (throttle: false) always fire.
+	if bool(spec.get("throttle", true)):
 		var now := Time.get_ticks_msec()
 		if _last_cue_ms.has(cue_id) and now - int(_last_cue_ms[cue_id]) < CUE_THROTTLE_MS:
 			return
 		_last_cue_ms[cue_id] = now
+	var cursor := int(_voice_cursors.get(cue_id, 0))
+	var player := voices[cursor % voices.size()] as AudioStreamPlayer
+	_voice_cursors[cue_id] = (cursor + 1) % voices.size()
+	player.volume_db = float(spec.get("volume_db", 0.0)) + distance_db(at)
 	player.play()
 	_has_played_audio = true
 	cue_counts[cue_id] = int(cue_counts.get(cue_id, 0)) + 1
+	if cue_id == "wave_horn":
+		_duck_music()
 
 ## Winner-to-cue mapping only; the controller owns the Result edge.
 func play_result_cue(winner_team: int) -> void:
@@ -119,7 +187,9 @@ func play_result_cue(winner_team: int) -> void:
 			play_cue("defeat")
 
 func set_wind_phase(phase: String) -> void:
-	var player := _players["winter_wind"] as AudioStreamPlayer
+	var player := _first_voice("winter_wind")
+	if player == null:
+		return
 	match phase:
 		"Playing", "Intro":
 			player.stream_paused = false
@@ -130,8 +200,119 @@ func set_wind_phase(phase: String) -> void:
 		"Paused":
 			player.stream_paused = true
 		_:
-			player.stop()
 			player.stream_paused = false
+			player.stop()
+
+## Explicit music target: Playing picks prep_theme before wave 1 and
+## wave_theme after; Paused holds the target; every other phase (Start,
+## Intro, Result, pre-refresh) targets none.
+func set_music(phase: String, wave: int) -> void:
+	if phase == "Paused":
+		_set_music_paused(true)
+		return
+	_set_music_paused(false)
+	var target := ""
+	if phase == "Playing":
+		target = "prep_theme" if wave == 0 else "wave_theme"
+	_set_music_target(target)
+
+func _set_music_target(target: String) -> void:
+	if target == _music_target:
+		return
+	_music_target = target
+	_kill_music_tweens()
+	if target == "":
+		_stop_music_tracks()
+		return
+	var outgoing := _music_active
+	if outgoing == target:
+		var same := _first_voice(target)
+		if same != null:
+			same.volume_db = _table_db(target)
+			same.stream_paused = _music_paused
+		return
+	if outgoing != "":
+		var old_player := _first_voice(outgoing)
+		if old_player != null:
+			var tween := create_tween().set_ignore_time_scale(true)
+			_music_fade = tween
+			tween.tween_property(old_player, "volume_db", MUSIC_FADE_OUT_DB, MUSIC_FADE_SECONDS)
+			tween.finished.connect(func() -> void: _finish_music_fade(outgoing, target))
+			return
+	_start_music_track(target)
+
+func _finish_music_fade(outgoing: String, incoming: String) -> void:
+	_music_fade = null
+	if _music_target != incoming:
+		return
+	var old_player := _first_voice(outgoing)
+	if old_player != null:
+		old_player.stream_paused = false
+		old_player.stop()
+		old_player.volume_db = _table_db(outgoing)
+	_start_music_track(incoming)
+
+func _start_music_track(cue_id: String) -> void:
+	var player := _first_voice(cue_id)
+	if player == null:
+		return
+	player.volume_db = _table_db(cue_id)
+	if not player.playing:
+		player.play()
+	player.stream_paused = _music_paused
+	_music_active = cue_id
+	_has_played_audio = true
+	cue_counts[cue_id] = int(cue_counts.get(cue_id, 0)) + 1
+
+func _stop_music_tracks() -> void:
+	for cue_id in MUSIC_CUES:
+		for node in _players.get(cue_id, []):
+			var player := node as AudioStreamPlayer
+			player.stream_paused = false
+			player.stop()
+			player.volume_db = _table_db(cue_id)
+	_music_active = ""
+	_music_paused = false
+
+func _set_music_paused(paused: bool) -> void:
+	if paused == _music_paused:
+		return
+	_music_paused = paused
+	for cue_id in MUSIC_CUES:
+		for node in _players.get(cue_id, []):
+			(node as AudioStreamPlayer).stream_paused = paused
+	if _music_fade != null and _music_fade.is_valid():
+		if paused:
+			_music_fade.pause()
+		else:
+			_music_fade.play()
+
+func _duck_music() -> void:
+	_kill_duck_tween()
+	if _music_active == "":
+		return
+	var player := _first_voice(_music_active)
+	if player == null:
+		return
+	var table_db := _table_db(_music_active)
+	player.volume_db = table_db - MUSIC_DUCK_DB
+	var horn_seconds := float((CUES["wave_horn"]["stream"] as AudioStream).get_length())
+	var tween := create_tween().set_ignore_time_scale(true)
+	_music_duck = tween
+	tween.tween_interval(maxf(horn_seconds, 0.0))
+	tween.tween_property(player, "volume_db", table_db, MUSIC_DUCK_RECOVER_SECONDS)
+	tween.finished.connect(func() -> void: _music_duck = null)
+
+func _kill_music_tweens() -> void:
+	if _music_fade != null and _music_fade.is_valid():
+		_music_fade.kill()
+	_music_fade = null
+	_kill_duck_tween()
+
+func _kill_duck_tween() -> void:
+	if _music_duck != null and _music_duck.is_valid():
+		_music_duck.kill()
+	_music_duck = null
 
 func spawn_tracer(from: Vector3, to: Vector3) -> void:
 	var span := to - from
@@ -222,13 +403,20 @@ func clear_all() -> void:
 	for node in _live:
 		node.queue_free()
 	_live.clear()
+	_kill_music_tweens()
 	for cue_id in _players:
-		var player := _players[cue_id] as AudioStreamPlayer
-		player.stop()
-		# Normalize the wind's pause so the next session starts unpaused.
-		player.stream_paused = false
+		for node in _players[cue_id]:
+			var player := node as AudioStreamPlayer
+			# Normalize the wind's pause so the next session starts unpaused.
+			player.stream_paused = false
+			player.stop()
+			player.volume_db = _table_db(cue_id)
+	_music_target = ""
+	_music_active = ""
+	_music_paused = false
 	cue_counts.clear()
 	_last_cue_ms.clear()
+	_voice_cursors.clear()
 	corpses_spawned = 0
 	_freed_units.clear()
 
@@ -247,12 +435,19 @@ func clear_all() -> void:
 ## await and clock read, so a resumed iteration past it returns the fallback
 ## instead of reporting success.
 func stop_and_drain(clock: Callable = Callable(), timeout_ms := DRAIN_TIMEOUT_MS, mix_rate := 0.0) -> bool:
+	_kill_music_tweens()
 	var any_playing := false
 	for cue_id in _players:
-		var player := _players[cue_id] as AudioStreamPlayer
-		if player.playing or player.has_stream_playback():
-			any_playing = true
-		player.stop()
+		for node in _players[cue_id]:
+			var player := node as AudioStreamPlayer
+			if player.playing or player.has_stream_playback():
+				any_playing = true
+			player.stream_paused = false
+			player.stop()
+			player.volume_db = _table_db(cue_id)
+	_music_target = ""
+	_music_active = ""
+	_music_paused = false
 	# Dummy/headless drivers have no mixer thread resetting get_time_since_last_mix(),
 	# so they get a short fixed pause instead (a single frame can end before the
 	# Dummy mixer thread reclaims the stopped playbacks, which then show up as
