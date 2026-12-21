@@ -768,6 +768,90 @@ static func wheel_to_camera_size(tree: SceneTree, camera: Camera3D, size: float)
 			return true
 	return camera.size == size
 
+## Backing-pixel size captures validate against: the logical visible rect
+## times the root stretch transform. A same-aspect window resize leaves the
+## visible rect unchanged, so the visible rect alone never proves a resize.
+static func backing_pixel_size(tree: SceneTree) -> Vector2i:
+	return Vector2i((tree.root.get_visible_rect().size \
+			* tree.root.get_stretch_transform().get_scale()).round())
+
+static func _wait_backing_size(tree: SceneTree, requested: Vector2i, timeout_s := 5.0) -> bool:
+	var deadline := Time.get_ticks_msec() + int(ceilf(timeout_s * 1000.0))
+	while true:
+		if backing_pixel_size(tree) == requested:
+			return true
+		if Time.get_ticks_msec() >= deadline:
+			return false
+		await tree.physics_frame
+	return backing_pixel_size(tree) == requested
+
+## HPA-1349/HPA-1108: one captured state at both ticket resolutions on the
+## single 1280x720 logical layout. Only the window size moves between frames,
+## and the requested backing size, logical viewport and board predicate are
+## rechecked after every save so a capture for a wrong size/state can never
+## count. Returns "" on success or an explicit error the caller fails with.
+static func capture_pair(tree: SceneTree, file_name: String, state_error: Callable) -> String:
+	var window := tree.root
+	var baseline := Vector2i(1280, 720)
+	var hd := Vector2i(1920, 1080)
+	var logical := Vector2(baseline)
+	var verify_capture := func(requested: Vector2i) -> String:
+		if backing_pixel_size(tree) != requested:
+			return "capture %s saved for %s backing pixels, not the requested %s" % [
+				file_name, backing_pixel_size(tree), requested]
+		if window.content_scale_size != baseline:
+			return "capture %s content scale changed to %s" % [file_name, window.content_scale_size]
+		if tree.root.get_visible_rect().size != logical:
+			return "capture %s logical viewport changed to %s" % [
+				file_name, tree.root.get_visible_rect().size]
+		return str(state_error.call())
+	if window.content_scale_size != baseline:
+		return "capture content scale is %s, not the 1280x720 baseline" % window.content_scale_size
+	if backing_pixel_size(tree) != baseline:
+		return "baseline renders %s backing pixels, not 1280x720" % backing_pixel_size(tree)
+	var error := str(state_error.call())
+	if error.is_empty():
+		error = await capture_frame(tree, "%s-%dx%d" % [file_name, baseline.x, baseline.y])
+	if not error.is_empty():
+		return error
+	error = str(verify_capture.call(baseline))
+	if not error.is_empty():
+		return error
+	window.size = hd
+	if not await _wait_backing_size(tree, hd):
+		return "window resize to 1920x1080 did not settle"
+	if tree.root.get_visible_rect().size != logical:
+		return "logical viewport changed to %s with the 1920x1080 window" % tree.root.get_visible_rect().size
+	error = str(state_error.call())
+	if error.is_empty():
+		error = await capture_frame(tree, "%s-%dx%d" % [file_name, hd.x, hd.y])
+	if not error.is_empty():
+		return error
+	error = str(verify_capture.call(hd))
+	if not error.is_empty():
+		return error
+	window.size = baseline
+	if not await _wait_backing_size(tree, baseline):
+		return "window restore to 1280x720 did not settle"
+	return str(verify_capture.call(baseline))
+
+## The real hover tooltip Godot is showing for `owner`, or "". The viewport
+## attaches its embedded TooltipPanel PopupPanel as a child of the control
+## that owns the tooltip text and renders it inside the same root frame, so
+## the shown text is read from that popup rather than from tooltip_text.
+static func hover_tooltip_text(owner: Control) -> String:
+	if owner == null:
+		return ""
+	for child in owner.get_children():
+		var popup := child as PopupPanel
+		if popup == null or not popup.visible:
+			continue
+		for node in popup.find_children("*", "Label", true, false):
+			var label := node as Label
+			if label != null and not label.text.is_empty():
+				return label.text
+	return ""
+
 ## Whether this run is an opt-in real-render capture. Journey points that only
 ## exist to produce a frame (the map-edge camera pan) must gate on this, so a
 ## headless or uncaptured smoke never mutates presentation for a frame nobody

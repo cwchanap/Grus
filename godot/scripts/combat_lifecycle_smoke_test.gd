@@ -7,6 +7,9 @@ extends Node
 ## restarts to the one-base fixture.
 
 const TEST_VIEWPORT_SIZE := Vector2i(1280, 720)
+## The authored default camera size (main.tscn Camera3D.size); world-art
+## captures run at it and restore any zoom the journey had set.
+const INITIAL_CAMERA_SIZE := 27.0
 
 ## RejectReason declaration order (crates/grus-sim/src/commands.rs):
 ## InsufficientResources is the 9th variant (0-based 8) and SessionLocked
@@ -627,6 +630,126 @@ func _lost_gate_sprite_error(root: Node3D, cells: PackedInt32Array) -> String:
 		if not seen.has(cell):
 			return "lost Gate cell %s has no gate_destroyed sprite" % str(cell)
 	return ""
+
+## HPA-1108 lost-Gate acceptance capture at the Defeat frame: the destroyed
+## completed Gate's broken-gatehouse sprite beside the Result overlay, at the
+## authored default zoom and both ticket resolutions. Capture-only: the saved
+## camera framing is restored and re-proved before the journey continues.
+func _capture_lost_gate_defeat() -> bool:
+	var camera: Camera3D = _main.camera
+	var saved_position := camera.position
+	var saved_size := camera.size
+	var saved_transform := camera.global_transform
+	var lost_cells: PackedInt32Array = GrusBridge.lost_gate_cells()
+	if lost_cells.size() < 2:
+		_fail("lost-Gate capture needs a lost Gate in lost_gate_cells()")
+		return false
+	var snap: Dictionary = GrusBridge.visibility_snapshot()
+	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
+	var width := int(snap.get("width", 0))
+	var height := int(snap.get("height", 0))
+	if width <= 0 or height <= 0 or states.size() != width * height:
+		_fail("lost-Gate capture has no valid visibility snapshot")
+		return false
+	# Prefer an explored/visible lost Gate that is farthest from every visible
+	# hostile unit view, so the broken-Gate sprite is not buried under the
+	# crowd in the captured frame.
+	var hostile_positions: Array[Vector2] = []
+	for node in get_tree().get_nodes_in_group("unit_views"):
+		var view := node as Node3D
+		if view != null and int(view.get_meta("team_id", -1)) != 1 and view.visible:
+			hostile_positions.append(Vector2(view.global_position.x, view.global_position.z))
+	var gate_cell := Vector2i(-1, -1)
+	var gate_score := -INF
+	for index in range(0, lost_cells.size() - 1, 2):
+		var cell := Vector2i(lost_cells[index], lost_cells[index + 1])
+		if cell.x < 0 or cell.y < 0 or cell.x >= width or cell.y >= height:
+			continue
+		var state := states[cell.y * width + cell.x]
+		if state <= 0:
+			continue
+		var nearest := 1000000.0
+		for position in hostile_positions:
+			nearest = minf(nearest, position.distance_to(Vector2(cell.x + 0.5, cell.y + 0.5)))
+		var score := float(state) * 1000.0 + minf(nearest, 100.0)
+		if score > gate_score:
+			gate_score = score
+			gate_cell = cell
+	if gate_cell.x < 0:
+		_fail("lost-Gate capture found no explored/visible lost Gate among %s" % [lost_cells])
+		return false
+	var gate_world := Vector3(float(gate_cell.x) + 0.5, 0.0, float(gate_cell.y) + 0.5)
+	camera.size = INITIAL_CAMERA_SIZE
+	camera.reset_physics_interpolation()
+	for _frame in 2:
+		await get_tree().process_frame
+	# The Result banner owns the center cloth and the bottom bar; the left
+	# strip is clear so the broken Gate sprite reads unobstructed.
+	var target_screen := Vector2(150.0, 300.0)
+	var origin := camera.project_ray_origin(target_screen)
+	var direction := camera.project_ray_normal(target_screen)
+	if absf(direction.y) < 0.0001:
+		_fail("lost-Gate capture target ray never reaches the ground")
+		return false
+	var hit := origin + direction * (-origin.y / direction.y)
+	camera.position.x += gate_world.x - hit.x
+	camera.position.z += gate_world.z - hit.z
+	camera.reset_physics_interpolation()
+	if not await SmokeHelpers.camera_settled(get_tree(), camera, 60):
+		_fail("lost-Gate capture camera never settled")
+		return false
+	var landed := camera.unproject_position(gate_world)
+	if landed.distance_to(target_screen) > 2.0:
+		_fail("lost-Gate capture did not place the lost Gate at %s: %s" % [target_screen, landed])
+		return false
+	var state_error := func() -> String:
+		if str(GrusBridge.session_snapshot().get("phase", "")) != "Result":
+			return "lost-Gate capture left the Defeat frame"
+		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
+			return "lost-Gate capture left the default zoom: %.1f" % camera.size
+		var cells: PackedInt32Array = GrusBridge.lost_gate_cells()
+		var listed := false
+		for index in range(0, cells.size() - 1, 2):
+			if int(cells[index]) == gate_cell.x and int(cells[index + 1]) == gate_cell.y:
+				listed = true
+				break
+		if not listed:
+			return "lost-Gate capture lost its listed lost Gate cell %s" % gate_cell
+		var holder := _main.get_node_or_null(
+			"Battlefield/LostGates/LostGate_%d_%d" % [gate_cell.x, gate_cell.y]) as Node3D
+		if holder == null or not holder.is_visible_in_tree():
+			return "lost-Gate capture lost the broken-Gate sprite at %s" % gate_cell
+		var sprites := holder.find_children("*", "Sprite3D", true, false)
+		var texture: Texture2D = null
+		if sprites.size() == 1:
+			texture = (sprites[0] as Sprite3D).texture as Texture2D
+		if texture == null or not texture.resource_path.ends_with("painted/gate_destroyed.png"):
+			return "lost-Gate capture lost the painted broken-Gate texture"
+		if camera.is_position_behind(holder.global_position) \
+				or camera.unproject_position(holder.global_position).distance_to(target_screen) > 2.0:
+			return "lost-Gate capture lost the broken Gate in frame"
+		return ""
+	var capture_error := str(state_error.call())
+	if capture_error.is_empty():
+		capture_error = await SmokeHelpers.capture_pair(get_tree(),
+			"hpa-1108-world-lost-gate", state_error)
+	if not capture_error.is_empty():
+		_fail(capture_error)
+		return false
+	print("HPA1108_LOST_GATE cell=%s screen=%s captures=1280x720,1920x1080" % [
+		gate_cell, landed])
+	camera.size = saved_size
+	camera.position = saved_position
+	camera.reset_physics_interpolation()
+	if not await SmokeHelpers.camera_settled(get_tree(), camera, 60):
+		_fail("lost-Gate capture never restored the Result camera framing")
+		return false
+	if not camera.global_transform.is_equal_approx(saved_transform) \
+			or not is_equal_approx(camera.size, saved_size):
+		_fail("lost-Gate capture did not restore the saved camera framing: size %.1f vs %.1f" % [
+			camera.size, saved_size])
+		return false
+	return true
 
 ## The live North Gate view (smallest footprint-anchor y among Gate
 ## views), or null — derived from the seeded ring views, never a copied
@@ -2945,6 +3068,11 @@ func _run() -> void:
 		lost_error = _lost_gate_sprite_error(lost_gates_root, current_cells)
 	if not lost_error.is_empty():
 		_fail(lost_error)
+		return
+	# HPA-1108 lost-Gate acceptance capture at the Defeat frame: the broken
+	# Gate sprite beside the Result overlay at the default zoom. Opt-in and
+	# capture-only; the Result camera framing is restored afterwards.
+	if SmokeHelpers.capture_enabled() and not await _capture_lost_gate_defeat():
 		return
 	# HPA-1108: Result targets none music; both tracks stop at once.
 	if not await _wait_until(func():

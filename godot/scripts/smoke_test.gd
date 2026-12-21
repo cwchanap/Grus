@@ -1620,15 +1620,8 @@ func _place_defense_at(main: Node3D, camera: Camera3D, kind: String, anchor: Vec
 		return false
 	return true
 
-## The backing-pixel size capture_frame validates against: the logical
-## visible rect times the root stretch transform. A same-aspect window resize
-## leaves get_visible_rect().size unchanged, so the visible rect alone never
-## proves the resize landed.
-func _backing_pixel_size() -> Vector2i:
-	return Vector2i((get_tree().root.get_visible_rect().size \
-			* get_tree().root.get_stretch_transform().get_scale()).round())
-
-## HPA-1349 §4: one board state at both ticket-required resolutions. Only the
+## HPA-1349 §4: one board state at both ticket-required resolutions, shared
+## with the HPA-1108 captures through SmokeHelpers.capture_pair. Only the
 ## window size moves between frames; content_scale_size and the one logical
 ## 1280x720 layout never change, and every real input stays at the baseline.
 ## The bounded waits are on the backing-pixel size, and capture_frame itself
@@ -1637,56 +1630,7 @@ func _backing_pixel_size() -> Vector2i:
 ## checked again before the next resize, so a frame saved for a different
 ## size/state can never count as this checkpoint. Returns "" on success.
 func _capture_board_pair(file_name: String, state_error: Callable) -> String:
-	var window := get_window()
-	var baseline := TEST_VIEWPORT_SIZE
-	var hd := Vector2i(1920, 1080)
-	var logical := Vector2(baseline)
-	# capture_frame compares the image against the backing size at its own
-	# check instant, not the size named by the file; this recheck closes the
-	# window between that check and the next resize.
-	var verify_capture := func(requested: Vector2i) -> String:
-		if _backing_pixel_size() != requested:
-			return "capture %s saved for %s backing pixels, not the requested %s" % [
-				file_name, _backing_pixel_size(), requested]
-		if window.content_scale_size != baseline:
-			return "capture %s content scale changed to %s" % [file_name, window.content_scale_size]
-		if get_viewport().get_visible_rect().size != logical:
-			return "capture %s logical viewport changed to %s" % [
-				file_name, get_viewport().get_visible_rect().size]
-		return str(state_error.call())
-	if window.content_scale_size != baseline:
-		return "capture content scale is %s, not the 1280x720 baseline" % window.content_scale_size
-	if _backing_pixel_size() != baseline:
-		return "baseline renders %s backing pixels, not 1280x720" % _backing_pixel_size()
-	var error := str(state_error.call())
-	if error.is_empty():
-		error = await SmokeHelpers.capture_frame(get_tree(),
-			"%s-%dx%d" % [file_name, baseline.x, baseline.y])
-	if not error.is_empty():
-		return error
-	error = str(verify_capture.call(baseline))
-	if not error.is_empty():
-		return error
-	window.size = hd
-	if not await _wait_until(func(): return _backing_pixel_size() == hd,
-			5.0, "window resize to 1920x1080 did not render 1920x1080 backing pixels"):
-		return "window resize to 1920x1080 did not settle"
-	if get_viewport().get_visible_rect().size != logical:
-		return "logical viewport changed to %s with the 1920x1080 window" % get_viewport().get_visible_rect().size
-	error = str(state_error.call())
-	if error.is_empty():
-		error = await SmokeHelpers.capture_frame(get_tree(),
-			"%s-%dx%d" % [file_name, hd.x, hd.y])
-	if not error.is_empty():
-		return error
-	error = str(verify_capture.call(hd))
-	if not error.is_empty():
-		return error
-	window.size = baseline
-	if not await _wait_until(func(): return _backing_pixel_size() == baseline,
-			5.0, "window restore to 1280x720 did not render 1280x720 backing pixels"):
-		return "window restore to 1280x720 did not settle"
-	return str(verify_capture.call(baseline))
+	return await SmokeHelpers.capture_pair(get_tree(), file_name, state_error)
 
 ## HPA-1349 §4 board checkpoints: A is the real post-Start root row with
 ## nothing selected; B is the real Defense submenu with GunTurret armed and
@@ -1830,6 +1774,752 @@ func _capture_board_states(camera: Camera3D) -> bool:
 			or int(GrusBridge.command_feedback_revision()) != arm_revision:
 		_fail("board B Back did not restore the root/no-selection state without a command: %s revision=%d/%d" % [
 			root_after_back, int(GrusBridge.command_feedback_revision()), arm_revision])
+		return false
+	return true
+
+## HPA-1108: the live Gate view nearest an edge of the ring — north is the
+## smallest footprint-anchor y, west the smallest anchor x, derived from the
+## seeded Gate views (never a copied fixture coordinate).
+func _ring_gate_view(edge: String) -> Node3D:
+	var gate: Node3D = null
+	var gate_anchor := Vector2i(-1, -1)
+	for node in get_tree().get_nodes_in_group("building_views"):
+		if str(node.get_meta("building_kind", "")) != "Gate":
+			continue
+		var view := node as Node3D
+		if view == null:
+			continue
+		var anchor := SmokeHelpers.footprint_anchor(view)
+		if gate == null or (edge == "north" and anchor.y < gate_anchor.y) \
+				or (edge == "west" and anchor.x < gate_anchor.x):
+			gate = view
+			gate_anchor = anchor
+	return gate
+
+## The live seeded ring's cell bounds from its Wall/Gate views.
+func _ring_bounds() -> Rect2i:
+	var min_cell := Vector2i(1 << 30, 1 << 30)
+	var max_cell := Vector2i(-(1 << 30), -(1 << 30))
+	for node in get_tree().get_nodes_in_group("building_views"):
+		var kind := str(node.get_meta("building_kind", ""))
+		if kind != "Wall" and kind != "Gate":
+			continue
+		var view := node as Node3D
+		if view == null:
+			continue
+		var anchor := SmokeHelpers.footprint_anchor(view)
+		var cells := Vector2i(maxi(int(roundf(view.scale.x)), 1),
+			maxi(int(roundf(view.scale.z)), 1))
+		var end := anchor + cells - Vector2i.ONE
+		min_cell = Vector2i(mini(min_cell.x, anchor.x), mini(min_cell.y, anchor.y))
+		max_cell = Vector2i(maxi(max_cell.x, end.x), maxi(max_cell.y, end.y))
+	return Rect2i(min_cell, max_cell - min_cell + Vector2i.ONE)
+
+## The live Wall/Gate view anchored at `cell`, or null.
+func _structure_view_at(cell: Vector2i) -> Node3D:
+	for node in get_tree().get_nodes_in_group("building_views"):
+		var kind := str(node.get_meta("building_kind", ""))
+		if kind != "Wall" and kind != "Gate":
+			continue
+		var view := node as Node3D
+		if view != null and SmokeHelpers.footprint_anchor(view) == cell:
+			return view
+	return null
+
+## A real minimap click recentering the camera on `cell`; proves the rendered
+## transform settled and the viewport-center ground focus is that cell.
+func _minimap_center_cell(camera: Camera3D, cell: Vector2i) -> bool:
+	var minimap := get_node("Main/HUD/Minimap") as Control
+	SmokeHelpers.push_mouse_click(get_tree(),
+		_minimap_click_point(minimap, Vector2(cell.x, cell.y)), MOUSE_BUTTON_LEFT)
+	if not await SmokeHelpers.camera_settled(get_tree(), camera):
+		_fail("the minimap recenter to %s never settled the camera" % cell)
+		return false
+	var focus: Vector2 = get_node("Main").call("_camera_focus")
+	var expected := Vector2(float(cell.x) + 0.5, float(cell.y) + 0.5)
+	if focus.distance_to(expected) > 0.01:
+		_fail("the minimap recenter to %s left the camera focus at %s" % [cell, focus])
+		return false
+	return true
+
+## Restores a capture-only camera move exactly and proves the rendered
+## transform settled back to the saved framing.
+func _restore_capture_camera(camera: Camera3D, saved_transform: Transform3D,
+		saved_position: Vector3, saved_size: float) -> bool:
+	camera.size = saved_size
+	camera.position = saved_position
+	camera.reset_physics_interpolation()
+	if not await SmokeHelpers.camera_settled(get_tree(), camera, 60):
+		_fail("a capture-only camera move never settled back to its saved transform")
+		return false
+	if not camera.global_transform.is_equal_approx(saved_transform) \
+			or not is_equal_approx(camera.size, saved_size):
+		_fail("a capture-only camera move did not restore the saved framing: size %.1f vs %.1f" % [
+			camera.size, saved_size])
+		return false
+	return true
+
+## HPA-1108 world-art capture: the camera is centered on `cell` by a real
+## minimap click at the authored default zoom, then the state predicate and
+## pair capture prove the saved frame. The caller restores the camera once the
+## capture block ends.
+func _capture_world_pair(file_name: String, camera: Camera3D, cell: Vector2i,
+		state_error: Callable) -> String:
+	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
+		return "world capture %s needs the %.1f default zoom, camera is at %.1f" % [
+			file_name, INITIAL_CAMERA_SIZE, camera.size]
+	if not await _minimap_center_cell(camera, cell):
+		return "world capture %s could not center the camera on %s" % [file_name, cell]
+	var error := str(state_error.call())
+	if error.is_empty():
+		error = await SmokeHelpers.capture_pair(get_tree(), file_name, state_error)
+	return error
+
+## HPA-1108 Board A: the City submenu open with the Bunkhouse tooltip shown on
+## real hover and the dark status plate holding the sim's plain-word refusal
+## after a blocked placement click on the Research Center. Capture-only.
+func _capture_hpa1108_board_a(camera: Camera3D, revision: int) -> bool:
+	var main := get_node("Main") as Node3D
+	var hud := get_node("Main/HUD")
+	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
+	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Control
+	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
+	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
+	var bunkhouse_tile := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
+	var command_status := get_node("Main/HUD/CommandStatus") as Label
+	var preview_box := main.get("_preview_box") as MeshInstance3D
+	var rc_world := Vector3(SmokeHelpers.research_center().x, 0.0, SmokeHelpers.research_center().y)
+	var rc_screen := camera.unproject_position(rc_world)
+	if SmokeHelpers.default_view_clearance(camera, hud, rc_world) <= 0.0:
+		_fail("board A: the Research Center click point is covered at the default framing")
+		return false
+	var menu_error := await SmokeHelpers.open_build_menu(get_tree(), bunkhouse_tile)
+	if not menu_error.is_empty():
+		_fail(menu_error)
+		return false
+	if str(main.get("_menu")) != "city" or not bunkhouse_tile.is_visible_in_tree():
+		_fail("board A: the real City category click did not open the City submenu")
+		return false
+	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_placement_kind")) != "Bunkhouse" or not bunkhouse_tile.button_pressed \
+			or int(GrusBridge.command_feedback_revision()) != revision:
+		_fail("board A: the real Bunkhouse click did not arm placement without a command")
+		return false
+	var ground: Variant = main.call("_ground_target", rc_screen)
+	if not (ground is Vector2):
+		_fail("board A: the Research Center screen point has no ground target")
+		return false
+	var clicked := Vector2(ground)
+	var preview: Dictionary = GrusBridge.placement_preview(
+		"Bunkhouse", floori(clicked.x), floori(clicked.y))
+	var expected_plate := str(preview.get("reject_text", ""))
+	if bool(preview.get("valid", true)) or not expected_plate.begins_with("Can't build there: ") \
+			or not expected_plate.contains("Research Center"):
+		_fail("board A: the Research Center blocked-placement preview is not the named refusal: %s" % [preview])
+		return false
+	SmokeHelpers.push_mouse_click(get_tree(), rc_screen, MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if command_status.text != expected_plate:
+		_fail("board A: the blocked click did not print the sim refusal on the plate: %s != %s" % [
+			command_status.text, expected_plate])
+		return false
+	if int(GrusBridge.command_feedback_revision()) != revision:
+		_fail("board A: the blocked click leaked a command revision")
+		return false
+	var tile_hover := InputEventMouseMotion.new()
+	tile_hover.position = bunkhouse_tile.get_global_rect().get_center()
+	get_tree().root.push_input(tile_hover)
+	if not await _wait_until(func():
+			return SmokeHelpers.hover_tooltip_text(bunkhouse_tile) == bunkhouse_tile.tooltip_text,
+			5.0, "board A: the Bunkhouse tooltip never appeared on real hover"):
+		return false
+	await get_tree().process_frame
+	var board_a_state := func() -> String:
+		if str(main.get("_menu")) != "city" or not build_grid.is_visible_in_tree() \
+				or root_row.is_visible_in_tree() or not back_button.is_visible_in_tree() \
+				or heading.text != "BUILD / CITY":
+			return "board A is not the City submenu: menu=%s heading=%s" % [
+				main.get("_menu"), heading.text]
+		if str(main.get("_placement_kind")) != "Bunkhouse" \
+				or not bunkhouse_tile.button_pressed or not preview_box.visible:
+			return "board A lost the armed Bunkhouse placement: placement=%s pressed=%s" % [
+				main.get("_placement_kind"), bunkhouse_tile.button_pressed]
+		if command_status.text != expected_plate:
+			return "board A plate %s != refusal %s" % [command_status.text, expected_plate]
+		if SmokeHelpers.hover_tooltip_text(bunkhouse_tile) != bunkhouse_tile.tooltip_text \
+				or not bunkhouse_tile.tooltip_text.begins_with("Bunkhouse\n"):
+			return "board A lost the Bunkhouse hover tooltip: %s" % [
+				SmokeHelpers.hover_tooltip_text(bunkhouse_tile)]
+		if not (main.get("selected_ids") as Array).is_empty() \
+				or int(main.get("selected_building_id")) != -1 \
+				or not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
+			return "board A changed selection/camera: units=%s building=%s size=%.1f" % [
+				main.get("selected_ids"), main.get("selected_building_id"), camera.size]
+		if int(GrusBridge.command_feedback_revision()) != revision:
+			return "board A leaked a command revision %d" % int(GrusBridge.command_feedback_revision())
+		return ""
+	var board_a_error := str(board_a_state.call())
+	if board_a_error.is_empty():
+		board_a_error = await _capture_board_pair("hpa-1108-board-a-city-tooltip", board_a_state)
+	if not board_a_error.is_empty():
+		_fail(board_a_error)
+		return false
+	print("HPA1108_BOARD_A menu=city placement=Bunkhouse tooltip=%s plate=[%s] captures=1280x720,1920x1080" % [
+		bunkhouse_tile.tooltip_text.get_slice("\n", 0), command_status.text])
+	# Right-click cancels placement without a command, Back restores root.
+	SmokeHelpers.push_mouse_click(get_tree(), rc_screen, MOUSE_BUTTON_RIGHT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_placement_kind")) != "" or preview_box.visible \
+			or str(main.get("_menu")) != "city" \
+			or int(GrusBridge.command_feedback_revision()) != revision:
+		_fail("board A right-click did not cancel placement cleanly: placement=%s menu=%s revision=%d/%d" % [
+			main.get("_placement_kind"), main.get("_menu"),
+			int(GrusBridge.command_feedback_revision()), revision])
+		return false
+	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_menu")) != "root" or not root_row.is_visible_in_tree() \
+			or build_grid.is_visible_in_tree() or back_button.is_visible_in_tree() \
+			or heading.text != "BUILD" \
+			or int(GrusBridge.command_feedback_revision()) != revision:
+		_fail("board A Back did not restore the root menu without a command: menu=%s heading=%s revision=%d/%d" % [
+			main.get("_menu"), heading.text,
+			int(GrusBridge.command_feedback_revision()), revision])
+		return false
+	if not await _wait_until(func():
+			return SmokeHelpers.hover_tooltip_text(bunkhouse_tile) == "",
+			2.0, "board A: the Bunkhouse tooltip survived leaving the tile"):
+		return false
+	return true
+
+## HPA-1108 Board B: the Defense submenu with Gun Turret armed near the North
+## Gate — green footprint ghost with its painted sprite, the 8-cell range
+## ring and "Range 8" chip, the placement plate and the research rate card.
+## Capture-only.
+func _capture_hpa1108_board_b(camera: Camera3D, revision: int) -> bool:
+	var main := get_node("Main") as Node3D
+	var hud := get_node("Main/HUD")
+	var saved_position := camera.position
+	var saved_size := camera.size
+	var saved_transform := camera.global_transform
+	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
+	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Control
+	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
+	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
+	var defense_button := get_node("Main/HUD/CommandPanel/RootRow/DefenseButton") as Button
+	var gun_turret_tile := get_node("Main/HUD/CommandPanel/BuildGrid/GunTurretButton") as Button
+	var command_status := get_node("Main/HUD/CommandStatus") as Label
+	var preview_box := main.get("_preview_box") as MeshInstance3D
+	var preview_sprite := main.get_node("PlacementPreview/Body/Sprite") as Sprite3D
+	var preview_ring := main.get_node("PlacementPreview/Body/RangeRing") as MeshInstance3D
+	var preview_label := main.get_node("PlacementPreview/Body/RangeLabel") as Label3D
+	var research_label := main.get_node("HUD/ResearchPanel/ResearchLabel") as Label
+	var north_gate := _ring_gate_view("north")
+	if north_gate == null:
+		_fail("board B: no live North Gate view")
+		return false
+	var gate_anchor := SmokeHelpers.footprint_anchor(north_gate)
+	var turret_entry: Dictionary = (GrusBridge.catalogue_snapshot().get("buildings", {}) as Dictionary) \
+		.get("GunTurret", {})
+	var turret_range := float(turret_entry.get("range", 0.0))
+	if turret_range <= 0.0:
+		_fail("board B: catalogue exposes no Gun Turret range")
+		return false
+	var anchor := Vector2i(-1, -1)
+	for ring in range(2, 12):
+		for dy in range(-ring, ring + 1):
+			for dx in range(-ring, ring + 1):
+				if maxi(absi(dx), absi(dy)) != ring:
+					continue
+				var candidate := gate_anchor + Vector2i(dx, dy)
+				if bool(GrusBridge.placement_preview("GunTurret", candidate.x, candidate.y) \
+						.get("valid", false)):
+					anchor = candidate
+					break
+			if anchor.x >= 0:
+				break
+		if anchor.x >= 0:
+			break
+	if anchor.x < 0:
+		_fail("board B: no valid Gun Turret anchor near the North Gate %s" % gate_anchor)
+		return false
+	if not await _minimap_center_cell(camera, anchor):
+		return false
+	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_menu")) != "defense" or not gun_turret_tile.is_visible_in_tree():
+		_fail("board B: the real Defense category click did not open its submenu")
+		return false
+	SmokeHelpers.push_mouse_click(get_tree(), gun_turret_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_placement_kind")) != "GunTurret" or not gun_turret_tile.button_pressed \
+			or int(GrusBridge.command_feedback_revision()) != revision:
+		_fail("board B: the real GunTurret click did not arm placement without a command")
+		return false
+	var hover_point := Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25)
+	var hover := InputEventMouseMotion.new()
+	hover.position = camera.unproject_position(hover_point)
+	get_tree().root.push_input(hover)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var expected_place := "Placing Gun Turret: left-click to place, right-click or Esc to cancel"
+	var expected_label := "Range %s" % String.num(turret_range, 1).trim_suffix(".0")
+	var expected_center := Vector3(anchor.x + 1.0, 0.02, anchor.y + 1.0)
+	var gate_world := north_gate.global_position
+	var viewport_rect := Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size)
+	var ring_centre := Vector3(anchor.x + 1.0, 0.0, anchor.y + 1.0)
+	var board_b_state := func() -> String:
+		var material := preview_box.material_override as StandardMaterial3D
+		if str(main.get("_menu")) != "defense" or str(main.get("_placement_kind")) != "GunTurret" \
+				or not gun_turret_tile.button_pressed or not gun_turret_tile.is_visible_in_tree() \
+				or not back_button.is_visible_in_tree() or heading.text != "BUILD / DEFENSE" \
+				or not preview_box.visible or material == null \
+				or not (material.albedo_color.g > 0.7 and material.albedo_color.r < 0.5):
+			return "board B lost the armed green-ghost state: menu=%s placement=%s tile=%s ghost=%s" % [
+				main.get("_menu"), main.get("_placement_kind"), gun_turret_tile.is_visible_in_tree(),
+				material.albedo_color if material != null else null]
+		if not preview_box.position.is_equal_approx(expected_center):
+			return "board B ghost is not on anchor %s: %s" % [anchor, preview_box.position]
+		var sprite_texture := preview_sprite.texture as Texture2D
+		if not preview_sprite.is_visible_in_tree() or sprite_texture == null \
+				or sprite_texture.resource_path != BuildingView.painted_texture_path("GunTurret", "horizontal") \
+				or not preview_ring.is_visible_in_tree() or preview_ring.material_override == null \
+				or not preview_label.is_visible_in_tree() or preview_label.text != expected_label:
+			return "board B lost the Gun Turret ghost sprite/range ring/%s chip: sprite=%s ring=%s label=%s" % [
+				expected_label, sprite_texture.resource_path if sprite_texture != null else "",
+				preview_ring.is_visible_in_tree(), preview_label.text]
+		if command_status.text != expected_place:
+			return "board B plate %s != %s" % [command_status.text, expected_place]
+		if not research_label.is_visible_in_tree() \
+				or SmokeHelpers.research_label_rate_points_per_second(research_label.text) <= 0.0 \
+				or not research_label.text.contains("points/s"):
+			return "board B research card does not show the rate line: %s" % research_label.text
+		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
+			return "board B camera size %.1f is not the %.1f default" % [camera.size, INITIAL_CAMERA_SIZE]
+		var focus: Vector2 = main.call("_camera_focus")
+		if focus.distance_to(Vector2(anchor.x + 0.5, anchor.y + 0.5)) > 0.01:
+			return "board B camera focus left the anchor cell: %s" % [focus]
+		if SmokeHelpers.default_view_clearance(camera, hud, hover_point) <= 0.0:
+			return "board B hover point is not clear of the HUD"
+		if camera.is_position_behind(gate_world) \
+				or not viewport_rect.has_point(camera.unproject_position(gate_world)):
+			return "board B North Gate is not in frame at %s" % camera.unproject_position(gate_world)
+		for ring_point in [ring_centre, ring_centre + Vector3(turret_range, 0.0, 0.0),
+				ring_centre + Vector3(-turret_range, 0.0, 0.0),
+				ring_centre + Vector3(0.0, 0.0, turret_range),
+				ring_centre + Vector3(0.0, 0.0, -turret_range)]:
+			if camera.is_position_behind(ring_point) \
+					or not viewport_rect.has_point(camera.unproject_position(ring_point)):
+				return "board B range ring point %s leaves the frame" % ring_point
+		if int(GrusBridge.command_feedback_revision()) != revision:
+			return "board B leaked a command revision %d" % int(GrusBridge.command_feedback_revision())
+		return ""
+	var board_b_error := str(board_b_state.call())
+	if board_b_error.is_empty():
+		board_b_error = await _capture_board_pair("hpa-1108-board-b-tower-north-gate", board_b_state)
+	if not board_b_error.is_empty():
+		_fail(board_b_error)
+		return false
+	print("HPA1108_BOARD_B menu=defense placement=GunTurret anchor=%s gate=%s label=[%s] plate=[%s] research=[%s] captures=1280x720,1920x1080" % [
+		anchor, gate_anchor, preview_label.text, command_status.text,
+		research_label.text.get_slice("\n", 1)])
+	# Right-click cancels placement while keeping Defense open; Back returns root.
+	SmokeHelpers.push_mouse_click(get_tree(), hover.position, MOUSE_BUTTON_RIGHT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_placement_kind")) != "" or preview_box.visible \
+			or str(main.get("_menu")) != "defense" \
+			or int(GrusBridge.command_feedback_revision()) != revision:
+		_fail("board B right-click did not cancel placement while keeping Defense open or leaked a command")
+		return false
+	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_menu")) != "root" or not root_row.is_visible_in_tree() \
+			or build_grid.is_visible_in_tree() or back_button.is_visible_in_tree() \
+			or int(GrusBridge.command_feedback_revision()) != revision:
+		_fail("board B Back did not restore the root menu without a command: menu=%s root_row=%s build_grid=%s back=%s revision=%d/%d" % [
+			main.get("_menu"), root_row.is_visible_in_tree(), build_grid.is_visible_in_tree(),
+			back_button.is_visible_in_tree(), int(GrusBridge.command_feedback_revision()), revision])
+		return false
+	if not await _restore_capture_camera(camera, saved_transform, saved_position, saved_size):
+		return false
+	return true
+
+## HPA-1108 world-art frames at the authored 27 default zoom: the city
+## interior at match start, the North Gate run, a ring corner, the west
+## (vertical) Gate and a ruin cluster. Every frame is proven by live-view
+## state (shapes, painted sprites, gatehouse/range) and the camera is restored
+## exactly afterwards. Capture-only.
+func _capture_hpa1108_world(camera: Camera3D, revision: int) -> bool:
+	var main := get_node("Main") as Node3D
+	var hud := get_node("Main/HUD")
+	var command_status := get_node("Main/HUD/CommandStatus") as Label
+	var viewport_rect := Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size)
+	var saved_position := camera.position
+	var saved_size := camera.size
+	var saved_transform := camera.global_transform
+	var saved_status_text := command_status.text
+	var saved_focus := get_viewport().gui_get_focus_owner()
+	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
+		_fail("world captures need the %.1f default zoom, camera is at %.1f" % [
+			INITIAL_CAMERA_SIZE, camera.size])
+		return false
+	# The world frames are art checks: show the live bridge mirror on the plate
+	# and release the menu focus ring, then restore both after the block.
+	command_status.text = str(GrusBridge.command_feedback())
+	if saved_focus != null:
+		saved_focus.release_focus()
+	await get_tree().process_frame
+	# City interior at match start: the opening framing around the core,
+	# proving every ground cell in frame is explored (no black fog inside).
+	var rc_world := Vector3(SmokeHelpers.research_center().x, 0.0, SmokeHelpers.research_center().y)
+	var city_state := func() -> String:
+		if not camera.global_transform.is_equal_approx(saved_transform):
+			return "city-start capture is not at the opening camera"
+		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
+				or not (main.get("selected_ids") as Array).is_empty() \
+				or int(main.get("selected_building_id")) != -1 \
+				or int(GrusBridge.command_feedback_revision()) != revision \
+				or command_status.text != str(GrusBridge.command_feedback()) \
+				or get_viewport().gui_get_focus_owner() != null:
+			return "city-start capture left the clean Playing presentation: menu=%s placement=%s plate=%s" % [
+				main.get("_menu"), main.get("_placement_kind"), command_status.text]
+		if SmokeHelpers.default_view_clearance(camera, hud, rc_world) <= 0.0:
+			return "city-start capture lost the Research Center framing"
+		var snap: Dictionary = GrusBridge.visibility_snapshot()
+		var half := get_viewport().get_visible_rect().size * 0.5
+		for screen in [Vector2.ZERO, Vector2(half.x * 2.0, 0.0),
+				Vector2(half.x * 2.0, half.y * 2.0), Vector2(0.0, half.y * 2.0), half]:
+			var origin := camera.project_ray_origin(screen)
+			var direction := camera.project_ray_normal(screen)
+			if absf(direction.y) < 0.0001:
+				return "city-start capture ground ray missed at %s" % screen
+			var hit := origin + direction * (-origin.y / direction.y)
+			if _cell_state(snap, Vector2i(floori(hit.x), floori(hit.z))) <= 0:
+				return "city-start capture shows unexplored ground at %s" % hit
+		return ""
+	var error := str(city_state.call())
+	if error.is_empty():
+		error = await SmokeHelpers.capture_pair(get_tree(), "hpa-1108-world-city-start", city_state)
+	if not error.is_empty():
+		_fail(error)
+		return false
+	# North Gate run: horizontal gatehouse between horizontal wall runs.
+	var north_gate := _ring_gate_view("north")
+	if north_gate == null:
+		_fail("world captures: no live North Gate view")
+		return false
+	var north_cell := SmokeHelpers.footprint_anchor(north_gate)
+	var north_world := north_gate.global_position
+	var north_state := func() -> String:
+		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
+				or not (main.get("selected_ids") as Array).is_empty() \
+				or int(main.get("selected_building_id")) != -1 \
+				or int(GrusBridge.command_feedback_revision()) != revision:
+			return "north-gate capture left the clean Playing state"
+		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
+				or not _camera_at_cell(main, north_cell):
+			return "north-gate capture camera left %s at size %.1f focus=%s" % [
+				north_cell, camera.size, main.call("_camera_focus")]
+		var gate := _ring_gate_view("north")
+		if gate == null or not gate.is_visible_in_tree():
+			return "north-gate capture lost its visible North Gate view"
+		if str(gate.get("wall_shape")) != "horizontal":
+			return "north-gate Gate is %s, expected horizontal" % str(gate.get("wall_shape"))
+		var gate_error := SmokeHelpers.building_model_error(gate, "Gate", true)
+		if not gate_error.is_empty():
+			return gate_error
+		for dx in [-1, 1]:
+			var wall := _structure_view_at(north_cell + Vector2i(dx, 0))
+			if wall == null or str(wall.get_meta("building_kind", "")) != "Wall" \
+					or str(wall.get("wall_shape")) != "horizontal" \
+					or not wall.is_visible_in_tree():
+				return "north-gate run wall at %s is not a visible horizontal Wall" % [north_cell + Vector2i(dx, 0)]
+			var wall_error := SmokeHelpers.building_model_error(wall, "Wall", true)
+			if not wall_error.is_empty():
+				return wall_error
+		if camera.is_position_behind(north_world) \
+				or not viewport_rect.has_point(camera.unproject_position(north_world)):
+			return "north-gate capture lost the North Gate in frame"
+		return ""
+	error = await _capture_world_pair("hpa-1108-world-north-gate", camera, north_cell, north_state)
+	if not error.is_empty():
+		_fail(error)
+		return false
+	# Ring corner: the corner tile with its horizontal and vertical neighbours.
+	var ring_bounds := _ring_bounds()
+	var corner_cell := Vector2i(ring_bounds.position.x, ring_bounds.position.y)
+	var corner_state := func() -> String:
+		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
+				or not (main.get("selected_ids") as Array).is_empty() \
+				or int(main.get("selected_building_id")) != -1 \
+				or int(GrusBridge.command_feedback_revision()) != revision:
+			return "ring-corner capture left the clean Playing state"
+		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
+				or not _camera_at_cell(main, corner_cell):
+			return "ring-corner capture camera left %s at size %.1f" % [corner_cell, camera.size]
+		var corner := _structure_view_at(corner_cell)
+		if corner == null or not corner.is_visible_in_tree() \
+				or str(corner.get_meta("building_kind", "")) != "Wall" \
+				or str(corner.get("wall_shape")) != "corner":
+			return "ring corner at %s is not a visible corner Wall" % corner_cell
+		var corner_error := SmokeHelpers.building_model_error(corner, "Wall", true)
+		if not corner_error.is_empty():
+			return corner_error
+		for neighbour in [[Vector2i(1, 0), "horizontal"], [Vector2i(0, 1), "vertical"]]:
+			var delta: Vector2i = neighbour[0]
+			var cell := corner_cell + delta
+			var view := _structure_view_at(cell)
+			if view == null or not view.is_visible_in_tree() \
+					or str(view.get("wall_shape")) != str(neighbour[1]):
+				return "ring corner neighbour %s is not a visible %s Wall" % [cell, neighbour[1]]
+			var neighbour_error := SmokeHelpers.building_model_error(view, "Wall", true)
+			if not neighbour_error.is_empty():
+				return neighbour_error
+		if camera.is_position_behind(corner.global_position) \
+				or not viewport_rect.has_point(camera.unproject_position(corner.global_position)):
+			return "ring-corner capture lost the corner tile in frame"
+		return ""
+	error = await _capture_world_pair("hpa-1108-world-ring-corner", camera, corner_cell, corner_state)
+	if not error.is_empty():
+		_fail(error)
+		return false
+	# West Gate: the vertical gatehouse between vertical wall runs.
+	var west_gate := _ring_gate_view("west")
+	if west_gate == null:
+		_fail("world captures: no live west Gate view")
+		return false
+	var west_cell := SmokeHelpers.footprint_anchor(west_gate)
+	var west_world := west_gate.global_position
+	var west_state := func() -> String:
+		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
+				or not (main.get("selected_ids") as Array).is_empty() \
+				or int(main.get("selected_building_id")) != -1 \
+				or int(GrusBridge.command_feedback_revision()) != revision:
+			return "west-gate capture left the clean Playing state"
+		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
+				or not _camera_at_cell(main, west_cell):
+			return "west-gate capture camera left %s at size %.1f" % [west_cell, camera.size]
+		var gate := _ring_gate_view("west")
+		if gate == null or not gate.is_visible_in_tree():
+			return "west-gate capture lost its visible west Gate view"
+		if str(gate.get("wall_shape")) != "vertical":
+			return "west Gate is %s, expected vertical" % str(gate.get("wall_shape"))
+		var gate_error := SmokeHelpers.building_model_error(gate, "Gate", true)
+		if not gate_error.is_empty():
+			return gate_error
+		for dy in [-1, 1]:
+			var wall := _structure_view_at(west_cell + Vector2i(0, dy))
+			if wall == null or str(wall.get_meta("building_kind", "")) != "Wall" \
+					or str(wall.get("wall_shape")) != "vertical" or not wall.is_visible_in_tree():
+				return "west-gate run wall at %s is not a visible vertical Wall" % [west_cell + Vector2i(0, dy)]
+			var wall_error := SmokeHelpers.building_model_error(wall, "Wall", true)
+			if not wall_error.is_empty():
+				return wall_error
+		if camera.is_position_behind(west_world) \
+				or not viewport_rect.has_point(camera.unproject_position(west_world)):
+			return "west-gate capture lost the west Gate in frame"
+		return ""
+	error = await _capture_world_pair("hpa-1108-world-west-gate", camera, west_cell, west_state)
+	if not error.is_empty():
+		_fail(error)
+		return false
+	# Ruin cluster: the bridge obstacle rect nearest the Research Center — the
+	# authored ruin inside the explored city interior.
+	var ruin_rects: PackedInt32Array = GrusBridge.obstacle_rects()
+	if ruin_rects.is_empty() or ruin_rects.size() % 4 != 0:
+		_fail("world captures: obstacle_rects is not a flat ruin-rectangle list")
+		return false
+	var rc_point := SmokeHelpers.research_center()
+	var ruin_index := -1
+	var ruin_cell := Vector2i(-1, -1)
+	var best_distance := INF
+	for index in range(0, ruin_rects.size(), 4):
+		var min_cell := Vector2i(ruin_rects[index], ruin_rects[index + 1])
+		var max_cell := Vector2i(ruin_rects[index + 2], ruin_rects[index + 3])
+		var cells := max_cell - min_cell + Vector2i.ONE
+		var centre := Vector2(min_cell.x + cells.x * 0.5, min_cell.y + cells.y * 0.5)
+		var distance := centre.distance_to(rc_point)
+		if distance < best_distance:
+			best_distance = distance
+			ruin_index = index / 4
+			ruin_cell = Vector2i(floori(centre.x), floori(centre.y))
+	if ruin_index < 0:
+		_fail("world captures: no ruin cluster found")
+		return false
+	var ruin_path := "Main/Battlefield/Ruins/Ruin%d" % ruin_index
+	var ruin_state := func() -> String:
+		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
+				or not (main.get("selected_ids") as Array).is_empty() \
+				or int(main.get("selected_building_id")) != -1 \
+				or int(GrusBridge.command_feedback_revision()) != revision:
+			return "ruins capture left the clean Playing state"
+		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
+				or not _camera_at_cell(main, ruin_cell):
+			return "ruins capture camera left %s at size %.1f" % [ruin_cell, camera.size]
+		var ruin := get_node_or_null(ruin_path) as Node3D
+		if ruin == null or not ruin.is_visible_in_tree():
+			return "ruins capture lost its explored ruin cluster %d" % ruin_index
+		var sprites := ruin.find_children("*", "Sprite3D", true, false)
+		var ruin_texture: Texture2D = null
+		if sprites.size() == 1:
+			ruin_texture = (sprites[0] as Sprite3D).texture as Texture2D
+		if ruin_texture == null or not ruin_texture.resource_path.contains("/painted/ruin_"):
+			return "ruins capture lost its painted 4x4 ruin sprite"
+		if camera.is_position_behind(ruin.global_position) \
+				or not viewport_rect.has_point(camera.unproject_position(ruin.global_position)):
+			return "ruins capture lost the ruin cluster in frame"
+		return ""
+	error = await _capture_world_pair("hpa-1108-world-ruins", camera, ruin_cell, ruin_state)
+	if not error.is_empty():
+		_fail(error)
+		return false
+	if not await _restore_capture_camera(camera, saved_transform, saved_position, saved_size):
+		return false
+	command_status.text = saved_status_text
+	if saved_focus != null and is_instance_valid(saved_focus) \
+			and saved_focus.is_visible_in_tree():
+		saved_focus.grab_focus()
+	await get_tree().process_frame
+	if command_status.text != saved_status_text \
+			or get_viewport().gui_get_focus_owner() != saved_focus:
+		_fail("world captures did not restore the plate/focus presentation state")
+		return false
+	return true
+
+## Whether the controller's camera ground focus is the center of `cell`.
+func _camera_at_cell(main: Node, cell: Vector2i) -> bool:
+	var focus: Vector2 = main.call("_camera_focus")
+	return focus.distance_to(Vector2(float(cell.x) + 0.5, float(cell.y) + 0.5)) <= 0.01
+
+## HPA-1108 acceptance captures: Board A, Board B and the default-zoom world
+## frames. Called only when GRUS_CAPTURE_DIR is set on a windowed run;
+## restores the camera, selection, menu and command revision before return.
+func _capture_hpa1108_states(camera: Camera3D) -> bool:
+	var main := get_node("Main") as Node3D
+	var revision := int(GrusBridge.command_feedback_revision())
+	var saved_position := camera.position
+	var saved_size := camera.size
+	var saved_transform := camera.global_transform
+	var saved_time_scale := Engine.time_scale
+	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
+		_fail("HPA-1108 captures start at camera size %.1f, not the %.1f default" % [
+			camera.size, INITIAL_CAMERA_SIZE])
+		return false
+	# Capture wall time must not spend the pre-wave sim budget on slow
+	# software renderers: slow the fixed clock during the capture block only
+	# (the tooltip timer ignores time scale) and restore it before resuming.
+	if not GrusBridge.set_sim_speed(0.01):
+		_fail("could not slow the sim during the HPA-1108 capture block")
+		return false
+	# Park the real pointer mid-window so a pointer resting on a window edge
+	# cannot edge-pan the camera while the capture block runs.
+	get_viewport().warp_mouse(get_viewport().get_visible_rect().size * 0.5)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if not await _capture_hpa1108_board_a(camera, revision):
+		return false
+	if not await _capture_hpa1108_board_b(camera, revision):
+		return false
+	if not await _capture_hpa1108_world(camera, revision):
+		return false
+	if not await _restore_capture_camera(camera, saved_transform, saved_position, saved_size):
+		return false
+	if not GrusBridge.set_sim_speed(saved_time_scale):
+		_fail("could not restore sim speed %.2f after the HPA-1108 capture block" % saved_time_scale)
+		return false
+	if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
+			or not (main.get("selected_ids") as Array).is_empty() \
+			or int(main.get("selected_building_id")) != -1 \
+			or int(GrusBridge.command_feedback_revision()) != revision:
+		_fail("HPA-1108 captures did not restore the journey's clean Playing state: menu=%s placement=%s units=%s building=%s revision=%d/%d" % [
+			main.get("_menu"), main.get("_placement_kind"), main.get("selected_ids"),
+			main.get("selected_building_id"), int(GrusBridge.command_feedback_revision()), revision])
+		return false
+	print("HPA1108_CAPTURES boards=city-tooltip-blocked-plate,tower-north-gate world=city-start,north-gate,ring-corner,west-gate,ruins captures=1280x720,1920x1080")
+	return true
+
+## HPA-1108 restart acceptance capture: after the real Restart reopens the
+## match, the reseeded ring is captured at the ring corner on the authored 27
+## default zoom (corner plus its horizontal and vertical neighbours in one
+## frame), then the pre-capture camera framing is restored exactly.
+## Capture-only.
+func _capture_ring_after_restart(camera: Camera3D) -> bool:
+	var main := get_node("Main") as Node3D
+	var revision := int(GrusBridge.command_feedback_revision())
+	var saved_position := camera.position
+	var saved_size := camera.size
+	var saved_transform := camera.global_transform
+	var saved_time_scale := Engine.time_scale
+	# Park the real pointer mid-window so a pointer resting on a window edge
+	# cannot edge-pan the camera while the restart capture runs.
+	get_viewport().warp_mouse(get_viewport().get_visible_rect().size * 0.5)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if not await _wait_until(func():
+			return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing" \
+				and not (get_node("Main/HUD/SessionBackdrop") as CanvasItem).visible,
+			5.0, "the restarted match never returned to Playing for the ring capture"):
+		return false
+	# Slow the fixed clock while the capture block runs so slow software
+	# rendering does not spend simulated match time on screenshot frames.
+	if not GrusBridge.set_sim_speed(0.01):
+		_fail("could not slow the sim during the restart capture")
+		return false
+	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
+		if not await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, INITIAL_CAMERA_SIZE):
+			_fail("ring-after-restart capture could not reach the %.1f default zoom by real wheel input" % INITIAL_CAMERA_SIZE)
+			return false
+	var ring_bounds := _ring_bounds()
+	var corner_cell := Vector2i(ring_bounds.position.x, ring_bounds.position.y)
+	var corner_state := func() -> String:
+		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
+				or not (main.get("selected_ids") as Array).is_empty() \
+				or int(main.get("selected_building_id")) != -1 \
+				or int(GrusBridge.command_feedback_revision()) != revision:
+			return "ring-after-restart capture left the clean Playing state"
+		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
+				or not _camera_at_cell(main, corner_cell):
+			return "ring-after-restart capture camera left %s at size %.1f" % [corner_cell, camera.size]
+		var ring_error := _ring_shape_error()
+		if not ring_error.is_empty():
+			return ring_error
+		var corner := _structure_view_at(corner_cell)
+		if corner == null or not corner.is_visible_in_tree() \
+				or str(corner.get_meta("building_kind", "")) != "Wall" \
+				or str(corner.get("wall_shape")) != "corner":
+			return "re-seeded ring corner %s is not a visible corner Wall" % corner_cell
+		var corner_error := SmokeHelpers.building_model_error(corner, "Wall", true)
+		if not corner_error.is_empty():
+			return corner_error
+		for neighbour in [[Vector2i(1, 0), "horizontal"], [Vector2i(0, 1), "vertical"]]:
+			var delta: Vector2i = neighbour[0]
+			var view := _structure_view_at(corner_cell + delta)
+			if view == null or not view.is_visible_in_tree() \
+					or str(view.get("wall_shape")) != str(neighbour[1]):
+				return "re-seeded ring neighbour %s is not a visible %s Wall" % [
+					corner_cell + delta, neighbour[1]]
+			var neighbour_error := SmokeHelpers.building_model_error(view, "Wall", true)
+			if not neighbour_error.is_empty():
+				return neighbour_error
+		return ""
+	var error: String = await _capture_world_pair("hpa-1108-world-ring-after-restart", camera, corner_cell, corner_state)
+	if not error.is_empty():
+		_fail(error)
+		return false
+	print("HPA1108_RING_AFTER_RESTART corner=%s captures=1280x720,1920x1080" % corner_cell)
+	if not await _restore_capture_camera(camera, saved_transform, saved_position, saved_size):
+		return false
+	if not GrusBridge.set_sim_speed(saved_time_scale):
+		_fail("could not restore sim speed %.2f after the restart capture" % saved_time_scale)
 		return false
 	return true
 
@@ -4853,8 +5543,13 @@ func _run() -> void:
 	# Defense/GunTurret armed green ghost, each at 1280x720 and 1920x1080 on
 	# the one logical layout. Opt-in, capture-only: without GRUS_CAPTURE_DIR
 	# neither the window resize nor the extra input runs.
-	if SmokeHelpers.capture_enabled() and not await _capture_board_states(camera):
-		return
+	if SmokeHelpers.capture_enabled():
+		if not await _capture_board_states(camera):
+			return
+		# HPA-1108 acceptance frames: Boards A and B plus the default-zoom
+		# world-art captures. Same opt-in/capture-only contract.
+		if not await _capture_hpa1108_states(camera):
+			return
 
 	var command_status := get_node("Main/HUD/CommandStatus") as Label
 	# Empty ground outside every re-laid-out HUD zone: the old viewport-bottom
@@ -11553,6 +12248,8 @@ func _run() -> void:
 
 	if not GrusBridge.start_match():
 		_fail("radius-steal leg could not reopen the match")
+		return
+	if SmokeHelpers.capture_enabled() and not await _capture_ring_after_restart(camera):
 		return
 	var steal_rc := _building_view(1)
 	if steal_rc == null or (steal_rc.get_node_or_null("Model") as Node3D) == null:
