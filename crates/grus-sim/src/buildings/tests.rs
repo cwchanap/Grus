@@ -6914,7 +6914,7 @@ fn repair_candidates_must_stand_inside_the_city_interior() {
 }
 
 #[test]
-fn repair_staffing_picks_an_idle_worker_before_a_nearer_gatherer() {
+fn repair_staffing_takes_only_idle_workers_not_nearer_gatherers() {
     let (mut world, mut map) = repair_test_world(100);
     let site = open_interior_site(&map);
     let max = building_spec(BuildingKind::Wall).max_health;
@@ -6940,13 +6940,14 @@ fn repair_staffing_picks_an_idle_worker_before_a_nearer_gatherer() {
     assert_eq!(
         assigned_builders(&world, wall),
         vec![UnitId(2)],
-        "the idle worker wins over the nearer gatherer"
+        "only the idle worker is a repair candidate"
     );
     assert_eq!(
         world.get::<WorkerTask>(gatherer),
         Some(&WorkerTask::Gathering {
             source: ResourceId(7)
-        })
+        }),
+        "the nearer gatherer stays on its source loop"
     );
     assert!(matches!(
         world.get::<WorkerTask>(idle),
@@ -6955,35 +6956,20 @@ fn repair_staffing_picks_an_idle_worker_before_a_nearer_gatherer() {
 }
 
 #[test]
-fn a_gatherer_repair_builder_keeps_its_source_and_returns_at_full_health() {
+fn an_idle_repair_builder_heals_fully_and_returns_to_idle() {
     let (mut world, mut map) = repair_test_world(100);
     let site = open_interior_site(&map);
     let max = building_spec(BuildingKind::Gate).max_health;
     let (gate, gate_entity) =
         spawn_damaged_completed(&mut world, &mut map, BuildingKind::Gate, site, max - 20);
-    let source = ResourceId(1);
-    let source_cell = GridPos::new(site.x + 5, site.y + 5);
     let worker_cell = GridPos::new(site.x, site.y + 5);
     let interior = starting_wall_interior();
-    assert!(
-        interior.contains(source_cell)
-            && interior.contains(worker_cell)
-            && map.is_walkable(source_cell)
-            && map.is_walkable(worker_cell)
-    );
-    spawn_test_source(
-        &mut world,
-        &mut map,
-        source,
-        ResourceKind::Food,
-        source_cell,
-        100,
-    );
+    assert!(interior.contains(worker_cell) && map.is_walkable(worker_cell));
     let worker = spawn_test_worker(
         &mut world,
         1,
         map.cell_center(worker_cell),
-        WorkerTask::Gathering { source },
+        WorkerTask::Idle,
     );
 
     step_construction_tick(&mut world, &map, 0.0, true);
@@ -6992,11 +6978,11 @@ fn a_gatherer_repair_builder_keeps_its_source_and_returns_at_full_health() {
             world.get::<WorkerTask>(worker),
             Some(WorkerTask::ToConstruction {
                 building,
-                resume: Some(remembered),
+                resume: None,
                 ..
-            }) if *building == gate && *remembered == source
+            }) if *building == gate
         ),
-        "the gatherer must be staffed with its remembered source"
+        "the idle worker must be staffed without a gathering source"
     );
 
     let mut returned = false;
@@ -7006,10 +6992,7 @@ fn a_gatherer_repair_builder_keeps_its_source_and_returns_at_full_health() {
         assert_repair_stays_inside(&world, &map, gate, interior);
         let health = *world.get::<Health>(gate_entity).unwrap();
         if health.current == health.max
-            && matches!(
-                world.get::<WorkerTask>(worker),
-                Some(WorkerTask::ToSource { source: remembered, .. }) if *remembered == source
-            )
+            && world.get::<WorkerTask>(worker) == Some(&WorkerTask::Idle)
         {
             returned = true;
             break;
@@ -7017,7 +7000,7 @@ fn a_gatherer_repair_builder_keeps_its_source_and_returns_at_full_health() {
     }
     assert!(
         returned,
-        "the gatherer did not return to its source at full health"
+        "the idle repair builder did not return to Idle at full health"
     );
     assert_eq!(
         world.get::<Health>(gate_entity).unwrap().current,

@@ -143,7 +143,7 @@ fn wave_tuning_is_catalogued_as_integer_values() {
 #[test]
 fn buildings_carry_catalogue_health() {
     let expected = [
-        (BuildingKind::ResearchCenter, 800),
+        (BuildingKind::ResearchCenter, 3_000),
         (BuildingKind::Bunkhouse, 250),
         (BuildingKind::Depot, 300),
         (BuildingKind::Barracks, 400),
@@ -463,7 +463,7 @@ fn furnace_burn_rate_and_efficiency_floor_are_named_constants() {
 
 #[test]
 fn research_tuning_is_catalogued_as_named_constants() {
-    assert_eq!(RESEARCH_TARGET_POINTS, 24_000);
+    assert_eq!(RESEARCH_TARGET_POINTS, 35_000);
     assert_eq!(RESEARCH_BASE_PER_SECOND, 2.0);
     assert_eq!(
         ANALYZE_COST,
@@ -586,7 +586,7 @@ fn underground_room_catalogue_is_pinned() {
                 build_seconds: 30,
                 population_capacity: 0,
                 output: None,
-                research_per_second: 1.0,
+                research_per_second: 1.35,
                 heat_supply_base: 0,
                 heat_supply_per_level: 0,
             },

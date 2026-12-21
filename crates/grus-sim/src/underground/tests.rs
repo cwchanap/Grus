@@ -1094,11 +1094,15 @@ fn paid_journey_to_l3_tap_and_lab_through_the_canonical_tick() {
 
     // Authoritative snapshots carry the completed rooms' effects: the
     // seeded core's 15 supply plus the L3 Tap's +15 against the core's 10
-    // demand, and the base surface rate plus the Lab's additive +1 point/s.
+    // demand, and the base surface rate plus the Lab's additive catalogue
+    // rate.
     let heat = world.resource::<HeatState>();
     assert_eq!((heat.supply, heat.demand), (30, 10));
     assert_eq!(heat.efficiency(), 1.0);
-    assert_eq!(research_rate(&world), RESEARCH_BASE_PER_SECOND + 1.0);
+    assert_eq!(
+        research_rate(&world),
+        RESEARCH_BASE_PER_SECOND + room_spec(RoomKind::Lab).research_per_second
+    );
 
     // The shared restart path: the one match clear, then the shared seed
     // — the underground returns to its default and heat/research with it.

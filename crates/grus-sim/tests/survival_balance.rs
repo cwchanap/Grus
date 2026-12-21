@@ -12,8 +12,8 @@ use grus_sim::{
 };
 
 const TEAM: TeamId = TeamId(1);
-const SURVIVAL_DEADLINE_WAVE: u64 = 11;
-const FINAL_WAVE: u64 = 40;
+const SURVIVAL_DEADLINE_WAVE: u64 = 17;
+const FINAL_WAVE: u64 = 18;
 
 fn ring_cells(anchor: GridPos) -> Vec<GridPos> {
     let min = GridPos::new(anchor.x - 4, anchor.y - 3);
@@ -252,8 +252,8 @@ fn wave_schedule_check_flags_stalled_or_skipped_launches() {
 }
 
 #[test]
-#[ignore = "up to 84,000 fixed ticks; CI runs it in --release explicitly"]
-fn fixed_defense_survives_wave_10_and_falls_before_wave_40() {
+#[ignore = "up to 40,000 fixed ticks; CI runs it in --release explicitly"]
+fn fixed_defense_survives_deadline_wave_and_falls_before_final_wave() {
     let (mut world, mut map, turrets) = reference_defense();
     step_heat(&mut world, SIM_STEP_SECONDS);
     assert_eq!(
@@ -268,10 +268,21 @@ fn fixed_defense_survives_wave_10_and_falls_before_wave_40() {
     let mut checkpoint = false;
     let mut turrets_fired: HashSet<BuildingId> = HashSet::new();
     let mut defeat: Option<(WaveState, MatchResult)> = None;
+    let mut first_core_hit: Option<f64> = None;
 
     for _ in 0..tick_cap {
         step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
         simulated_seconds += f64::from(SIM_STEP_SECONDS);
+
+        if first_core_hit.is_none()
+            && let Some(events) = world.get_resource::<CombatEvents>()
+            && events
+                .0
+                .iter()
+                .any(|event| event.target == CombatTarget::Building(BuildingId(1)))
+        {
+            first_core_hit = Some(simulated_seconds);
+        }
 
         if turrets_fired.len() < turrets.len()
             && let Some(events) = world.get_resource::<CombatEvents>()
@@ -369,6 +380,17 @@ fn fixed_defense_survives_wave_10_and_falls_before_wave_40() {
         turrets_fired.len(),
         turrets.len(),
         "both authored Gun Turrets must have fired"
+    );
+    let first_core_hit =
+        first_core_hit.expect("a Defeat requires the Research Center to have been hit");
+    let core_survival = simulated_seconds - first_core_hit;
+    assert!(
+        core_survival >= 45.0,
+        "Research Center fell {core_survival:.2} s after its first hit; needs at least 45 s"
+    );
+    eprintln!(
+        "survival-balance: first Research Center hit at {first_core_hit:.2} s, \
+         defeat {core_survival:.2} s later"
     );
     report(&world, simulated_seconds, wall_clock.elapsed());
 }

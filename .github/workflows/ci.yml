@@ -83,7 +83,7 @@ jobs:
         with:
           cache-on-failure: true
       - name: Run release survival-balance guard
-        run: cargo test -p grus-sim --release --locked --test survival_balance -- --ignored --nocapture
+        run: cargo test -p grus-sim --release --locked --test survival_balance --test match_pacing -- --ignored --nocapture
 
   e2e:
     needs: [rust-build-lint, unit-tests]

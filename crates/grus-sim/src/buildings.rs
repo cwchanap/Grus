@@ -837,8 +837,9 @@ fn staff_new_site(
 /// with no active move or combat order rank first, then gatherers
 /// (`ToSource`/`Gathering`/`ToDropoff`); each group is ordered by squared
 /// distance to the footprint and stable `UnitId`. `idle_only` keeps the
-/// gatherers out for the idle sweep, which never steals a gathering worker.
-/// Returned as entities; the caller assigns them one by one.
+/// gatherers out for the idle-only construction and repair sweeps, so neither
+/// can steal a gathering worker. Returned as entities; the caller assigns
+/// them one by one.
 fn auto_staff_candidates(
     world: &World,
     issuer: TeamId,
@@ -1502,12 +1503,13 @@ fn release_completed_sites(world: &mut World, map: &GridMap, completed: &HashSet
 /// Idle-only automatic staffing on the wave clock's whole-second cadence:
 /// incomplete same-team sites are visited in stable `BuildingId` order, and
 /// each takes its nearest eligible idle worker (distance, then `UnitId`) up to
-/// the four-builder cap. Never steals from another site, a gatherer or an
-/// explicit move/combat order. A full site is skipped before any candidate
-/// scan, and the shared assignment helper tests approach slots before A*, so a
-/// batch with no room or no free perimeter cell runs no path search at all.
-/// The repair pass then visits damaged Team-1 Walls and Gates in `BuildingId`
-/// order, taking idle workers first and then gatherers, skipping sites while
+/// the four-builder cap. Neither pass ever steals from another site, a
+/// gatherer or an explicit move/combat order; repair staffing is idle-only so
+/// the economy keeps gathering during waves. A full site is skipped before any
+/// candidate scan, and the shared assignment helper tests approach slots
+/// before A*, so a batch with no room or no free perimeter cell runs no path
+/// search at all. The repair pass then visits damaged Team-1 Walls and Gates
+/// in `BuildingId` order, taking idle workers only and skipping sites while
 /// the team has no Scrap.
 fn sweep_idle_workers(world: &mut World, map: &GridMap) {
     let construction_sites = incomplete_sites_in_id_order(world);
@@ -1540,16 +1542,13 @@ fn sweep_idle_workers(world: &mut World, map: &GridMap) {
         if team_scrap(world, team) == 0 || !census.has_room(team, site) {
             continue;
         }
-        for entity in auto_staff_candidates(world, team, footprint, false) {
+        for entity in auto_staff_candidates(world, team, footprint, true) {
             if !census.has_room(team, site) {
                 break;
             }
             // An earlier site in this sweep may already have taken the worker;
-            // gatherers are valid repair candidates, so only skip builders.
-            if matches!(
-                world.get::<WorkerTask>(entity),
-                Some(WorkerTask::ToConstruction { .. } | WorkerTask::Constructing { .. })
-            ) {
+            // gatherers stay on their loops (idle-only repair staffing).
+            if !is_idle_worker(world, entity) {
                 continue;
             }
             let used = used_by_team

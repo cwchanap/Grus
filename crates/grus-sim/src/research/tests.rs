@@ -223,15 +223,15 @@ fn passive_step_crossing_the_target_resolves_victory() {
 }
 
 /// Thresholds derive from `RESEARCH_TARGET_POINTS × percent / 100` in the
-/// one helper — 25% → 6,000, 50% → 12,000, 75% → 18,000, 100% → 24,000 — and
+/// one helper — 25% → 8,750, 50% → 17,500, 75% → 26,250, 100% → 35,000 — and
 /// every catalogue kind is always-available except the advanced towers:
 /// FlameTower at 25%, CrystalLance at 50%.
 #[test]
 fn unlock_thresholds_derive_from_the_catalogue_percent() {
     assert_eq!(unlock_points(0), 0);
-    assert_eq!(unlock_points(25), 6_000);
-    assert_eq!(unlock_points(50), 12_000);
-    assert_eq!(unlock_points(75), 18_000);
+    assert_eq!(unlock_points(25), 8_750);
+    assert_eq!(unlock_points(50), 17_500);
+    assert_eq!(unlock_points(75), 26_250);
     assert_eq!(unlock_points(100), RESEARCH_TARGET_POINTS);
 
     let (world, _map) = battlefield();
@@ -519,7 +519,7 @@ fn repeated_analyze_spends_and_banks_each_time() {
 }
 
 /// One Analyze carries the point total across each milestone threshold —
-/// 25% (6,000), 50% (12,000) and 75% (18,000) — seeded just below so the
+/// 25% (8,750), 50% (17,500) and 75% (26,250) — seeded just below so the
 /// single +90 grant is what crosses the derived boundary.
 #[test]
 fn analyze_crosses_each_milestone_threshold() {
@@ -724,13 +724,15 @@ fn analyze_at_the_cap_rejects_instead_of_spending() {
 
 /// Completed Labs add their catalogue rate as an additive term OUTSIDE the
 /// cold-scaled surface product — the one seam HPA-188 left. A Lab still
-/// building adds zero; +1 and +2 Labs add exactly their whole rate at full
-/// heat, and under the 25% cold floor the surface term floors while the Lab
-/// term stays whole (0.5 + 1.0 = 1.5 and 0.5 + 2.0 = 2.5, not the
+/// building adds zero; one and two Labs add exactly their whole catalogue
+/// rate at full heat, and under the 25% cold floor the surface term floors
+/// while the Lab term stays whole (0.5 + r and 0.5 + 2r, not the
 /// inside-the-product 0.625/0.75).
 #[test]
 fn completed_labs_add_research_outside_the_cold_multiplier() {
     let (mut world, _map) = battlefield();
+    let lab_rate = room_spec(RoomKind::Lab).research_per_second;
+    assert_eq!(lab_rate, 1.35);
     assert_eq!(research_rate(&world), RESEARCH_BASE_PER_SECOND);
 
     let completed_lab = || {
@@ -752,15 +754,19 @@ fn completed_labs_add_research_outside_the_cold_multiplier() {
         "an incomplete Lab adds nothing"
     );
 
-    // One completed Lab: +1 at full heat; a second in another slot: +2.
+    // One completed Lab adds its catalogue rate at full heat; a second in
+    // another slot adds twice that.
     world.resource_mut::<Underground>().levels[0].slots[0] = completed_lab();
-    assert_eq!(research_rate(&world), RESEARCH_BASE_PER_SECOND + 1.0);
+    assert_eq!(research_rate(&world), RESEARCH_BASE_PER_SECOND + lab_rate);
     world.resource_mut::<Underground>().levels[0].slots[1] = completed_lab();
-    assert_eq!(research_rate(&world), RESEARCH_BASE_PER_SECOND + 2.0);
+    assert_eq!(
+        research_rate(&world),
+        RESEARCH_BASE_PER_SECOND + 2.0 * lab_rate
+    );
 
     // The 25% floor cold: the surface term floors to 0.5 while the Lab
-    // term stays whole outside the product — one Lab totals 1.5, two Labs
-    // 2.5 (not the inside-the-product 0.625/0.75).
+    // term stays whole outside the product — one Lab totals 0.5 + r, two
+    // Labs 0.5 + 2r.
     world.insert_resource(HeatState {
         supply: 0,
         demand: 10,
@@ -769,13 +775,13 @@ fn completed_labs_add_research_outside_the_cold_multiplier() {
     world.resource_mut::<Underground>().levels[0].slots[1] = None;
     assert_eq!(
         research_rate(&world),
-        RESEARCH_BASE_PER_SECOND * f64::from(MIN_SURFACE_EFFICIENCY) + 1.0,
+        RESEARCH_BASE_PER_SECOND * f64::from(MIN_SURFACE_EFFICIENCY) + lab_rate,
         "one Lab keeps its whole rate at the cold floor"
     );
     world.resource_mut::<Underground>().levels[0].slots[1] = completed_lab();
     assert_eq!(
         research_rate(&world),
-        RESEARCH_BASE_PER_SECOND * f64::from(MIN_SURFACE_EFFICIENCY) + 2.0,
+        RESEARCH_BASE_PER_SECOND * f64::from(MIN_SURFACE_EFFICIENCY) + 2.0 * lab_rate,
         "two Labs keep their whole rates at the cold floor"
     );
 }
