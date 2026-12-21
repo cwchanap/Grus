@@ -1097,10 +1097,18 @@ impl GrusBridgeNode {
                 Ok(_) => {
                     dict.set("valid", true);
                     dict.set("reject_code", -1_i32);
+                    dict.set("reject_text", &GString::from(""));
                 }
                 Err(reason) => {
                     dict.set("valid", false);
                     dict.set("reject_code", reason as i32);
+                    let text = format_placement_reject(
+                        world,
+                        kind,
+                        GridPos::new(anchor_x, anchor_y),
+                        reason,
+                    );
+                    dict.set("reject_text", &GString::from(text.as_str()));
                 }
             }
             dict
@@ -1656,6 +1664,19 @@ fn debug_variant(value: impl std::fmt::Debug) -> Variant {
 
 fn kind_name(value: impl std::fmt::Debug) -> GString {
     GString::from(kind_name_str(value).as_str())
+}
+
+/// Player-facing words for a camel-case catalogue identifier:
+/// `"ResearchCenter"` -> `"Research Center"`.
+fn display_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (index, ch) in name.chars().enumerate() {
+        if index > 0 && ch.is_ascii_uppercase() {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// The building kind that trains the given unit, per the fixed producer
@@ -2543,11 +2564,20 @@ fn apply_pending_commands(world: &mut World) {
     let mut latest_feedback: Option<(String, Option<RejectReason>)> = None;
     world.resource_scope(|world, mut map: Mut<GridMap>| {
         for pending in commands {
+            let placement = match &pending.command {
+                PlayerCommand::PlaceBuilding { kind, anchor, .. } => Some((*kind, *anchor)),
+                _ => None,
+            };
             let result = apply_player_command(world, &mut map, pending.command);
             let reject_code = result
                 .reject
                 .or_else(|| result.rejected_units.first().map(|(_, reason)| *reason));
-            let feedback = format_command_result(&result);
+            let feedback = match (placement, result.reject) {
+                (Some((kind, anchor)), Some(reason)) => {
+                    format_placement_reject(world, kind, anchor, reason)
+                }
+                _ => format_command_result(&result),
+            };
             if let Some(request_id) = pending.placement_request_id
                 && let Some(mut results) = world.get_resource_mut::<PlacementCommandResults>()
             {
@@ -2571,11 +2601,83 @@ fn apply_pending_commands(world: &mut World) {
     }
 }
 
+/// Plain words for one typed reject — exhaustive so a new variant cannot
+/// reach the status plate as a raw camel-case identifier.
+fn reject_text(reason: RejectReason) -> &'static str {
+    match reason {
+        RejectReason::UnknownUnit => "that unit doesn't exist",
+        RejectReason::NotOwned => "that unit isn't yours",
+        RejectReason::NotWorker => "that unit isn't a worker",
+        RejectReason::Unreachable => "there's no route there",
+        RejectReason::Crowded => "too many workers on that job",
+        RejectReason::SourceMissing => "that resource is gone",
+        RejectReason::BuildingMissing => "that building is gone",
+        RejectReason::Locked => "that isn't available yet",
+        RejectReason::InsufficientResources => "not enough resources",
+        RejectReason::OutOfBounds => "that's outside the map",
+        RejectReason::Occupied => "something is in the way",
+        RejectReason::WrongProducer => "that building can't make that",
+        RejectReason::PopulationFull => "population is full — build a Bunkhouse or Shelter",
+        RejectReason::NoSpawnSpace => "there's no room to spawn there",
+        RejectReason::NotCombatant => "that unit can't fight",
+        RejectReason::TargetMissing => "that target is gone",
+        RejectReason::InvalidTarget => "that isn't a valid target",
+        RejectReason::SessionLocked => "the match isn't playing",
+        RejectReason::Unexplored => "you haven't explored there",
+        RejectReason::ExcavationInProgress => "a dig is already under way",
+    }
+}
+
+/// The single "Can't build there" wording shared by `placement_preview` and
+/// the placement command result. An `Occupied` block names the visible
+/// building in the way; a fog-hidden enemy is never named.
+fn format_placement_reject(
+    world: &World,
+    kind: BuildingKind,
+    anchor: GridPos,
+    reason: RejectReason,
+) -> String {
+    if reason == RejectReason::Occupied
+        && let Some(blocker) = blocking_building_name(world, kind, anchor)
+    {
+        return format!("Can't build there: the {blocker} is in the way");
+    }
+    format!("Can't build there: {}", reject_text(reason))
+}
+
+/// Display name of the lowest-id visible building overlapping the planned
+/// footprint, or `None` when only terrain/units/hidden enemies block it.
+fn blocking_building_name(world: &World, kind: BuildingKind, anchor: GridPos) -> Option<String> {
+    let spec = building_spec(kind);
+    let planned = Footprint::new(anchor, spec.width, spec.height).cells();
+    let index = world.get_resource::<BuildingIndex>()?;
+    let mut blockers: Vec<(BuildingId, BuildingKind)> = Vec::new();
+    for (id, entity) in index.iter() {
+        let Some(footprint) = world.get::<Footprint>(*entity) else {
+            continue;
+        };
+        if !footprint.cells().iter().any(|cell| planned.contains(cell)) {
+            continue;
+        }
+        let Some(building) = world.get::<Building>(*entity) else {
+            continue;
+        };
+        if building_hidden_from_local_player(world, *entity) {
+            continue;
+        }
+        blockers.push((*id, building.kind));
+    }
+    blockers.sort_by_key(|(id, _)| id.0);
+    blockers
+        .first()
+        .map(|(_, kind)| display_name(&kind_name_str(*kind)))
+}
+
 fn format_command_result(result: &CommandResult) -> String {
     // Single-command rejections (Place/Enqueue/SetRally/Gather-global) name
     // the typed reject code; without this they would read as accepted.
     if let Some(reason) = result.reject {
-        return format!("Command rejected ({reason:?})");
+        return format!("Can't do that: {}", reject_text(reason));
     }
 
     let unreachable = result
@@ -2636,7 +2738,7 @@ fn format_command_result(result: &CommandResult) -> String {
         unknown
     );
     for (reason, count) in uncounted {
-        text += &format!(", {count} rejected ({reason:?})");
+        text += &format!(", {count} {}", reject_text(reason));
     }
     text
 }
@@ -2721,7 +2823,7 @@ fn drain_route_reject_feedback(world: &mut World) {
     };
     let mut feedback = world.resource_mut::<CommandFeedback>();
     feedback.revision = feedback.revision.wrapping_add(1);
-    feedback.text = format!("Worker route impossible ({reason:?})");
+    feedback.text = format!("Worker can't get there: {}", reject_text(reason));
     feedback.last_reject_code = Some(reason);
 }
 
@@ -3961,7 +4063,7 @@ mod tests {
                 reject: Some(RejectReason::Occupied),
                 ..CommandResult::default()
             }),
-            "Command rejected (Occupied)"
+            "Can't do that: something is in the way"
         );
         assert_eq!(
             format_command_result(&CommandResult {
@@ -3989,7 +4091,7 @@ mod tests {
                 ],
                 ..CommandResult::default()
             }),
-            "Command: 0 accepted, 0 unreachable, 0 not owned, 0 missing, 2 rejected (Crowded)"
+            "Command: 0 accepted, 0 unreachable, 0 not owned, 0 missing, 2 too many workers on that job"
         );
         // Distinct uncounted codes each keep their own count and label — the
         // first reason never absorbs the others.
@@ -4002,7 +4104,163 @@ mod tests {
                 ],
                 ..CommandResult::default()
             }),
-            "Command: 1 accepted, 0 unreachable, 0 not owned, 0 missing, 1 rejected (NotWorker), 1 rejected (Crowded)"
+            "Command: 1 accepted, 0 unreachable, 0 not owned, 0 missing, 1 that unit isn't a worker, 1 too many workers on that job"
+        );
+    }
+
+    #[test]
+    fn display_name_splits_camel_case_identifiers() {
+        assert_eq!(display_name("ResearchCenter"), "Research Center");
+        assert_eq!(display_name("GunTurret"), "Gun Turret");
+        assert_eq!(display_name("CoalFurnace"), "Coal Furnace");
+        assert_eq!(display_name("Worker"), "Worker");
+    }
+
+    #[test]
+    fn reject_text_is_plain_words_for_every_variant() {
+        const ALL: [RejectReason; 20] = [
+            RejectReason::UnknownUnit,
+            RejectReason::NotOwned,
+            RejectReason::NotWorker,
+            RejectReason::Unreachable,
+            RejectReason::Crowded,
+            RejectReason::SourceMissing,
+            RejectReason::BuildingMissing,
+            RejectReason::Locked,
+            RejectReason::InsufficientResources,
+            RejectReason::OutOfBounds,
+            RejectReason::Occupied,
+            RejectReason::WrongProducer,
+            RejectReason::PopulationFull,
+            RejectReason::NoSpawnSpace,
+            RejectReason::NotCombatant,
+            RejectReason::TargetMissing,
+            RejectReason::InvalidTarget,
+            RejectReason::SessionLocked,
+            RejectReason::Unexplored,
+            RejectReason::ExcavationInProgress,
+        ];
+        assert_eq!(
+            reject_text(RejectReason::InsufficientResources),
+            "not enough resources"
+        );
+        assert_eq!(
+            reject_text(RejectReason::Occupied),
+            "something is in the way"
+        );
+        assert_eq!(
+            reject_text(RejectReason::Unexplored),
+            "you haven't explored there"
+        );
+        assert_eq!(
+            reject_text(RejectReason::PopulationFull),
+            "population is full — build a Bunkhouse or Shelter"
+        );
+        for reason in ALL {
+            let text = reject_text(reason);
+            assert!(!text.is_empty(), "{reason:?} has no reject text");
+            assert!(
+                !contains_camel_case_identifier(text),
+                "{reason:?} leaks a camel-case identifier: {text}"
+            );
+        }
+    }
+
+    fn contains_camel_case_identifier(text: &str) -> bool {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                word.chars().any(|c| c.is_ascii_lowercase())
+                    && word.chars().skip(1).any(|c| c.is_ascii_uppercase())
+            })
+    }
+
+    /// `format_placement_reject` shares the "Can't build there" wording,
+    /// names a visible blocking building, and never names a fog-hidden one.
+    #[test]
+    fn placement_reject_names_visible_blocker_and_hides_fog_hidden_one() {
+        let fixture = MapFixture::battlefield();
+        let mut map = fixture.map.clone();
+        let mut world = World::new();
+        seed_skirmish(&mut world, &mut map, &fixture);
+        world.insert_resource(VisibilityMap::default());
+        refresh_visibility(&mut world, &map);
+
+        let core = world
+            .resource::<BuildingIndex>()
+            .entity(BuildingId(1))
+            .expect("seeded Research Center");
+        let core_anchor = world.get::<Footprint>(core).unwrap().anchor;
+        assert_eq!(
+            format_placement_reject(
+                &world,
+                BuildingKind::Bunkhouse,
+                core_anchor,
+                RejectReason::Occupied
+            ),
+            "Can't build there: the Research Center is in the way"
+        );
+        assert_eq!(
+            format_placement_reject(
+                &world,
+                BuildingKind::Bunkhouse,
+                GridPos::new(-1, -1),
+                RejectReason::OutOfBounds
+            ),
+            "Can't build there: that's outside the map"
+        );
+        assert_eq!(
+            format_placement_reject(
+                &world,
+                BuildingKind::Bunkhouse,
+                GridPos::new(10, 10),
+                RejectReason::Unexplored
+            ),
+            "Can't build there: you haven't explored there"
+        );
+
+        let spec = building_spec(BuildingKind::Depot);
+        let enemy_anchor = EntryZone::East.anchor();
+        let enemy = world
+            .spawn((
+                Building {
+                    id: BuildingId(50),
+                    team: TeamId(2),
+                    kind: BuildingKind::Depot,
+                    construction: ConstructionState {
+                        progress_seconds: 0.0,
+                        complete: true,
+                    },
+                },
+                Footprint::new(enemy_anchor, spec.width, spec.height),
+            ))
+            .id();
+        world
+            .resource_mut::<BuildingIndex>()
+            .insert(BuildingId(50), enemy);
+        assert!(building_hidden_from_local_player(&world, enemy));
+        let hidden_text = format_placement_reject(
+            &world,
+            BuildingKind::Bunkhouse,
+            enemy_anchor,
+            RejectReason::Occupied,
+        );
+        assert_eq!(hidden_text, "Can't build there: something is in the way");
+        assert!(!hidden_text.contains("Depot"));
+
+        let scout = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
+        world
+            .entity_mut(scout)
+            .insert(SimPosition::new(map.cell_center(enemy_anchor)));
+        refresh_visibility(&mut world, &map);
+        assert!(!building_hidden_from_local_player(&world, enemy));
+        assert_eq!(
+            format_placement_reject(
+                &world,
+                BuildingKind::Bunkhouse,
+                enemy_anchor,
+                RejectReason::Occupied
+            ),
+            "Can't build there: the Depot is in the way"
         );
     }
 
@@ -4086,7 +4344,7 @@ mod tests {
         let feedback = world.resource::<CommandFeedback>();
         assert_eq!(
             feedback.text,
-            "Command: 0 accepted, 0 unreachable, 0 not owned, 0 missing, 1 rejected (NotWorker), 1 rejected (Crowded)"
+            "Command: 0 accepted, 0 unreachable, 0 not owned, 0 missing, 1 that unit isn't a worker, 1 too many workers on that job"
         );
         assert_eq!(
             feedback.last_reject_code,
@@ -4131,7 +4389,10 @@ mod tests {
             .remove(&71)
             .expect("tracked placement result is retained");
         assert!(!placement.accepted);
-        assert_eq!(placement.feedback, "Command rejected (OutOfBounds)");
+        assert_eq!(
+            placement.feedback,
+            "Can't build there: that's outside the map"
+        );
         assert_eq!(
             world.resource::<CommandFeedback>().text,
             "Command accepted for 1 unit(s)",
@@ -4552,7 +4813,10 @@ mod tests {
 
         let feedback = world.resource::<CommandFeedback>();
         assert_eq!(feedback.revision, 1);
-        assert_eq!(feedback.text, "Worker route impossible (Unreachable)");
+        assert_eq!(
+            feedback.text,
+            "Worker can't get there: there's no route there"
+        );
         assert_eq!(feedback.last_reject_code, Some(RejectReason::Unreachable));
         assert_eq!(
             world.resource::<LastRouteReject>().0.get(&TeamId(2)),
@@ -4899,7 +5163,7 @@ mod tests {
         apply_pending_commands(&mut world);
 
         let feedback = world.resource::<CommandFeedback>();
-        assert_eq!(feedback.text, "Command rejected (InsufficientResources)");
+        assert_eq!(feedback.text, "Can't do that: not enough resources");
         assert_eq!(
             feedback.last_reject_code,
             Some(RejectReason::InsufficientResources)
@@ -5246,7 +5510,7 @@ mod tests {
         // The later BuildRoom reject is the shared latest line — the level
         // the dig is still opening is simply missing (`OutOfBounds`).
         let feedback = world.resource::<CommandFeedback>();
-        assert_eq!(feedback.text, "Command rejected (OutOfBounds)");
+        assert_eq!(feedback.text, "Can't do that: that's outside the map");
         assert_eq!(feedback.last_reject_code, Some(RejectReason::OutOfBounds));
         assert_eq!(feedback.revision, 1);
         let underground = world.resource::<Underground>();

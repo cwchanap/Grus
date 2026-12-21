@@ -355,24 +355,42 @@ func _attach_model() -> bool:
 	_seat_health_bar()
 	return true
 
-func _sprite_pitch_degrees() -> float:
-	var viewport := get_viewport()
+static func sprite_pitch_degrees(viewport: Viewport) -> float:
 	var cam := viewport.get_camera_3d() if viewport != null else null
 	if cam != null:
 		return clampf(rad_to_deg(atan2(cam.global_basis.z.y, cam.global_basis.z.z)), 0.0, 90.0)
 	return DEFAULT_SPRITE_PITCH_DEGREES
 
-## Bottom-anchored painted quad shared by site, rise and finished sprites:
-## the image bottom edge sits on the camera-side footprint edge a hair above
-## the ground, so the clipped rise and the finished sprite line up exactly.
-func _apply_painted_sprite_layout(holder: Node3D, sprite: Sprite3D, width: float, depth: float, pitch_deg: float) -> void:
-	holder.scale = Vector3(1.0 / width, 1.0, 1.0 / depth)
+## Bottom-anchored painted quad shared by building views, the placement
+## ghost, lost-Gate marks and ruins: the image bottom edge sits on the
+## camera-side footprint edge a hair above the ground. Callers whose root is
+## footprint-scaled cancel that scale around it first.
+static func layout_painted_sprite(sprite: Sprite3D, width: float, depth: float, pitch_deg: float) -> void:
 	var tex_w := float(sprite.texture.get_width())
 	sprite.centered = false
 	sprite.offset = Vector2(-0.5 * tex_w, 0.0)
 	sprite.pixel_size = width / tex_w
 	sprite.rotation_degrees = Vector3(-pitch_deg, 0.0, 0.0)
 	sprite.position = Vector3(0.0, GROUND_LIFT, 0.5 * depth)
+
+## Resource path of the painted texture for a catalogue kind. PAINTED kinds
+## use `painted/<snake>.png`; Wall and Gate select their directional sheet by
+## `shape` ("horizontal" or "vertical"); unknown kinds return "".
+static func painted_texture_path(kind: String, shape: String = "horizontal") -> String:
+	if kind == "Wall" or kind == "Gate":
+		return "res://assets/structures/painted/%s_%s.png" % [kind.to_snake_case(), shape]
+	if PAINTED.has(kind):
+		return "res://assets/structures/painted/%s.png" % kind.to_snake_case()
+	return ""
+
+func _sprite_pitch_degrees() -> float:
+	return sprite_pitch_degrees(get_viewport())
+
+## Bottom-anchored painted quad under a wrapper that cancels the footprint
+## scale, so the clipped rise and the finished sprite line up exactly.
+func _apply_painted_sprite_layout(holder: Node3D, sprite: Sprite3D, width: float, depth: float, pitch_deg: float) -> void:
+	holder.scale = Vector3(1.0 / width, 1.0, 1.0 / depth)
+	layout_painted_sprite(sprite, width, depth, pitch_deg)
 
 func _notification(what: int) -> void:
 	if what != NOTIFICATION_TRANSFORM_CHANGED or _sprite_root_scale == Vector2.ZERO:

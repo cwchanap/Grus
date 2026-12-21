@@ -876,15 +876,15 @@ func _research_boundary_leg() -> bool:
 	# the revision alone could observe the stale "Analyze queued" transient.
 	if not await _wait_until(func():
 			return int(GrusBridge.command_feedback_revision()) > feedback_revision \
-					and str(_main.command_status.text) == "Command rejected (InsufficientResources)",
+					and str(_main.command_status.text) == "Can't do that: not enough resources",
 			10.0, "the enabled Analyze press produced neither the sim verdict nor its HUD reject text"):
 		return false
 	if int(GrusBridge.last_reject_code()) != REJECT_INSUFFICIENT_RESOURCES \
-			or str(GrusBridge.command_feedback()) != "Command rejected (InsufficientResources)":
+			or str(GrusBridge.command_feedback()) != "Can't do that: not enough resources":
 		_fail("zero-Crystal Analyze did not surface the typed InsufficientResources reject: code=%d feedback=%s" % [
 			int(GrusBridge.last_reject_code()), GrusBridge.command_feedback()])
 		return false
-	if str(_main.command_status.text) != "Command rejected (InsufficientResources)":
+	if str(_main.command_status.text) != "Can't do that: not enough resources":
 		_fail("HUD did not surface the Analyze reject text: %s" % [_main.command_status.text])
 		return false
 	if int(GrusBridge.economy_snapshot().get("crystals", -1)) != 0:
@@ -901,16 +901,28 @@ func _research_boundary_leg() -> bool:
 	# bridge value when only a "contains ETA" shape is checked.
 	var snapshot_before: Dictionary = GrusBridge.research_snapshot()
 	var points_wait := float(snapshot_before.get("points", -1.0))
+	var rate_wait := float(snapshot_before.get("rate_per_second", -1.0))
 	var eta_wait := float(snapshot_before.get("eta_seconds", -1.0))
 	var bar_wait := research_bar.value
 	var label_wait := research_label.text
 	var label_eta_wait := SmokeHelpers.research_label_eta_seconds(label_wait)
-	if points_wait < 0.0 or eta_wait < 0.0 or label_eta_wait < 0:
+	var label_rate_wait := SmokeHelpers.research_label_rate_points_per_second(label_wait)
+	if points_wait < 0.0 or eta_wait < 0.0 or rate_wait <= 0.0:
 		_fail("Playing research surface is not numeric/positive: %s (label=%s)" % [snapshot_before, label_wait])
+		return false
+	if eta_wait >= 5400.0:
+		if label_wait.contains("ETA ") or label_eta_wait != -1 \
+				or label_rate_wait < 0.0 or absf(label_rate_wait - rate_wait) > 0.1:
+			_fail("research label does not show the live rate at the long ETA: %s (rate=%f)" % [
+				label_wait, rate_wait])
+			return false
+	elif label_eta_wait < 0:
+		_fail("research label has no countdown below the rate threshold: %s" % label_wait)
 		return false
 	for _frame in 40:
 		await get_tree().physics_frame
 	var snapshot_after: Dictionary = GrusBridge.research_snapshot()
+	var rate_after := float(snapshot_after.get("rate_per_second", -1.0))
 	var eta_after := float(snapshot_after.get("eta_seconds", -1.0))
 	if float(snapshot_after.get("points", -1.0)) <= points_wait \
 			or eta_after >= eta_wait \
@@ -918,14 +930,21 @@ func _research_boundary_leg() -> bool:
 		_fail("research surface froze under 20x: %s -> %s (bar %f -> %f)" % [
 			snapshot_before, snapshot_after, bar_wait, research_bar.value])
 		return false
-	# The rendered ETA is the same live estimate: over ~13 simulated seconds
-	# it must visibly tick down, and each capture must agree with its own
-	# snapshot's ceil-ed seconds within a rendered frame of skew (the label
-	# mirrors the previous _process frame's read) — ±5 s covers that plus
-	# the HUD's ceil() rounding while still catching a frozen label.
+	# The rendered insight is the same live estimate: over ~13 simulated
+	# seconds the long countdown stays in its rate presentation while a short
+	# one must visibly tick down — each capture must agree with its own
+	# snapshot within a rendered frame of skew (the label mirrors the previous
+	# _process frame's read) and ±5 s covers that plus the HUD's ceil() rounding.
 	var label_after := research_label.text
 	var label_eta_after := SmokeHelpers.research_label_eta_seconds(label_after)
-	if label_eta_after < 0 or label_eta_after >= label_eta_wait \
+	var label_rate_after := SmokeHelpers.research_label_rate_points_per_second(label_after)
+	if eta_after >= 5400.0:
+		if label_after.contains("ETA ") or label_eta_after != -1 \
+				or label_rate_after < 0.0 or absf(label_rate_after - rate_after) > 0.1:
+			_fail("research label rate line stopped tracking the live snapshot: '%s' (rate %.2f)" % [
+				label_after, rate_after])
+			return false
+	elif label_eta_after < 0 or label_eta_after >= label_eta_wait \
 			or absi(label_eta_wait - int(ceilf(eta_wait))) > 5 \
 			or absi(label_eta_after - int(ceilf(eta_after))) > 5:
 		_fail("research label does not track the live ETA: '%s' -> '%s' (snapshot %.2f -> %.2f)" % [
@@ -958,11 +977,11 @@ func _research_boundary_leg() -> bool:
 	SmokeHelpers.push_mouse_click(get_tree(), analyze_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			return int(GrusBridge.command_feedback_revision()) > feedback_before_deselected \
-					and str(_main.command_status.text) == "Command rejected (InsufficientResources)",
+					and str(_main.command_status.text) == "Can't do that: not enough resources",
 			10.0, "selection-free Analyze press produced neither the sim verdict nor its reject text"):
 		return false
 	if int(GrusBridge.last_reject_code()) != REJECT_INSUFFICIENT_RESOURCES \
-			or str(GrusBridge.command_feedback()) != "Command rejected (InsufficientResources)":
+			or str(GrusBridge.command_feedback()) != "Can't do that: not enough resources":
 		_fail("selection-free zero-Crystal Analyze did not surface the typed InsufficientResources reject: code=%d feedback=%s" % [
 			int(GrusBridge.last_reject_code()), GrusBridge.command_feedback()])
 		return false
@@ -2389,7 +2408,7 @@ func _run() -> void:
 	get_tree().root.push_input(ghost_hover)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	var armed_ghost := _main.get_node("PlacementPreview") as MeshInstance3D
+	var armed_ghost := _main.get_node("PlacementPreview/Footprint") as MeshInstance3D
 	if str(_main.get("_placement_kind")) != "Bunkhouse" \
 			or str(_main.get("_menu")) != "city" \
 			or not bunkhouse_tile.is_visible_in_tree() \
@@ -2493,10 +2512,10 @@ func _run() -> void:
 	if int(race_verdict.get("generation", -1)) != race_generation \
 			or str(race_verdict.get("kind", "")) != "Bunkhouse" \
 			or bool(race_verdict.get("accepted", true)) \
-			or str(race_verdict.get("feedback", "")) != "Command rejected (SessionLocked)":
+			or str(race_verdict.get("feedback", "")) != "Can't build there: the match isn't playing":
 		_fail("drained Result placement verdict is not this ticket's SessionLocked reject: %s" % [race_verdict])
 		return
-	if str(_main.command_status.text) == "Command rejected (SessionLocked)":
+	if str(_main.command_status.text) == "Can't build there: the match isn't playing":
 		_fail("drained Result placement verdict echoed its stale shared feedback")
 		return
 	# The controller hides the chip in _process, which can lag the physics-frame

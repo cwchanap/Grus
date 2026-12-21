@@ -12,6 +12,7 @@ const StoryIntro := preload("res://scripts/story_intro.gd")
 
 const CLICK_RADIUS := 20.0
 const DRAG_THRESHOLD := 6.0
+const COMMAND_STATUS_MAX_WIDTH := 504.0
 const MIN_CAMERA_SIZE := 18.0
 const MAX_CAMERA_SIZE := 117.0
 const ZOOM_STEP := 9.0
@@ -48,7 +49,12 @@ const PAINTED_MUZZLE_UV := {
 @onready var _back_button: Button = $HUD/CommandPanel/BackButton
 @onready var _city_button: Button = $HUD/CommandPanel/RootRow/CityButton
 @onready var _defense_button: Button = $HUD/CommandPanel/RootRow/DefenseButton
-@onready var _preview_box: MeshInstance3D = $PlacementPreview
+@onready var _preview_root: Node3D = $PlacementPreview
+@onready var _preview_box: MeshInstance3D = $PlacementPreview/Footprint
+@onready var _preview_body: Node3D = $PlacementPreview/Body
+@onready var _preview_sprite: Sprite3D = $PlacementPreview/Body/Sprite
+@onready var _preview_ring: MeshInstance3D = $PlacementPreview/Body/RangeRing
+@onready var _preview_range_label: Label3D = $PlacementPreview/Body/RangeLabel
 @onready var _fx: Node3D = $CombatFx
 @onready var start_button: Button = $HUD/SessionPanel/StartButton
 @onready var story_button: Button = $HUD/SessionPanel/StoryButton
@@ -143,6 +149,11 @@ var _menu := "root"
 ## Producer building kinds come from the Rust catalogue via
 ## catalogue_snapshot — GDScript hardcodes no gameplay data.
 var _producer_kinds: Array[String] = []
+## Catalogue combat ranges keyed by building kind; kinds without `range` have
+## no entry and no ghost range ring.
+var _building_ranges: Dictionary = {}
+## The kind currently configured on the placement ghost's sprite and ring.
+var _ghost_kind := ""
 ## The selected building's snapshot, fetched once per frame by _refresh_hud
 ## and shared with _selected_producer_kind; a mid-frame selection change
 ## refetches once so clicks never read the previous building.
@@ -187,9 +198,15 @@ func _ready() -> void:
 	camera.reset_physics_interpolation()
 	var catalogue: Dictionary = GrusBridge.catalogue_snapshot()
 	var units: Dictionary = catalogue.get("units", {})
+	var buildings: Dictionary = catalogue.get("buildings", {})
 	_producer_kinds = HudHelpers.producer_kinds(units)
+	for kind in buildings:
+		var entry: Dictionary = buildings[kind]
+		if entry.has("range"):
+			_building_ranges[kind] = float(entry.get("range", 0.0))
 	_feedback_revision = int(GrusBridge.command_feedback_revision())
 	command_status.text = str(GrusBridge.command_feedback())
+	_fit_command_status()
 	_ug_drawer.room_requested.connect(_on_room_requested)
 	_underground_excavate.pressed.connect(_on_excavate_requested)
 	# The drawer creates its kind toggles in its own _ready (children ready
@@ -261,6 +278,7 @@ func _process(delta: float) -> void:
 	if _ug_drawer.visible \
 			and (int(GrusBridge.sim_tick()) != _ug_last_tick or _session_phase != _ug_last_phase):
 		_refresh_underground_panel()
+	_fit_command_status()
 
 func _index_views() -> void:
 	var unit_kinds := {}
@@ -1700,7 +1718,9 @@ func _on_build_pressed(kind: String) -> void:
 	_armed_order = ""
 	_placement_generation += 1
 	_placement_kind = kind
-	command_status.text = "Placing %s — left-click to place, right-click or Esc to cancel" % HudHelpers.display_name(kind)
+	command_status.text = "Placing %s: left-click to place, right-click or Esc to cancel" % HudHelpers.display_name(kind)
+	_configure_ghost(kind)
+	_update_placement_preview(get_viewport().get_mouse_position())
 
 ## A real order-tile click arms the one modal order after checking its
 ## context — clicking the armed tile again disarms it; Stop runs
@@ -1753,25 +1773,64 @@ func _on_order_pressed(order: String) -> void:
 func _cancel_placement() -> void:
 	_placement_generation += 1
 	_placement_kind = ""
-	_preview_box.visible = false
+	_set_ghost_visible(false)
+
+## The dark status plate grows with its text up to the authored 504 px row.
+func _fit_command_status() -> void:
+	var font := command_status.get_theme_font("font")
+	var font_size := command_status.get_theme_font_size("font_size")
+	var text_width := font.get_string_size(command_status.text,
+		HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+	var edge := float(command_status.get_theme_constant("outline_size")) * 2.0
+	var plate := command_status.get_theme_stylebox("normal")
+	var margins := plate.get_minimum_size().x if plate != null else 0.0
+	var width := clampf(ceilf(text_width + edge + margins), 1.0, COMMAND_STATUS_MAX_WIDTH)
+	command_status.offset_right = command_status.offset_left + width
+
+func _set_ghost_visible(shown: bool) -> void:
+	_preview_root.visible = shown
+	_preview_box.visible = shown
+
+## Load the kind's painted sprite and catalogue range once per armed kind;
+## the per-frame preview update only moves and tints the configured ghost.
+func _configure_ghost(kind: String) -> void:
+	if kind == _ghost_kind:
+		return
+	_ghost_kind = kind
+	var path := BuildingView.painted_texture_path(kind, "horizontal")
+	var texture: Texture2D = load(path) as Texture2D if path != "" else null
+	_preview_sprite.texture = texture
+	_preview_sprite.modulate = Color(1.0, 1.0, 1.0, 0.6)
+	_preview_sprite.visible = texture != null
+	var range_value := float(_building_ranges.get(kind, 0.0))
+	_preview_ring.visible = range_value > 0.0
+	_preview_range_label.visible = range_value > 0.0
+	if range_value > 0.0:
+		_preview_ring.scale = Vector3(range_value, 1.0, range_value)
+		_preview_range_label.text = "Range %s" % String.num(range_value, 1).trim_suffix(".0")
 
 func _update_placement_preview(screen_position: Vector2) -> void:
 	var target = _ground_target(screen_position)
 	if target == null:
-		_preview_box.visible = false
+		_set_ghost_visible(false)
 		return
 	var preview: Dictionary = GrusBridge.placement_preview(
 		_placement_kind, floori(target.x), floori(target.y))
 	if preview.is_empty():
-		_preview_box.visible = false
+		_set_ghost_visible(false)
 		return
 	var width := float(preview.get("width", 1))
 	var height := float(preview.get("height", 1))
 	var anchor_x := float(preview.get("anchor_x", 0))
 	var anchor_y := float(preview.get("anchor_y", 0))
-	_preview_box.visible = true
+	var center := Vector3(anchor_x + width * 0.5, 0.0, anchor_y + height * 0.5)
+	_configure_ghost(_placement_kind)
+	_set_ghost_visible(true)
+	_preview_box.position = Vector3(center.x, 0.02, center.z)
 	_preview_box.scale = Vector3(width, 1.0, height)
-	_preview_box.position = Vector3(anchor_x + width / 2.0, 0.2, anchor_y + height / 2.0)
+	_preview_body.position = center
+	BuildingView.layout_painted_sprite(_preview_sprite, width, height,
+		BuildingView.sprite_pitch_degrees(get_viewport()))
 	var material := _preview_box.material_override as StandardMaterial3D
 	if bool(preview.get("valid", false)):
 		material.albedo_color = Color(0.3, 0.85, 0.3, 0.4)
@@ -1793,7 +1852,9 @@ func _try_placement(screen_position: Vector2) -> void:
 	var anchor_y := floori(target.y)
 	var preview: Dictionary = GrusBridge.placement_preview(_placement_kind, anchor_x, anchor_y)
 	if not bool(preview.get("valid", false)):
-		var refusal := "Placement blocked (code %d)" % int(preview.get("reject_code", -1))
+		var refusal := str(preview.get("reject_text", ""))
+		if refusal.is_empty():
+			refusal = "Can't build there"
 		_last_placement_refusal = {"generation": _placement_generation, "text": refusal}
 		command_status.text = refusal
 		return
@@ -1819,7 +1880,7 @@ func _on_train_pressed(kind: String) -> void:
 		command_status.text = "Select a production building first"
 		return
 	if GrusBridge.enqueue_unit(selected_building_id, kind):
-		command_status.text = "%s training queued" % kind
+		command_status.text = "%s training queued" % HudHelpers.display_name(kind)
 	else:
 		command_status.text = "Training rejected"
 
@@ -1929,7 +1990,7 @@ func _refresh_underground_panel() -> void:
 ## the already-created room-kind toggles only to keep its own status hint.
 func _on_underground_kind_toggled(pressed: bool, kind: String) -> void:
 	if pressed:
-		command_status.text = "%s armed — click an eligible slot" % kind
+		command_status.text = "%s armed — click an eligible slot" % _ug_drawer.display_name(kind)
 
 ## One paid excavation intent from the drawer — the same queued-command/
 ## feedback path as every other order; the sim owns the single-dig rule and

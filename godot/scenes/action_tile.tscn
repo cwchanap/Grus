@@ -16,9 +16,26 @@ custom_minimum_size = Vector2(86, 72)
 focus_mode = 2
 theme_type_variation = &"Tile"
 icon_alignment = 1
-vertical_icon_alignment = 0
+vertical_icon_alignment = 1
 expand_icon = false
 text = ""
+
+[node name="Name" type="Label" parent="."]
+layout_mode = 1
+anchors_preset = 10
+anchor_right = 1.0
+offset_left = 2.0
+offset_top = 2.0
+offset_right = -2.0
+offset_bottom = 20.0
+grow_horizontal = 2
+mouse_filter = 2
+theme_override_font_sizes/font_size = 12
+theme_override_styles/normal = SubResource("StyleBoxFlat_price_band")
+horizontal_alignment = 1
+vertical_alignment = 1
+clip_text = true
+text_overrun_behavior = 3
 
 [node name="Cost" type="RichTextLabel" parent="."]
 layout_mode = 1
@@ -27,9 +44,9 @@ anchor_top = 1.0
 anchor_right = 1.0
 anchor_bottom = 1.0
 offset_left = 2.0
-offset_top = -24.0
+offset_top = -21.0
 offset_right = -2.0
-offset_bottom = -4.0
+offset_bottom = -1.0
 grow_horizontal = 2
 grow_vertical = 0
 mouse_filter = 2

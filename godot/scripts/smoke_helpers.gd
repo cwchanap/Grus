@@ -377,12 +377,13 @@ static func open_build_menu(tree: SceneTree, tile: Button) -> String:
 	return "%s was never laid out in its %s submenu: %s" % [tile.name, category, tile.size]
 
 
-## The research label renders "Research P/T · N% · ETA M:SS" from the live
-## snapshot's ceil-ed eta_seconds (frostline_hud.refresh_research_controls).
+## The research label renders "Research P/T · N% · ETA M:SS" below the rate
+## threshold and "Research P/T · N% · R.R points/s" at or above it from the
+## live snapshot's ceil-ed eta_seconds (frostline_hud.refresh_research_controls).
 ## Parse that countdown back to whole seconds so smokes compare the displayed
 ## value — not just the bridge field — against the snapshot and across an
-## advancing interval. Returns -1 for the "—" placeholder or any malformed
-## component.
+## advancing interval. Returns -1 for the rate state, the "—" placeholder or
+## any malformed component.
 static func research_label_eta_seconds(text: String) -> int:
 	var marker := text.rfind("ETA ")
 	if marker < 0:
@@ -391,6 +392,25 @@ static func research_label_eta_seconds(text: String) -> int:
 	if parts.size() != 2 or not parts[0].is_valid_int() or not parts[1].is_valid_int():
 		return -1
 	return int(parts[0]) * 60 + int(parts[1])
+
+## The rate shown on the research label's rate-state second line
+## ("N% · R.R points/s"), or -1.0 when the card displays an ETA or placeholder.
+static func research_label_rate_points_per_second(text: String) -> float:
+	var lines := text.split("\n")
+	if lines.size() < 2:
+		return -1.0
+	var marker := " · "
+	var second := lines[1]
+	var split_at := second.find(marker)
+	if split_at < 0:
+		return -1.0
+	var tail := second.substr(split_at + marker.length()).strip_edges()
+	if not tail.ends_with(" points/s"):
+		return -1.0
+	var raw := tail.trim_suffix(" points/s")
+	if not raw.is_valid_float():
+		return -1.0
+	return float(raw)
 
 ## A valid Barracks anchor in the ring slot just west of the Research
 ## Center, probed through the read-only placement preview starting from the

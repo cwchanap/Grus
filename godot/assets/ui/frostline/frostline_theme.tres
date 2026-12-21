@@ -1,4 +1,4 @@
-[gd_resource type="Theme" load_steps=32 format=3]
+[gd_resource type="Theme" load_steps=33 format=3]
 
 [ext_resource type="FontFile" path="res://assets/fonts/Barlow-Regular.ttf" id="1_barlow"]
 [ext_resource type="FontFile" path="res://assets/fonts/BarlowCondensed-Bold.ttf" id="2_barlow_condensed"]
@@ -21,6 +21,22 @@ texture_margin_top = 30.0
 texture_margin_right = 30.0
 texture_margin_bottom = 30.0
 region_rect = Rect2(40, 80, 432, 391)
+
+[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_tooltip"]
+content_margin_left = 12.0
+content_margin_top = 12.0
+content_margin_right = 12.0
+content_margin_bottom = 12.0
+bg_color = Color(0.05, 0.07, 0.085, 0.96)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.44, 0.62, 0.7, 0.9)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
 
 [sub_resource type="StyleBoxTexture" id="StyleBoxTexture_top_bar"]
 content_margin_left = 10.0
@@ -337,7 +353,7 @@ OrderButton/styles/pressed = SubResource("StyleBoxTexture_order_pressed")
 TooltipLabel/colors/font_color = Color(0.9, 0.95, 0.97, 1)
 TooltipLabel/font_sizes/font_size = 13
 TooltipLabel/fonts/font = ExtResource("1_barlow")
-TooltipPanel/styles/panel = SubResource("StyleBoxTexture_panel")
+TooltipPanel/styles/panel = SubResource("StyleBoxFlat_tooltip")
 UnaffordableTile/base_type = &"CommandTile"
 UnaffordableTile/colors/font_color = Color(0.98, 0.72, 0.62, 1)
 UnaffordableTile/styles/hover = SubResource("StyleBoxTexture_tile_unaffordable_hover")

@@ -1362,7 +1362,7 @@ func _clear_selection_for_placement() -> bool:
 ## only after a demonstrated rejection/no-dispatch from this placement's
 ## own request-correlated controller lifecycle: the controller's ticket
 ## list (dispatch/resolution), its placement generation (acceptance
-## cancel) and its click-time "Placement blocked" status. The shared
+## cancel) and its click-time "Can't build there" status. The shared
 ## feedback surface and the live preview's validity never decide a
 ## verdict: an unrelated worker route rejection or a current-invalid
 ## preview says nothing about whether this click dispatched. An attempt
@@ -1414,7 +1414,7 @@ func _place_building(builder: Node3D, button: Button, anchor: Vector2i, select_b
 		# ghost preview's rendered state.
 		await get_tree().process_frame
 		_restore_march(motion_march)
-		var preview := get_node("Main/PlacementPreview") as MeshInstance3D
+		var preview := get_node("Main/PlacementPreview/Footprint") as MeshInstance3D
 		if preview == null or not preview.visible:
 			if attempt == 3:
 				_fail("placement preview did not render for anchor %s" % anchor)
@@ -1484,7 +1484,7 @@ func _placement_request_pending(generation: int, kind: String) -> bool:
 			return true
 	return false
 
-## The controller's correlated status label: "Placement blocked (code N)"
+## The controller's correlated status label: "Can't build there: …"
 ## is written only by the armed click's pre-dispatch refusal, and at
 ## request resolution it carries this placement's own ticket verdict
 ## before any later shared feedback could mask it.
@@ -1506,7 +1506,7 @@ func _placement_view_ids(kind: String) -> PackedInt32Array:
 ## judge the identical decision:
 ##   ""                     accepted and settled (new view + armed state final)
 ##   "rejected:no-dispatch" the controller refused this armed click before
-##                          dispatching it ("Placement blocked …")
+##                          dispatching it ("Can't build there …")
 ##   "rejected:<status>"    this placement's correlated typed rejection —
 ##                          its own ticket result, or the same verdict
 ##                          already consumed before the first poll caught
@@ -1526,10 +1526,11 @@ func _placement_view_ids(kind: String) -> PackedInt32Array:
 ## validity, which says nothing about whether the click dispatched. The
 ## refusal text comes from the controller's generation-correlated
 ## `_last_placement_refusal` record, so it survives that same overwrite the
-## visible status label cannot. The "Command rejected" prefix alone is safe
+## visible status label cannot. The "Can't build there" prefix alone is safe
 ## to honor per-attempt: arming rewrites the status before every attempt,
 ## so during a watch only this placement's verdict (an unrelated route
-## failure reads "Destination unreachable for N unit(s)") can produce it.
+## failure reads "Worker can't get there…" or
+## "Destination unreachable for N unit(s)") can produce it.
 ## Silence keeps waiting: an unresolved sample must never become a
 ## rejection.
 func _placement_watch_error(baseline: PackedInt32Array, view_ids: PackedInt32Array,
@@ -1560,7 +1561,7 @@ func _placement_watch_error(baseline: PackedInt32Array, view_ids: PackedInt32Arr
 		# The controller consumed this ticket's completed result and
 		# cancelled the tool: accepted; the view may still be syncing.
 		return "pending-view"
-	if status_text.begins_with("Command rejected"):
+	if status_text.begins_with("Can't build there"):
 		return "rejected:%s" % status_text
 	if request_resolved:
 		# Resolved while still armed and unchanged: a Wall/Gate acceptance
@@ -1568,7 +1569,7 @@ func _placement_watch_error(baseline: PackedInt32Array, view_ids: PackedInt32Arr
 		# ambiguous, so keep waiting; the deadline fails loudly instead of
 		# ever re-arming blind.
 		return "pending-view"
-	if status_text.begins_with("Placement blocked") or not refusal_text.is_empty():
+	if not refusal_text.is_empty():
 		return "rejected:no-dispatch"
 	return "pending-verdict"
 
@@ -1703,7 +1704,7 @@ func _far_bunkhouse_anchor(research_center: Node3D, away_from: Vector2i) -> Vect
 ## fails here.
 func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := Callable()) -> Node3D:
 	var main := get_node("Main") as Node3D
-	var preview_box := get_node("Main/PlacementPreview") as MeshInstance3D
+	var preview_box := get_node("Main/PlacementPreview/Footprint") as MeshInstance3D
 	if not await _clear_selection_for_placement():
 		return null
 	if not await _show_build_tile(button):
@@ -1913,7 +1914,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	var main := get_node("Main") as Node3D
 	var label := get_node("Main/HUD/SelectionPanel/SelectionLabel") as Label
 	var bunkhouse_button := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
-	var preview_box := get_node("Main/PlacementPreview") as MeshInstance3D
+	var preview_box := get_node("Main/PlacementPreview/Footprint") as MeshInstance3D
 	var catalogue: Dictionary = GrusBridge.catalogue_snapshot()
 	var bunkhouse: Dictionary = catalogue.get("buildings", {}).get("Bunkhouse", {})
 	var cap := int(catalogue.get("max_builders_per_site", -1))
@@ -1982,7 +1983,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		return false
 	if not await _click_world_visible(Vector2(occupied.x, occupied.y), MOUSE_BUTTON_LEFT):
 		return false
-	if not _controller_status_text().begins_with("Placement blocked"):
+	if not _controller_status_text().begins_with("Can't build there"):
 		_fail("invalid placement click did not refuse before dispatch: \"%s\"" % _controller_status_text())
 		return false
 	if int(GrusBridge.economy_snapshot().get("scrap", -1)) != scrap_before \
@@ -2902,10 +2903,10 @@ func _run() -> void:
 			"Destination unreachable for 1 unit(s)", "", true) != "pending-verdict":
 		_fail("placement watch let an unrelated rejection decide a pending placement")
 		return
-	# Demonstrated no-dispatch: "Placement blocked" is written only by the
-	# armed click's pre-dispatch refusal in the controller.
+	# Demonstrated placement refusal: the new prefix is written only by this
+	# armed placement's click-time refusal or its own ticket verdict.
 	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, false, 7, 7, "Bunkhouse", "Placement blocked (code 3)", "", true) != "rejected:no-dispatch":
+			false, false, 7, 7, "Bunkhouse", "Can't build there: something is in the way", "", true) != "rejected:Can't build there: something is in the way":
 		_fail("placement watch missed the controller's pre-dispatch refusal")
 		return
 	# The same refusal read off the controller's generation-correlated
@@ -2913,24 +2914,24 @@ func _run() -> void:
 	# the click and the first watch sample; the record cannot.
 	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
 			false, false, 7, 7, "Bunkhouse",
-			"Destination unreachable for 1 unit(s)", "Placement blocked (code 5)", true) != "rejected:no-dispatch":
+			"Destination unreachable for 1 unit(s)", "Can't build there: something is in the way", true) != "rejected:no-dispatch":
 		_fail("placement watch lost a recorded click-time refusal to unrelated feedback")
 		return
 	# Silence beside the arming status (click possibly lost) stays pending.
 	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
 			false, false, 7, 7, "Bunkhouse",
-			"Placing Bunkhouse — left-click to place, right-click or Esc to cancel", "", true) != "pending-verdict":
+			"Placing Bunkhouse: left-click to place, right-click or Esc to cancel", "", true) != "pending-verdict":
 		_fail("placement watch retried an unresolved attempt without a demonstrated rejection")
 		return
 	# This placement's own ticket resolved with a typed rejection: retry.
 	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, true, 7, 7, "Bunkhouse", "Command rejected (Unreachable)", "", true) != "rejected:Command rejected (Unreachable)":
+			false, true, 7, 7, "Bunkhouse", "Can't build there: there's no route there", "", true) != "rejected:Can't build there: there's no route there":
 		_fail("placement watch missed a demonstrated correlated rejection")
 		return
 	# The ticket resolved before the first poll caught it pending (fast
 	# fixed-step drain): the correlated reject status still retries.
 	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, false, 7, 7, "Bunkhouse", "Command rejected (OutOfBounds)", "", true) != "rejected:Command rejected (OutOfBounds)":
+			false, false, 7, 7, "Bunkhouse", "Can't build there: that's outside the map", "", true) != "rejected:Can't build there: that's outside the map":
 		_fail("placement watch missed a rejection resolved before the first poll")
 		return
 	# The same fast drain of an UNRELATED per-unit route failure must not
@@ -2985,7 +2986,7 @@ func _run() -> void:
 	# for the new view.
 	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
 			false, true, 7, 7, "Depot", "Destination unreachable for 1 unit(s)", "", true,
-			{"id": 9, "generation": 7, "kind": "Depot", "accepted": false, "feedback": "Command rejected (Occupied)"}) != "rejected:Command rejected (Occupied)":
+			{"id": 9, "generation": 7, "kind": "Depot", "accepted": false, "feedback": "Can't build there: the Research Center is in the way"}) != "rejected:Can't build there: the Research Center is in the way":
 		_fail("placement watch lost a consumed rejected ticket verdict to unrelated feedback")
 		return
 	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
@@ -2997,7 +2998,7 @@ func _run() -> void:
 	# retries; every pending class keeps waiting; settle returns.
 	if _placement_watch_action("") != "settle" \
 			or _placement_watch_action("rejected:no-dispatch") != "retry" \
-			or _placement_watch_action("rejected:Command rejected (Unreachable)") != "retry" \
+			or _placement_watch_action("rejected:Can't build there: there's no route there") != "retry" \
 			or _placement_watch_action("pending-verdict") != "keep-waiting" \
 			or _placement_watch_action("pending-view") != "keep-waiting" \
 			or _placement_watch_action("pending-disarm") != "keep-waiting":

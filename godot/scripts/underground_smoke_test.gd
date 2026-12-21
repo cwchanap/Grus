@@ -564,7 +564,7 @@ func _purchase(button: Button, queued: String, cost: Dictionary, accepted := tru
 			2.0, "purchase never processed"):
 		return false
 	await _settle()
-	var expected := "Command accepted" if accepted else "Command rejected (InsufficientResources)"
+	var expected := "Command accepted" if accepted else "Can't do that: not enough resources"
 	if not _check(str(GrusBridge.command_feedback()) == expected and _status.text == expected,
 			"authoritative purchase feedback missing from HUD"):
 		return false
@@ -1355,7 +1355,7 @@ func _run() -> void:
 		return
 
 	await _click(_kind("GeothermalTap"))
-	if not _check(str(_status.text) == "GeothermalTap armed — click an eligible slot",
+	if not _check(str(_status.text) == "Tap armed — click an eligible slot",
 			"real room-kind arm did not surface the controller hint: \"%s\"" % _status.text):
 		return
 	var before_tap := _stock()
