@@ -37,6 +37,9 @@ orientation = 1
 
 [sub_resource type="ShaderMaterial" id="ShaderMaterial_range_ring"]
 shader = ExtResource("21_range_ring")
+shader_parameter/radius = 0.94
+shader_parameter/thickness = 0.035
+shader_parameter/dashes = 28.0
 
 [sub_resource type="StyleBoxFlat" id="StyleBoxFlat_command_status"]
 content_margin_left = 8.0

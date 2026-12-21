@@ -412,6 +412,45 @@ static func research_label_rate_points_per_second(text: String) -> float:
 		return -1.0
 	return float(raw)
 
+## The research card's second line must agree with the snapshot it was drawn
+## from: the rate line while eta_seconds >= 5400 and the countdown below it.
+## Each sample is validated on its own so a rate -> ETA (or ETA -> rate)
+## transition between samples never compares the two parsers' -1 sentinel
+## against the other state's value; the shared ±5 s rounding tolerance also
+## accepts a single display-lag frame straddling the threshold.
+static func research_label_snapshot_error(text: String, snapshot: Dictionary,
+		where := "research label") -> String:
+	var lines := text.split("\n")
+	if lines.size() != 2:
+		return "%s is not the two-line card: %s" % [where, text]
+	var eta := float(snapshot.get("eta_seconds", -1.0))
+	var rate := float(snapshot.get("rate_per_second", -1.0))
+	if eta < 0.0 or rate <= 0.0:
+		return "%s snapshot is not numeric/positive: %s" % [where, snapshot]
+	var shown_eta := research_label_eta_seconds(text)
+	var shown_rate := research_label_rate_points_per_second(text)
+	if shown_eta >= 0 and shown_rate >= 0.0:
+		return "%s shows both an ETA and a rate: %s" % [where, text]
+	if shown_rate >= 0.0:
+		if text.contains("ETA ") or shown_eta != -1:
+			return "%s mixes the rate line with ETA text: %s" % [where, text]
+		if eta < 5400.0 - 5.0:
+			return "%s shows a rate at eta %.2f s: %s" % [where, eta, text]
+		if absf(shown_rate - rate) > 0.1:
+			return "%s rate %.2f does not match snapshot %.2f: %s" % [
+				where, shown_rate, rate, text]
+		return ""
+	if shown_eta < 0:
+		return "%s has neither a countdown nor a rate: %s" % [where, text]
+	if text.contains("points/s"):
+		return "%s mixes the countdown with rate text: %s" % [where, text]
+	if eta > 5400.0 + 5.0:
+		return "%s shows a countdown at eta %.2f s: %s" % [where, eta, text]
+	if absi(shown_eta - int(ceilf(eta))) > 5:
+		return "%s ETA %d does not match snapshot %.2f s: %s" % [
+			where, shown_eta, eta, text]
+	return ""
+
 ## A valid Barracks anchor in the ring slot just west of the Research
 ## Center, probed through the read-only placement preview starting from the
 ## live view's footprint — never a copied fixture coordinate. Returns

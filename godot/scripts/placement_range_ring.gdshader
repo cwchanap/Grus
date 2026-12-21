@@ -1,5 +1,9 @@
-// Dashed ground ring for the placement ghost: a soft circle near the quad
-// edge with evenly spaced dashes around it. Presentation only.
+// Dashed ground ring for the placement ghost: a soft circle with evenly
+// spaced dashes around it. `radius` is the ring's centreline as a fraction of
+// the quad half-extent, so scaling the quad by `range / radius` puts the
+// visible ring exactly at the catalogue range; `thickness` is the half-width
+// on either side of that centreline and stays inside the quad. Presentation
+// only.
 shader_type spatial;
 render_mode unshaded, cull_disabled, depth_draw_never, blend_mix, shadows_disabled;
 
