@@ -2009,6 +2009,33 @@ func _capture_world_pair(file_name: String, camera: Camera3D, cell: Vector2i,
 ## HPA-1108 Board A: the City submenu open with the Bunkhouse tooltip shown on
 ## real hover and the dark status plate holding the sim's plain-word refusal
 ## after a blocked placement click on the Research Center. Capture-only.
+## The visible embedded tooltip popup rect in viewport coordinates, or an
+## empty rect when no tooltip is showing.
+func _hover_tooltip_popup_rect(owner: Control) -> Rect2:
+	if owner == null:
+		return Rect2()
+	for child in owner.get_children():
+		var popup := child as PopupPanel
+		if popup != null and popup.visible:
+			return Rect2(popup.position, popup.size)
+	return Rect2()
+
+## Whether the visible Bunkhouse tooltip sits clear of every City Name strip.
+func _board_a_tooltip_error(tooltip_rect: Rect2, build_grid: Control) -> String:
+	if not tooltip_rect.has_area():
+		return "board A has no visible Bunkhouse tooltip popup"
+	for node in build_grid.get_children():
+		var button := node as Button
+		if button == null or not button.is_visible_in_tree() \
+				or str(button.get_meta("category", "")) != "city":
+			continue
+		var name_label := button.get_node_or_null("Name") as Label
+		if name_label == null:
+			return "board A City tile %s has no Name strip" % button.name
+		if tooltip_rect.intersects(name_label.get_global_rect()):
+			return "board A tooltip %s covers %s Name strip %s" % [
+				tooltip_rect, button.name, name_label.get_global_rect()]
+	return ""
 func _capture_hpa1108_board_a(camera: Camera3D, revision: int,
 		snapshot: Dictionary) -> bool:
 	var main := get_node("Main") as Node3D
@@ -2061,8 +2088,14 @@ func _capture_hpa1108_board_a(camera: Camera3D, revision: int,
 	if int(GrusBridge.command_feedback_revision()) != revision:
 		_fail("board A: the blocked click leaked a command revision")
 		return false
+	# Godot flips the embedded tooltip above the pointer near the bottom edge
+	# (10 px gap), so hovering just inside the Bunkhouse tile's top edge puts
+	# the popup clear of the Name row like the mockup; the Name label's
+	# mouse_filter is IGNORE, so the Button still receives the hover.
+	var bunkhouse_rect := bunkhouse_tile.get_global_rect()
 	var tile_hover := InputEventMouseMotion.new()
-	tile_hover.position = bunkhouse_tile.get_global_rect().get_center()
+	tile_hover.position = Vector2(bunkhouse_rect.get_center().x,
+		bunkhouse_rect.position.y + 2.0)
 	get_tree().root.push_input(tile_hover)
 	if not await _wait_until(func():
 			return SmokeHelpers.hover_tooltip_text(bunkhouse_tile) == bunkhouse_tile.tooltip_text,
@@ -2085,6 +2118,10 @@ func _capture_hpa1108_board_a(camera: Camera3D, revision: int,
 				or not bunkhouse_tile.tooltip_text.begins_with("Bunkhouse\n"):
 			return "board A lost the Bunkhouse hover tooltip: %s" % [
 				SmokeHelpers.hover_tooltip_text(bunkhouse_tile)]
+		var tooltip_error := _board_a_tooltip_error(
+			_hover_tooltip_popup_rect(bunkhouse_tile), build_grid)
+		if not tooltip_error.is_empty():
+			return tooltip_error
 		if not (main.get("selected_ids") as Array).is_empty() \
 				or int(main.get("selected_building_id")) != -1 \
 				or not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
@@ -2148,6 +2185,7 @@ func _capture_hpa1108_board_b(camera: Camera3D, revision: int,
 	var preview_sprite := main.get_node("PlacementPreview/Body/Sprite") as Sprite3D
 	var preview_ring := main.get_node("PlacementPreview/Body/RangeRing") as MeshInstance3D
 	var preview_label := main.get_node("PlacementPreview/Body/RangeLabel") as Label3D
+	var preview_chip := main.get_node("PlacementPreview/Body/RangeChip") as Sprite3D
 	var research_label := main.get_node("HUD/ResearchPanel/ResearchLabel") as Label
 	var north_gate := _ring_gate_view("north")
 	if north_gate == null:
@@ -2221,10 +2259,32 @@ func _capture_hpa1108_board_b(camera: Camera3D, revision: int,
 		if not preview_sprite.is_visible_in_tree() or sprite_texture == null \
 				or sprite_texture.resource_path != BuildingView.painted_texture_path("GunTurret", "horizontal") \
 				or not preview_ring.is_visible_in_tree() or preview_ring.material_override == null \
-				or not preview_label.is_visible_in_tree() or preview_label.text != expected_label:
-			return "board B lost the Gun Turret ghost sprite/range ring/%s chip: sprite=%s ring=%s label=%s" % [
+				or not preview_label.is_visible_in_tree() or preview_label.text != expected_label \
+				or not preview_chip.is_visible_in_tree() or preview_chip.texture == null \
+				or not preview_chip.billboard or not preview_chip.no_depth_test \
+				or preview_chip.render_priority >= preview_label.render_priority \
+				or not preview_label.no_depth_test:
+			return "board B lost the Gun Turret ghost sprite/range ring/%s chip: sprite=%s ring=%s label=%s chip=%s" % [
 				expected_label, sprite_texture.resource_path if sprite_texture != null else "",
-				preview_ring.is_visible_in_tree(), preview_label.text]
+				preview_ring.is_visible_in_tree(), preview_label.text,
+				preview_chip.is_visible_in_tree() and preview_chip.texture != null]
+		var preview_ring_material := preview_ring.material_override as ShaderMaterial
+		var raw_ring_color = preview_ring_material.get_shader_parameter("ring_color")
+		var ring_color := Color.WHITE
+		if raw_ring_color is Color:
+			ring_color = raw_ring_color
+		var ring_dashes = preview_ring_material.get_shader_parameter("dashes")
+		if not raw_ring_color is Color or ring_color.g <= ring_color.r + 0.2 \
+				or ring_color.g <= ring_color.b + 0.2 or ring_color.a < 0.5 \
+				or not (ring_dashes is float or ring_dashes is int) or float(ring_dashes) < 60.0:
+			return "board B range ring is not the fine green dashed ring: color=%s dashes=%s" % [
+				raw_ring_color, ring_dashes]
+		var ghost_rect := _node_projected_rect(camera, preview_sprite)
+		var chip_rect := _billboard_sprite_screen_rect(camera, preview_chip)
+		if not ghost_rect.has_area() or not chip_rect.has_area() \
+				or chip_rect.intersects(ghost_rect):
+			return "board B %s chip %s covers the ghost sprite %s" % [
+				expected_label, chip_rect, ghost_rect]
 		if command_status.text != expected_place:
 			return "board B plate %s != %s" % [command_status.text, expected_place]
 		if not research_label.is_visible_in_tree() \
@@ -3085,6 +3145,41 @@ func _assert_action_icon_paths(main: Node3D) -> bool:
 			return false
 	return true
 
+## Projected screen rect of geometry whose local AABB `get_aabb()` exposes;
+## empty when no corner can project (behind the camera).
+func _node_projected_rect(camera: Camera3D, node: Node3D) -> Rect2:
+	var aabb: AABB = node.call("get_aabb")
+	if aabb.size == Vector3.ZERO:
+		return Rect2()
+	var min_point := Vector2(INF, INF)
+	var max_point := Vector2(-INF, -INF)
+	for index in range(8):
+		var corner := aabb.position + Vector3(
+			aabb.size.x if (index & 1) != 0 else 0.0,
+			aabb.size.y if (index & 2) != 0 else 0.0,
+			aabb.size.z if (index & 4) != 0 else 0.0)
+		var world := node.global_transform * corner
+		if camera.is_position_behind(world):
+			return Rect2()
+		var screen := camera.unproject_position(world)
+		min_point = min_point.min(screen)
+		max_point = max_point.max(screen)
+	return Rect2(min_point, max_point - min_point)
+
+## Board-facing screen rect of a billboarded Sprite3D from its pixel size and
+## texture dimensions (its drawn quad faces the camera, not its local XY).
+func _billboard_sprite_screen_rect(camera: Camera3D, sprite: Sprite3D) -> Rect2:
+	if sprite.texture == null or camera.is_position_behind(sprite.global_position):
+		return Rect2()
+	var center := sprite.global_position
+	var half_width := float(sprite.texture.get_width()) * sprite.pixel_size * 0.5
+	var half_height := float(sprite.texture.get_height()) * sprite.pixel_size * 0.5
+	var right := camera.global_transform.basis.x
+	var up := camera.global_transform.basis.y
+	var first := camera.unproject_position(center - right * half_width - up * half_height)
+	var second := camera.unproject_position(center + right * half_width + up * half_height)
+	return Rect2(first.min(second), (second - first).abs())
+
 ## The painted icon rect Button draws: the fitted icon centred in the plate's
 ## content box (same margins and floor as the engine), in global pixels.
 func _tile_icon_rect(button: Button) -> Rect2:
@@ -3121,6 +3216,20 @@ func _tile_name_icon_error(button: Button, where: String) -> String:
 		return "%s Name strip leaves its tile: %s" % [where, name_rect]
 	if not tile_rect.encloses(icon_rect):
 		return "%s icon leaves its tile: %s" % [where, icon_rect]
+	var counter := button.get_node_or_null("CounterIcon") as TextureRect
+	if counter != null and counter.visible:
+		var counter_rect := counter.get_global_rect()
+		if not tile_rect.encloses(counter_rect):
+			return "%s CounterIcon leaves its tile: %s" % [where, counter_rect]
+		if counter_rect.intersects(name_rect):
+			return "%s CounterIcon %s overlaps its Name strip %s" % [
+				where, counter_rect, name_rect]
+		if counter_rect.intersects(cost_rect):
+			return "%s CounterIcon %s overlaps its Cost band %s" % [
+				where, counter_rect, cost_rect]
+		if counter_rect.intersects(icon_rect):
+			return "%s CounterIcon %s overlaps its centred icon %s" % [
+				where, counter_rect, icon_rect]
 	if not is_equal_approx(name_rect.size.y, 18.0):
 		return "%s Name strip is %.1f px high; expected the ~18 px strip" % [
 			where, name_rect.size.y]
@@ -10926,6 +11035,7 @@ func _run() -> void:
 	var ghost_sprite := get_node("Main/PlacementPreview/Body/Sprite") as Sprite3D
 	var ghost_ring := get_node("Main/PlacementPreview/Body/RangeRing") as MeshInstance3D
 	var ghost_range_label := get_node("Main/PlacementPreview/Body/RangeLabel") as Label3D
+	var ghost_range_chip := get_node("Main/PlacementPreview/Body/RangeChip") as Sprite3D
 	if not ghost_root.visible or not ghost_footprint.visible:
 		_fail("arming Gun Turret did not show the placement ghost immediately")
 		return
@@ -10982,25 +11092,49 @@ func _run() -> void:
 	var ring_material := ghost_ring.material_override as ShaderMaterial
 	var ring_unit_radius := 0.0
 	var ring_thickness := 0.0
+	var ring_dashes := 0.0
+	var ring_color := Color.WHITE
 	if ring_material != null:
 		var raw_radius = ring_material.get_shader_parameter("radius")
 		var raw_thickness = ring_material.get_shader_parameter("thickness")
+		var raw_dashes = ring_material.get_shader_parameter("dashes")
+		var raw_color = ring_material.get_shader_parameter("ring_color")
 		if raw_radius is float or raw_radius is int:
 			ring_unit_radius = float(raw_radius)
 		if raw_thickness is float or raw_thickness is int:
 			ring_thickness = float(raw_thickness)
+		if raw_dashes is float or raw_dashes is int:
+			ring_dashes = float(raw_dashes)
+		if raw_color is Color:
+			ring_color = raw_color
 	var ring_radius := 0.0
 	if ring_mesh != null:
 		ring_radius = ring_mesh.size.x * 0.5 * ghost_ring.scale.x * ring_unit_radius
 	if ring_mesh == null or ring_mesh.orientation != PlaneMesh.FACE_Y \
 			or ring_material == null \
 			or ring_unit_radius <= 0.0 or ring_thickness <= 0.0 \
+			or ring_thickness > 0.01 or ring_dashes < 60.0 \
+			or ring_color.g <= ring_color.r + 0.2 or ring_color.g <= ring_color.b + 0.2 \
+			or ring_color.a < 0.5 \
 			or ring_unit_radius + ring_thickness > 1.0 + 0.0001 \
 			or not ghost_ring.visible \
 			or not is_equal_approx(ring_radius, expected_range) \
-			or not ghost_range_label.visible or ghost_range_label.text != "Range 8":
-		_fail("ghost range ring is not the 8-cell dashed ring labelled Range 8: radius=%f unit_radius=%f thickness=%f label=%s" % [
-			ring_radius, ring_unit_radius, ring_thickness, ghost_range_label.text])
+			or not ghost_range_label.visible or ghost_range_label.text != "Range 8" \
+			or not ghost_range_chip.is_visible_in_tree() or ghost_range_chip.texture == null \
+			or not ghost_range_chip.billboard or not ghost_range_chip.no_depth_test \
+			or not ghost_range_label.billboard or not ghost_range_label.no_depth_test \
+			or ghost_range_chip.render_priority >= ghost_range_label.render_priority \
+			or ghost_range_label.position.distance_to(ghost_range_chip.position) > 0.01:
+		_fail("ghost range ring is not the fine green 8-cell ring with a Range 8 chip: radius=%f unit=%f thickness=%f dashes=%f color=%s label=%s chip=%s priority=%d/%d" % [
+			ring_radius, ring_unit_radius, ring_thickness, ring_dashes, ring_color,
+			ghost_range_label.text, ghost_range_chip.texture != null,
+			ghost_range_chip.render_priority, ghost_range_label.render_priority])
+		return
+	var ghost_sprite_rect := _node_projected_rect(camera, ghost_sprite)
+	var ghost_chip_rect := _billboard_sprite_screen_rect(camera, ghost_range_chip)
+	if not ghost_sprite_rect.has_area() or not ghost_chip_rect.has_area() \
+			or ghost_chip_rect.intersects(ghost_sprite_rect):
+		_fail("Range chip %s covers the ghost sprite %s" % [ghost_chip_rect, ghost_sprite_rect])
 		return
 	var ghost_blocked_cell := Vector2i(-1, -1)
 	var ghost_blocked_screen := Vector2.ZERO

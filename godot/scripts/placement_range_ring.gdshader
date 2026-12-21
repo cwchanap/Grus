@@ -7,10 +7,10 @@
 shader_type spatial;
 render_mode unshaded, cull_disabled, depth_draw_never, blend_mix, shadows_disabled;
 
-uniform vec4 ring_color : source_color = vec4(0.95, 0.93, 0.78, 0.85);
+uniform vec4 ring_color : source_color = vec4(0.451, 0.898, 0.561, 0.9);
 uniform float radius = 0.94;
-uniform float thickness = 0.035;
-uniform float dashes = 28.0;
+uniform float thickness = 0.0045;
+uniform float dashes = 90.0;
 
 void fragment() {
 	vec2 p = UV * 2.0 - 1.0;

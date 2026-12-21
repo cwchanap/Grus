@@ -467,7 +467,8 @@ func _building_tooltip(kind: String, entry: Dictionary) -> String:
 	return text
 
 ## Guard/Rifleman and combat buildings illustrate their catalogue counter
-## with the already-shipped alien icon in the tile corner. Display only.
+## with the already-shipped alien icon in the tile's right icon gap: below the
+## 18 px Name strip, above the 24 px Cost band and clear of the centred icon.
 func _add_counter_icon(button: Button, entry: Dictionary) -> void:
 	var target := str(entry.get("counter_target", ""))
 	if target == "" or not entry.has("damage"):
@@ -484,9 +485,9 @@ func _add_counter_icon(button: Button, entry: Dictionary) -> void:
 	rect.tooltip_text = "Strong vs %s (+%d)" % [target, int(entry.get("counter_bonus", 0))]
 	rect.set_anchors_preset(Control.PRESET_TOP_RIGHT)
 	rect.offset_left = -26.0
-	rect.offset_top = 2.0
+	rect.offset_top = 19.0
 	rect.offset_right = -4.0
-	rect.offset_bottom = 24.0
+	rect.offset_bottom = 41.0
 	button.add_child(rect)
 
 ## Static queue sockets: five FIFO frames and a "+N" overflow chip built

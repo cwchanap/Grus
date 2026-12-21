@@ -55,6 +55,7 @@ const PAINTED_MUZZLE_UV := {
 @onready var _preview_sprite: Sprite3D = $PlacementPreview/Body/Sprite
 @onready var _preview_ring: MeshInstance3D = $PlacementPreview/Body/RangeRing
 @onready var _preview_range_label: Label3D = $PlacementPreview/Body/RangeLabel
+@onready var _preview_range_chip: Sprite3D = $PlacementPreview/Body/RangeChip
 @onready var _fx: Node3D = $CombatFx
 @onready var start_button: Button = $HUD/SessionPanel/StartButton
 @onready var story_button: Button = $HUD/SessionPanel/StoryButton
@@ -217,6 +218,7 @@ func _ready() -> void:
 	_feedback_revision = int(GrusBridge.command_feedback_revision())
 	command_status.text = str(GrusBridge.command_feedback())
 	_fit_command_status()
+	_preview_range_chip.texture = _range_chip_texture()
 	_ug_drawer.room_requested.connect(_on_room_requested)
 	_underground_excavate.pressed.connect(_on_excavate_requested)
 	# The drawer creates its kind toggles in its own _ready (children ready
@@ -1860,6 +1862,23 @@ func _set_ghost_visible(shown: bool) -> void:
 	_preview_root.visible = shown
 	_preview_box.visible = shown
 
+## Rounded pill behind the RangeLabel chip: one tiny generated RGBA texture
+## so the label keeps its scene node contract and needs no imported asset.
+static func _range_chip_texture() -> ImageTexture:
+	const W := 144
+	const H := 44
+	const R := 9.0
+	var image := Image.create(W, H, false, Image.FORMAT_RGBA8)
+	var half := Vector2(float(W), float(H)) * 0.5
+	var inner := half - Vector2(R, R)
+	for y in range(H):
+		for x in range(W):
+			var q := (Vector2(float(x), float(y)) + Vector2(0.5, 0.5) - half).abs() - inner
+			var outside := Vector2(maxf(q.x, 0.0), maxf(q.y, 0.0)).length()
+			var distance := outside + minf(maxf(q.x, q.y), 0.0) - R
+			image.set_pixel(x, y, Color(1.0, 1.0, 1.0, clampf(0.5 - distance, 0.0, 1.0)))
+	return ImageTexture.create_from_image(image)
+
 ## Load the kind's painted sprite and catalogue range once per armed kind;
 ## the per-frame preview update only moves and tints the configured ghost.
 func _configure_ghost(kind: String) -> void:
@@ -1874,6 +1893,7 @@ func _configure_ghost(kind: String) -> void:
 	var range_value := float(_building_ranges.get(kind, 0.0))
 	_preview_ring.visible = range_value > 0.0
 	_preview_range_label.visible = range_value > 0.0
+	_preview_range_chip.visible = range_value > 0.0
 	if range_value > 0.0:
 		# The quad's half-extent is in shader normalised units; scaling by
 		# range / radius puts the shader's ring centreline at exactly the
