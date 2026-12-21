@@ -905,24 +905,18 @@ func _research_boundary_leg() -> bool:
 	var eta_wait := float(snapshot_before.get("eta_seconds", -1.0))
 	var bar_wait := research_bar.value
 	var label_wait := research_label.text
-	var label_eta_wait := SmokeHelpers.research_label_eta_seconds(label_wait)
-	var label_rate_wait := SmokeHelpers.research_label_rate_points_per_second(label_wait)
 	if points_wait < 0.0 or eta_wait < 0.0 or rate_wait <= 0.0:
 		_fail("Playing research surface is not numeric/positive: %s (label=%s)" % [snapshot_before, label_wait])
 		return false
-	if eta_wait >= 5400.0:
-		if label_wait.contains("ETA ") or label_eta_wait != -1 \
-				or label_rate_wait < 0.0 or absf(label_rate_wait - rate_wait) > 0.1:
-			_fail("research label does not show the live rate at the long ETA: %s (rate=%f)" % [
-				label_wait, rate_wait])
-			return false
-	elif label_eta_wait < 0:
-		_fail("research label has no countdown below the rate threshold: %s" % label_wait)
+	var label_before_error := SmokeHelpers.research_label_snapshot_error(
+		label_wait, snapshot_before, "20x research label before sample")
+	if not label_before_error.is_empty():
+		_fail(label_before_error)
 		return false
+	var label_eta_wait := SmokeHelpers.research_label_eta_seconds(label_wait)
 	for _frame in 40:
 		await get_tree().physics_frame
 	var snapshot_after: Dictionary = GrusBridge.research_snapshot()
-	var rate_after := float(snapshot_after.get("rate_per_second", -1.0))
 	var eta_after := float(snapshot_after.get("eta_seconds", -1.0))
 	if float(snapshot_after.get("points", -1.0)) <= points_wait \
 			or eta_after >= eta_wait \
@@ -930,25 +924,43 @@ func _research_boundary_leg() -> bool:
 		_fail("research surface froze under 20x: %s -> %s (bar %f -> %f)" % [
 			snapshot_before, snapshot_after, bar_wait, research_bar.value])
 		return false
-	# The rendered insight is the same live estimate: over ~13 simulated
-	# seconds the long countdown stays in its rate presentation while a short
-	# one must visibly tick down — each capture must agree with its own
-	# snapshot within a rendered frame of skew (the label mirrors the previous
-	# _process frame's read) and ±5 s covers that plus the HUD's ceil() rounding.
+	# Each rendered line is validated against its own snapshot, so a
+	# threshold crossing between samples (rate -> ETA or ETA -> rate) never
+	# compares the two parsers' -1 sentinel; ±5 s accepts one display-lag
+	# frame around the 5,400 s boundary while still catching a frozen label.
 	var label_after := research_label.text
+	var label_after_error := SmokeHelpers.research_label_snapshot_error(
+		label_after, snapshot_after, "20x research label after sample")
+	if not label_after_error.is_empty():
+		_fail("%s ('%s' -> '%s', snapshot %.2f -> %.2f)" % [
+			label_after_error, label_wait, label_after, eta_wait, eta_after])
+		return false
 	var label_eta_after := SmokeHelpers.research_label_eta_seconds(label_after)
-	var label_rate_after := SmokeHelpers.research_label_rate_points_per_second(label_after)
-	if eta_after >= 5400.0:
-		if label_after.contains("ETA ") or label_eta_after != -1 \
-				or label_rate_after < 0.0 or absf(label_rate_after - rate_after) > 0.1:
-			_fail("research label rate line stopped tracking the live snapshot: '%s' (rate %.2f)" % [
-				label_after, rate_after])
-			return false
-	elif label_eta_after < 0 or label_eta_after >= label_eta_wait \
-			or absi(label_eta_wait - int(ceilf(eta_wait))) > 5 \
-			or absi(label_eta_after - int(ceilf(eta_after))) > 5:
-		_fail("research label does not track the live ETA: '%s' -> '%s' (snapshot %.2f -> %.2f)" % [
+	if eta_wait < 5400.0 and eta_after < 5400.0 \
+			and (label_eta_after < 0 or label_eta_after > label_eta_wait):
+		_fail("research countdown ticked up under 20x: '%s' -> '%s' (snapshot %.2f -> %.2f)" % [
 			label_wait, label_after, eta_wait, eta_after])
+		return false
+	# Focused threshold-transition probe for the per-sample validator: an
+	# adjacent-state line within one display-lag frame passes, while the stale
+	# opposite state is rejected.
+	if not SmokeHelpers.research_label_snapshot_error(
+				"Research 14,000/35,000\n40% · 2.0 points/s",
+				{"eta_seconds": 5399.0, "rate_per_second": 2.0},
+				"transition-lag rate sample").is_empty() \
+			or not SmokeHelpers.research_label_snapshot_error(
+				"Research 14,000/35,000\n40% · ETA 90:04",
+				{"eta_seconds": 5404.0, "rate_per_second": 2.0},
+				"transition-lag ETA sample").is_empty() \
+			or SmokeHelpers.research_label_snapshot_error(
+				"Research 14,000/35,000\n40% · 2.0 points/s",
+				{"eta_seconds": 5300.0, "rate_per_second": 2.0},
+				"stale rate sample").is_empty() \
+			or SmokeHelpers.research_label_snapshot_error(
+				"Research 14,000/35,000\n40% · ETA 90:04",
+				{"eta_seconds": 5500.0, "rate_per_second": 2.0},
+				"stale ETA sample").is_empty():
+		_fail("research label threshold-transition probe did not separate display lag from a stale state")
 		return false
 	if not is_equal_approx(research_bar.max_value, float(target_points)):
 		_fail("research bar max is not the catalogue target: %f vs %d" % [

@@ -154,6 +154,9 @@ var _producer_kinds: Array[String] = []
 var _building_ranges: Dictionary = {}
 ## The kind currently configured on the placement ghost's sprite and ring.
 var _ghost_kind := ""
+## Text the status plate width was last fitted for; unchanged frames skip the
+## font shaping work while any text change resizes the plate.
+var _fitted_command_text := ""
 ## The selected building's snapshot, fetched once per frame by _refresh_hud
 ## and shared with _selected_producer_kind; a mid-frame selection change
 ## refetches once so clicks never read the previous building.
@@ -1777,6 +1780,9 @@ func _cancel_placement() -> void:
 
 ## The dark status plate grows with its text up to the authored 504 px row.
 func _fit_command_status() -> void:
+	if command_status.text == _fitted_command_text:
+		return
+	_fitted_command_text = command_status.text
 	var font := command_status.get_theme_font("font")
 	var font_size := command_status.get_theme_font_size("font_size")
 	var text_width := font.get_string_size(command_status.text,
@@ -1806,7 +1812,17 @@ func _configure_ghost(kind: String) -> void:
 	_preview_ring.visible = range_value > 0.0
 	_preview_range_label.visible = range_value > 0.0
 	if range_value > 0.0:
-		_preview_ring.scale = Vector3(range_value, 1.0, range_value)
+		# The quad's half-extent is in shader normalised units; scaling by
+		# range / radius puts the shader's ring centreline at exactly the
+		# catalogue range while leaving room for its thickness.
+		var unit_radius := 0.94
+		var ring_material := _preview_ring.material_override as ShaderMaterial
+		if ring_material != null:
+			var raw_radius = ring_material.get_shader_parameter("radius")
+			if raw_radius is float or raw_radius is int:
+				unit_radius = float(raw_radius)
+		var ring_scale := range_value / maxf(unit_radius, 0.001)
+		_preview_ring.scale = Vector3(ring_scale, 1.0, ring_scale)
 		_preview_range_label.text = "Range %s" % String.num(range_value, 1).trim_suffix(".0")
 
 func _update_placement_preview(screen_position: Vector2) -> void:

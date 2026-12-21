@@ -2234,10 +2234,19 @@ func _tile_name_icon_error(button: Button, where: String) -> String:
 		return "%s Name strip leaves its tile: %s" % [where, name_rect]
 	if not tile_rect.encloses(icon_rect):
 		return "%s icon leaves its tile: %s" % [where, icon_rect]
+	if not is_equal_approx(name_rect.size.y, 18.0):
+		return "%s Name strip is %.1f px high; expected the ~18 px strip" % [
+			where, name_rect.size.y]
+	if not is_equal_approx(cost_rect.size.y, 24.0):
+		return "%s Cost band is %.1f px high; expected the 24 px band" % [
+			where, cost_rect.size.y]
 	var shaped := SmokeHelpers.shaped_text_size(name_label)
 	if shaped.x > name_label.size.x + 0.5 or shaped.y > name_label.size.y + 0.5:
 		return "%s Name \"%s\" (%s) does not fit its strip %s" % [
 			where, name_label.text, shaped, name_label.size]
+	if icon_rect.position.y < name_rect.end.y or icon_rect.end.y > cost_rect.position.y:
+		return "%s icon %s is not centred between Name %s and Cost %s" % [
+			where, icon_rect, name_rect, cost_rect]
 	if icon_rect.intersects(name_rect):
 		return "%s icon %s overlaps its Name strip %s" % [where, icon_rect, name_rect]
 	if icon_rect.intersects(cost_rect):
@@ -2650,13 +2659,16 @@ func _assert_command_tile_treatment() -> bool:
 		_fail("shared Tile plate changed; the underground drawer still paints the shipped steel tile")
 		return false
 	# State changes must not move the icon or the price: every command plate
-	# keeps the painted Tile's content box.
+	# shares the command content box (1 px top / 7 px bottom centres the 28 px
+	# icon between the 18 px Name strip and the 24 px Cost band). The shared
+	# Tile keeps its painted content box for the underground drawer.
+	var command_plate: StyleBox = theme.get_stylebox("normal", "CommandTile")
 	for state in ["normal", "hover", "pressed", "disabled"]:
 		var plate: StyleBox = theme.get_stylebox(state, "CommandTile")
 		for side in [SIDE_LEFT, SIDE_TOP, SIDE_RIGHT, SIDE_BOTTOM]:
-			if plate.get_content_margin(side) != shared_tile.get_content_margin(side):
-				_fail("command %s plate content margin %s differs from the painted tile %s" % [
-					state, plate.get_content_margin(side), shared_tile.get_content_margin(side)])
+			if plate.get_content_margin(side) != command_plate.get_content_margin(side):
+				_fail("command %s plate content margin %s differs from the normal command plate %s" % [
+					state, plate.get_content_margin(side), command_plate.get_content_margin(side)])
 				return false
 	# Live tiles: the authored submenus opt into the quiet treatment (never the
 	# shared or any other variation), prices stay readable on it, and the icon
@@ -2664,7 +2676,7 @@ func _assert_command_tile_treatment() -> bool:
 	# visible children, so each category is presented for its settled row.
 	var margin_plate: StyleBox = theme.get_stylebox("normal", "UnaffordableTile")
 	for side in [SIDE_LEFT, SIDE_TOP, SIDE_RIGHT, SIDE_BOTTOM]:
-		if margin_plate.get_content_margin(side) != shared_tile.get_content_margin(side):
+		if margin_plate.get_content_margin(side) != command_plate.get_content_margin(side):
 			_fail("unaffordable plate content margin moved the price/icon box")
 			return false
 	var hud_nodes := get_node("Main/HUD")
@@ -5541,6 +5553,54 @@ func _run() -> void:
 			if not probe_capture.is_empty():
 				probe_error = probe_capture
 				break
+	# Focused threshold-crossing probe: the synthetic card crosses rate -> ETA
+	# -> rate, both parsers swap cleanly, and the per-sample validator accepts
+	# one display-lag frame on either side of the 5,400 s threshold while
+	# rejecting a stale opposite state.
+	var crossing_points := float(research_target) * 0.4
+	var crossing_rate_snapshot := {
+		"points": crossing_points, "eta_seconds": 5400.0, "rate_per_second": 2.0}
+	research_hud.refresh_research_controls(crossing_rate_snapshot, true, true)
+	var cross_rate_text := research_label.text
+	research_hud.refresh_research_controls({
+		"points": crossing_points, "eta_seconds": 5399.0, "rate_per_second": 2.0}, true, true)
+	var cross_eta_text := research_label.text
+	research_hud.refresh_research_controls(crossing_rate_snapshot, true, true)
+	var cross_rate_back := research_label.text
+	var crossing_error := ""
+	if SmokeHelpers.research_label_snapshot_error(cross_rate_text, crossing_rate_snapshot,
+			"threshold-crossing rate sample") != "" \
+			or SmokeHelpers.research_label_eta_seconds(cross_rate_text) != -1 \
+			or not is_equal_approx(
+				SmokeHelpers.research_label_rate_points_per_second(cross_rate_text), 2.0):
+		crossing_error = "rate sample card is wrong: %s" % cross_rate_text
+	elif SmokeHelpers.research_label_snapshot_error(cross_eta_text, {
+				"points": crossing_points, "eta_seconds": 5399.0, "rate_per_second": 2.0},
+			"threshold-crossing ETA sample") != "" \
+			or SmokeHelpers.research_label_eta_seconds(cross_eta_text) != 5399 \
+			or SmokeHelpers.research_label_rate_points_per_second(cross_eta_text) >= 0.0:
+		crossing_error = "ETA sample card is wrong: %s" % cross_eta_text
+	elif SmokeHelpers.research_label_snapshot_error(cross_rate_back, crossing_rate_snapshot,
+			"threshold-crossing rate sample") != "" \
+			or SmokeHelpers.research_label_rate_points_per_second(cross_rate_back) < 0.0:
+		crossing_error = "returned rate sample card is wrong: %s" % cross_rate_back
+	elif not SmokeHelpers.research_label_snapshot_error(cross_rate_text, {
+				"points": crossing_points, "eta_seconds": 5399.0, "rate_per_second": 2.0},
+			"display-lag rate sample").is_empty() \
+			or not SmokeHelpers.research_label_snapshot_error(cross_eta_text, {
+				"points": crossing_points, "eta_seconds": 5404.0, "rate_per_second": 2.0},
+			"display-lag ETA sample").is_empty():
+		crossing_error = "display-lag frame across the threshold was rejected"
+	elif SmokeHelpers.research_label_snapshot_error(cross_rate_text, {
+				"points": crossing_points, "eta_seconds": 5300.0, "rate_per_second": 2.0},
+			"stale rate sample").is_empty() \
+			or SmokeHelpers.research_label_snapshot_error(cross_eta_text, {
+				"points": crossing_points, "eta_seconds": 5500.0, "rate_per_second": 2.0},
+			"stale ETA sample").is_empty():
+		crossing_error = "stale opposite state was accepted"
+	if crossing_error != "":
+		_fail("research threshold-crossing probe: %s" % crossing_error)
+		return
 	research_main.set_process(true)
 	if not probe_error.is_empty():
 		_fail(probe_error)
@@ -10206,16 +10266,28 @@ func _run() -> void:
 			ghost_sprite.texture.resource_path if ghost_sprite.texture != null else "<null>"])
 		return
 	var ring_mesh := ghost_ring.mesh as QuadMesh
+	var ring_material := ghost_ring.material_override as ShaderMaterial
+	var ring_unit_radius := 0.0
+	var ring_thickness := 0.0
+	if ring_material != null:
+		var raw_radius = ring_material.get_shader_parameter("radius")
+		var raw_thickness = ring_material.get_shader_parameter("thickness")
+		if raw_radius is float or raw_radius is int:
+			ring_unit_radius = float(raw_radius)
+		if raw_thickness is float or raw_thickness is int:
+			ring_thickness = float(raw_thickness)
 	var ring_radius := 0.0
-	if ring_mesh != null and ghost_ring.visible:
-		ring_radius = ring_mesh.size.x * 0.5 * ghost_ring.scale.x
+	if ring_mesh != null:
+		ring_radius = ring_mesh.size.x * 0.5 * ghost_ring.scale.x * ring_unit_radius
 	if ring_mesh == null or ring_mesh.orientation != PlaneMesh.FACE_Y \
-			or not (ghost_ring.material_override is ShaderMaterial) \
+			or ring_material == null \
+			or ring_unit_radius <= 0.0 or ring_thickness <= 0.0 \
+			or ring_unit_radius + ring_thickness > 1.0 + 0.0001 \
 			or not ghost_ring.visible \
 			or not is_equal_approx(ring_radius, expected_range) \
 			or not ghost_range_label.visible or ghost_range_label.text != "Range 8":
-		_fail("ghost range ring is not the 8-cell dashed ring labelled Range 8: radius=%f label=%s" % [
-			ring_radius, ghost_range_label.text])
+		_fail("ghost range ring is not the 8-cell dashed ring labelled Range 8: radius=%f unit_radius=%f thickness=%f label=%s" % [
+			ring_radius, ring_unit_radius, ring_thickness, ghost_range_label.text])
 		return
 	var ghost_blocked_cell := Vector2i(-1, -1)
 	var ghost_blocked_screen := Vector2.ZERO
@@ -10554,49 +10626,43 @@ func _run() -> void:
 		_fail("research label mis-renders live progress: %s (points=%f)" % [research_label.text, live_points])
 		return
 	# The ETA is a live estimate: the bridge value must shrink as sim time
-	# passes, and the rendered second line must agree with the snapshot it was
+	# passes, and each rendered second line must agree with the snapshot it was
 	# drawn from — the ETA countdown below 5,400 s, the rate line at or above
-	# it. At 1x ten physics frames move only ~0.17 sim-seconds, below the
-	# label's whole-second ceil() granularity, so a displayed countdown may
-	# legitimately hold — it must never tick up or drift beyond one rendered
-	# frame of skew plus the label's rounding (±5 s).
-	var rate_state := live_eta >= 5400.0
-	var label_eta_before := SmokeHelpers.research_label_eta_seconds(research_label.text)
-	var label_rate_before := SmokeHelpers.research_label_rate_points_per_second(research_label.text)
-	if rate_state:
-		if research_label.text.contains("ETA ") or label_eta_before != -1 \
-				or label_rate_before < 0.0 or absf(label_rate_before - live_rate) > 0.1:
-			_fail("research label rate line does not render the live snapshot: %s (rate=%f)" % [
-				research_label.text, live_rate])
-			return
-	else:
-		if label_eta_before < 0 or absi(label_eta_before - int(ceilf(live_eta))) > 5:
-			_fail("research label ETA does not render the live snapshot: %s (eta=%f)" % [research_label.text, live_eta])
-			return
+	# it. Sampling is per-snapshot so a threshold crossing between the two
+	# samples (rate -> ETA or ETA -> rate) never compares one state's -1
+	# sentinel with the other state's value. At 1x ten physics frames move
+	# only ~0.17 sim-seconds, below the label's whole-second ceil()
+	# granularity, so a displayed countdown may legitimately hold — it must
+	# never tick up or drift beyond one rendered frame plus rounding (±5 s).
+	var before_label_text := research_label.text
+	var before_label_error := SmokeHelpers.research_label_snapshot_error(
+		before_label_text, research, "live research label before sample")
+	if not before_label_error.is_empty():
+		_fail(before_label_error)
+		return
+	var label_eta_before := SmokeHelpers.research_label_eta_seconds(before_label_text)
 	for _frame in 10:
 		await get_tree().physics_frame
-	var eta_after := float(GrusBridge.research_snapshot().get("eta_seconds", -1.0))
-	var rate_after := float(GrusBridge.research_snapshot().get("rate_per_second", -1.0))
-	var label_eta_after := SmokeHelpers.research_label_eta_seconds(research_label.text)
-	var label_rate_after := SmokeHelpers.research_label_rate_points_per_second(research_label.text)
+	var snapshot_after: Dictionary = GrusBridge.research_snapshot()
+	var eta_after := float(snapshot_after.get("eta_seconds", -1.0))
 	if eta_after < 0.0 or eta_after >= live_eta:
 		_fail("research ETA did not decrease over ten sim ticks: %f -> %f" % [live_eta, eta_after])
 		return
-	if eta_after >= 5400.0:
-		if not research_label.text.contains("points/s") \
-				or research_label.text.contains("ETA ") \
-				or label_eta_after != -1 \
-				or label_rate_after < 0.0 or absf(label_rate_after - rate_after) > 0.1:
-			_fail("research label rate line drifted from the live snapshot: %f -> %f (shown %f, eta_shown %d, text=%s)" % [
-				rate_after, live_rate, label_rate_after, label_eta_after,
-				research_label.text.replace("\n", "\\n")])
-			return
-	else:
-		if label_eta_after < 0 or label_eta_after > label_eta_before \
-				or absi(label_eta_after - int(ceilf(eta_after))) > 5:
-			_fail("research label ETA drifted from the live snapshot: %f -> %f (label %d -> %d)" % [
-				live_eta, eta_after, label_eta_before, label_eta_after])
-			return
+	var after_label_error := SmokeHelpers.research_label_snapshot_error(
+		research_label.text, snapshot_after, "live research label after sample")
+	if not after_label_error.is_empty():
+		_fail("%s (eta %f -> %f, label before=%s)" % [
+			after_label_error, live_eta, eta_after,
+			before_label_text.replace("\n", "\\n")])
+		return
+	var label_eta_after := SmokeHelpers.research_label_eta_seconds(research_label.text)
+	# Only two countdown samples are directly comparable; a rate sample parses
+	# as -1, and the transition itself is validated against its own snapshot.
+	if live_eta < 5400.0 and eta_after < 5400.0 \
+			and (label_eta_after < 0 or label_eta_after > label_eta_before):
+		_fail("research countdown ticked up over ten sim ticks: %d -> %d (snapshot %f -> %f)" % [
+			label_eta_before, label_eta_after, live_eta, eta_after])
+		return
 
 	# Real input dispatch: recenter the camera on the live Research Center
 	# through the minimap's own click path — the earlier minimap leg left
