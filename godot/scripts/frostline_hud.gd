@@ -395,7 +395,10 @@ func _build_common_tiles(buildings: Dictionary, units: Dictionary) -> void:
 		var building_icon := HudHelpers.icon_for_kind("buildings", kind)
 		if building_icon != null:
 			button.icon = building_icon
-			button.add_theme_constant_override("icon_max_width", 44)
+			button.add_theme_constant_override("icon_max_width", 28)
+		var name_label := button.get_node_or_null("Name") as Label
+		if name_label != null:
+			name_label.text = HudHelpers.display_name(kind)
 		button.set_meta("cost", entry)
 		_set_tile_cost(button, entry)
 		button.tooltip_text = "%s\n%s" % [HudHelpers.display_name(kind), _building_tooltip(kind, entry)]
@@ -414,7 +417,10 @@ func _build_common_tiles(buildings: Dictionary, units: Dictionary) -> void:
 		var unit_icon := HudHelpers.icon_for_kind("units", kind)
 		if unit_icon != null:
 			button.icon = unit_icon
-			button.add_theme_constant_override("icon_max_width", 44)
+			button.add_theme_constant_override("icon_max_width", 28)
+		var unit_name_label := button.get_node_or_null("Name") as Label
+		if unit_name_label != null:
+			unit_name_label.text = HudHelpers.display_name(kind)
 		button.set_meta("cost", entry)
 		button.set_meta("producer", str(entry.get("producer", "")))
 		_set_tile_cost(button, entry)
@@ -854,16 +860,23 @@ func refresh_research_controls(research: Dictionary, playing: bool, core_availab
 	# 100%; the target itself still reads 100%.
 	var percent := floori(clampf(points, 0.0, target) / target * 100.0)
 	var eta := float(research.get("eta_seconds", -1.0))
-	var eta_text := "—"
-	if eta >= 0.0:
-		var total := maxi(ceili(eta), 0)
-		eta_text = "%d:%02d" % [total / 60, total % 60]
+	var rate := float(research.get("rate_per_second", 0.0))
+	var second_line := ""
+	if eta >= 5400.0:
+		# Far from the target, a long countdown reads as a rate instead.
+		second_line = "%d%% · %.1f points/s" % [percent, rate]
+	else:
+		var eta_text := "—"
+		if eta >= 0.0:
+			var total := maxi(ceili(eta), 0)
+			eta_text = "%d:%02d" % [total / 60, total % 60]
+		second_line = "%d%% · ETA %s" % [percent, eta_text]
 	# Two larger lines keep every snapshot value inside the card's left column
 	# beside Analyze; grouped thousands match the Start objective and the
 	# approved mockups' numeric readout.
-	research_label.text = "Research %s/%s\n%d%% · ETA %s" % [
+	research_label.text = "Research %s/%s\n%s" % [
 		_format_int(floori(points)), _format_int(_research_target_points),
-		percent, eta_text,
+		second_line,
 	]
 	var marker_parts := PackedStringArray()
 	for marker in _research_marker_entries:

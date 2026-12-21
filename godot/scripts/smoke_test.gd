@@ -1,6 +1,7 @@
 extends Node
 
 const TEST_VIEWPORT_SIZE := Vector2i(1280, 720)
+const BuildingView := preload("res://scripts/building_view.gd")
 ## Capture-only dust pre-roll: reset the emitter and advance a fixed 0.35 s of
 ## simulation so every capture lands mid fade cycle with visible puffs,
 ## independent of refresh rate or slow-renderer frame clipping.
@@ -579,7 +580,7 @@ func _stage_worker_via_real_input(unit_id: int, camera: Camera3D, controller: No
 		return false
 	# Real right-click move: try open cells on a ring around the worker until
 	# the sim accepts one. The verdict publishes at the next fixed step, so a
-	# rejected destination ("Destination unreachable", "Command rejected",
+	# rejected destination ("Destination unreachable", "Can't do that",
 	# "Command: 0 accepted", ...) fails the offset in ~3 ticks — prompt, not
 	# a seconds-long poll. Every candidate must scan as entity-free ground —
 	# a resource/site/enemy under the point would issue Gather/Resume/attack
@@ -2142,15 +2143,26 @@ func _assert_action_icon_paths(main: Node3D) -> bool:
 				_fail("%s does not name %s %s: tooltip=%s accessibility=%s" % [
 					button.name, spec[3], kind, button.tooltip_text, button.accessibility_name])
 				return false
-			# HPA-698 readability: the painted icon and its cost must fill the
-			# tile, not sit tiny inside an oversized rim. The settled visible
-			# tile geometry is asserted by _assert_command_menu_layout; hidden
-			# grid rows have no live size.
+			# Every tile carries its name strip and a small icon centred between
+			# the strip and the price band, so the icon no longer fills the tile.
+			var name_label := button.get_node_or_null("Name") as Label
 			var cost_label := button.get_node_or_null("Cost") as RichTextLabel
-			if button.get_theme_constant("icon_max_width") < 40 \
+			var display := HudHelpers.display_name(kind)
+			if name_label == null or name_label.text != display \
+					or name_label.get_theme_font_size("font_size") != 12 \
+					or not name_label.clip_text \
+					or name_label.text_overrun_behavior != TextServer.OVERRUN_TRIM_ELLIPSIS:
+				_fail("%s Name strip is %s; expected the 12 px ellipsis strip \"%s\"" % [
+					button.name, name_label.text if name_label != null else "<missing>", display])
+				return false
+			# HPA-698 readability: the painted icon keeps its cost band; the
+			# Name strip sits above it and both must stay clear of the icon.
+			if button.get_theme_constant("icon_max_width") < 28 \
+					or button.get_icon_alignment() != HORIZONTAL_ALIGNMENT_CENTER \
+					or button.get_vertical_icon_alignment() != VERTICAL_ALIGNMENT_CENTER \
 					or cost_label == null \
 					or cost_label.get_theme_font_size("normal_font_size") < 13:
-				_fail("%s action tile does not fill its icon/cost slot: icon_width=%d cost_font=%d" % [
+				_fail("%s action tile does not centre its icon/cost slot: icon_width=%d cost_font=%d" % [
 					button.name, button.get_theme_constant("icon_max_width"),
 					cost_label.get_theme_font_size("normal_font_size") if cost_label != null else -1])
 				return false
@@ -2185,6 +2197,54 @@ func _assert_action_icon_paths(main: Node3D) -> bool:
 			_fail("%s has %d action Buttons; expected %d" % [grid.name, count, int(spec[2])])
 			return false
 	return true
+
+## The painted icon rect Button draws: the fitted icon centred in the plate's
+## content box (same margins and floor as the engine), in global pixels.
+func _tile_icon_rect(button: Button) -> Rect2:
+	var plate := button.get_theme_stylebox("normal")
+	var margin_left := plate.get_margin(SIDE_LEFT) if plate != null else 0.0
+	var margin_top := plate.get_margin(SIDE_TOP) if plate != null else 0.0
+	var margin_right := plate.get_margin(SIDE_RIGHT) if plate != null else 0.0
+	var margin_bottom := plate.get_margin(SIDE_BOTTOM) if plate != null else 0.0
+	var available := Vector2(button.size.x - margin_left - margin_right,
+		button.size.y - margin_top - margin_bottom)
+	var icon_size := button.icon.get_size() if button.icon != null else Vector2.ZERO
+	var max_width := float(button.get_theme_constant("icon_max_width"))
+	if max_width > 0.0 and icon_size.x > max_width:
+		icon_size.y = icon_size.y * max_width / icon_size.x
+		icon_size.x = max_width
+	icon_size = icon_size.round()
+	var local := Vector2(
+		margin_left + floorf((available.x - icon_size.x) * 0.5),
+		margin_top + floorf((available.y - icon_size.y) * 0.5))
+	return Rect2(button.global_position + local, icon_size)
+
+## One visible command tile's Name strip: the display name fits its strip and
+## the centred icon overlaps neither the Name strip nor the Cost band.
+func _tile_name_icon_error(button: Button, where: String) -> String:
+	var name_label := button.get_node_or_null("Name") as Label
+	var cost := button.get_node_or_null("Cost") as RichTextLabel
+	if name_label == null or cost == null:
+		return "%s lost its Name/Cost labels" % where
+	var tile_rect := button.get_global_rect()
+	var name_rect := name_label.get_global_rect()
+	var cost_rect := cost.get_global_rect()
+	var icon_rect := _tile_icon_rect(button)
+	if not tile_rect.encloses(name_rect):
+		return "%s Name strip leaves its tile: %s" % [where, name_rect]
+	if not tile_rect.encloses(icon_rect):
+		return "%s icon leaves its tile: %s" % [where, icon_rect]
+	var shaped := SmokeHelpers.shaped_text_size(name_label)
+	if shaped.x > name_label.size.x + 0.5 or shaped.y > name_label.size.y + 0.5:
+		return "%s Name \"%s\" (%s) does not fit its strip %s" % [
+			where, name_label.text, shaped, name_label.size]
+	if icon_rect.intersects(name_rect):
+		return "%s icon %s overlaps its Name strip %s" % [where, icon_rect, name_rect]
+	if icon_rect.intersects(cost_rect):
+		return "%s icon %s overlaps its Cost band %s" % [where, icon_rect, cost_rect]
+	if name_rect.intersects(cost_rect):
+		return "%s Name strip overlaps its Cost band" % where
+	return ""
 
 ## The painted texture a StyleBox draws, or "" for a flat plate.
 func _plate_texture_path(plate: StyleBox) -> String:
@@ -2267,6 +2327,14 @@ func _assert_command_menu_layout(main: Node3D) -> bool:
 		_fail("command menu geometry has no quiet CommandTile plate")
 		return false
 	var normal_fill := menu_plate.bg_color
+	var tooltip_plate := menu_theme.get_stylebox("panel", "TooltipPanel") as StyleBoxFlat
+	if tooltip_plate == null \
+			or tooltip_plate.get_content_margin(SIDE_LEFT) < 12.0 \
+			or tooltip_plate.get_content_margin(SIDE_TOP) < 12.0 \
+			or tooltip_plate.get_content_margin(SIDE_RIGHT) < 12.0 \
+			or tooltip_plate.get_content_margin(SIDE_BOTTOM) < 12.0:
+		_fail("tooltip panel is not a flat plate with 12 px content margins: %s" % tooltip_plate)
+		return false
 	var panel_rect := panel.get_global_rect()
 	if not is_equal_approx(panel_rect.position.y, selection.get_global_rect().position.y) \
 			or not is_equal_approx(panel_rect.size.y, 200.0) \
@@ -2415,6 +2483,10 @@ func _assert_command_menu_layout(main: Node3D) -> bool:
 			if not tile_treatment.is_empty():
 				_fail(tile_treatment)
 				return false
+			var tile_name_icon := _tile_name_icon_error(button, "%s %s" % [menu, kind])
+			if not tile_name_icon.is_empty():
+				_fail(tile_name_icon)
+				return false
 		# Bars of five defensive tiles exactly fill the grid; the four-city row
 		# leaves reserved space but never escapes it.
 		if previous_end > grid.get_global_rect().end.x + 0.5:
@@ -2464,6 +2536,11 @@ func _assert_command_menu_layout(main: Node3D) -> bool:
 			var train_treatment := _command_tile_treatment_error(button, normal_fill)
 			if not train_treatment.is_empty():
 				_fail(train_treatment)
+				main.set_process(process_was)
+				return false
+			var train_name_icon := _tile_name_icon_error(button, "%s training %s" % [producer[0], button.get_meta("kind")])
+			if not train_name_icon.is_empty():
+				_fail(train_name_icon)
 				main.set_process(process_was)
 				return false
 	main.set_process(process_was)
@@ -2887,10 +2964,21 @@ func _assert_command_status_above_selection() -> bool:
 		_fail("CommandStatus is not wholly above the selection card: status=%s card=%s" % [
 			status_rect, card_rect])
 		return false
-	# The dark-edge treatment must not move or resize the feedback surface.
-	if status_rect.position != Vector2(216.0, 478.0) \
-			or status_rect.size != Vector2(504.0, 24.0):
-		_fail("CommandStatus geometry changed: %s" % status_rect)
+	# The dark status plate keeps its left/bottom anchoring and 24 px height,
+	# grows with the shaped text up to the authored 504 px row, and carries its
+	# own flat dark plate behind the outlined ink.
+	var shaped_status := SmokeHelpers.shaped_text_size(status)
+	var status_plate := status.get_theme_stylebox("normal") as StyleBoxFlat
+	if not is_equal_approx(status_rect.position.x, 216.0) \
+			or not is_equal_approx(status_rect.end.y, 502.0) \
+			or not is_equal_approx(status_rect.size.y, 24.0) \
+			or status_rect.size.x < shaped_status.x \
+			or status_rect.size.x > 504.0 + 0.5:
+		_fail("CommandStatus geometry changed: rect=%s shaped=%s" % [status_rect, shaped_status])
+		return false
+	if status_plate == null or status_plate.bg_color.a < 0.8 \
+			or SmokeHelpers.linear_luminance(status_plate.bg_color) > 0.02:
+		_fail("CommandStatus has no dark flat plate: %s" % status_plate)
 		return false
 	var readability := _command_status_readability_error(status, "opening hint")
 	if not readability.is_empty():
@@ -5348,15 +5436,20 @@ func _run() -> void:
 		return
 	var research_probes := [
 		{"name": "near-target", "points": float(research_target - 1),
-			"eta": 2.0, "reached": 3},
-		{"name": "target", "points": float(research_target), "eta": 0.0, "reached": 3},
-		{"name": "longest cold-base ETA", "points": 0.0, "eta": float(research_target) / 0.5, "reached": 0},
+			"eta": 2.0, "rate": 2.0, "reached": 3},
+		{"name": "target", "points": float(research_target), "eta": 0.0, "rate": 2.0, "reached": 3},
+		{"name": "just below the rate threshold", "points": float(research_target) * 0.4,
+			"eta": 5399.0, "rate": 2.0, "reached": 1},
+		{"name": "at the rate threshold", "points": float(research_target) * 0.4,
+			"eta": 5400.0, "rate": 2.0, "reached": 1},
+		{"name": "longest cold-base ETA", "points": 0.0, "eta": float(research_target) / 0.5,
+			"rate": 0.5, "reached": 0},
 		{"name": "Flame reached", "points": float(flame_points),
-			"eta": float(research_target - flame_points) / 0.5, "reached": 1},
+			"eta": float(research_target - flame_points) / 0.5, "rate": 0.5, "reached": 1},
 		{"name": "Flame+Lance reached", "points": float(lance_points),
-			"eta": float(research_target - lance_points) / 0.5, "reached": 2},
+			"eta": float(research_target - lance_points) / 0.5, "rate": 0.5, "reached": 2},
 		{"name": "all reached", "points": float(wave_points),
-			"eta": float(research_target - wave_points) / 0.5, "reached": 3, "capture": true},
+			"eta": float(research_target - wave_points) / 0.5, "rate": 0.5, "reached": 3, "capture": true},
 	]
 	var research_main := get_node("Main") as Node3D
 	var live_research: Dictionary = GrusBridge.research_snapshot()
@@ -5365,10 +5458,14 @@ func _run() -> void:
 	for probe in research_probes:
 		var points := float(probe["points"])
 		var eta := float(probe["eta"])
+		var rate := float(probe["rate"])
 		var percent := floori(clampf(points, 0.0, float(research_target)) / float(research_target) * 100.0)
-		var expected_label := "Research %s/%s\n%d%% · ETA %s" % [
-			_grouped_int(floori(points)), _grouped_int(research_target), percent, _eta_text(eta)]
-		research_hud.refresh_research_controls({"points": points, "eta_seconds": eta}, true, true)
+		var second_line := "%d%% · %.1f points/s" % [percent, rate] if eta >= 5400.0 \
+				else "%d%% · ETA %s" % [percent, _eta_text(eta)]
+		var expected_label := "Research %s/%s\n%s" % [
+			_grouped_int(floori(points)), _grouped_int(research_target), second_line]
+		research_hud.refresh_research_controls(
+			{"points": points, "eta_seconds": eta, "rate_per_second": rate}, true, true)
 		if research_label.text != expected_label:
 			probe_error = "synthetic %s research label is %s; expected %s" % [
 				probe["name"], research_label.text, expected_label]
@@ -5462,14 +5559,22 @@ func _run() -> void:
 			restored_points = int(restored_digits)
 	var live_after_points := floori(float(
 		GrusBridge.research_snapshot().get("points", -1.0)))
+	var live_after_rate := float(
+		GrusBridge.research_snapshot().get("rate_per_second", -1.0))
+	var shown_restored_rate := SmokeHelpers.research_label_rate_points_per_second(research_label.text)
+	# At Start the target is far above 5,400 s away, so the restored card shows
+	# the live rate line rather than a countdown.
 	if research_markers.get_parsed_text().count("✓") != 0 \
 			or research_label.text.split("\n").size() != 2 \
 			or not research_label.text.contains(_grouped_int(research_target)) \
-			or not research_label.text.contains("ETA ") \
+			or research_label.text.contains("ETA ") \
+			or shown_restored_rate < 0.0 \
+			or absf(shown_restored_rate - live_after_rate) > 0.1 \
 			or restored_points < 0 or live_after_points < 0 \
 			or absi(restored_points - live_after_points) > 1:
-		_fail("live research read was not restored after the boundary probes: label=%s live=%d markers=%s" % [
-			research_label.text, live_after_points, research_markers.get_parsed_text()])
+		_fail("live research read was not restored after the boundary probes: label=%s live=%d rate=%f shown_rate=%f markers=%s" % [
+			research_label.text, live_after_points, live_after_rate,
+			shown_restored_rate, research_markers.get_parsed_text()])
 		return
 	var restored_geometry := _research_geometry_error(research_panel, research_bar,
 		research_label, research_markers, analyze_button, "restored live research card")
@@ -7143,7 +7248,7 @@ func _run() -> void:
 			str(gesture_controller.get("_armed_order")), command_status.text])
 		return
 	# The queue is the controller contract; an all-Worker attack-move
-	# settles as the sim's authoritative NotCombatant rejection, and that
+	# settles as the sim's authoritative non-combatant rejection, and that
 	# verdict must land as exactly one feedback batch before the next probe
 	# baselines its own revision.
 	if not await _wait_until(func():
@@ -7151,7 +7256,7 @@ func _run() -> void:
 			10.0, "the post-drag armed attack-move never settled a sim verdict",
 			func(): return str(GrusBridge.command_feedback())):
 		return
-	if not str(GrusBridge.command_feedback()).contains("NotCombatant"):
+	if not str(GrusBridge.command_feedback()).contains("that unit can't fight"):
 		_fail("the post-drag armed attack-move settled an unexpected verdict: %s" % GrusBridge.command_feedback())
 		return
 	var armed_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
@@ -7247,7 +7352,7 @@ func _run() -> void:
 	var ghost_preview: Dictionary = GrusBridge.placement_preview("GunTurret", ghost_cell.x, ghost_cell.y)
 	var ghost_expected := Vector3(
 			float(ghost_preview.get("anchor_x", 0.0)) + float(ghost_preview.get("width", 1.0)) * 0.5,
-			0.2,
+			0.02,
 			float(ghost_preview.get("anchor_y", 0.0)) + float(ghost_preview.get("height", 1.0)) * 0.5)
 	if ghost_preview.is_empty() or not ghost_box.visible \
 			or not ghost_box.position.is_equal_approx(ghost_expected):
@@ -7266,7 +7371,7 @@ func _run() -> void:
 	var ghost_preview2: Dictionary = GrusBridge.placement_preview("GunTurret", ghost_cell2.x, ghost_cell2.y)
 	var ghost_expected2 := Vector3(
 			float(ghost_preview2.get("anchor_x", 0.0)) + float(ghost_preview2.get("width", 1.0)) * 0.5,
-			0.2,
+			0.02,
 			float(ghost_preview2.get("anchor_y", 0.0)) + float(ghost_preview2.get("height", 1.0)) * 0.5)
 	if ghost_preview2.is_empty() or not ghost_box.visible \
 			or not ghost_box.position.is_equal_approx(ghost_expected2) \
@@ -8780,7 +8885,7 @@ func _run() -> void:
 	# its scoped dark edge and fit while it crosses snowy ground above the card.
 	var armed_status := crossover_main.get("command_status") as Label
 	if armed_status == null \
-			or armed_status.text != "Placing Bunkhouse — left-click to place, right-click or Esc to cancel":
+			or armed_status.text != "Placing Bunkhouse: left-click to place, right-click or Esc to cancel":
 		_fail("armed hint is not the controller's real placement text: %s" % [
 			armed_status.text if armed_status != null else "<missing>"])
 		return
@@ -8915,7 +9020,7 @@ func _run() -> void:
 	if not await _wait_until(func():
 			return int(GrusBridge.command_feedback_revision()) > crossover_attack_revision \
 				and int(GrusBridge.last_reject_code()) == REJECT_NOT_COMBATANT \
-				and str(GrusBridge.command_feedback()).contains("NotCombatant"),
+				and str(GrusBridge.command_feedback()).contains("that unit can't fight"),
 			10.0, "Q armed attack-move crossover feedback did not settle"):
 		return
 
@@ -10037,11 +10142,138 @@ func _run() -> void:
 		_fail(site_capture)
 		return
 
+	# Ghost clarity: arming a Gun Turret shows its painted sprite and the
+	# catalogue range ring immediately; the footprint tint answers validity
+	# (green valid, red blocked) and Esc hides the whole ghost.
+	var gun_turret_button := get_node("Main/HUD/CommandPanel/BuildGrid/GunTurretButton") as Button
+	if not await _arm_defense(main, gun_turret_button, "GunTurret"):
+		return
+	var ghost_root := get_node("Main/PlacementPreview") as Node3D
+	var ghost_footprint := get_node("Main/PlacementPreview/Footprint") as MeshInstance3D
+	var ghost_sprite := get_node("Main/PlacementPreview/Body/Sprite") as Sprite3D
+	var ghost_ring := get_node("Main/PlacementPreview/Body/RangeRing") as MeshInstance3D
+	var ghost_range_label := get_node("Main/PlacementPreview/Body/RangeLabel") as Label3D
+	if not ghost_root.visible or not ghost_footprint.visible:
+		_fail("arming Gun Turret did not show the placement ghost immediately")
+		return
+	# Recenter through the real minimap click so the RC-relative anchor search
+	# runs on a known on-screen framing rather than the previous leg's camera.
+	var ghost_rc_view := _building_view(1)
+	var ghost_minimap := get_node("Main/HUD/Minimap") as Control
+	SmokeHelpers.push_mouse_click(get_tree(), _minimap_click_point(ghost_minimap,
+		Vector2(ghost_rc_view.global_position.x, ghost_rc_view.global_position.z)), MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if not await SmokeHelpers.camera_settled(get_tree(), camera):
+		_fail("the ghost leg's minimap recenter never settled the camera")
+		return
+	var ghost_anchor := SmokeHelpers.ring_anchor("GunTurret", ghost_rc_view,
+		camera, get_node("Main/HUD"))
+	if ghost_anchor.x < 0:
+		_fail("no valid on-screen GunTurret cell for the ghost leg")
+		return
+	var ghost_motion := InputEventMouseMotion.new()
+	ghost_motion.position = camera.unproject_position(
+		Vector3(ghost_anchor.x + 0.25, 0.0, ghost_anchor.y + 0.25))
+	get_tree().root.push_input(ghost_motion)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var valid_ghost_preview: Dictionary = GrusBridge.placement_preview(
+		"GunTurret", ghost_anchor.x, ghost_anchor.y)
+	var ghost_material := ghost_footprint.material_override as StandardMaterial3D
+	if not bool(valid_ghost_preview.get("valid", false)) \
+			or not ghost_footprint.visible or ghost_material == null \
+			or not (ghost_material.albedo_color.g > 0.7 and ghost_material.albedo_color.r < 0.5):
+		_fail("valid GunTurret ghost is not the green footprint: %s" % [
+			ghost_material.albedo_color if ghost_material != null else null])
+		return
+	if not is_equal_approx(ghost_footprint.position.y, 0.02):
+		_fail("placement footprint y is %.3f; expected the flat quad at 0.02" % ghost_footprint.position.y)
+		return
+	var turret_entry: Dictionary = GrusBridge.catalogue_snapshot().get("buildings", {}).get("GunTurret", {})
+	var expected_range := float(turret_entry.get("range", 0.0))
+	var expected_texture := BuildingView.painted_texture_path("GunTurret", "horizontal")
+	if expected_range != 8.0 or expected_texture != "res://assets/structures/painted/gun_turret.png":
+		_fail("catalogue GunTurret ghost data drifted: range=%f texture=%s" % [
+			expected_range, expected_texture])
+		return
+	if ghost_sprite.texture == null \
+			or ghost_sprite.texture.resource_path != expected_texture \
+			or not ghost_sprite.visible \
+			or not is_equal_approx(ghost_sprite.modulate.a, 0.6):
+		_fail("ghost sprite is not the 60%% alpha %s: %s" % [
+			expected_texture,
+			ghost_sprite.texture.resource_path if ghost_sprite.texture != null else "<null>"])
+		return
+	var ring_mesh := ghost_ring.mesh as QuadMesh
+	var ring_radius := 0.0
+	if ring_mesh != null and ghost_ring.visible:
+		ring_radius = ring_mesh.size.x * 0.5 * ghost_ring.scale.x
+	if ring_mesh == null or ring_mesh.orientation != PlaneMesh.FACE_Y \
+			or not (ghost_ring.material_override is ShaderMaterial) \
+			or not ghost_ring.visible \
+			or not is_equal_approx(ring_radius, expected_range) \
+			or not ghost_range_label.visible or ghost_range_label.text != "Range 8":
+		_fail("ghost range ring is not the 8-cell dashed ring labelled Range 8: radius=%f label=%s" % [
+			ring_radius, ghost_range_label.text])
+		return
+	var ghost_blocked_cell := Vector2i(-1, -1)
+	var ghost_blocked_screen := Vector2.ZERO
+	var ghost_hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+	for radius in range(1, 9):
+		for offset in [Vector2i(radius, 0), Vector2i(-radius, 0),
+				Vector2i(0, radius), Vector2i(0, -radius),
+				Vector2i(radius, radius), Vector2i(-radius, radius),
+				Vector2i(radius, -radius), Vector2i(-radius, -radius)]:
+			var candidate: Vector2i = ghost_anchor + offset
+			var candidate_preview: Dictionary = GrusBridge.placement_preview(
+				"GunTurret", candidate.x, candidate.y)
+			if bool(candidate_preview.get("valid", true)):
+				continue
+			var world_point := Vector3(candidate.x + 0.25, 0.0, candidate.y + 0.25)
+			if camera.is_position_behind(world_point):
+				continue
+			var screen := camera.unproject_position(world_point)
+			if not Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size).has_point(screen):
+				continue
+			if ghost_hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(screen)):
+				continue
+			ghost_blocked_cell = candidate
+			ghost_blocked_screen = screen
+			break
+		if ghost_blocked_cell.x >= 0:
+			break
+	if ghost_blocked_cell.x < 0:
+		_fail("no on-screen blocked GunTurret cell for the ghost leg")
+		return
+	ghost_motion = InputEventMouseMotion.new()
+	ghost_motion.position = ghost_blocked_screen
+	get_tree().root.push_input(ghost_motion)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	ghost_material = ghost_footprint.material_override as StandardMaterial3D
+	var blocked_preview: Dictionary = GrusBridge.placement_preview(
+		"GunTurret", ghost_blocked_cell.x, ghost_blocked_cell.y)
+	if bool(blocked_preview.get("valid", true)) \
+			or not (ghost_material.albedo_color.r > 0.8 and ghost_material.albedo_color.g < 0.5):
+		_fail("blocked GunTurret hover is not the red footprint: %s (preview=%s)" % [
+			ghost_material.albedo_color, blocked_preview])
+		return
+	_key_tap(KEY_ESCAPE)
+	if not await _wait_until(func(): return str(main.get("_placement_kind")) == "",
+			10.0, "Esc did not cancel the ghost leg's GunTurret placement"):
+		return
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if ghost_root.visible or ghost_footprint.visible:
+		_fail("Esc left the placement ghost visible: root=%s footprint=%s" % [
+			ghost_root.visible, ghost_footprint.visible])
+		return
+
 	# Each preview is affordable against the current stockpile. Queue one
 	# turret for another worker, then submit the visible-button placement before
 	# the next fixed tick. The first spend makes the second command fail with
 	# InsufficientResources, and the rejected ordinary mode must stay armed.
-	var gun_turret_button := get_node("Main/HUD/CommandPanel/BuildGrid/GunTurretButton") as Button
 	if not await _arm_defense(main, gun_turret_button, "GunTurret"):
 		return
 	var turret_cost := int(building_catalogue.get("GunTurret", {}).get("scrap", 0))
@@ -10080,7 +10312,7 @@ func _run() -> void:
 	if not await _wait_until(
 			func(): return get_tree().get_nodes_in_group("building_views").size() == buildings_before_delayed_reject + 1 \
 				and main.get("_pending_placement_requests").is_empty() \
-				and command_status.text == "Command rejected (InsufficientResources)",
+				and command_status.text == "Can't build there: not enough resources",
 			10.0, "preview-valid GunTurret placement was not retained after authoritative resource rejection"):
 		return
 	if str(main.get("_placement_kind")) != "GunTurret":
@@ -10318,32 +10550,53 @@ func _run() -> void:
 	var pct := floori(live_points / float(target_points) * 100.0)
 	if pct >= 100 or not research_label.text.contains("%d%%" % pct) \
 			or research_label.text.contains("100%") \
-			or not research_label.text.contains("ETA") or research_label.text.ends_with("—"):
+			or research_label.text.ends_with("—"):
 		_fail("research label mis-renders live progress: %s (points=%f)" % [research_label.text, live_points])
 		return
 	# The ETA is a live estimate: the bridge value must shrink as sim time
-	# passes, and the rendered countdown must agree with the snapshot it was
-	# drawn from — a frozen or wrong label cannot hide behind a healthy
-	# bridge field. At 1x ten physics frames move only ~0.17 sim-seconds,
-	# below the label's whole-second ceil() granularity, so the displayed
-	# value may legitimately hold — it must never tick up or drift beyond
-	# one rendered frame of skew plus the label's rounding (±5 s).
+	# passes, and the rendered second line must agree with the snapshot it was
+	# drawn from — the ETA countdown below 5,400 s, the rate line at or above
+	# it. At 1x ten physics frames move only ~0.17 sim-seconds, below the
+	# label's whole-second ceil() granularity, so a displayed countdown may
+	# legitimately hold — it must never tick up or drift beyond one rendered
+	# frame of skew plus the label's rounding (±5 s).
+	var rate_state := live_eta >= 5400.0
 	var label_eta_before := SmokeHelpers.research_label_eta_seconds(research_label.text)
-	if label_eta_before < 0 or absi(label_eta_before - int(ceilf(live_eta))) > 5:
-		_fail("research label ETA does not render the live snapshot: %s (eta=%f)" % [research_label.text, live_eta])
-		return
+	var label_rate_before := SmokeHelpers.research_label_rate_points_per_second(research_label.text)
+	if rate_state:
+		if research_label.text.contains("ETA ") or label_eta_before != -1 \
+				or label_rate_before < 0.0 or absf(label_rate_before - live_rate) > 0.1:
+			_fail("research label rate line does not render the live snapshot: %s (rate=%f)" % [
+				research_label.text, live_rate])
+			return
+	else:
+		if label_eta_before < 0 or absi(label_eta_before - int(ceilf(live_eta))) > 5:
+			_fail("research label ETA does not render the live snapshot: %s (eta=%f)" % [research_label.text, live_eta])
+			return
 	for _frame in 10:
 		await get_tree().physics_frame
 	var eta_after := float(GrusBridge.research_snapshot().get("eta_seconds", -1.0))
+	var rate_after := float(GrusBridge.research_snapshot().get("rate_per_second", -1.0))
 	var label_eta_after := SmokeHelpers.research_label_eta_seconds(research_label.text)
+	var label_rate_after := SmokeHelpers.research_label_rate_points_per_second(research_label.text)
 	if eta_after < 0.0 or eta_after >= live_eta:
 		_fail("research ETA did not decrease over ten sim ticks: %f -> %f" % [live_eta, eta_after])
 		return
-	if label_eta_after < 0 or label_eta_after > label_eta_before \
-			or absi(label_eta_after - int(ceilf(eta_after))) > 5:
-		_fail("research label ETA drifted from the live snapshot: %f -> %f (label %d -> %d)" % [
-			live_eta, eta_after, label_eta_before, label_eta_after])
-		return
+	if eta_after >= 5400.0:
+		if not research_label.text.contains("points/s") \
+				or research_label.text.contains("ETA ") \
+				or label_eta_after != -1 \
+				or label_rate_after < 0.0 or absf(label_rate_after - rate_after) > 0.1:
+			_fail("research label rate line drifted from the live snapshot: %f -> %f (shown %f, eta_shown %d, text=%s)" % [
+				rate_after, live_rate, label_rate_after, label_eta_after,
+				research_label.text.replace("\n", "\\n")])
+			return
+	else:
+		if label_eta_after < 0 or label_eta_after > label_eta_before \
+				or absi(label_eta_after - int(ceilf(eta_after))) > 5:
+			_fail("research label ETA drifted from the live snapshot: %f -> %f (label %d -> %d)" % [
+				live_eta, eta_after, label_eta_before, label_eta_after])
+			return
 
 	# Real input dispatch: recenter the camera on the live Research Center
 	# through the minimap's own click path — the earlier minimap leg left
@@ -10497,7 +10750,7 @@ func _run() -> void:
 		staged_candidates.append("%s: %s" % [candidate, verdict])
 		var accepted := verdict == "Command accepted for %d unit(s)" % staged_ids.size()
 		if attempt_index == 0:
-			first_attempt_rejected = verdict.begins_with("Command rejected") \
+			first_attempt_rejected = verdict.begins_with("Can't do that") \
 				or verdict == "Destination unreachable for %d unit(s)" % staged_ids.size() \
 				or verdict.begins_with("Command: 0 accepted,")
 		if not accepted:
@@ -10675,7 +10928,7 @@ func _run() -> void:
 		# Unaffordable: the existing typed reject, code 8, spends nothing
 		# and banks no point jump.
 		if int(GrusBridge.last_reject_code()) != 8 \
-				or str(GrusBridge.command_feedback()) != "Command rejected (InsufficientResources)":
+				or str(GrusBridge.command_feedback()) != "Can't do that: not enough resources":
 			_fail("unaffordable Analyze did not surface the typed InsufficientResources reject: code=%d feedback=%s" % [int(GrusBridge.last_reject_code()), GrusBridge.command_feedback()])
 			return
 		if crystals_after != crystals_before:
@@ -10718,7 +10971,7 @@ func _run() -> void:
 		return
 	if crystals_before_deselected < analyze_price:
 		if int(GrusBridge.last_reject_code()) != 8 \
-				or str(GrusBridge.command_feedback()) != "Command rejected (InsufficientResources)":
+				or str(GrusBridge.command_feedback()) != "Can't do that: not enough resources":
 			_fail("selection-free zero-Crystal Analyze did not surface code 8: code=%d feedback=%s" % [
 				int(GrusBridge.last_reject_code()), GrusBridge.command_feedback()])
 			return

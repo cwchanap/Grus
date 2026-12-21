@@ -681,13 +681,13 @@ func _place_armed_defense(kind: String, cell: Vector2i, timeout_s: float) -> int
 					kind, cell, placed_id, orphan_preview,
 					GrusBridge.command_feedback()])
 				return -1
-			if feedback != "Command rejected (Occupied)":
+			if not (feedback.begins_with("Can't build there") and feedback.ends_with("is in the way")):
 				_fail("%s placement at %s was rejected: %s" % [kind, cell, feedback])
 				return -1
 		else:
 			var status := str(_main.command_status.text)
 			last_preview = GrusBridge.placement_preview(kind, cell.x, cell.y)
-			if status == ("Placement blocked (code %d)" % REJECT_OCCUPIED):
+			if status.begins_with("Can't build there") and status.ends_with("is in the way"):
 				await get_tree().physics_frame
 				continue
 			if status == "Command accepted":

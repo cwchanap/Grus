@@ -312,7 +312,7 @@ func _run() -> void:
 	get_tree().root.push_input(hover)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	var preview := get_node("Main/PlacementPreview") as MeshInstance3D
+	var preview := get_node("Main/PlacementPreview/Footprint") as MeshInstance3D
 	var armed_generation := int(main.get("_placement_generation"))
 	if str(main.get("_placement_kind")) != "Bunkhouse" \
 			or str(main.get("_menu")) != "city" \

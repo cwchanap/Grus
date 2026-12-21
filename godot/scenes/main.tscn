@@ -1,4 +1,4 @@
-[gd_scene load_steps=16 format=3]
+[gd_scene load_steps=20 format=3]
 
 [ext_resource type="PackedScene" path="res://scenes/battlefield.tscn" id="1_battlefield"]
 [ext_resource type="Script" path="res://scripts/battlefield_controller.gd" id="2_controller"]
@@ -20,14 +20,39 @@
 [ext_resource type="PackedScene" path="res://scenes/story_intro.tscn" id="18_story_intro"]
 [ext_resource type="Script" path="res://scripts/backdrop_drift.gd" id="19_drift"]
 [ext_resource type="PackedScene" path="res://scenes/weather.tscn" id="20_weather"]
+[ext_resource type="Shader" path="res://scripts/placement_range_ring.gdshader" id="21_range_ring"]
 
-[sub_resource type="BoxMesh" id="BoxMesh_placement"]
-size = Vector3(1, 0.4, 1)
+[sub_resource type="QuadMesh" id="QuadMesh_placement"]
+size = Vector2(1, 1)
+orientation = 1
 
 [sub_resource type="StandardMaterial3D" id="Material_placement"]
 resource_local_to_scene = true
 transparency = 1
 albedo_color = Color(0.3, 0.85, 0.3, 0.4)
+
+[sub_resource type="QuadMesh" id="QuadMesh_range_ring"]
+size = Vector2(2, 2)
+orientation = 1
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_range_ring"]
+shader = ExtResource("21_range_ring")
+
+[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_command_status"]
+content_margin_left = 8.0
+content_margin_top = 2.0
+content_margin_right = 8.0
+content_margin_bottom = 2.0
+bg_color = Color(0.03, 0.05, 0.07, 0.88)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.27, 0.35, 0.4, 0.9)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
 
 [sub_resource type="StyleBoxFlat" id="StyleBoxFlat_rc_alert"]
 bg_color = Color(0.17, 0.08, 0.09, 0.92)
@@ -129,10 +154,38 @@ projection = 1
 size = 27.0
 current = true
 
-[node name="PlacementPreview" type="MeshInstance3D" parent="."]
+[node name="PlacementPreview" type="Node3D" parent="."]
 visible = false
-mesh = SubResource("BoxMesh_placement")
+
+[node name="Footprint" type="MeshInstance3D" parent="PlacementPreview"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.02, 0)
+mesh = SubResource("QuadMesh_placement")
 material_override = SubResource("Material_placement")
+
+[node name="Body" type="Node3D" parent="PlacementPreview"]
+
+[node name="Sprite" type="Sprite3D" parent="PlacementPreview/Body"]
+visible = false
+cast_shadow = 0
+modulate = Color(1, 1, 1, 0.6)
+billboard = 0
+shaded = false
+alpha_cut = 0
+
+[node name="RangeRing" type="MeshInstance3D" parent="PlacementPreview/Body"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.03, 0)
+visible = false
+mesh = SubResource("QuadMesh_range_ring")
+material_override = SubResource("ShaderMaterial_range_ring")
+
+[node name="RangeLabel" type="Label3D" parent="PlacementPreview/Body"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.5, 0)
+visible = false
+billboard = 1
+no_depth_test = true
+pixel_size = 0.02
+outline_size = 8
+text = "Range"
 
 [node name="HUD" type="CanvasLayer" parent="."]
 script = ExtResource("5_hud")
@@ -236,6 +289,8 @@ mouse_filter = 2
 theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
 theme_override_constants/outline_size = 3
 theme_override_font_sizes/font_size = 12
+theme_override_styles/normal = SubResource("StyleBoxFlat_command_status")
+vertical_alignment = 1
 text = "ECS bridge initializing…"
 
 [node name="WavePanel" type="Panel" parent="HUD"]
