@@ -1306,6 +1306,10 @@ func _audio_fx_leg() -> bool:
 		return false
 	var far_at := focus + Vector2(radius * 4.0, 0.0)
 	_fx.call("play_cue", cue_id, far_at)
+	if not first.playing or not second.playing:
+		_fail("far combat cue did not leave both voices playing: first=%s second=%s" % [
+			first.playing, second.playing])
+		return false
 	if not is_equal_approx(first.volume_db, table_db):
 		_fail("far combat cue changed the first voice's near volume: %.2f vs %.2f" % [first.volume_db, table_db])
 		return false
@@ -1440,6 +1444,63 @@ func _music_interruption_leg() -> bool:
 	_main.set_process(true)
 	return true
 
+## HPA-1108: a wave_horn arriving during an active prep-to-wave fade must
+## duck the incoming wave track for the horn's length and recover afterward,
+## without disturbing the stopped prep voice's restored table gain.
+func _music_duck_fade_leg() -> bool:
+	_main.set_process(false)
+	_fx.call("clear_all")
+	var prep := _music_voice("prep_theme")
+	var wave := _music_voice("wave_theme")
+	if prep == null or wave == null:
+		return _music_failure("music voices are missing for the duck-during-fade leg")
+	var prep_table := _table_db("prep_theme")
+	var wave_table := _table_db("wave_theme")
+	_fx.call("set_music", "Playing", 0)
+	if not prep.playing or wave.playing or str(_fx.get("_music_target")) != "prep_theme":
+		return _music_failure("prep_theme did not start before the duck-during-fade leg")
+	_fx.call("set_music", "Playing", 1)
+	var fade = _fx.get("_music_fade")
+	if fade == null or not (fade as Tween).is_valid() or wave.playing:
+		return _music_failure("prep-to-wave fade did not start for the duck-during-fade leg")
+	await get_tree().create_timer(0.8, true, false, true).timeout
+	if wave.playing or not prep.playing or not (fade as Tween).is_valid():
+		return _music_failure("prep-to-wave fade was not active 0.8 s in for the horn probe")
+	_fx.call("play_cue", "wave_horn")
+	if _fx.get("_music_duck") == null:
+		return _music_failure("wave_horn during a fade created no duck tween")
+	if not await _wait_until(func(): return wave.playing and not prep.playing, 5.0,
+			"horn during fade never completed the prep-to-wave handoff"):
+		_main.set_process(true)
+		return false
+	var ducked_wave_db := wave_table - float(CombatFxScript.MUSIC_DUCK_DB)
+	if not is_equal_approx(wave.volume_db, ducked_wave_db):
+		return _music_failure("incoming wave_theme did not start ducked during the horn: %.2f vs %.2f" % [
+			wave.volume_db, ducked_wave_db])
+	if not is_equal_approx(prep.volume_db, prep_table):
+		return _music_failure("stopped prep_theme was left at %.2f dB instead of its table %.2f dB" % [
+			prep.volume_db, prep_table])
+	await get_tree().create_timer(0.4, true, false, true).timeout
+	if not is_equal_approx(wave.volume_db, ducked_wave_db) \
+			or not is_equal_approx(prep.volume_db, prep_table):
+		return _music_failure("horn duck did not hold on wave or disturbed stopped prep: wave=%.2f prep=%.2f" % [
+			wave.volume_db, prep.volume_db])
+	if not await _wait_until(func():
+			return is_equal_approx(wave.volume_db, wave_table) \
+				and _fx.get("_music_duck") == null,
+			5.0, "horn duck on the incoming wave track never recovered to table volume"):
+		_main.set_process(true)
+		return false
+	await get_tree().create_timer(0.2, true, false, true).timeout
+	if not is_equal_approx(prep.volume_db, prep_table):
+		return _music_failure("duck recovery disturbed the stopped prep voice: %.2f vs %.2f" % [
+			prep.volume_db, prep_table])
+	if not wave.playing or not is_equal_approx(wave.volume_db, wave_table):
+		return _music_failure("wave_theme did not finish at table volume after the horn recovery")
+	_fx.call("clear_all")
+	_main.set_process(true)
+	return true
+
 ## HPA-1208: the intro plays on every new game, so START on the fresh Start
 ## screen after a Result -> Restart opens it again. A smoke scene bypasses the
 ## intro by default (the main smoke covers the first START), so this turns the
@@ -1566,6 +1627,8 @@ func _run() -> void:
 	if not await _audio_fx_leg():
 		return
 	if not await _music_interruption_leg():
+		return
+	if not await _music_duck_fade_leg():
 		return
 	# The fresh fog snapshot's revealed boundary on the future North lane
 	# (the live North Gate's column): the pre-scout band the spawn reveal
