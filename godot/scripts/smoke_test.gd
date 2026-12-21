@@ -61,6 +61,78 @@ func _fail(message: String) -> void:
 	push_error(message)
 	get_tree().quit(1)
 
+## Focused unit check of the §6 Wall/Gate neighbour shape rule: straight
+## E/W and N/S runs, corner, T-junction, lone wall, and E/W and N/S Gates.
+func _wall_shape_rule_error() -> String:
+	var controller := load("res://scripts/battlefield_controller.gd")
+	var cases: Array[Dictionary] = [
+		{"label": "straight E/W run", "kind": "Wall", "cell": Vector2i(0, 0),
+			"cells": {Vector2i(-1, 0): "Wall", Vector2i(0, 0): "Wall", Vector2i(1, 0): "Wall"},
+			"expected": "horizontal"},
+		{"label": "straight N/S run", "kind": "Wall", "cell": Vector2i(0, 0),
+			"cells": {Vector2i(0, -1): "Wall", Vector2i(0, 0): "Wall", Vector2i(0, 1): "Wall"},
+			"expected": "vertical"},
+		{"label": "corner", "kind": "Wall", "cell": Vector2i(0, 0),
+			"cells": {Vector2i(0, 0): "Wall", Vector2i(1, 0): "Wall", Vector2i(0, -1): "Wall"},
+			"expected": "corner"},
+		{"label": "T-junction", "kind": "Wall", "cell": Vector2i(0, 0),
+			"cells": {Vector2i(0, 0): "Wall", Vector2i(-1, 0): "Wall", Vector2i(1, 0): "Wall", Vector2i(0, -1): "Wall"},
+			"expected": "corner"},
+		{"label": "lone wall", "kind": "Wall", "cell": Vector2i(0, 0),
+			"cells": {Vector2i(0, 0): "Wall"}, "expected": "corner"},
+		{"label": "E/W gate", "kind": "Gate", "cell": Vector2i(0, 0),
+			"cells": {Vector2i(-1, 0): "Wall", Vector2i(0, 0): "Gate", Vector2i(1, 0): "Wall"},
+			"expected": "horizontal"},
+		{"label": "N/S gate", "kind": "Gate", "cell": Vector2i(0, 0),
+			"cells": {Vector2i(0, -1): "Wall", Vector2i(0, 0): "Gate", Vector2i(0, 1): "Wall"},
+			"expected": "vertical"},
+	]
+	for case in cases:
+		var cell: Vector2i = case["cell"]
+		var cells: Dictionary = case["cells"]
+		var actual: String = controller.wall_shape_for(str(case["kind"]), cell, cells)
+		if actual != str(case["expected"]):
+			return "%s shape rule returned %s, expected %s" % [
+				str(case["label"]), actual, str(case["expected"])]
+	return ""
+
+## Restart check: the reseeded ring's live Wall/Gate views must again carry
+## the shapes the neighbour rule assigns, with vertical Walls and corners.
+func _ring_shape_error() -> String:
+	var controller := load("res://scripts/battlefield_controller.gd")
+	var structures := {}
+	var views := {}
+	for node in get_tree().get_nodes_in_group("building_views"):
+		var kind := str(node.get_meta("building_kind", ""))
+		if kind != "Wall" and kind != "Gate":
+			continue
+		var view := node as Node3D
+		if view == null:
+			continue
+		var cell := Vector2i(int(view.global_position.x), int(view.global_position.z))
+		structures[cell] = kind
+		views[cell] = view
+	if structures.size() != SmokeHelpers.survival_building_count() - 1:
+		return "ring Wall/Gate view count %d != %d" % [
+			structures.size(), SmokeHelpers.survival_building_count() - 1]
+	var vertical_walls := 0
+	var corners := 0
+	for cell in structures:
+		var kind := str(structures[cell])
+		var view: Node3D = views[cell]
+		var expected: String = controller.wall_shape_for(kind, cell, structures)
+		var actual := str(view.get("wall_shape"))
+		if actual != expected:
+			return "%s at %s has shape %s, expected %s" % [
+				kind, str(cell), actual, expected]
+		if kind == "Wall" and actual == "vertical":
+			vertical_walls += 1
+		if actual == "corner":
+			corners += 1
+	if vertical_walls == 0 or corners == 0:
+		return "ring shapes missing: vertical_walls=%d corners=%d" % [vertical_walls, corners]
+	return ""
+
 ## The pinned RichTextLabel parser turns each cue's `alt="..."` into the
 ## ROLE_IMAGE accessibility name; the shared checker reads the exact BBCode
 ## the engine parses. Covers every image tag, not only the four expected cues.
@@ -3153,77 +3225,12 @@ func _has_visible_icon(root: Node, resource_path: String) -> bool:
 			return true
 	return false
 
-## Structure import check (HPA-291, narrowed to the retained Wall/Gate
-## GLBs by HPA-697): the PackedScene must load and instantiate a nonempty
-## mesh, carry no gameplay nodes, sit inside the normalized ±0.5 footprint
-## with a grounded base, and resolve its diffuse texture from the committed
-## res://assets/structures/ PNG. The GLB itself must carry each image as
-## exactly one source — a committed-texture uri, never an embedded
-## bufferView — or Godot's importer warns.
-func _assert_structure_import(path: String) -> bool:
-	if not ResourceLoader.exists(path):
-		_fail("structure import is missing: %s" % path)
-		return false
-	var packed := load(path) as PackedScene
-	if packed == null:
-		_fail("structure import did not load as a PackedScene: %s" % path)
-		return false
-	var model := packed.instantiate() as Node3D
-	if model == null:
-		_fail("structure import did not instantiate a Node3D: %s" % path)
-		return false
-	# A detached node has no global transform — park it in the tree at the
-	# origin so _art_bounds sees the same space the live view would.
-	add_child(model)
-	var foreign := _foreign_nodes(model)
-	if not foreign.is_empty():
-		_fail("%s imported gameplay nodes: %s" % [path, foreign])
-		return false
-	var meshes := model.find_children("*", "MeshInstance3D", true, false)
-	if meshes.is_empty():
-		_fail("%s imported no meshes" % path)
-		return false
-	var bounds := _art_bounds(model)
-	if bounds.size.length() < 0.1 or bounds.position.x < -0.51 or bounds.end.x > 0.51 \
-			or bounds.position.z < -0.51 or bounds.end.z > 0.51 or bounds.position.y < -0.01:
-		_fail("%s art escapes the normalized footprint: %s" % [path, bounds])
-		return false
-	if bounds.position.y > 0.01:
-		_fail("%s art floats %.4f above the ground plane" % [path, bounds.position.y])
-		return false
-	for node in meshes:
-		var mesh := node as MeshInstance3D
-		if mesh.mesh == null or mesh.mesh.get_surface_count() == 0:
-			_fail("%s imported an empty mesh" % path)
-			return false
-		for surface in mesh.mesh.get_surface_count():
-			var material := mesh.get_active_material(surface) as StandardMaterial3D
-			var texture := material.albedo_texture if material != null else null
-			if texture == null or not texture.resource_path.begins_with("res://assets/structures/"):
-				_fail("%s mesh material does not resolve a committed structures texture: %s" % [
-					path, texture.resource_path if texture != null else "missing"])
-				return false
-			if not material.vertex_color_use_as_albedo:
-				_fail("%s mesh surface %d does not use its vertex colors as albedo" % [path, surface])
-				return false
-	# Raw GLB source bytes exist only under an editor binary: an export
-	# remaps the .glb to its imported PackedScene inside the PCK, where
-	# FileAccess can no longer read the original file. OS.has_feature
-	# ("editor") is true for any project run by an editor binary — the
-	# case for every source smoke — and false in exported templates;
-	# Engine.is_editor_hint() cannot distinguish because this scene does
-	# not run inside the editor.
-	if OS.has_feature("editor") and not _assert_structure_source(path):
-		return false
-	model.free()
-	return true
-
 ## Painted-texture import check (HPA-697): the runtime texture must load
 ## with generated mipmaps, an alpha channel, and a CPU-readable uncompressed
 ## (lossless) image, and — under an editor binary, where raw sources are
 ## readable — base-mip pixels byte-identical to the committed PNG. Exports
-## remap textures into the PCK, so the source half is gated like the GLB
-## byte audit below.
+## remap textures into the PCK, so the source half is gated on the editor
+## binary.
 func _assert_painted_import(path: String) -> bool:
 	if not ResourceLoader.exists(path):
 		_fail("painted texture import is missing: %s" % path)
@@ -3254,223 +3261,13 @@ func _assert_painted_import(path: String) -> bool:
 			return false
 	return true
 
-## Source-byte half of _assert_structure_import, reachable only under an
-## editor binary (see the call-site gate): parses the committed GLB's own
-## header and JSON chunk. A packaged build never reaches this — the PCK
-## holds the imported PackedScene the runtime checks above exercise.
-func _assert_structure_source(path: String) -> bool:
-	var glb := FileAccess.open(path, FileAccess.READ)
-	if glb == null or glb.get_32() != 0x46546C67:
-		_fail("%s is not a binary glTF" % path)
-		return false
-	glb.get_32()
-	glb.get_32()
-	var json_length := glb.get_32()
-	if glb.get_32() != 0x4E4F534A:
-		_fail("%s first glTF chunk is not JSON" % path)
-		return false
-	var gltf: Variant = JSON.parse_string(glb.get_buffer(json_length).get_string_from_utf8())
-	if gltf == null:
-		_fail("%s glTF JSON chunk did not parse" % path)
-		return false
-	for image in (gltf as Dictionary).get("images", []):
-		var has_uri := (image as Dictionary).has("uri")
-		if has_uri == (image as Dictionary).has("bufferView"):
-			_fail("%s image must carry exactly one source: %s" % [path, image])
-			return false
-		var texture_path := path.get_base_dir().path_join(str((image as Dictionary).get("uri", "")))
-		if has_uri and (not texture_path.begins_with("res://assets/structures/") \
-				or not FileAccess.file_exists(texture_path)):
-			_fail("%s image uri does not resolve a committed structures texture: %s" % [path, texture_path])
-			return false
-	return true
-
-func _mesh_triangles(model: Node3D) -> Array:
-	var tool := MeshDataTool.new()
-	var triangles := []
-	for node in model.find_children("*", "MeshInstance3D", true, false):
-		var mesh_node := node as MeshInstance3D
-		if mesh_node == null or mesh_node.mesh == null:
-			continue
-		var to_model: Transform3D = model.global_transform.affine_inverse() * mesh_node.global_transform
-		for surface in mesh_node.mesh.get_surface_count():
-			if tool.create_from_surface(mesh_node.mesh, surface) != OK:
-				return []
-			for face in tool.get_face_count():
-				var triangle := AABB(to_model * tool.get_vertex(tool.get_face_vertex(face, 0)), Vector3.ZERO)
-				triangle = triangle.expand(to_model * tool.get_vertex(tool.get_face_vertex(face, 1)))
-				triangle = triangle.expand(to_model * tool.get_vertex(tool.get_face_vertex(face, 2)))
-				triangles.append(triangle)
-	return triangles
-
-func _assert_gate_corridor(path: String) -> bool:
-	var packed := load(path) as PackedScene
-	var model := packed.instantiate() as Node3D if packed != null else null
-	if model == null:
-		_fail("gate import did not instantiate: %s" % path)
-		return false
-	add_child(model)
-	var corridors := [
-		AABB(Vector3(-0.5, 0.085, -0.42), Vector3(1.0, 0.915, 0.84)),
-		AABB(Vector3(-0.42, 0.085, -0.5), Vector3(0.84, 0.915, 1.0)),
-	]
-	var triangles := _mesh_triangles(model)
-	if triangles.is_empty():
-		_fail("gate import yielded no readable mesh triangles: %s" % path)
-		return false
-	for triangle in triangles:
-		for corridor in corridors:
-			if corridor.intersects(triangle):
-				_fail("gate traversal corridor blocked: %s in %s" % [triangle, corridor])
-				return false
-	model.free()
-	return true
-
-func _elevated_reach(triangles: Array, start: AABB, goal: AABB) -> bool:
-	var queue := []
-	var visited := {}
-	for i in triangles.size():
-		if triangles[i].intersects(start):
-			queue.append(i)
-			visited[i] = true
-	while not queue.is_empty():
-		var i: int = queue.pop_back()
-		var triangle: AABB = triangles[i]
-		if triangle.intersects(goal):
-			return true
-		for j in triangles.size():
-			if not visited.has(j) and triangle.intersects(triangles[j]):
-				visited[j] = true
-				queue.append(j)
-	return false
-
-func _assert_wall_gate_contact(wall_path: String, gate_path: String) -> bool:
-	var edge_spans := {}
-	var triangles := {}
-	for path in [wall_path, gate_path]:
-		var packed := load(path) as PackedScene
-		var model := packed.instantiate() as Node3D if packed != null else null
-		if model == null:
-			_fail("structure import did not instantiate: %s" % path)
-			return false
-		add_child(model)
-		triangles[path] = _mesh_triangles(model)
-		var spans := {"x+": [], "x-": [], "z+": [], "z-": []}
-		for triangle in triangles[path]:
-			if triangle.end.y <= 0.085:
-				continue
-			if absf(triangle.end.x - 0.5) < 0.001:
-				spans["x+"].append(Vector4(triangle.position.z, triangle.end.z, triangle.position.y, triangle.end.y))
-			if absf(triangle.position.x + 0.5) < 0.001:
-				spans["x-"].append(Vector4(triangle.position.z, triangle.end.z, triangle.position.y, triangle.end.y))
-			if absf(triangle.end.z - 0.5) < 0.001:
-				spans["z+"].append(Vector4(triangle.position.x, triangle.end.x, triangle.position.y, triangle.end.y))
-			if absf(triangle.position.z + 0.5) < 0.001:
-				spans["z-"].append(Vector4(triangle.position.x, triangle.end.x, triangle.position.y, triangle.end.y))
-		model.free()
-		edge_spans[path] = spans
-	for edge in ["x+", "x-", "z+", "z-"]:
-		var contact := false
-		for wall_span in edge_spans[wall_path][edge]:
-			for gate_span in edge_spans[gate_path][edge]:
-				var lateral := minf(wall_span.y, gate_span.y) - maxf(wall_span.x, gate_span.x)
-				var vertical := minf(wall_span.w, gate_span.w) - maxf(0.085, maxf(wall_span.z, gate_span.z))
-				if lateral > 0.0 and vertical > 0.0:
-					contact = true
-		if not contact:
-			_fail("wall and gate share no elevated edge contact on edge %s" % edge)
-			return false
-	var band := AABB(Vector3(-0.17, 0.2, -0.17), Vector3(0.34, 0.2, 0.34))
-	var elevated := []
-	for triangle in triangles[wall_path]:
-		if triangle.end.y > 0.085:
-			elevated.append(triangle.grow(0.001))
-	for corner in [Vector2(0.4, 0.4), Vector2(0.4, -0.5), Vector2(-0.5, 0.4), Vector2(-0.5, -0.5)]:
-		var anchor := AABB(Vector3(corner.x, 0.085, corner.y), Vector3(0.1, 0.915, 0.1))
-		if not _elevated_reach(elevated, anchor, band):
-			_fail("wall corner %s has no continuous elevated path to the central band" % corner)
-			return false
-	return true
-
-func _seam_spans(triangles: Array, axis: String, plane: float, from_below: bool) -> Array:
-	var spans := []
-	for triangle in triangles:
-		if triangle.end.y <= 0.085:
-			continue
-		if axis == "x":
-			if from_below and absf(triangle.end.x - plane) < 0.001:
-				spans.append(Vector4(triangle.position.z, triangle.end.z, triangle.position.y, triangle.end.y))
-			if not from_below and absf(triangle.position.x - plane) < 0.001:
-				spans.append(Vector4(triangle.position.z, triangle.end.z, triangle.position.y, triangle.end.y))
-		else:
-			if from_below and absf(triangle.end.z - plane) < 0.001:
-				spans.append(Vector4(triangle.position.x, triangle.end.x, triangle.position.y, triangle.end.y))
-			if not from_below and absf(triangle.position.z - plane) < 0.001:
-				spans.append(Vector4(triangle.position.x, triangle.end.x, triangle.position.y, triangle.end.y))
-	return spans
-
-func _spans_touch(below_spans: Array, above_spans: Array) -> bool:
-	for below in below_spans:
-		for above in above_spans:
-			var lateral := minf(below.y, above.y) - maxf(below.x, above.x)
-			var vertical := minf(below.w, above.w) - maxf(0.085, maxf(below.z, above.z))
-			if lateral > 0.0 and vertical > 0.0:
-				return true
-	return false
-
-func _assert_wall_gate_run(view_scene: PackedScene) -> bool:
-	var catalogue: Dictionary = GrusBridge.catalogue_snapshot().get("buildings", {})
-	for axis in ["x", "z"]:
-		var views: Array[Node3D] = []
-		var cursor := 0.0
-		var seams := []
-		for index in 3:
-			var kind := "Gate" if index == 1 else "Wall"
-			var spec: Dictionary = catalogue.get(kind, {})
-			var wide := float(spec.get("width", 0))
-			var tall := float(spec.get("height", 0))
-			if wide <= 0.0 or tall <= 0.0:
-				_fail("catalogue exposes no %s footprint for the live run" % kind)
-				return false
-			var view := view_scene.instantiate() as Node3D
-			view.set_meta("building_kind", kind)
-			var along := cursor + (wide if axis == "x" else tall) * 0.5
-			view.scale = Vector3(wide, 1.0, tall)
-			if axis == "x":
-				view.position = Vector3(along, 0.0, 0.5)
-			else:
-				view.position = Vector3(8.5, 0.0, along)
-			cursor += wide if axis == "x" else tall
-			seams.append(cursor)
-			add_child(view)
-			views.append(view)
-		await get_tree().process_frame
-		var triangles := []
-		for view in views:
-			view.set_state(true, false, 1.0, false)
-			var run_triangles := SmokeHelpers.world_triangles(view)
-			if run_triangles.is_empty():
-				_fail("live %s view produced no mesh triangles for the %s-axis run" % [
-					view.get_meta("building_kind", "?"), axis])
-				return false
-			triangles.append(run_triangles)
-		for seam in 2:
-			if not _spans_touch(
-					_seam_spans(triangles[seam], axis, seams[seam], true),
-					_seam_spans(triangles[seam + 1], axis, seams[seam], false)):
-				_fail("live Wall-Gate-Wall run has no elevated contact across the %s=%.1f seam" % [axis, seams[seam]])
-				return false
-		for view in views:
-			view.free()
-	return true
-
 func _roof_pick_point(view: Node3D, camera: Camera3D, viewport_size: Vector2, main: Node) -> Vector2:
 	var model := view.get_node_or_null("Model") as Node3D
 	if model == null:
 		return Vector2.INF
 	var screen_center := camera.unproject_position(view.global_position)
 	# Painted kinds sample opaque artwork texels through the live sprite
-	# transform instead of GLB roof faces; retained Wall/Gate GLBs keep the
+	# transform instead of roof faces; the sprite-less placeholder keeps the
 	# mesh triangle scan below.
 	var sprites := model.find_children("*", "Sprite3D", true, false)
 	if not sprites.is_empty():
@@ -3524,8 +3321,8 @@ func _roof_pick_point(view: Node3D, camera: Camera3D, viewport_size: Vector2, ma
 	return Vector2.INF
 
 ## Painted-silhouette pick points (HPA-697): project opaque artwork texels
-## on a coarse grid through the live sprite transform, keeping the GLB
-## roof path's guards — inside the viewport, beyond the legacy center
+## on a coarse grid through the live sprite transform, keeping the
+## roof-path guards — inside the viewport, beyond the legacy center
 ## radius, no unit on the point, and the alpha-aware building picker must
 ## resolve the point to this view. Farthest valid point wins.
 func _sprite_pick_point(view: Node3D, sprite: Sprite3D, camera: Camera3D, viewport_size: Vector2, main: Node) -> Vector2:
@@ -3565,8 +3362,8 @@ func _radius_steal_pick_point(view: Node3D, neighbor: Node3D, camera: Camera3D, 
 	var neighbor_screen := camera.unproject_position(neighbor.global_position)
 	var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
 	# Painted kinds: opaque texel samples on the live sprite plane carry the
-	# same rect/HUD/unit/margin guards; retained Wall/Gate GLBs keep the
-	# upward roof-face interior-point scan below.
+	# same rect/HUD/unit/margin guards; the sprite-less placeholder keeps
+	# the upward roof-face interior-point scan below.
 	var sprites := model.find_children("*", "Sprite3D", true, false)
 	if not sprites.is_empty():
 		var view_script: Script = view.get_script()
@@ -4651,6 +4448,10 @@ func _run() -> void:
 	# at the top of this script — remaining time, never a fresh per-leg
 	# allowance (see _smoke_deadline_msec).
 	var smoke_deadline := _smoke_deadline_msec
+	var shape_rule_error := _wall_shape_rule_error()
+	if not shape_rule_error.is_empty():
+		_fail(shape_rule_error)
+		return
 	if not _assert_frostline_assets():
 		return
 	if not _assert_action_icon_paths(get_node("Main") as Node3D):
@@ -5889,7 +5690,10 @@ func _run() -> void:
 			camera.size, camera.global_transform])
 		return
 
-	# Imported art must stay inside the simulation's blocked rectangles.
+	# Painted ruin sprites cover the simulation's blocked rectangles: one
+	# un-scaled ruin node per rect (scale 1, because the sprite itself is
+	# laid out at the rect's size), carrying exactly one Sprite3D whose quad
+	# width equals the rect's cell width.
 	var ruin_rects: PackedInt32Array = GrusBridge.obstacle_rects()
 	if ruin_rects.is_empty() or ruin_rects.size() % 4 != 0:
 		_fail("obstacle_rects payload is malformed: %s" % [ruin_rects])
@@ -5899,32 +5703,39 @@ func _run() -> void:
 	if ruins_root.get_child_count() != ruin_count:
 		_fail("rendered ruin count %d != bridge payload %d" % [ruins_root.get_child_count(), ruin_count])
 		return
+	var ruin_textures := [
+		"res://assets/structures/painted/ruin_collapsed_building.png",
+		"res://assets/structures/painted/ruin_wrecked_vehicle.png",
+		"res://assets/structures/painted/ruin_frozen_debris.png",
+	]
 	for i in ruin_count:
 		var min_cell := Vector2i(ruin_rects[i * 4], ruin_rects[i * 4 + 1])
 		var max_cell := Vector2i(ruin_rects[i * 4 + 2], ruin_rects[i * 4 + 3])
 		var cells := max_cell - min_cell + Vector2i.ONE
 		var ruin := ruins_root.get_node("Ruin%d" % i) as Node3D
-		if not ruin.scene_file_path.ends_with(".glb"):
-			_fail("ruin %d is not imported glTF art" % i)
-			return
 		var foreign := _foreign_nodes(ruin)
 		if not foreign.is_empty():
 			_fail("ruin %d art imported gameplay nodes: %s" % [i, foreign])
 			return
-		var bounds := _art_bounds(ruin)
-		var world_bounds: AABB = ruin.global_transform * bounds
+		var ruin_sprites := ruin.find_children("*", "Sprite3D", true, false)
+		if ruin_sprites.size() != 1:
+			_fail("ruin %d carries %d Sprite3D nodes (expected one painted ruin sprite)" % [
+				i, ruin_sprites.size()])
+			return
+		var ruin_sprite := ruin_sprites[0] as Sprite3D
+		var ruin_path := ruin_sprite.texture.resource_path if ruin_sprite.texture != null else ""
+		if ruin_path != ruin_textures[i % ruin_textures.size()]:
+			_fail("ruin %d texture %s != cycled %s" % [i, ruin_path, ruin_textures[i % ruin_textures.size()]])
+			return
 		var want_center := Vector3(min_cell.x + cells.x * 0.5, 0.0, min_cell.y + cells.y * 0.5)
-		var bounds_center := world_bounds.get_center()
-		# Art covers the blocked rect exactly: same footprint size and
-		# center, no under-coverage that would render blocked cells open.
-		if ruin.global_position != want_center or bounds.size.length() < 0.1 \
-				or absf(world_bounds.size.x - cells.x) > 0.01 \
-				or absf(world_bounds.size.z - cells.y) > 0.01 \
-				or absf(bounds_center.x - want_center.x) > 0.01 \
-				or absf(bounds_center.z - want_center.z) > 0.01 \
-				or world_bounds.position.y < -0.01 or world_bounds.end.y > 2.01:
-			_fail("ruin %d art does not exactly cover its %dx%d bridge footprint: bounds %s" % [
-				i, cells.x, cells.y, world_bounds])
+		var quad_width := ruin_sprite.pixel_size * float(ruin_sprite.texture.get_width())
+		if not ruin.scale.is_equal_approx(Vector3.ONE):
+			_fail("ruin %d node scale %s != 1 (the sprite itself is sized to the rect)" % [i, ruin.scale])
+			return
+		if ruin.global_position != want_center \
+				or not is_equal_approx(quad_width, float(cells.x)):
+			_fail("ruin %d sprite does not cover its %dx%d bridge footprint: center=%s want=%s quad_width=%.3f" % [
+				i, cells.x, cells.y, ruin.global_position, want_center, quad_width])
 			return
 	var ground := get_node("Main/Battlefield/Ground") as MeshInstance3D
 	if ground.material_override.albedo_texture == null:
@@ -5961,11 +5772,11 @@ func _run() -> void:
 			_fail("resource %s art extends outside its gather cell: %s" % [kind, bounds])
 			return
 
-	# HPA-291 catalogue structure imports: every kind's GLB sits at the
-	# same to_snake_case-derived path building_view.gd resolves, so the
-	# hookup probe below proves the site -> finished swap even for kinds
-	# this short run never builds. The generic site is checked separately
-	# as the only non-catalogue asset.
+	# HPA-291/HPA-697 catalogue structure imports: every painted kind's PNG
+	# sits at the path building_view.gd resolves, so the hookup probe below
+	# proves the site -> finished swap even for kinds this short run never
+	# builds. The generic site is checked separately as the only
+	# non-catalogue asset.
 	var building_view_scene := load("res://scenes/building_view.tscn") as PackedScene
 	var retry_view := building_view_scene.instantiate() as Node3D
 	retry_view.set_script(RetryBuildingView)
@@ -6003,21 +5814,17 @@ func _run() -> void:
 		_fail("a successful completion push did not finish the pending initial attachment")
 		return
 	pending_view.free()
-	# HPA-697 painted-texture imports: every non-Wall/Gate catalogue kind's
-	# PNG sits at the same to_snake_case-derived path building_view.gd
-	# resolves, audited for mipmaps, alpha, lossless CPU-readable pixels and
-	# source identity; Wall/Gate keep their GLB import checks. The shared
-	# site texture is the only non-catalogue art.
+	# HPA-697/HPA-1108 painted-texture imports: every catalogue kind's PNG
+	# sits at the path building_view.gd resolves — Wall/Gate default to their
+	# horizontal sheet — audited for mipmaps, alpha, lossless CPU-readable
+	# pixels and source identity. The shared site texture is the only
+	# non-catalogue art.
 	if not _assert_painted_import("res://assets/structures/painted/construction_site.png"):
 		return
 	for kind in GrusBridge.catalogue_snapshot().get("buildings", {}):
 		var kind_name := str(kind)
-		if kind_name == "Wall" or kind_name == "Gate":
-			if not _assert_structure_import("res://assets/structures/%s.glb" % kind_name.to_snake_case()):
-				return
-		else:
-			if not _assert_painted_import("res://assets/structures/painted/%s.png" % kind_name.to_snake_case()):
-				return
+		if not _assert_painted_import(BuildingView.painted_texture_path(kind_name)):
+			return
 		var hookup_view := building_view_scene.instantiate() as Node3D
 		hookup_view.set_meta("building_kind", kind_name)
 		add_child(hookup_view)
@@ -6174,17 +5981,24 @@ func _run() -> void:
 			lance_probe.free()
 			return
 	lance_probe.free()
-	if not _assert_structure_import("res://assets/structures/wall.glb") \
-			or not _assert_structure_import("res://assets/structures/gate.glb"):
-		return
-	if not _assert_gate_corridor("res://assets/structures/gate.glb"):
-		return
-	if not _assert_wall_gate_contact("res://assets/structures/wall.glb", "res://assets/structures/gate.glb"):
-		return
-	if not await _assert_wall_gate_run(building_view_scene):
-		return
+	# HPA-1105/HPA-1108 painted Wall, Gate, lost-Gate and ruin sprites: all
+	# nine directional/mark/prop PNGs load with the same mipmap, alpha,
+	# lossless CPU-readable and source-identity contract as the building art.
+	for path in [
+		"res://assets/structures/painted/wall_horizontal.png",
+		"res://assets/structures/painted/wall_vertical.png",
+		"res://assets/structures/painted/wall_corner.png",
+		"res://assets/structures/painted/gate_horizontal.png",
+		"res://assets/structures/painted/gate_vertical.png",
+		"res://assets/structures/painted/gate_destroyed.png",
+		"res://assets/structures/painted/ruin_collapsed_building.png",
+		"res://assets/structures/painted/ruin_wrecked_vehicle.png",
+		"res://assets/structures/painted/ruin_frozen_debris.png",
+	]:
+		if not _assert_painted_import(path):
+			return
 	# The audit marker only means the checks passed, so it prints after the
-	# last one — a bad PNG or GLB must never produce it before the fail.
+	# last one — a bad PNG must never produce it before the fail.
 	print("SMOKE_STRUCTURE_AUDIT source_bytes=%s" % ("editor" if OS.has_feature("editor") else "skipped_packaged"))
 
 	# The view contract behind the live journeys: a state pushed before the
@@ -6612,11 +6426,15 @@ func _run() -> void:
 	if not await _run_staged_construction_probe(building_view_scene, "Barracks",
 			barracks_anchor, camera, viewport_size, depot_hud_rects):
 		return
-	# HPA-1206 non-goal: Wall and Gate keep the site sprite while unfinished
-	# and swap straight to their retained GLB with no rising sprite or fade.
+	# HPA-1108 painted Wall/Gate construction probe: unfinished sites show the
+	# shared SiteSprite plus a shape-textured RiseSprite; a mid-rise
+	# set_wall_shape swaps the sheet in place without replacing Model or
+	# losing the rise clip; completion settles on the painted sprite and
+	# cleans up its fading site.
 	for structure_kind in ["Wall", "Gate"]:
 		var structure_probe := building_view_scene.instantiate() as Node3D
 		structure_probe.set_meta("building_kind", structure_kind)
+		structure_probe.set_state(false, false, 0.35, false)
 		add_child(structure_probe)
 		var structure_site_model := structure_probe.get_node_or_null("Model") as Node3D
 		for _frame in 4:
@@ -6625,22 +6443,61 @@ func _run() -> void:
 			await get_tree().process_frame
 			structure_site_model = structure_probe.get_node_or_null("Model") as Node3D
 		var structure_site_error := SmokeHelpers.building_model_error(structure_probe, structure_kind, false)
+		var structure_site: Sprite3D = null
+		var structure_rise: Sprite3D = null
+		if structure_site_model != null:
+			structure_site = structure_site_model.get_node_or_null("SiteSprite") as Sprite3D
+			structure_rise = structure_site_model.get_node_or_null("RiseSprite") as Sprite3D
+		var horizontal_path := BuildingView.painted_texture_path(structure_kind, "horizontal")
 		if structure_site_model == null or structure_probe.is_processing() \
-				or not structure_site_error.is_empty() \
-				or structure_site_model.get_node_or_null("RiseSprite") != null:
-			_fail("%s unfinished view must show only the shared site sprite: %s" % [
-				structure_kind, structure_site_error])
+				or not structure_site_error.is_empty() or structure_site == null \
+				or structure_rise == null or not structure_rise.visible \
+				or structure_rise.texture == null \
+				or structure_rise.texture.resource_path != horizontal_path:
+			_fail("%s unfinished view must show SiteSprite plus its horizontal RiseSprite: %s site=%s rise=%s rise_visible=%s path=%s processing=%s" % [
+				structure_kind, structure_site_error, str(structure_site), str(structure_rise),
+				str(structure_rise.visible) if structure_rise != null else "missing",
+				structure_rise.texture.resource_path if structure_rise != null and structure_rise.texture != null else "missing",
+				str(structure_probe.is_processing())])
+			structure_probe.free()
+			return
+		structure_probe.call("set_wall_shape", "vertical")
+		var structure_shape_error := SmokeHelpers.building_model_error(structure_probe, structure_kind, false)
+		var vertical_path := BuildingView.painted_texture_path(structure_kind, "vertical")
+		if structure_probe.get_node_or_null("Model") != structure_site_model \
+				or str(structure_probe.get("wall_shape")) != "vertical" \
+				or structure_rise.texture.resource_path != vertical_path \
+				or not structure_rise.region_enabled \
+				or not structure_rise.visible \
+				or not structure_shape_error.is_empty():
+			_fail("%s mid-rise set_wall_shape(vertical) did not swap the sheet in place: %s" % [
+				structure_kind, structure_shape_error])
 			structure_probe.free()
 			return
 		structure_probe.set_state(true, false, 1.0, false)
 		var structure_finished_model := structure_probe.get_node_or_null("Model") as Node3D
 		var structure_finished_error := SmokeHelpers.building_model_error(structure_probe, structure_kind, true)
+		var finished_sprites: Array = []
+		if structure_finished_model != null:
+			finished_sprites = structure_finished_model.find_children("*", "Sprite3D", true, false)
+		var structure_fading_site := structure_probe.get_node_or_null("FadingSite") as Node3D
 		if structure_finished_model == null or structure_finished_model == structure_site_model \
 				or structure_probe.is_processing() \
-				or structure_probe.get_node_or_null("FadingSite") != null \
-				or not structure_finished_error.is_empty():
-			_fail("%s completion must swap straight to its GLB with no fading site: %s" % [
+				or structure_finished_error != "" or finished_sprites.size() != 1 \
+				or (finished_sprites[0] as Sprite3D).texture.resource_path != vertical_path \
+				or structure_fading_site == null:
+			_fail("%s completion must show its painted vertical sprite and spawn a fading site: %s" % [
 				structure_kind, structure_finished_error])
+			structure_probe.free()
+			return
+		if not await _wait_until(func():
+				return structure_probe.get_node_or_null("FadingSite") == null,
+				3.0, "%s FadingSite never freed after its fade" % structure_kind):
+			structure_probe.free()
+			return
+		if structure_probe.get_node_or_null("Model") != structure_finished_model \
+				or not SmokeHelpers.building_model_error(structure_probe, structure_kind, true).is_empty():
+			_fail("%s fade cleanup disturbed the completed painted Model" % structure_kind)
 			structure_probe.free()
 			return
 		structure_probe.free()
@@ -6750,10 +6607,10 @@ func _run() -> void:
 		rescaled_view.free()
 		return
 	rescaled_view.free()
-	# Same editor-binary gate as the GLB byte audit above: an export
-	# compiles building_view.gd to .gdc inside the PCK, so a source-text
-	# poll is meaningless there — and an unreadable file must fail, never
-	# pass vacuously.
+	# Same editor-binary gate as the painted import source check above: an
+	# export compiles building_view.gd to .gdc inside the PCK, so a
+	# source-text poll is meaningless there — and an unreadable file must
+	# fail, never pass vacuously.
 	if OS.has_feature("editor"):
 		var view_source := FileAccess.get_file_as_string("res://scripts/building_view.gd")
 		if view_source.is_empty():
@@ -11416,9 +11273,10 @@ func _run() -> void:
 			5.0, "left-click on the Bunkhouse's projected roof did not select its building"):
 		return
 
-	# The same geometry-proven pick on the seeded 4x4 Research Center GLB,
-	# still at minimum zoom: recenter through the real minimap path, click a
-	# live roof triangle beyond the old center radius.
+	# The same geometry-proven pick on the seeded 4x4 Research Center
+	# painted sprite, still at minimum zoom: recenter through the real
+	# minimap path, click a live opaque art pixel beyond the old center
+	# radius.
 	var rc_roof_world := rc_view.global_position
 	var rc_minimap_point := _minimap_click_point(minimap, Vector2(rc_roof_world.x, rc_roof_world.z))
 	SmokeHelpers.push_mouse_click(get_tree(), rc_minimap_point, MOUSE_BUTTON_LEFT)
@@ -11569,8 +11427,8 @@ func _run() -> void:
 
 	# HPA-291/HPA-697 model state leg: every building view carries a Model
 	# — the shared painted construction-site sprite exactly while the
-	# snapshot reports incomplete, its painted kind sprite once complete
-	# except the retained Wall/Gate GLBs. The seeded-complete Research
+	# snapshot reports incomplete, its painted kind sprite (Wall/Gate with
+	# their directional sheet) once complete. The seeded-complete Research
 	# Center guarantees a finished-model proof regardless of how far the
 	# construction queue drained before the clear-out move leg;
 	# economy_smoke owns the full site→sprite completion-swap journey.
@@ -11630,6 +11488,15 @@ func _run() -> void:
 	if not await _wait_until(
 			func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Start",
 			10.0, "restart did not return to Start after defense placement"):
+		return
+	# HPA-1108 restart check: the reseeded ring's vertical Walls and corners
+	# must have their neighbour-rule shapes again on the fresh view nodes.
+	var ring_shape_probe := ["ring Wall/Gate shapes not applied yet"]
+	if not await _wait_until(func():
+			ring_shape_probe[0] = _ring_shape_error()
+			return ring_shape_probe[0].is_empty(),
+			10.0, "restart did not restore the ring's Wall/Gate shapes",
+			func(): return ring_shape_probe[0]):
 		return
 	# The bridge snapshot can read Start a physics step before
 	# _refresh_session consumes the edge (and process_frame fires before
@@ -12215,10 +12082,10 @@ func _run() -> void:
 		_fail("could not restore sim speed after the gate corridor crossing")
 		return
 	# The +0.15 body anchor is what keeps a crossing Worker selectable: at
-	# this framing the retained Gate GLB yields a real plinth hit just
-	# behind the anchor, so pin the exact comparison — a loosened anchor or
-	# a flipped rule would hand the click to the Gate and fail both this
-	# check and the real selection below.
+	# this framing the painted Gate art yields a real hit just behind the
+	# anchor, so pin the exact comparison — a loosened anchor or a flipped
+	# rule would hand the click to the Gate and fail both this check and the
+	# real selection below.
 	var anchor_screen: Vector2 = camera.unproject_position(gate_worker.global_position)
 	var anchor_hit: Dictionary = main.call("_building_hit_at", anchor_screen, 1)
 	var anchor_origin: Vector3 = camera.project_ray_origin(anchor_screen)
@@ -12404,6 +12271,6 @@ func _run() -> void:
 				"the corridor worker never idled after the beam-overlap stop"):
 			return
 
-	print("GRUS_GODOT_SMOKE_OK units=4 controls=input-derived camera=pan-zoomed framing=27_wide54_zoomout72 unreachable=feedback cadence=20hz interpolation=worst_excess_%.3f fog=scout_reveal_hide explored_persist=true markers=fog_gated recenter=command_free pre_wave=true winter_art=gltf_exact_cover_input_gather structures=painted_catalogue_hookup gate_corridor=clear wall_gate=edge_contact wall_gate_run=edge_contact push_contract=cached_once silhouette_pick=opaque_sprite_rc radius_steal=rect_scoped unstyled_fallback=center_radius overlap_pick=depth_scoped_right_click presentation_overlap=labelled_probe" % worst_excess)
+	print("GRUS_GODOT_SMOKE_OK units=4 controls=input-derived camera=pan-zoomed framing=27_wide54_zoomout72 unreachable=feedback cadence=20hz interpolation=worst_excess_%.3f fog=scout_reveal_hide explored_persist=true markers=fog_gated recenter=command_free pre_wave=true winter_art=gltf_exact_cover_input_gather structures=painted_catalogue_hookup wall_shape=neighbour_rule ruins=painted_sprites push_contract=cached_once silhouette_pick=opaque_sprite_rc radius_steal=rect_scoped unstyled_fallback=center_radius overlap_pick=depth_scoped_right_click presentation_overlap=labelled_probe" % worst_excess)
 	var quit_controller = get_node("Main")
 	await quit_controller.request_quit()

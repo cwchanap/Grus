@@ -866,10 +866,9 @@ func _heat_stage_ok(supply: int, demand: int, efficiency: float, hud_line: Strin
 			return false
 	return _visible_text(label).contains(hud_line)
 
-## Cold reads off the live representation (HPA-697): painted Sprite3D kinds
-## carry the script's shared icy tint exactly while cold and return to
-## WHITE when warm; the retained Wall/Gate GLBs have no frost path and must
-## stay verifiably warm — no material overlay, no tint. The tint itself is
+## Cold reads off the live representation (HPA-697/HPA-1108): every painted
+## Sprite3D kind — Wall and Gate included — carries the script's shared icy
+## tint exactly while cold and returns to WHITE when warm. The tint itself is
 ## read off the view's script, never re-typed.
 func _overlay_is(view: Node3D, cold: bool) -> bool:
 	var model := view.get_node_or_null("Model") as Node3D
@@ -877,25 +876,15 @@ func _overlay_is(view: Node3D, cold: bool) -> bool:
 	if model == null or building_script == null:
 		return false
 	var sprites := model.find_children("*", "SpriteBase3D", true, false)
-	if not sprites.is_empty():
-		var tint: Variant = building_script.get("COLD_TINT")
-		if not (tint is Color):
-			return false
-		var want: Color = (tint as Color) if cold else Color.WHITE
-		for node in sprites:
-			var sprite := node as SpriteBase3D
-			if not sprite.is_visible_in_tree() or sprite.modulate != want:
-				return false
-		return true
-	# Cold tints only a painted sprite: a mesh fallback can never satisfy the
-	# cold check, and accepting it would mask a missing painted sprite.
-	if cold:
+	if sprites.is_empty():
 		return false
-	var meshes := model.find_children("*", "MeshInstance3D", true, false)
-	if meshes.is_empty():
+	var tint: Variant = building_script.get("COLD_TINT")
+	if not (tint is Color):
 		return false
-	for node in meshes:
-		if (node as MeshInstance3D).material_overlay != null:
+	var want: Color = (tint as Color) if cold else Color.WHITE
+	for node in sprites:
+		var sprite := node as SpriteBase3D
+		if not sprite.is_visible_in_tree() or sprite.modulate != want:
 			return false
 	return true
 
@@ -4080,9 +4069,8 @@ func _run() -> void:
 		return
 
 	# Every live view placed this leg — RC, Barracks, Depot, Turret,
-	# Bunkhouse, Wall, Gate, Furnace — renders its finished representation
-	# (painted sprite, retained Wall/Gate GLB) scaled and grounded by the
-	# catalogue footprint, whatever the heat stage did.
+	# Bunkhouse, Wall, Gate, Furnace — renders its painted sprite scaled and
+	# grounded by the catalogue footprint, whatever the heat stage did.
 	for node in get_tree().get_nodes_in_group("building_views"):
 		var view := node as Node3D
 		var kind := str(view.get_meta("building_kind", ""))

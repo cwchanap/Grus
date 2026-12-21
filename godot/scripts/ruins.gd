@@ -1,8 +1,16 @@
 extends Node3D
 
-## The simulation owns the one `RUINS` table. Imported art has a unit-square
-## base, scaled to each bridge-derived inclusive rectangle without overhang.
-## Ruins are static terrain presentation only: no entities, no gameplay.
+## The simulation owns the one `RUINS` table. Each ruin's painted sprite uses
+## the standard bottom-anchored layout sized to its bridge-derived inclusive
+## rectangle without overhang. Ruins are static terrain presentation only:
+## no entities, no gameplay.
+
+const BuildingView := preload("res://scripts/building_view.gd")
+const TEXTURES := [
+	preload("res://assets/structures/painted/ruin_collapsed_building.png"),
+	preload("res://assets/structures/painted/ruin_wrecked_vehicle.png"),
+	preload("res://assets/structures/painted/ruin_frozen_debris.png"),
+]
 
 ## Ruins in cells the player has never explored stay hidden: the fog overlay
 ## sits just above the ground, so a tall ruin would otherwise poke out of the
@@ -13,12 +21,6 @@ var _revision := -2
 ## payloads must match it before they are applied or acknowledged.
 var _map_width := 0
 var _map_height := 0
-
-const MODELS := [
-	preload("res://assets/winter/collapsed_building.glb"),
-	preload("res://assets/winter/wrecked_vehicle.glb"),
-	preload("res://assets/winter/frozen_debris.glb"),
-]
 
 func _ready() -> void:
 	var layout: Dictionary = GrusBridge.map_layout_snapshot()
@@ -31,18 +33,27 @@ func _ready() -> void:
 		payload.size() % 4 == 0,
 		"obstacle_rects must be flat inclusive min/max quads"
 	)
+	var pitch := BuildingView.sprite_pitch_degrees(get_viewport())
 	for index in range(0, payload.size(), 4):
 		var min_cell := Vector2i(payload[index], payload[index + 1])
 		var max_cell := Vector2i(payload[index + 2], payload[index + 3])
 		var cells := max_cell - min_cell + Vector2i.ONE
-		var ruin: Node3D = MODELS[(index / 4) % MODELS.size()].instantiate()
+		var ruin := Node3D.new()
 		ruin.name = "Ruin%d" % (index / 4)
-		ruin.scale = Vector3(cells.x, 1.0, cells.y)
 		ruin.position = Vector3(
 			min_cell.x + cells.x * 0.5,
 			0.0,
 			min_cell.y + cells.y * 0.5
 		)
+		var sprite := Sprite3D.new()
+		sprite.name = "Sprite"
+		sprite.texture = TEXTURES[(index / 4) % TEXTURES.size()]
+		sprite.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+		sprite.shaded = false
+		sprite.alpha_cut = SpriteBase3D.ALPHA_CUT_OPAQUE_PREPASS
+		sprite.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		BuildingView.layout_painted_sprite(sprite, float(cells.x), float(cells.y), pitch)
+		ruin.add_child(sprite)
 		add_child(ruin)
 		_ruin_rects.append(Rect2i(min_cell, cells))
 

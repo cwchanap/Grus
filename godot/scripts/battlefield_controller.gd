@@ -142,6 +142,10 @@ var _unit_views: Dictionary = {}
 var _building_views: Dictionary = {}
 var _friendly_unit_views: Array[Node3D] = []
 var _views_indexed := false
+## Signature of live Wall/Gate view nodes (count plus summed instance id):
+## changes when views appear, disappear or are replaced by a restart, so
+## shapes are recomputed once per structure topology change.
+var _structure_signature := ""
 ## One controller-owned modal order: "", "attack_move", "move", "gather",
 ## "rally". Build placement stays a separate `_placement_kind` because it has
 ## its own preview/queued-placement lifecycle.
@@ -291,6 +295,22 @@ func _process(delta: float) -> void:
 		_refresh_underground_panel()
 	_fit_command_status()
 
+## Spec §6 neighbour rule for Wall/Gate shapes. `cells` maps every live
+## Wall/Gate cell (sites included) to its kind: a Wall with only E/W
+## neighbours is horizontal, only N/S is vertical, and anything else —
+## corner, T-junction, cross or lone wall — is corner. A Gate with only
+## N/S neighbours is vertical; otherwise horizontal.
+static func wall_shape_for(kind: String, cell: Vector2i, cells: Dictionary) -> String:
+	var has_ew := cells.has(cell + Vector2i.LEFT) or cells.has(cell + Vector2i.RIGHT)
+	var has_ns := cells.has(cell + Vector2i.UP) or cells.has(cell + Vector2i.DOWN)
+	if kind == "Gate":
+		return "vertical" if has_ns and not has_ew else "horizontal"
+	if has_ew and not has_ns:
+		return "horizontal"
+	if has_ns and not has_ew:
+		return "vertical"
+	return "corner"
+
 func _index_views() -> void:
 	var unit_kinds := {}
 	var unit_views := {}
@@ -305,18 +325,34 @@ func _index_views() -> void:
 				friendly_units.append(view)
 	var building_kinds := {}
 	var building_views := {}
+	var structure_views: Array[Node3D] = []
+	var structure_cells := {}
 	for node in get_tree().get_nodes_in_group("building_views"):
 		var id := int(node.get_meta("building_id", -1))
-		building_kinds[id] = str(node.get_meta("building_kind", ""))
+		var kind := str(node.get_meta("building_kind", ""))
+		building_kinds[id] = kind
 		var view := node as Node3D
 		if view != null:
 			building_views[id] = view
+			if id > 0 and (kind == "Wall" or kind == "Gate"):
+				structure_views.append(view)
+				structure_cells[Vector2i(int(view.global_position.x), int(view.global_position.z))] = kind
 	_unit_kinds = unit_kinds
 	_unit_views = unit_views
 	_friendly_unit_views = friendly_units
 	_building_kinds = building_kinds
 	_building_views = building_views
 	_views_indexed = true
+	var id_sum := 0
+	for view in structure_views:
+		id_sum += view.get_instance_id()
+	var signature := "%d:%d" % [structure_views.size(), id_sum]
+	if signature != _structure_signature:
+		_structure_signature = signature
+		for view in structure_views:
+			var kind := str(view.get_meta("building_kind", ""))
+			var cell := Vector2i(int(view.global_position.x), int(view.global_position.z))
+			view.call("set_wall_shape", wall_shape_for(kind, cell, structure_cells))
 
 func _consume_placement_results() -> bool:
 	var unresolved: Array[Dictionary] = []
@@ -1577,6 +1613,7 @@ func _clear_reset_state() -> void:
 	_building_views = {}
 	_friendly_unit_views = []
 	_views_indexed = false
+	_structure_signature = ""
 	_control_groups.clear()
 	_idle_cursor = 0
 	_armed_order = ""
