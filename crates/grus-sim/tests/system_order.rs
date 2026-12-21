@@ -569,8 +569,8 @@ fn a_completing_tap_feeds_heat_and_its_consumers_in_the_same_tick() {
 
 /// A Lab completing in the underground step reaches this same tick's
 /// research gain: the completing tick banks the warm surface term plus the
-/// Lab's whole +1 point/s (0.15), not the surface-only 0.1. If underground
-/// ran after research, the Lab's rate would arrive one tick late.
+/// Lab's whole catalogue rate (0.1675), not the surface-only 0.1. If
+/// underground ran after research, the Lab's rate would arrive one tick late.
 #[test]
 fn a_completing_lab_feeds_research_in_the_same_tick() {
     let fixture = MapFixture::battlefield();
@@ -584,7 +584,8 @@ fn a_completing_lab_feeds_research_in_the_same_tick() {
 
     step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
 
-    let expected = (RESEARCH_BASE_PER_SECOND + 1.0) * f64::from(SIM_STEP_SECONDS);
+    let lab_rate = room_spec(RoomKind::Lab).research_per_second;
+    let expected = (RESEARCH_BASE_PER_SECOND + lab_rate) * f64::from(SIM_STEP_SECONDS);
     assert!(
         (world.resource::<ResearchState>().points - expected).abs() < 1e-9,
         "the completing tick must bank the Lab-boosted gain {expected}, got {}",
@@ -592,7 +593,7 @@ fn a_completing_lab_feeds_research_in_the_same_tick() {
     );
     assert_eq!(
         research_rate(&world),
-        RESEARCH_BASE_PER_SECOND + 1.0,
+        RESEARCH_BASE_PER_SECOND + lab_rate,
         "the completed Lab stays in the one authoritative rate source"
     );
 }
@@ -613,7 +614,7 @@ fn lethal_combat_wins_the_same_tick_tie_over_lab_boosted_research() {
     });
 
     // A fraction under the target that this tick's Lab-boosted gain
-    // (+0.15) would cross — and a raider parked in range with a direct
+    // (+0.1675) would cross — and a raider parked in range with a direct
     // attack order, the core one Guard hit from destruction.
     world.resource_mut::<ResearchState>().points = f64::from(RESEARCH_TARGET_POINTS) - 0.02;
     world.insert_resource(l3_with_room_completing_next_tick(RoomKind::Lab));
@@ -1278,7 +1279,7 @@ fn a_wave_launched_before_this_ticks_research_gain_stays_unboosted() {
         phase: MatchPhase::Playing,
     });
 
-    // A fraction under the 75% mark (18,000 points): this tick's warm
+    // A fraction under the 75% mark (26,250 points): this tick's warm
     // +0.1 gain crosses it — but only in the research step, after the
     // wave step already launched the due wave on the base budget.
     world.resource_mut::<ResearchState>().points =

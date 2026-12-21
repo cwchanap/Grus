@@ -4757,7 +4757,7 @@ mod tests {
 
     /// The per-kind `unlock_points` the catalogue serializes derives only
     /// from `BuildingSpec::research_unlock_percent` through the shared
-    /// `research::unlock_points` helper — 25% of 24,000 for Flame Tower, 50%
+    /// `research::unlock_points` helper — 25% of 35,000 for Flame Tower, 50%
     /// for Crystal Lance, 0 (always available) for every other kind. No
     /// bridge-side point table may drift from the sim's milestone rule.
     #[test]
@@ -4772,8 +4772,8 @@ mod tests {
         );
         for kind in BuildingKind::ALL {
             let expected = match kind {
-                BuildingKind::FlameTower => 6_000,
-                BuildingKind::CrystalLance => 12_000,
+                BuildingKind::FlameTower => 8_750,
+                BuildingKind::CrystalLance => 17_500,
                 _ => 0,
             };
             assert_eq!(
@@ -4785,7 +4785,7 @@ mod tests {
     }
 
     /// The engine-free triple behind `research_snapshot`: a fresh fixture
-    /// reads zero banked points at the full warm rate — ETA 24,000/2 = 12,000
+    /// reads zero banked points at the full warm rate — ETA 35,000/2 = 17,500
     /// simulated seconds — and a live heat deficit slows the rate and
     /// stretches the ETA by the same `surface_efficiency` the advancement
     /// step consumes, so HUD estimate and progression can never diverge.
@@ -4804,7 +4804,7 @@ mod tests {
         let (points, rate, eta) = research_fields(&world);
         assert_eq!(points, 0.0);
         assert_eq!(rate, RESEARCH_BASE_PER_SECOND);
-        assert_eq!(eta, 12_000.0);
+        assert_eq!(eta, 17_500.0);
 
         // Banked progress shortens the ETA by the same live rate the tick
         // advances.
@@ -4812,7 +4812,7 @@ mod tests {
         let (points, rate, eta) = research_fields(&world);
         assert_eq!(points, 100.0);
         assert_eq!(rate, RESEARCH_BASE_PER_SECOND);
-        assert_eq!(eta, (24_000.0 - 100.0) / RESEARCH_BASE_PER_SECOND);
+        assert_eq!(eta, (35_000.0 - 100.0) / RESEARCH_BASE_PER_SECOND);
 
         // A 15/16 heat deficit scales the rate and the ETA identically.
         world.insert_resource(HeatState {
@@ -4827,7 +4827,7 @@ mod tests {
             "cold surface must scale the reported rate, got {rate}"
         );
         assert!(
-            (eta - 23_900.0 / expected_rate).abs() < 1e-9,
+            (eta - 34_900.0 / expected_rate).abs() < 1e-9,
             "the ETA must stretch with the same rate, got {eta}"
         );
     }
@@ -4847,7 +4847,7 @@ mod tests {
             world.insert_resource(MatchSession { phase });
             let (points, rate, eta) = research_fields(&world);
             assert!(
-                points == 0.0 && rate > 0.0 && eta == 12_000.0,
+                points == 0.0 && rate > 0.0 && eta == 17_500.0,
                 "{phase:?} must still read numeric/stable fields, got ({points}, {rate}, {eta})"
             );
         }
@@ -4855,9 +4855,9 @@ mod tests {
         world.insert_resource(MatchSession {
             phase: MatchPhase::Playing,
         });
-        add_research(&mut world, 24_000.0);
+        add_research(&mut world, 35_000.0);
         let (points, _, eta) = research_fields(&world);
-        assert_eq!(points, 24_000.0);
+        assert_eq!(points, 35_000.0);
         assert_eq!(eta, 0.0, "a finished match reports ETA 0");
     }
 
@@ -5054,7 +5054,7 @@ mod tests {
         assert_eq!(room_benefit_text(RoomKind::Greenhouse, 1), "+0.5 Food/s");
         assert_eq!(room_benefit_text(RoomKind::CoalVein, 2), "+0.4 Coal/s");
         assert_eq!(room_benefit_text(RoomKind::DeepMine, 4), "+0.4 Scrap/s");
-        assert_eq!(room_benefit_text(RoomKind::Lab, 3), "+1 rp/s");
+        assert_eq!(room_benefit_text(RoomKind::Lab, 3), "+1.35 rp/s");
         assert_eq!(room_benefit_text(RoomKind::GeothermalTap, 3), "+15 heat");
         assert_eq!(room_benefit_text(RoomKind::GeothermalTap, 4), "+20 heat");
         assert_eq!(room_benefit_text(RoomKind::GeothermalTap, 7), "+35 heat");
@@ -5162,7 +5162,7 @@ mod tests {
         assert!(lab.complete);
         assert_eq!(lab.progress, 1.0);
         assert_eq!(lab.remaining, 0.0);
-        assert_eq!(lab.benefit, "+1 rp/s");
+        assert_eq!(lab.benefit, "+1.35 rp/s");
         assert_eq!(level.slots[1].kind, None);
         assert_eq!(level.slots[2].kind, None);
         assert_eq!(level.slots[3].kind, None);

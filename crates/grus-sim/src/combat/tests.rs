@@ -749,7 +749,10 @@ fn killing_blow_atomically_destroys_a_building() {
     step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
 
     // Base damage only: buildings never take a counter bonus.
-    assert_eq!(world.get::<Health>(research_center).unwrap().current, 790);
+    assert_eq!(
+        world.get::<Health>(research_center).unwrap().current,
+        building_spec(BuildingKind::ResearchCenter).max_health - 10
+    );
     let recorded = events(&world);
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].target, CombatTarget::Building(BuildingId(1)));
