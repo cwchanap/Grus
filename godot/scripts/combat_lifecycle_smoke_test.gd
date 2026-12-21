@@ -936,10 +936,11 @@ func _research_boundary_leg() -> bool:
 			label_after_error, label_wait, label_after, eta_wait, eta_after])
 		return false
 	var label_eta_after := SmokeHelpers.research_label_eta_seconds(label_after)
-	if eta_wait < 5400.0 and eta_after < 5400.0 \
-			and (label_eta_after < 0 or label_eta_after > label_eta_wait):
-		_fail("research countdown ticked up under 20x: '%s' -> '%s' (snapshot %.2f -> %.2f)" % [
-			label_wait, label_after, eta_wait, eta_after])
+	var countdown_error := SmokeHelpers.research_countdown_ticked_up_error(
+		label_eta_wait, label_eta_after, "20x research label")
+	if not countdown_error.is_empty():
+		_fail("%s (snapshot %.2f -> %.2f, label '%s' -> '%s')" % [
+			countdown_error, eta_wait, eta_after, label_wait, label_after])
 		return false
 	# Focused threshold-transition probe for the per-sample validator: an
 	# adjacent-state line within one display-lag frame passes, while the stale
@@ -961,6 +962,21 @@ func _research_boundary_leg() -> bool:
 				{"eta_seconds": 5500.0, "rate_per_second": 2.0},
 				"stale ETA sample").is_empty():
 		_fail("research label threshold-transition probe did not separate display lag from a stale state")
+		return false
+	# Focused paired-sample probe: a lagging rate label (parsed -1) followed
+	# by a countdown skips the countdown comparison, while two countdown
+	# labels still reject a tick up.
+	var lagging_rate_eta := SmokeHelpers.research_label_eta_seconds(
+		"Research 14,000/35,000\n40% · 2.0 points/s")
+	var following_countdown_eta := SmokeHelpers.research_label_eta_seconds(
+		"Research 14,000/35,000\n40% · ETA 90:00")
+	if lagging_rate_eta != -1 or following_countdown_eta != 5400 \
+			or not SmokeHelpers.research_countdown_ticked_up_error(
+				lagging_rate_eta, following_countdown_eta,
+				"lagging rate -> countdown").is_empty() \
+			or SmokeHelpers.research_countdown_ticked_up_error(
+				5398, 5399, "ticking countdown").is_empty():
+		_fail("research paired-sample countdown probe compared a lagging rate label or missed a tick up")
 		return false
 	if not is_equal_approx(research_bar.max_value, float(target_points)):
 		_fail("research bar max is not the catalogue target: %f vs %d" % [

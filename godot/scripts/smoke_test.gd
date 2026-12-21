@@ -5601,6 +5601,33 @@ func _run() -> void:
 	if crossing_error != "":
 		_fail("research threshold-crossing probe: %s" % crossing_error)
 		return
+	# Focused paired-sample probe: a lagging rate label (parsed -1) followed
+	# by a countdown sample skips the comparison, while two real countdown
+	# labels still catch a tick up and accept a hold/tick down.
+	var lagging_rate_label := "Research 14,000/35,000\n40% · 2.0 points/s"
+	var following_countdown_label := "Research 14,000/35,000\n40% · ETA 90:00"
+	var lagging_rate_eta := SmokeHelpers.research_label_eta_seconds(lagging_rate_label)
+	var following_countdown_eta := SmokeHelpers.research_label_eta_seconds(following_countdown_label)
+	var countdown_pair_error := ""
+	if lagging_rate_eta != -1 or following_countdown_eta != 5400 \
+			or not SmokeHelpers.research_countdown_ticked_up_error(
+				lagging_rate_eta, following_countdown_eta,
+				"lagging rate -> countdown").is_empty() \
+			or not SmokeHelpers.research_countdown_ticked_up_error(
+				following_countdown_eta, lagging_rate_eta,
+				"countdown -> rate").is_empty():
+		countdown_pair_error = "lagging rate label was compared as a countdown: %d -> %d" % [
+			lagging_rate_eta, following_countdown_eta]
+	elif SmokeHelpers.research_countdown_ticked_up_error(
+			5398, 5399, "ticking countdown").is_empty() \
+			or not SmokeHelpers.research_countdown_ticked_up_error(
+				5399, 5399, "held countdown").is_empty() \
+			or not SmokeHelpers.research_countdown_ticked_up_error(
+				5399, 5398, "decreasing countdown").is_empty():
+		countdown_pair_error = "real countdown pair check did not catch a tick up"
+	if countdown_pair_error != "":
+		_fail("research paired-sample countdown probe: %s" % countdown_pair_error)
+		return
 	research_main.set_process(true)
 	if not probe_error.is_empty():
 		_fail(probe_error)
@@ -10656,12 +10683,16 @@ func _run() -> void:
 			before_label_text.replace("\n", "\\n")])
 		return
 	var label_eta_after := SmokeHelpers.research_label_eta_seconds(research_label.text)
-	# Only two countdown samples are directly comparable; a rate sample parses
-	# as -1, and the transition itself is validated against its own snapshot.
-	if live_eta < 5400.0 and eta_after < 5400.0 \
-			and (label_eta_after < 0 or label_eta_after > label_eta_before):
-		_fail("research countdown ticked up over ten sim ticks: %d -> %d (snapshot %f -> %f)" % [
-			label_eta_before, label_eta_after, live_eta, eta_after])
+	# Only two displayed countdown labels are directly comparable; a lagging
+	# rate label parses as -1 and skips the paired comparison even when both
+	# snapshots sit below 5,400 s.
+	var countdown_error := SmokeHelpers.research_countdown_ticked_up_error(
+		label_eta_before, label_eta_after, "live research label")
+	if not countdown_error.is_empty():
+		_fail("%s (snapshot %f -> %f, label before=%s after=%s)" % [
+			countdown_error, live_eta, eta_after,
+			before_label_text.replace("\n", "\\n"),
+			research_label.text.replace("\n", "\\n")])
 		return
 
 	# Real input dispatch: recenter the camera on the live Research Center

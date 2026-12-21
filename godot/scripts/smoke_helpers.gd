@@ -412,6 +412,18 @@ static func research_label_rate_points_per_second(text: String) -> float:
 		return -1.0
 	return float(raw)
 
+## A paired-sample countdown check using the two parsed label values: only
+## when both displayed labels are countdowns (>= 0) can the second be compared
+## with the first. A parsed rate sentinel (-1) in either position skips the
+## comparison, so a lagging rate label followed by a countdown never fails.
+static func research_countdown_ticked_up_error(before_eta: int, after_eta: int,
+		where := "research label") -> String:
+	if before_eta < 0 or after_eta < 0:
+		return ""
+	if after_eta > before_eta:
+		return "%s countdown ticked up: %d -> %d" % [where, before_eta, after_eta]
+	return ""
+
 ## The research card's second line must agree with the snapshot it was drawn
 ## from: the rate line while eta_seconds >= 5400 and the countdown below it.
 ## Each sample is validated on its own so a rate -> ETA (or ETA -> rate)
