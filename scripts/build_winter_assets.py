@@ -180,6 +180,13 @@ box("Bent lintel", (0, 0.24, 0.85), (0.73, 0.12, 0.12), STEEL, -0.08)
 box("Loose girder", (0.07, -0.22, 0.22), (0.66, 0.11, 0.13), RUST, -0.35)
 export("scrap_ruin", resource=True)
 
+# The retired ruin props (collapsed building and frozen debris) consumed 11
+# rock() rotations from this shared sequence before coal was authored. Keep
+# those discarded draws so the remaining resource models keep their original
+# orientations when the generator is rerun.
+for _ in range(11):
+    RNG.uniform(-math.pi, math.pi)
+
 box("Icy seam", (0, 0, 0.06), (0.94, 0.88, 0.12), ICE)
 for x, y, z, size in [(-0.22, 0.04, 0.32, 0.23), (0.08, 0.12, 0.43, 0.25),
                        (0.25, -0.18, 0.27, 0.19), (-0.12, -0.24, 0.22, 0.16)]:

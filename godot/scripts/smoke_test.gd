@@ -11479,9 +11479,11 @@ func _run() -> void:
 	if gesture_controller.get("_right_pressed") != true:
 		_fail("the Playing press before the restart did not acquire the gesture")
 		return
-	if not GrusBridge.reset_fixture():
-		_fail("restart after defense placement was rejected")
+	var restart_action := gesture_controller.get_node_or_null("HUD/SessionPanel/RestartButton") as Button
+	if restart_action == null:
+		_fail("main HUD has no Restart button for the restart shape check")
 		return
+	restart_action.pressed.emit()
 	if not await SmokeHelpers.fixture_views_settled(get_tree(), 600, 10.0, _smoke_deadline_msec):
 		_fail("restart did not restore the settled survival fixture after defense placement")
 		return
