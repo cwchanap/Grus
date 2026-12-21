@@ -3762,7 +3762,7 @@ func _run() -> void:
 	var wind_fx := get_node("Main/CombatFx")
 	var wind_main := get_node("Main")
 	if not await _wait_until(func():
-			var player := (wind_fx.get("_players") as Dictionary).get("winter_wind") as AudioStreamPlayer
+			var player := (((wind_fx.get("_players") as Dictionary).get("winter_wind") as Array)[0]) as AudioStreamPlayer
 			return str(wind_main.get("_session_phase")) == "Playing" \
 				and player != null and player.playing and not player.stream_paused,
 			5.0, "controller did not observe Playing with winter wind live before hidden reset+start"):
@@ -3772,7 +3772,7 @@ func _run() -> void:
 		_fail("the hidden direct reset+start between economy smoke legs was rejected")
 		return
 	if not await _wait_until(func():
-			var player := (wind_fx.get("_players") as Dictionary).get("winter_wind") as AudioStreamPlayer
+			var player := (((wind_fx.get("_players") as Dictionary).get("winter_wind") as Array)[0]) as AudioStreamPlayer
 			return int(wind_main.get("_feedback_revision")) != feedback_epoch \
 				and str(wind_main.get("_session_phase")) == "Playing" \
 				and int((wind_fx.get("cue_counts") as Dictionary).get("winter_wind", 0)) == 1 \

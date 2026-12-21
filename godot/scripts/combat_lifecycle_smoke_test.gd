@@ -20,8 +20,8 @@ const StoryIntro := preload("res://scripts/story_intro.gd")
 const UnitView := preload("res://scripts/unit_view.gd")
 const CombatFxScript := preload("res://scripts/combat_fx.gd")
 
-## HPA-1354 exact cue inventory: cue id -> [ogg resource path, player
-## polyphony, stream loop]. The wind is the only looping row.
+## HPA-1108 exact cue inventory: cue id -> [ogg resource path, voice count,
+## stream loop]. Combat one-shots take two voices; everything else is one.
 const EXPECTED_CUE_STREAMS := {
 	"gun_turret_fire": ["res://assets/audio/combat/gun_turret_fire.ogg", 2, false],
 	"flame_tower_fire": ["res://assets/audio/combat/flame_tower_fire.ogg", 2, false],
@@ -41,6 +41,8 @@ const EXPECTED_CUE_STREAMS := {
 	"victory": ["res://assets/audio/alerts/victory.ogg", 1, false],
 	"defeat": ["res://assets/audio/alerts/defeat.ogg", 1, false],
 	"winter_wind": ["res://assets/audio/ambience/winter_wind_loop.ogg", 1, true],
+	"prep_theme": ["res://assets/audio/music/prep_theme_loop.ogg", 1, true],
+	"wave_theme": ["res://assets/audio/music/wave_theme_loop.ogg", 1, true],
 }
 
 ## The one attack/death route table the production CombatFx script must
@@ -1027,6 +1029,18 @@ func _cue_count(cue_id: String) -> int:
 		return -1
 	return int((counts as Dictionary).get(cue_id, 0))
 
+func _music_voice(cue_id: String) -> AudioStreamPlayer:
+	var players = _fx.get("_players")
+	if not players is Dictionary:
+		return null
+	var voices = (players as Dictionary).get(cue_id)
+	if not voices is Array or (voices as Array).is_empty():
+		return null
+	return (voices as Array)[0] as AudioStreamPlayer
+
+func _table_db(cue_id: String) -> float:
+	return float(CombatFxScript.CUES.get(cue_id, {}).get("volume_db", 0.0))
+
 ## Route-table exactness shared by the attack and death checks: distinct
 ## mapped cue ids, every mapped id a live CUES entry with a player, and
 ## every kind bound to its exact expected cue.
@@ -1052,44 +1066,77 @@ func _cue_counts_empty() -> bool:
 	var counts = _fx.get("cue_counts")
 	return counts is Dictionary and (counts as Dictionary).is_empty()
 
-## HPA-1354 inventory and seam leg: exactly the 18 spec OGG streams with
-## their polyphony/loop flags, attack routes covering exactly the catalogue's
-## damage kinds plus the four aliens, death routes covering exactly the
-## aliens, the shared combat throttle on a combat row, the alert rows'
-## throttle opt-out, and both winner mappings of the production result
-## helper (invalid winners silent). Clears telemetry so the real journey's
-## cue baselines all start at zero. No private kind-map injection.
+## HPA-1354/HPA-1108 inventory and seam leg: exactly the 20 logical cue
+## players — 2 single-voice players (randomized combat one-shots) per combat
+## cue and 1 for every alert, stinger, loop and music row — attack routes
+## covering exactly the catalogue's damage kinds plus the four aliens, death
+## routes covering exactly the aliens, the shared combat throttle on a combat
+## row, the alert rows' throttle opt-out, and both winner mappings of the
+## production result helper (invalid winners silent). Clears telemetry so the
+## real journey's cue baselines all start at zero. No private kind-map
+## injection.
 func _cue_telemetry_leg() -> bool:
 	var players = _fx.get("_players")
 	if not players is Dictionary or (players as Dictionary).size() != EXPECTED_CUE_STREAMS.size():
-		_fail("CombatFx does not expose exactly the 18 cue players: %s" % [players])
+		_fail("CombatFx does not expose exactly the 20 cue players: %s" % [players])
 		return false
 	var seen_paths := {}
 	for cue_id in EXPECTED_CUE_STREAMS:
 		var expected: Array = EXPECTED_CUE_STREAMS[cue_id]
-		var player: AudioStreamPlayer = (players as Dictionary).get(cue_id) as AudioStreamPlayer
-		if player == null:
-			_fail("cue %s has no CombatFx player" % cue_id)
+		var voices = (players as Dictionary).get(cue_id)
+		if not voices is Array or (voices as Array).is_empty():
+			_fail("cue %s has no CombatFx voices" % cue_id)
 			return false
-		var stream := player.stream as AudioStreamOggVorbis
-		if stream == null:
-			_fail("cue %s does not hold a non-null AudioStreamOggVorbis" % cue_id)
+		var voice_array := voices as Array
+		if voice_array.size() != int(expected[1]):
+			_fail("cue %s has %d voices, expected %d" % [cue_id, voice_array.size(), expected[1]])
 			return false
-		if stream.resource_path != str(expected[0]):
-			_fail("cue %s holds %s, not the spec stream %s" % [cue_id, stream.resource_path, expected[0]])
+		var combat_row := int(expected[1]) > 1
+		for node in voice_array:
+			var player := node as AudioStreamPlayer
+			if player == null:
+				_fail("cue %s voice is not an AudioStreamPlayer: %s" % [cue_id, node])
+				return false
+			if player.max_polyphony != 1:
+				_fail("cue %s voice is not single-voice: max_polyphony=%d" % [cue_id, player.max_polyphony])
+				return false
+			var ogg: AudioStreamOggVorbis = null
+			if combat_row:
+				var randomizer := player.stream as AudioStreamRandomizer
+				if randomizer == null:
+					_fail("combat cue %s voice is not an AudioStreamRandomizer" % cue_id)
+					return false
+				if randomizer.random_pitch <= 1.0 \
+						or not is_equal_approx(randomizer.random_pitch, CombatFxScript.RANDOM_PITCH):
+					_fail("combat cue %s random_pitch %s does not match the spec %.2f" % [
+						cue_id, randomizer.random_pitch, CombatFxScript.RANDOM_PITCH])
+					return false
+				if not is_equal_approx(randomizer.random_volume_offset_db,
+						CombatFxScript.RANDOM_VOLUME_OFFSET_DB):
+					_fail("combat cue %s random_volume_offset_db %s does not match the spec %.1f" % [
+						cue_id, randomizer.random_volume_offset_db, CombatFxScript.RANDOM_VOLUME_OFFSET_DB])
+					return false
+				if randomizer.streams_count != 1:
+					_fail("combat cue %s randomizer holds %d streams, expected 1" % [
+						cue_id, randomizer.streams_count])
+					return false
+				ogg = randomizer.get_stream(0) as AudioStreamOggVorbis
+			else:
+				ogg = player.stream as AudioStreamOggVorbis
+			if ogg == null:
+				_fail("cue %s does not resolve to a non-null AudioStreamOggVorbis" % cue_id)
+				return false
+			if ogg.resource_path != str(expected[0]):
+				_fail("cue %s holds %s, not the spec stream %s" % [cue_id, ogg.resource_path, expected[0]])
+				return false
+			if ogg.loop != bool(expected[2]):
+				_fail("cue %s loop flag %s does not match the spec %s" % [
+					cue_id, ogg.loop, expected[2]])
+				return false
+		if seen_paths.has(str(expected[0])):
+			_fail("cue %s duplicates stream %s" % [cue_id, expected[0]])
 			return false
-		if seen_paths.has(stream.resource_path):
-			_fail("cue %s duplicates stream %s" % [cue_id, stream.resource_path])
-			return false
-		seen_paths[stream.resource_path] = true
-		if player.max_polyphony != int(expected[1]):
-			_fail("cue %s polyphony %d does not match the spec %d" % [
-				cue_id, player.max_polyphony, expected[1]])
-			return false
-		if stream.loop != bool(expected[2]):
-			_fail("cue %s loop flag %s does not match the spec %s" % [
-				cue_id, stream.loop, expected[2]])
-			return false
+		seen_paths[str(expected[0])] = true
 	for cue_id in (players as Dictionary):
 		if not EXPECTED_CUE_STREAMS.has(str(cue_id)):
 			_fail("CombatFx exposes an unexpected cue player: %s" % cue_id)
@@ -1195,6 +1242,204 @@ func _cue_telemetry_leg() -> bool:
 		return false
 	return true
 
+## HPA-1108 position, per-voice gain, music duck and clear_all restore leg.
+func _audio_fx_leg() -> bool:
+	await get_tree().process_frame
+	var players = _fx.get("_players")
+	if not players is Dictionary:
+		_fail("CombatFx exposes no player table for the audio position leg")
+		return false
+	var focus: Vector2 = _fx.get("listener_focus")
+	var radius := float(_fx.get("listener_radius"))
+	var camera: Camera3D = _main.camera
+	var viewport_size := _main.get_viewport().get_visible_rect().size
+	var expected_focus: Vector2 = _main.call("_camera_focus")
+	var expected_radius := camera.size * (viewport_size.x / maxf(viewport_size.y, 1.0)) * 0.5
+	if radius <= 0.0 or not is_equal_approx(radius, expected_radius) \
+			or not focus.is_equal_approx(expected_focus):
+		_fail("controller listener state is not the camera focus/half visible width: focus=%s/%s radius=%.3f/%.3f" % [
+			focus, expected_focus, radius, expected_radius])
+		return false
+	if float(_fx.call("distance_db", focus)) != 0.0:
+		_fail("distance_db at the listener focus is not exactly 0 dB")
+		return false
+	var gate := _north_gate_view()
+	if gate == null:
+		_fail("no live North Gate view for the distance_db leg")
+		return false
+	var gate_anchor := SmokeHelpers.footprint_anchor(gate)
+	var far_gate := Vector2(float(gate_anchor.x), float(gate_anchor.y))
+	var on_screen := focus + Vector2(radius * 0.5, 0.0)
+	var on_screen_px := camera.unproject_position(Vector3(on_screen.x, 0.0, on_screen.y))
+	if not Rect2(Vector2.ZERO, Vector2(TEST_VIEWPORT_SIZE)).has_point(on_screen_px):
+		_fail("distance_db on-screen probe %s projects outside the viewport: %s" % [on_screen, on_screen_px])
+		return false
+	var near_db := float(_fx.call("distance_db", on_screen))
+	var far_db := float(_fx.call("distance_db", far_gate))
+	if near_db != 0.0 or far_db >= near_db:
+		_fail("distance_db did not order far gate %.3f below on-screen point %.3f" % [far_db, near_db])
+		return false
+	var dims: Vector2i = SmokeHelpers.map_dims()
+	var corner_db := float(_fx.call("distance_db", Vector2(float(dims.x), float(dims.y))))
+	if corner_db < float(CombatFxScript.FAR_DB):
+		_fail("distance_db at the map corner %.3f fell below FAR_DB %.3f" % [
+			corner_db, CombatFxScript.FAR_DB])
+		return false
+	# Per-voice gain: the first voice keeps its near volume while the second
+	# plays the same cue far away after the 150 ms throttle has expired.
+	_fx.call("clear_all")
+	var cue_id := "behemoth_death"
+	var voices = (players as Dictionary).get(cue_id)
+	if not voices is Array or (voices as Array).size() != 2:
+		_fail("combat cue %s does not hold two voices: %s" % [cue_id, voices])
+		return false
+	var first := (voices as Array)[0] as AudioStreamPlayer
+	var second := (voices as Array)[1] as AudioStreamPlayer
+	var table_db := _table_db(cue_id)
+	_fx.call("play_cue", cue_id, focus)
+	if not is_equal_approx(first.volume_db, table_db):
+		_fail("near combat cue did not play at table volume %.2f: %.2f" % [table_db, first.volume_db])
+		return false
+	OS.delay_msec(200)
+	if not first.playing:
+		_fail("behemoth_death ended before the 200 ms per-voice probe")
+		return false
+	var far_at := focus + Vector2(radius * 4.0, 0.0)
+	_fx.call("play_cue", cue_id, far_at)
+	if not is_equal_approx(first.volume_db, table_db):
+		_fail("far combat cue changed the first voice's near volume: %.2f vs %.2f" % [first.volume_db, table_db])
+		return false
+	var expected_far_db := table_db + float(CombatFxScript.FAR_DB)
+	if not is_equal_approx(second.volume_db, expected_far_db):
+		_fail("far combat cue did not set the second voice to table + FAR_DB %.2f: %.2f" % [
+			expected_far_db, second.volume_db])
+		return false
+	# Duck and clear_all: every voice returns to its table volume.
+	_fx.call("clear_all")
+	_fx.call("set_music", "Playing", 0)
+	var prep := _music_voice("prep_theme")
+	var prep_table := _table_db("prep_theme")
+	if prep == null or not prep.playing or prep.stream_paused \
+			or not is_equal_approx(prep.volume_db, prep_table):
+		_fail("set_music Playing wave 0 did not start prep_theme at table volume")
+		return false
+	_fx.call("play_cue", "wave_horn")
+	var ducked_db := prep_table - float(CombatFxScript.MUSIC_DUCK_DB)
+	if not is_equal_approx(prep.volume_db, ducked_db):
+		_fail("wave_horn did not duck prep_theme by 10 dB: %.2f vs %.2f" % [prep.volume_db, ducked_db])
+		return false
+	_fx.call("clear_all")
+	for cue_key in players:
+		var expected_db := _table_db(str(cue_key))
+		for node in (players as Dictionary)[cue_key]:
+			var player := node as AudioStreamPlayer
+			if not is_equal_approx(player.volume_db, expected_db):
+				_fail("clear_all left cue %s at %.2f dB, expected table %.2f dB" % [
+					cue_key, player.volume_db, expected_db])
+				return false
+			if player.playing:
+				_fail("clear_all left cue %s playing" % cue_key)
+				return false
+	if str(_fx.get("_music_target")) != "":
+		_fail("clear_all did not clear the music target: %s" % _fx.get("_music_target"))
+		return false
+	return true
+
+func _music_failure(message: String) -> bool:
+	_main.set_process(true)
+	_fail(message)
+	return false
+
+## HPA-1108 music interruption contract on the CombatFx state machine: a
+## fade starts only on target change, a duck is killed by a fade, Pause
+## freezes a fade until Resume, and Result stops both tracks at once without
+## letting a pending start fire later.
+func _music_interruption_leg() -> bool:
+	_main.set_process(false)
+	_fx.call("clear_all")
+	var prep := _music_voice("prep_theme")
+	var wave := _music_voice("wave_theme")
+	if prep == null or wave == null:
+		return _music_failure("music voices are missing for the interruption leg")
+	var prep_table := _table_db("prep_theme")
+	var wave_table := _table_db("wave_theme")
+	_fx.call("set_music", "Playing", 0)
+	if not prep.playing or wave.playing or prep.stream_paused \
+			or not is_equal_approx(prep.volume_db, prep_table) \
+			or str(_fx.get("_music_target")) != "prep_theme":
+		return _music_failure("set_music Playing wave 0 did not start prep_theme at table volume")
+	var prep_count := _cue_count("prep_theme")
+	_fx.call("set_music", "Playing", 0)
+	if _cue_count("prep_theme") != prep_count or not prep.playing:
+		return _music_failure("repeated set_music for the active prep target restarted it")
+	# Duck, then a new target: starting the fade kills the duck tween.
+	_fx.call("play_cue", "wave_horn")
+	if not is_equal_approx(prep.volume_db, prep_table - float(CombatFxScript.MUSIC_DUCK_DB)) \
+			or _fx.get("_music_duck") == null:
+		return _music_failure("wave_horn did not duck the active prep track")
+	_fx.call("set_music", "Playing", 1)
+	var fade = _fx.get("_music_fade")
+	if _fx.get("_music_duck") != null:
+		return _music_failure("starting the prep-to-wave fade did not kill the duck tween")
+	if wave.playing or fade == null or not (fade as Tween).is_valid():
+		return _music_failure("prep-to-wave transition did not start a fade with wave stopped")
+	_fx.call("set_music", "Playing", 1)
+	if _fx.get("_music_fade") != fade or wave.playing:
+		return _music_failure("repeated set_music calls restarted the prep-to-wave fade")
+	await get_tree().create_timer(0.3, true, false, true).timeout
+	if wave.playing or not prep.playing:
+		return _music_failure("wave_theme started before the 1.5 s prep fade finished")
+	# Pause halfway: the playing prep track and fade freeze; wave stays
+	# stopped until Resume (a stopped player has no stream_paused state).
+	_fx.call("set_music", "Paused", 1)
+	if not prep.stream_paused or wave.playing:
+		return _music_failure("set_music Paused did not pause the live track and keep wave stopped")
+	await get_tree().create_timer(1.4, true, false, true).timeout
+	if wave.playing or not prep.stream_paused:
+		return _music_failure("Paused did not freeze the prep-to-wave fade: wave=%s prep_paused=%s" % [
+			wave.playing, prep.stream_paused])
+	_fx.call("set_music", "Playing", 1)
+	if prep.stream_paused or wave.playing:
+		return _music_failure("Resume did not unpause the live track with wave waiting for the fade")
+	if not await _wait_until(func(): return wave.playing and not prep.playing, 5.0,
+			"Resumed prep-to-wave fade never started the wave theme"):
+		_main.set_process(true)
+		return false
+	if not is_equal_approx(wave.volume_db, wave_table) \
+			or not is_equal_approx(prep.volume_db, prep_table) \
+			or wave.stream_paused or prep.stream_paused:
+		return _music_failure("Resumed fade did not land wave_theme at table volume with prep restored")
+	# Target none stops both tracks at once with table volumes restored.
+	_fx.call("set_music", "Result", 1)
+	if prep.playing or wave.playing or str(_fx.get("_music_target")) != "" \
+			or not is_equal_approx(prep.volume_db, prep_table) \
+			or not is_equal_approx(wave.volume_db, wave_table):
+		return _music_failure("Result target did not stop both tracks at once with table volumes")
+	# Result halfway through a fade: both stop at once, wave never starts.
+	_fx.call("set_music", "Playing", 0)
+	if not prep.playing or wave.playing:
+		return _music_failure("prep_theme did not restart after the Result reset")
+	_fx.call("set_music", "Playing", 1)
+	var result_fade = _fx.get("_music_fade")
+	if wave.playing or result_fade == null or not (result_fade as Tween).is_valid():
+		return _music_failure("second prep-to-wave fade did not start before the Result probe")
+	await get_tree().create_timer(0.3, true, false, true).timeout
+	if wave.playing:
+		return _music_failure("wave_theme started before the Result interruption")
+	_fx.call("set_music", "Result", 1)
+	if prep.playing or wave.playing or str(_fx.get("_music_target")) != "" \
+			or _fx.get("_music_fade") != null:
+		return _music_failure("Result halfway through a fade did not kill it and stop both tracks at once")
+	if not is_equal_approx(prep.volume_db, prep_table) \
+			or not is_equal_approx(wave.volume_db, wave_table):
+		return _music_failure("Result halfway through a fade did not restore table volumes")
+	await get_tree().create_timer(1.4, true, false, true).timeout
+	if wave.playing or prep.playing:
+		return _music_failure("wave_theme started after Result killed its pending fade")
+	_fx.call("clear_all")
+	_main.set_process(true)
+	return true
+
 ## HPA-1208: the intro plays on every new game, so START on the fresh Start
 ## screen after a Result -> Restart opens it again. A smoke scene bypasses the
 ## intro by default (the main smoke covers the first START), so this turns the
@@ -1229,6 +1474,38 @@ func _assert_start_after_restart_plays_intro() -> bool:
 	_main.set("intro_on_start", false)
 	return true
 
+## HPA-1108: a reset and START in the same frame with no controller frame
+## between clear combat fx (including _music_target), and the next per-frame
+## music reconcile still starts the prep theme.
+func _assert_reset_start_plays_prep() -> bool:
+	var prep := _music_voice("prep_theme")
+	var wave := _music_voice("wave_theme")
+	if prep == null or wave == null:
+		_fail("music voices are missing before the reset+start edge")
+		return false
+	if not await _wait_until(func():
+			return _cue_count("prep_theme") >= 1 \
+				and str(_fx.get("_music_target")) == "prep_theme" \
+				and prep.playing,
+			5.0, "prep_theme was not live before the hidden reset+start edge"):
+		return false
+	var feedback_epoch := int(_main.get("_feedback_revision"))
+	if not GrusBridge.reset_fixture() or not GrusBridge.start_match():
+		_fail("the hidden direct reset+start between music legs was rejected")
+		return false
+	if not await _wait_until(func():
+			return int(_main.get("_feedback_revision")) != feedback_epoch \
+				and str(_main.get("_session_phase")) == "Playing" \
+				and str(_fx.get("_music_target")) == "prep_theme" \
+				and _cue_count("prep_theme") == 1 \
+				and prep.playing and not wave.playing,
+			5.0, "hidden reset_fixture+start_match in one frame did not start the prep theme"):
+		return false
+	if not is_equal_approx(prep.volume_db, _table_db("prep_theme")) or prep.stream_paused:
+		_fail("prep_theme after hidden reset+start is not at table volume unpaused")
+		return false
+	return true
+
 func _snapshot_has_safe_surface(snapshot: Dictionary) -> bool:
 	if snapshot.size() != 7:
 		return false
@@ -1256,7 +1533,7 @@ func _is_same_wave_warning(snapshot: Dictionary, expected_wave: int, expected_zo
 	return Vector2(float(snapshot_zones[0].get("anchor_x", -1.0)), float(snapshot_zones[0].get("anchor_y", -1.0))) == expected_anchor
 
 func _success_marker() -> String:
-	return "GRUS_COMBAT_LIFECYCLE_SMOKE_OK stage=restart-fresh fixture=4/%d/%d warning=North live_aliens=true fog=hidden_then_revealed markers=visibility_gated controller_attack_move=accepted controller_visible_alien_right_click=accepted right_click_target=guard_event_readback crystal_reward=1 pause_frozen=true result=alien_defeat result_reject=session_locked restart_wave_reset=true research_boundary=analyze_reject8_zero_crystal research_progress=20x_advancing restart_research=zero cue_inventory=18_routed guard_cue=counted_throttled_cleared horn=first_warning_once defeat_stinger=once" % [SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count()]
+	return "GRUS_COMBAT_LIFECYCLE_SMOKE_OK stage=restart-fresh fixture=4/%d/%d warning=North live_aliens=true fog=hidden_then_revealed markers=visibility_gated controller_attack_move=accepted controller_visible_alien_right_click=accepted right_click_target=guard_event_readback crystal_reward=1 pause_frozen=true result=alien_defeat result_reject=session_locked restart_wave_reset=true research_boundary=analyze_reject8_zero_crystal research_progress=20x_advancing restart_research=zero cue_inventory=20_routed guard_cue=counted_throttled_cleared horn=first_warning_once defeat_stinger=once music=prep_wave_fade_duck" % [SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count()]
 
 func _run() -> void:
 	var window := get_window()
@@ -1285,6 +1562,10 @@ func _run() -> void:
 	if not await SmokeHelpers.fixture_views_settled(get_tree(), 600, 20.0):
 		_fail("one-base fixture never settled to 4 units / %d buildings / %d resources" % [
 			SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count()])
+		return
+	if not await _audio_fx_leg():
+		return
+	if not await _music_interruption_leg():
 		return
 	# The fresh fog snapshot's revealed boundary on the future North lane
 	# (the live North Gate's column): the pre-scout band the spawn reveal
@@ -1436,6 +1717,17 @@ func _run() -> void:
 		return
 	if int((_fx.get("cue_counts") as Dictionary).get("winter_wind", 0)) < 1:
 		_fail("Playing did not start the pilot wind cue")
+		return
+	var prep_player := _music_voice("prep_theme")
+	var wave_player := _music_voice("wave_theme")
+	if prep_player == null or wave_player == null:
+		_fail("music cue voices are missing from CombatFx")
+		return
+	if str(_fx.get("_music_target")) != "prep_theme" or not prep_player.playing \
+			or prep_player.stream_paused or wave_player.playing \
+			or not is_equal_approx(prep_player.volume_db, _table_db("prep_theme")):
+		_fail("Playing before wave 1 did not start only the prep theme at table volume: target=%s prep=%s wave=%s" % [
+			_fx.get("_music_target"), prep_player.playing, wave_player.playing])
 		return
 	var playing_drift: float = await _pan_drift()
 	if playing_drift < 1.0:
@@ -1906,6 +2198,55 @@ func _run() -> void:
 			return int(snapshot.get("wave", 0)) >= 1 and int(snapshot.get("live_aliens", 0)) >= 10,
 			45.0, "first wave did not launch ten live aliens"):
 		return
+	# HPA-1108: wave 1 switches the music target to the wave theme. Hold the
+	# sim slow (the census below needs it anyway) while the real-time 1.5 s
+	# fade runs; Pause halfway through it and require the wave track to stay
+	# stopped until Resume.
+	if not GrusBridge.set_sim_speed(0.25):
+		_fail("failed to slow the sim for the wave 1 music fade")
+		return
+	if not await _wait_until(func(): return str(_fx.get("_music_target")) == "wave_theme", 5.0,
+			"wave 1 did not switch the music target to wave_theme"):
+		return
+	var fade = _fx.get("_music_fade")
+	if wave_player.playing or not prep_player.playing or prep_player.stream_paused \
+			or fade == null or not (fade as Tween).is_valid():
+		_fail("wave 1 did not start the prep-to-wave fade with the wave track stopped: target=%s wave=%s prep=%s" % [
+			_fx.get("_music_target"), wave_player.playing, prep_player.playing])
+		return
+	_fx.call("set_music", "Playing", 1)
+	_fx.call("set_music", "Playing", 1)
+	if _fx.get("_music_fade") != fade:
+		_fail("repeated set_music calls during the prep-to-wave fade restarted it")
+		return
+	if not GrusBridge.set_paused(true):
+		_fail("bridge rejected pausing halfway through the prep-to-wave fade")
+		return
+	if not await _wait_until(func():
+			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused" \
+				and str(_main.get("_session_phase")) == "Paused",
+			5.0, "pausing halfway through the prep-to-wave fade never reached Paused"):
+		return
+	if wave_player.playing or not prep_player.stream_paused:
+		_fail("Paused did not pause the prep-to-wave fade and prep track: wave=%s prep_paused=%s" % [
+			wave_player.playing, prep_player.stream_paused])
+		return
+	await get_tree().create_timer(1.6, true, false, true).timeout
+	if wave_player.playing or not prep_player.stream_paused:
+		_fail("wave theme started or prep unpaused while Paused mid-fade")
+		return
+	if not GrusBridge.set_paused(false):
+		_fail("bridge rejected resuming after the mid-fade pause")
+		return
+	if not await _wait_until(func(): return wave_player.playing and not prep_player.playing, 5.0,
+			"Resume mid-fade never completed the prep-to-wave fade"):
+		return
+	if not is_equal_approx(wave_player.volume_db, _table_db("wave_theme")) \
+			or not is_equal_approx(prep_player.volume_db, _table_db("prep_theme")) \
+			or prep_player.stream_paused or wave_player.stream_paused:
+		_fail("wave theme did not start at table volume unpaused after Resume: wave_db=%.2f prep_db=%.2f" % [
+			wave_player.volume_db, prep_player.volume_db])
+		return
 	# The spawn-visibility sample below must land while the entrants still sit
 	# in their fogged spawn cells. Two pacing facts stack against that at the
 	# windowed renderer's ~4.5 FPS: the metadata-stamp pass that first makes
@@ -2239,9 +2580,13 @@ func _run() -> void:
 				func(): return _paused_resize_error(resize_size).is_empty(), 5.0,
 				"Paused card did not follow the live %s viewport" % resize_size):
 			return
-	var wind_player := (_fx.get("_players") as Dictionary).get("winter_wind") as AudioStreamPlayer
-	if not wind_player.stream_paused:
+	var wind_player := _music_voice("winter_wind")
+	if wind_player == null or not wind_player.stream_paused:
 		_fail("Paused did not pause the pilot wind cue")
+		return
+	if str(_fx.get("_music_target")) != "wave_theme" or not wave_player.stream_paused:
+		_fail("Paused did not pause the live wave theme track: target=%s wave_paused=%s" % [
+			_fx.get("_music_target"), wave_player.stream_paused])
 		return
 	var wave_before_pause: Dictionary = GrusBridge.wave_snapshot()
 	var health_before_pause := float(_building_view(1).call("health_ratio"))
@@ -2319,6 +2664,10 @@ func _run() -> void:
 	if str(_main.get("_menu")) != "city" \
 			or not _button("HUD/CommandPanel/BuildGrid/BunkhouseButton").is_visible_in_tree():
 		_fail("Resume dismissed the open City submenu")
+		return
+	if not await _wait_until(func():
+			return not wave_player.stream_paused and wave_player.playing,
+			5.0, "Resume did not unpause the wave theme"):
 		return
 	# Re-enter Pause so the original real mouse Resume click remains covered.
 	# The open drawer closes on the first Esc while the City submenu stays
@@ -2483,6 +2832,12 @@ func _run() -> void:
 			"surviving aliens never destroyed the sole Research Center")
 	_defeat_wait_open = false
 	if not defeat_reached:
+		return
+	# HPA-1108: Result targets none music; both tracks stop at once.
+	if not await _wait_until(func():
+			return str(_fx.get("_music_target")) == "" \
+				and not prep_player.playing and not wave_player.playing,
+			5.0, "Result did not stop both music tracks at once"):
 		return
 	if not await _wait_until(func():
 			return str(_main.get("_menu")) == "root" \
@@ -2932,6 +3287,11 @@ func _run() -> void:
 	if str(GrusBridge.session_snapshot().get("phase", "")) != "Start":
 		_fail("restart did not return to Start")
 		return
+	if not await _wait_until(func():
+			return str(_fx.get("_music_target")) == "" \
+				and not prep_player.playing and not wave_player.playing,
+			5.0, "Restart did not leave both music tracks stopped on Start"):
+		return
 	for path in ["HUD/EconomyPanel", "HUD/SelectionPanel", "HUD/CommandPanel", "HUD/Minimap"]:
 		if not (_main.get_node(path) as CanvasItem).visible:
 			_fail("restart did not restore in-match HUD %s" % path)
@@ -2987,6 +3347,8 @@ func _run() -> void:
 		return
 
 	if not await _assert_start_after_restart_plays_intro():
+		return
+	if not await _assert_reset_start_plays_prep():
 		return
 
 	var marker := _success_marker()

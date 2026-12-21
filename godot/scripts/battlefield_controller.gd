@@ -121,6 +121,9 @@ var _last_placement_verdict := {}
 var _idle_cursor := 0
 var _session_phase := ""
 var _session_winner := -2
+## Wave number cached from the HUD snapshot read each frame for the music
+## target (set_music runs beside the wind reconcile after the HUD refresh).
+var _wave_number := 0
 ## Snapshot-derived rising edges for the wave horn and the freeze warning;
 ## the cold latch re-arms only after sustained warmth so fuel flicker cannot
 ## flap the alarm.
@@ -265,6 +268,9 @@ func _process(delta: float) -> void:
 		_update_placement_preview(get_viewport().get_mouse_position())
 	_scrolled_last_frame = scrolled
 	_index_views()
+	if _fx != null:
+		_fx.listener_focus = _camera_focus()
+		_fx.listener_radius = _listener_radius()
 	var placement_feedback_handled := _consume_placement_results()
 	if revision != _feedback_revision:
 		_feedback_revision = revision
@@ -274,10 +280,12 @@ func _process(delta: float) -> void:
 	_previous_unit_kinds = _unit_kinds
 	_reconcile_selection()
 	_refresh_hud(delta)
-	# Reconcile the wind every frame so a direct reset+start without a
-	# visible phase edge still restarts it.
+	# Reconcile the wind and music every frame so a direct reset+start without
+	# a visible phase edge still restarts them.
 	if not _shutting_down:
-		_fx.set_wind_phase(_wind_phase())
+		var phase := _wind_phase()
+		_fx.set_wind_phase(phase)
+		_fx.set_music(phase, _wave_number)
 	if _ug_drawer.visible \
 			and (int(GrusBridge.sim_tick()) != _ug_last_tick or _session_phase != _ug_last_phase):
 		_refresh_underground_panel()
@@ -407,7 +415,8 @@ func _playing() -> bool:
 ## tracer leaves its (action-pose) muzzle; a killed unit's death effect
 ## topples the corpse its freed view handed to CombatFx.
 func _dispatch_combat_event(event: Dictionary) -> void:
-	var hit := Vector3(float(event.get("x", 0.0)), 1.0, float(event.get("y", 0.0)))
+	var event_at := Vector2(float(event.get("x", 0.0)), float(event.get("y", 0.0)))
+	var hit := Vector3(event_at.x, 1.0, event_at.y)
 	var attacker: Node3D = null
 	var attacker_id := int(event.get("attacker", -1))
 	var attacker_kind := str(event.get("attacker_kind", ""))
@@ -430,7 +439,7 @@ func _dispatch_combat_event(event: Dictionary) -> void:
 			var target_kind := str(_unit_kinds.get(target_id, _previous_unit_kinds.get(target_id, "")))
 			var death_cue := str(CombatFx.DEATH_CUES.get(target_kind, ""))
 			if death_cue != "":
-				_fx.play_cue(death_cue)
+				_fx.play_cue(death_cue, event_at)
 	# Attack cues need a positive attacker id and an explicit payload type;
 	# unknown kinds and missing identities stay silent.
 	if attacker_id > 0:
@@ -438,11 +447,11 @@ func _dispatch_combat_event(event: Dictionary) -> void:
 			"unit":
 				var attack_cue := str(CombatFx.ATTACK_CUES.get(str(_unit_kinds.get(attacker_id, "")), ""))
 				if attack_cue != "":
-					_fx.play_cue(attack_cue)
+					_fx.play_cue(attack_cue, event_at)
 			"building":
 				var attack_cue := str(CombatFx.ATTACK_CUES.get(str(_building_kinds.get(attacker_id, "")), ""))
 				if attack_cue != "":
-					_fx.play_cue(attack_cue)
+					_fx.play_cue(attack_cue, event_at)
 
 ## A friendly building took damage: ping the minimap, and open the Research
 ## Center alert window when it was the Research Center (the only lose
@@ -538,6 +547,7 @@ func _update_freeze_cold(cold: bool, delta: float) -> bool:
 func _refresh_hud(delta: float) -> void:
 	var economy: Dictionary = GrusBridge.economy_snapshot()
 	var wave: Dictionary = GrusBridge.wave_snapshot()
+	_wave_number = int(wave.get("wave", 0))
 	_hud.refresh_economy(economy)
 	_hud.refresh_wave(wave)
 	# Rising-edge alerts off the same snapshots the HUD just rendered: the
@@ -828,6 +838,21 @@ func _scroll_camera(delta: float) -> bool:
 	camera.reset_physics_interpolation()
 	return true
 
+## Camera ground focus (the viewport center's ground point clamped onto the
+## map): the listener position for positional cues.
+func _camera_focus() -> Vector2:
+	var forward := -camera.global_transform.basis.z.normalized()
+	if absf(forward.y) < 0.0001:
+		return Vector2(clampf(camera.position.x, 0.0, _map_width),
+			clampf(camera.position.z, 0.0, _map_height))
+	var hit := camera.global_position + forward * (-camera.global_position.y / forward.y)
+	return Vector2(clampf(hit.x, 0.0, _map_width), clampf(hit.z, 0.0, _map_height))
+
+## Half the visible ground width at the current zoom/aspect.
+func _listener_radius() -> float:
+	var viewport := get_viewport().get_visible_rect().size
+	return camera.size * (viewport.x / maxf(viewport.y, 1.0)) * 0.5
+
 ## Keep the ground point under the viewport center on the map, so a resting
 ## edge or a held key cannot scroll the battlefield out of view.
 func _clamp_camera_to_map() -> void:
@@ -835,8 +860,9 @@ func _clamp_camera_to_map() -> void:
 	if absf(forward.y) < 0.0001:
 		return
 	var hit := camera.global_position + forward * (-camera.global_position.y / forward.y)
-	camera.position.x += clampf(hit.x, 0.0, _map_width) - hit.x
-	camera.position.z += clampf(hit.z, 0.0, _map_height) - hit.z
+	var focus := _camera_focus()
+	camera.position.x += focus.x - hit.x
+	camera.position.z += focus.y - hit.z
 
 func _edge_direction(mouse: Vector2) -> Vector2:
 	var rect := get_viewport().get_visible_rect()
