@@ -640,6 +640,15 @@ func _capture_lost_gate_defeat() -> bool:
 	var saved_position := camera.position
 	var saved_size := camera.size
 	var saved_transform := camera.global_transform
+	var entry_tick := int(GrusBridge.sim_tick())
+	var entry_time_scale := Engine.time_scale
+	var app := get_node("/root/BevyAppSingleton") as Node
+	if app == null or not app.is_physics_processing():
+		_fail("lost-Gate capture requires the running fixed driver to freeze")
+		return false
+	# Stop the fixed driver so capture frames cannot advance the sim; Result
+	# is already boxed in, and the sim tick is asserted unchanged below.
+	app.set_physics_process(false)
 	var lost_cells: PackedInt32Array = GrusBridge.lost_gate_cells()
 	if lost_cells.size() < 2:
 		_fail("lost-Gate capture needs a lost Gate in lost_gate_cells()")
@@ -736,8 +745,6 @@ func _capture_lost_gate_defeat() -> bool:
 	if not capture_error.is_empty():
 		_fail(capture_error)
 		return false
-	print("HPA1108_LOST_GATE cell=%s screen=%s captures=1280x720,1920x1080" % [
-		gate_cell, landed])
 	camera.size = saved_size
 	camera.position = saved_position
 	camera.reset_physics_interpolation()
@@ -749,6 +756,17 @@ func _capture_lost_gate_defeat() -> bool:
 		_fail("lost-Gate capture did not restore the saved camera framing: size %.1f vs %.1f" % [
 			camera.size, saved_size])
 		return false
+	if int(GrusBridge.sim_tick()) != entry_tick \
+			or not is_equal_approx(Engine.time_scale, entry_time_scale):
+		_fail("lost-Gate capture advanced the sim state during the freeze: tick %d -> %d, time scale %f -> %f" % [
+			entry_tick, int(GrusBridge.sim_tick()), entry_time_scale, Engine.time_scale])
+		return false
+	app.set_physics_process(true)
+	if not app.is_physics_processing():
+		_fail("lost-Gate capture did not resume the fixed driver")
+		return false
+	print("HPA1108_LOST_GATE cell=%s screen=%s captures=1280x720,1920x1080" % [
+		gate_cell, landed])
 	return true
 
 ## The live North Gate view (smallest footprint-anchor y among Gate

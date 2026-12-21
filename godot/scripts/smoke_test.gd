@@ -1859,6 +1859,137 @@ func _restore_capture_camera(camera: Camera3D, saved_transform: Transform3D,
 		return false
 	return true
 
+## Capture-only presentation state that the HPA-1108 screenshots touch. Every
+## capture block snapshots this on entry, restores it before returning, and
+## asserts the restored state equals it so capture inputs never leak into the
+## journey.
+func _capture_presentation_snapshot(main: Node, camera: Camera3D) -> Dictionary:
+	var command_status := get_node("Main/HUD/CommandStatus") as Label
+	var command_panel := get_node("Main/HUD/CommandPanel") as Control
+	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
+	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Control
+	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
+	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
+	var preview_root := main.get("_preview_root") as Node3D
+	var preview_box := main.get("_preview_box") as MeshInstance3D
+	var saved_refusal: Dictionary = main.get("_last_placement_refusal")
+	var saved_verdict: Dictionary = main.get("_last_placement_verdict")
+	return {
+		"status_text": command_status.text,
+		"status_visible": command_status.visible,
+		"status_offset_right": command_status.offset_right,
+		"focus": get_viewport().gui_get_focus_owner(),
+		"menu": str(main.get("_menu")),
+		"menu_panel_visible": command_panel.visible,
+		"heading_text": heading.text,
+		"root_row_visible": root_row.visible,
+		"build_grid_visible": build_grid.visible,
+		"back_button_visible": back_button.visible,
+		"placement_kind": str(main.get("_placement_kind")),
+		"placement_generation": int(main.get("_placement_generation")),
+		"armed_order": str(main.get("_armed_order")),
+		"preview_root_visible": preview_root.visible,
+		"preview_box_visible": preview_box.visible,
+		"last_placement_refusal": saved_refusal.duplicate(true),
+		"last_placement_verdict": saved_verdict.duplicate(true),
+		"selected_ids": (main.get("selected_ids") as Array).duplicate(),
+		"selected_building_id": int(main.get("selected_building_id")),
+		"revision": int(GrusBridge.command_feedback_revision()),
+		"camera_size": camera.size,
+		"camera_position": camera.position,
+		"camera_transform": camera.global_transform,
+		"time_scale": Engine.time_scale,
+		"sim_tick": int(GrusBridge.sim_tick()),
+		"physics_processing": (get_node("/root/BevyAppSingleton") as Node).is_physics_processing(),
+	}
+
+func _capture_presentation_error(snapshot: Dictionary, main: Node, camera: Camera3D) -> String:
+	var command_status := get_node("Main/HUD/CommandStatus") as Label
+	var command_panel := get_node("Main/HUD/CommandPanel") as Control
+	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
+	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Control
+	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
+	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
+	var preview_root := main.get("_preview_root") as Node3D
+	var preview_box := main.get("_preview_box") as MeshInstance3D
+	if command_status.text != str(snapshot["status_text"]):
+		return "status plate text %s != entry %s" % [command_status.text, snapshot["status_text"]]
+	if command_status.visible != bool(snapshot["status_visible"]):
+		return "status plate visibility changed"
+	if not is_equal_approx(command_status.offset_right, float(snapshot["status_offset_right"])):
+		return "status plate width %.1f != entry %.1f" % [
+			command_status.offset_right, float(snapshot["status_offset_right"])]
+	if get_viewport().gui_get_focus_owner() != snapshot["focus"]:
+		return "focus owner %s != entry %s" % [
+			get_viewport().gui_get_focus_owner(), snapshot["focus"]]
+	if str(main.get("_menu")) != str(snapshot["menu"]) \
+			or command_panel.visible != bool(snapshot["menu_panel_visible"]) \
+			or heading.text != str(snapshot["heading_text"]) \
+			or root_row.visible != bool(snapshot["root_row_visible"]) \
+			or build_grid.visible != bool(snapshot["build_grid_visible"]) \
+			or back_button.visible != bool(snapshot["back_button_visible"]):
+		return "build menu presentation changed: menu=%s heading=%s" % [
+			main.get("_menu"), heading.text]
+	if str(main.get("_placement_kind")) != str(snapshot["placement_kind"]) \
+			or int(main.get("_placement_generation")) != int(snapshot["placement_generation"]) \
+			or str(main.get("_armed_order")) != str(snapshot["armed_order"]) \
+			or preview_root.visible != bool(snapshot["preview_root_visible"]) \
+			or preview_box.visible != bool(snapshot["preview_box_visible"]):
+		return "placement presentation changed: placement=%s generation=%s armed_order=%s" % [
+			main.get("_placement_kind"), main.get("_placement_generation"), main.get("_armed_order")]
+	if str(main.get("_last_placement_refusal")) != str(snapshot["last_placement_refusal"]) \
+			or str(main.get("_last_placement_verdict")) != str(snapshot["last_placement_verdict"]):
+		return "placement refusal/verdict bookkeeping changed: %s / %s" % [
+			main.get("_last_placement_refusal"), main.get("_last_placement_verdict")]
+	if (main.get("selected_ids") as Array) != (snapshot["selected_ids"] as Array) \
+			or int(main.get("selected_building_id")) != int(snapshot["selected_building_id"]):
+		return "selection changed: units=%s building=%s" % [
+			main.get("selected_ids"), main.get("selected_building_id")]
+	if int(GrusBridge.command_feedback_revision()) != int(snapshot["revision"]):
+		return "command revision %d != entry %d" % [
+			int(GrusBridge.command_feedback_revision()), int(snapshot["revision"])]
+	if not camera.global_transform.is_equal_approx(snapshot["camera_transform"]) \
+			or not is_equal_approx(camera.size, float(snapshot["camera_size"])):
+		return "camera framing changed: size=%.1f" % camera.size
+	if not is_equal_approx(Engine.time_scale, float(snapshot["time_scale"])):
+		return "sim time scale %f != entry %f" % [Engine.time_scale, float(snapshot["time_scale"])]
+	if int(GrusBridge.sim_tick()) != int(snapshot["sim_tick"]):
+		return "capture advanced the sim tick %d -> %d" % [
+			int(snapshot["sim_tick"]), int(GrusBridge.sim_tick())]
+	return ""
+
+## Restores every presentation/bookkeeping field a capture block touched and
+## asserts the restored state equals the entry snapshot. The sim tick is only
+## restored by having been frozen (the caller disables the fixed driver for
+## the block), so this proves capture time did not advance gameplay.
+func _restore_capture_presentation(snapshot: Dictionary, main: Node, camera: Camera3D) -> bool:
+	var command_status := get_node("Main/HUD/CommandStatus") as Label
+	command_status.text = str(snapshot["status_text"])
+	main.set("_placement_kind", str(snapshot["placement_kind"]))
+	main.set("_placement_generation", int(snapshot["placement_generation"]))
+	main.set("_last_placement_refusal",
+		(snapshot["last_placement_refusal"] as Dictionary).duplicate(true))
+	main.set("_last_placement_verdict",
+		(snapshot["last_placement_verdict"] as Dictionary).duplicate(true))
+	(main.get("_preview_root") as Node3D).visible = bool(snapshot["preview_root_visible"])
+	(main.get("_preview_box") as MeshInstance3D).visible = bool(snapshot["preview_box_visible"])
+	var focus := snapshot["focus"] as Control
+	if focus == null:
+		get_viewport().gui_release_focus()
+	elif is_instance_valid(focus) and focus.is_visible_in_tree():
+		focus.grab_focus()
+	var saved_transform: Transform3D = snapshot["camera_transform"]
+	var saved_position: Vector3 = snapshot["camera_position"]
+	if not await _restore_capture_camera(camera, saved_transform, saved_position,
+			float(snapshot["camera_size"])):
+		return false
+	await get_tree().process_frame
+	var error := _capture_presentation_error(snapshot, main, camera)
+	if not error.is_empty():
+		_fail("capture-only state leaked into the journey: %s" % error)
+		return false
+	return true
+
 ## HPA-1108 world-art capture: the camera is centered on `cell` by a real
 ## minimap click at the authored default zoom, then the state predicate and
 ## pair capture prove the saved frame. The caller restores the camera once the
@@ -1878,7 +2009,8 @@ func _capture_world_pair(file_name: String, camera: Camera3D, cell: Vector2i,
 ## HPA-1108 Board A: the City submenu open with the Bunkhouse tooltip shown on
 ## real hover and the dark status plate holding the sim's plain-word refusal
 ## after a blocked placement click on the Research Center. Capture-only.
-func _capture_hpa1108_board_a(camera: Camera3D, revision: int) -> bool:
+func _capture_hpa1108_board_a(camera: Camera3D, revision: int,
+		snapshot: Dictionary) -> bool:
 	var main := get_node("Main") as Node3D
 	var hud := get_node("Main/HUD")
 	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
@@ -1995,18 +2127,16 @@ func _capture_hpa1108_board_a(camera: Camera3D, revision: int) -> bool:
 			return SmokeHelpers.hover_tooltip_text(bunkhouse_tile) == "",
 			2.0, "board A: the Bunkhouse tooltip survived leaving the tile"):
 		return false
-	return true
+	return await _restore_capture_presentation(snapshot, main, camera)
 
 ## HPA-1108 Board B: the Defense submenu with Gun Turret armed near the North
 ## Gate — green footprint ghost with its painted sprite, the 8-cell range
 ## ring and "Range 8" chip, the placement plate and the research rate card.
 ## Capture-only.
-func _capture_hpa1108_board_b(camera: Camera3D, revision: int) -> bool:
+func _capture_hpa1108_board_b(camera: Camera3D, revision: int,
+		snapshot: Dictionary) -> bool:
 	var main := get_node("Main") as Node3D
 	var hud := get_node("Main/HUD")
-	var saved_position := camera.position
-	var saved_size := camera.size
-	var saved_transform := camera.global_transform
 	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
 	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Control
 	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
@@ -2149,34 +2279,31 @@ func _capture_hpa1108_board_b(camera: Camera3D, revision: int) -> bool:
 			main.get("_menu"), root_row.is_visible_in_tree(), build_grid.is_visible_in_tree(),
 			back_button.is_visible_in_tree(), int(GrusBridge.command_feedback_revision()), revision])
 		return false
-	if not await _restore_capture_camera(camera, saved_transform, saved_position, saved_size):
-		return false
-	return true
+	return await _restore_capture_presentation(snapshot, main, camera)
 
 ## HPA-1108 world-art frames at the authored 27 default zoom: the city
 ## interior at match start, the North Gate run, a ring corner, the west
 ## (vertical) Gate and a ruin cluster. Every frame is proven by live-view
 ## state (shapes, painted sprites, gatehouse/range) and the camera is restored
 ## exactly afterwards. Capture-only.
-func _capture_hpa1108_world(camera: Camera3D, revision: int) -> bool:
+func _capture_hpa1108_world(camera: Camera3D, revision: int,
+		snapshot: Dictionary) -> bool:
 	var main := get_node("Main") as Node3D
 	var hud := get_node("Main/HUD")
 	var command_status := get_node("Main/HUD/CommandStatus") as Label
 	var viewport_rect := Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size)
-	var saved_position := camera.position
-	var saved_size := camera.size
-	var saved_transform := camera.global_transform
-	var saved_status_text := command_status.text
-	var saved_focus := get_viewport().gui_get_focus_owner()
+	var saved_transform: Transform3D = snapshot["camera_transform"]
 	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
 		_fail("world captures need the %.1f default zoom, camera is at %.1f" % [
 			INITIAL_CAMERA_SIZE, camera.size])
 		return false
 	# The world frames are art checks: show the live bridge mirror on the plate
-	# and release the menu focus ring, then restore both after the block.
+	# and release the menu focus ring before capturing; the block's snapshot
+	# restore puts both back at entry.
 	command_status.text = str(GrusBridge.command_feedback())
-	if saved_focus != null:
-		saved_focus.release_focus()
+	var focus_owner := get_viewport().gui_get_focus_owner()
+	if focus_owner != null:
+		focus_owner.release_focus()
 	await get_tree().process_frame
 	# City interior at match start: the opening framing around the core,
 	# proving every ground cell in frame is explored (no black fog inside).
@@ -2382,18 +2509,7 @@ func _capture_hpa1108_world(camera: Camera3D, revision: int) -> bool:
 	if not error.is_empty():
 		_fail(error)
 		return false
-	if not await _restore_capture_camera(camera, saved_transform, saved_position, saved_size):
-		return false
-	command_status.text = saved_status_text
-	if saved_focus != null and is_instance_valid(saved_focus) \
-			and saved_focus.is_visible_in_tree():
-		saved_focus.grab_focus()
-	await get_tree().process_frame
-	if command_status.text != saved_status_text \
-			or get_viewport().gui_get_focus_owner() != saved_focus:
-		_fail("world captures did not restore the plate/focus presentation state")
-		return false
-	return true
+	return await _restore_capture_presentation(snapshot, main, camera)
 
 ## Whether the controller's camera ground focus is the center of `cell`.
 func _camera_at_cell(main: Node, cell: Vector2i) -> bool:
@@ -2401,48 +2517,52 @@ func _camera_at_cell(main: Node, cell: Vector2i) -> bool:
 	return focus.distance_to(Vector2(float(cell.x) + 0.5, float(cell.y) + 0.5)) <= 0.01
 
 ## HPA-1108 acceptance captures: Board A, Board B and the default-zoom world
-## frames. Called only when GRUS_CAPTURE_DIR is set on a windowed run;
-## restores the camera, selection, menu and command revision before return.
+## frames. Called only when GRUS_CAPTURE_DIR is set on a windowed run. Each
+## block restores the entry presentation snapshot; the fixed driver is
+## stopped for the whole block so capture wall time cannot advance gameplay.
 func _capture_hpa1108_states(camera: Camera3D) -> bool:
 	var main := get_node("Main") as Node3D
 	var revision := int(GrusBridge.command_feedback_revision())
-	var saved_position := camera.position
-	var saved_size := camera.size
-	var saved_transform := camera.global_transform
-	var saved_time_scale := Engine.time_scale
 	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
 		_fail("HPA-1108 captures start at camera size %.1f, not the %.1f default" % [
 			camera.size, INITIAL_CAMERA_SIZE])
 		return false
-	# Capture wall time must not spend the pre-wave sim budget on slow
-	# software renderers: slow the fixed clock during the capture block only
-	# (the tooltip timer ignores time scale) and restore it before resuming.
-	if not GrusBridge.set_sim_speed(0.01):
-		_fail("could not slow the sim during the HPA-1108 capture block")
+	var snapshot := _capture_presentation_snapshot(main, camera)
+	var app := get_node("/root/BevyAppSingleton") as Node
+	if app == null or not bool(snapshot["physics_processing"]):
+		_fail("HPA-1108 captures require the running fixed driver to freeze")
 		return false
+	# Stop the fixed driver (presentation and GUI keep processing) so no
+	# capture frame can advance the sim; the sim tick is asserted unchanged.
+	app.set_physics_process(false)
 	# Park the real pointer mid-window so a pointer resting on a window edge
 	# cannot edge-pan the camera while the capture block runs.
 	get_viewport().warp_mouse(get_viewport().get_visible_rect().size * 0.5)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	if not await _capture_hpa1108_board_a(camera, revision):
+	if int(GrusBridge.sim_tick()) != int(snapshot["sim_tick"]):
+		_fail("HPA-1108 captures advanced the sim tick during the freeze: %d -> %d" % [
+			int(snapshot["sim_tick"]), int(GrusBridge.sim_tick())])
 		return false
-	if not await _capture_hpa1108_board_b(camera, revision):
+	if not await _capture_hpa1108_board_a(camera, revision, snapshot):
 		return false
-	if not await _capture_hpa1108_world(camera, revision):
+	if not await _capture_hpa1108_board_b(camera, revision, snapshot):
 		return false
-	if not await _restore_capture_camera(camera, saved_transform, saved_position, saved_size):
+	if not await _capture_hpa1108_world(camera, revision, snapshot):
 		return false
-	if not GrusBridge.set_sim_speed(saved_time_scale):
-		_fail("could not restore sim speed %.2f after the HPA-1108 capture block" % saved_time_scale)
+	if not await _restore_capture_presentation(snapshot, main, camera):
 		return false
-	if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
-			or not (main.get("selected_ids") as Array).is_empty() \
-			or int(main.get("selected_building_id")) != -1 \
-			or int(GrusBridge.command_feedback_revision()) != revision:
-		_fail("HPA-1108 captures did not restore the journey's clean Playing state: menu=%s placement=%s units=%s building=%s revision=%d/%d" % [
-			main.get("_menu"), main.get("_placement_kind"), main.get("selected_ids"),
-			main.get("selected_building_id"), int(GrusBridge.command_feedback_revision()), revision])
+	if int(GrusBridge.sim_tick()) != int(snapshot["sim_tick"]):
+		_fail("HPA-1108 captures advanced the sim tick: %d -> %d" % [
+			int(snapshot["sim_tick"]), int(GrusBridge.sim_tick())])
+		return false
+	if not is_equal_approx(Engine.time_scale, float(snapshot["time_scale"])):
+		_fail("HPA-1108 captures changed the sim time scale: %f -> %f" % [
+			float(snapshot["time_scale"]), Engine.time_scale])
+		return false
+	app.set_physics_process(true)
+	if not app.is_physics_processing():
+		_fail("HPA-1108 captures did not resume the fixed driver")
 		return false
 	print("HPA1108_CAPTURES boards=city-tooltip-blocked-plate,tower-north-gate world=city-start,north-gate,ring-corner,west-gate,ruins captures=1280x720,1920x1080")
 	return true
@@ -2455,10 +2575,6 @@ func _capture_hpa1108_states(camera: Camera3D) -> bool:
 func _capture_ring_after_restart(camera: Camera3D) -> bool:
 	var main := get_node("Main") as Node3D
 	var revision := int(GrusBridge.command_feedback_revision())
-	var saved_position := camera.position
-	var saved_size := camera.size
-	var saved_transform := camera.global_transform
-	var saved_time_scale := Engine.time_scale
 	# Park the real pointer mid-window so a pointer resting on a window edge
 	# cannot edge-pan the camera while the restart capture runs.
 	get_viewport().warp_mouse(get_viewport().get_visible_rect().size * 0.5)
@@ -2469,11 +2585,13 @@ func _capture_ring_after_restart(camera: Camera3D) -> bool:
 				and not (get_node("Main/HUD/SessionBackdrop") as CanvasItem).visible,
 			5.0, "the restarted match never returned to Playing for the ring capture"):
 		return false
-	# Slow the fixed clock while the capture block runs so slow software
-	# rendering does not spend simulated match time on screenshot frames.
-	if not GrusBridge.set_sim_speed(0.01):
-		_fail("could not slow the sim during the restart capture")
+	var snapshot := _capture_presentation_snapshot(main, camera)
+	var app := get_node("/root/BevyAppSingleton") as Node
+	if app == null or not bool(snapshot["physics_processing"]):
+		_fail("restart capture requires the running fixed driver to freeze")
 		return false
+	# Stop the fixed driver so no capture frame can advance the sim.
+	app.set_physics_process(false)
 	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
 		if not await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, INITIAL_CAMERA_SIZE):
 			_fail("ring-after-restart capture could not reach the %.1f default zoom by real wheel input" % INITIAL_CAMERA_SIZE)
@@ -2515,12 +2633,19 @@ func _capture_ring_after_restart(camera: Camera3D) -> bool:
 	if not error.is_empty():
 		_fail(error)
 		return false
+	if not await _restore_capture_presentation(snapshot, main, camera):
+		return false
+	if int(GrusBridge.sim_tick()) != int(snapshot["sim_tick"]) \
+			or not is_equal_approx(Engine.time_scale, float(snapshot["time_scale"])):
+		_fail("restart capture advanced the sim state during the freeze: tick %d -> %d, time scale %f -> %f" % [
+			int(snapshot["sim_tick"]), int(GrusBridge.sim_tick()),
+			float(snapshot["time_scale"]), Engine.time_scale])
+		return false
+	app.set_physics_process(true)
+	if not app.is_physics_processing():
+		_fail("restart capture did not resume the fixed driver")
+		return false
 	print("HPA1108_RING_AFTER_RESTART corner=%s captures=1280x720,1920x1080" % corner_cell)
-	if not await _restore_capture_camera(camera, saved_transform, saved_position, saved_size):
-		return false
-	if not GrusBridge.set_sim_speed(saved_time_scale):
-		_fail("could not restore sim speed %.2f after the restart capture" % saved_time_scale)
-		return false
 	return true
 
 func _move_scout(unit_id: int, target: Vector2, what: String) -> bool:
