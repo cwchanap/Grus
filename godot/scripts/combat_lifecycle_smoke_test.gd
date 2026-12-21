@@ -613,6 +613,10 @@ func _lost_gate_sprite_error(root: Node3D, cells: PackedInt32Array) -> String:
 		var texture_path := sprite.texture.resource_path if sprite.texture != null else ""
 		if not texture_path.ends_with("painted/gate_destroyed.png"):
 			return "lost Gate sprite %s carries %s" % [sprite.name, texture_path]
+		if not sprite.no_depth_test or sprite.render_priority <= 0 \
+				or sprite.alpha_cut != SpriteBase3D.ALPHA_CUT_DISABLED:
+			return "lost Gate sprite %s is not drawn above world units: no_depth_test=%s priority=%d alpha_cut=%d" % [
+				sprite.name, sprite.no_depth_test, sprite.render_priority, sprite.alpha_cut]
 		var holder := sprite.get_parent() as Node3D
 		if holder == null:
 			return "lost Gate sprite %s has no cell holder" % sprite.name
@@ -635,6 +639,50 @@ func _lost_gate_sprite_error(root: Node3D, cells: PackedInt32Array) -> String:
 ## completed Gate's broken-gatehouse sprite beside the Result overlay, at the
 ## authored default zoom and both ticket resolutions. Capture-only: the saved
 ## camera framing is restored and re-proved before the journey continues.
+## Projected screen rect of geometry whose local AABB `get_aabb()` exposes.
+func _projected_screen_rect(camera: Camera3D, node: Node3D) -> Rect2:
+	var aabb: AABB = node.call("get_aabb")
+	if aabb.size == Vector3.ZERO:
+		return Rect2()
+	var min_point := Vector2(INF, INF)
+	var max_point := Vector2(-INF, -INF)
+	for index in range(8):
+		var corner := aabb.position + Vector3(
+			aabb.size.x if (index & 1) != 0 else 0.0,
+			aabb.size.y if (index & 2) != 0 else 0.0,
+			aabb.size.z if (index & 4) != 0 else 0.0)
+		var world := node.global_transform * corner
+		if camera.is_position_behind(world):
+			return Rect2()
+		var screen := camera.unproject_position(world)
+		min_point = min_point.min(screen)
+		max_point = max_point.max(screen)
+	return Rect2(min_point, max_point - min_point)
+
+## Screen rects of every hostile unit sprite currently visible to the player.
+func _visible_hostile_sprite_rects(camera: Camera3D) -> Array[Rect2]:
+	var rects: Array[Rect2] = []
+	for node in get_tree().get_nodes_in_group("unit_views"):
+		var view := node as Node3D
+		if view == null or int(view.get_meta("team_id", -1)) == 1 \
+				or not view.is_visible_in_tree():
+			continue
+		var sprite := view.call("sprite") as Sprite3D
+		if sprite == null or not sprite.is_visible_in_tree():
+			continue
+		var rect := _projected_screen_rect(camera, sprite)
+		if rect.has_area():
+			rects.append(rect)
+	return rects
+
+## HPA-1108 lost-Gate acceptance capture at the Defeat frame: the destroyed
+## completed Gate's broken-gatehouse sprite beside the Result overlay, at the
+## authored default zoom and both ticket resolutions. The chosen cell is the
+## explored/visible lost Gate with the least screen-rect overlap against every
+## visible hostile unit sprite AABB (zero overlap when any cell allows it);
+## the LostGates sprite draws above world units so even a crowded cell reads.
+## Capture-only: the saved camera framing is restored and re-proved before the
+## journey continues.
 func _capture_lost_gate_defeat() -> bool:
 	var camera: Camera3D = _main.camera
 	var saved_position := camera.position
@@ -660,16 +708,20 @@ func _capture_lost_gate_defeat() -> bool:
 	if width <= 0 or height <= 0 or states.size() != width * height:
 		_fail("lost-Gate capture has no valid visibility snapshot")
 		return false
-	# Prefer an explored/visible lost Gate that is farthest from every visible
-	# hostile unit view, so the broken-Gate sprite is not buried under the
-	# crowd in the captured frame.
-	var hostile_positions: Array[Vector2] = []
-	for node in get_tree().get_nodes_in_group("unit_views"):
-		var view := node as Node3D
-		if view != null and int(view.get_meta("team_id", -1)) != 1 and view.visible:
-			hostile_positions.append(Vector2(view.global_position.x, view.global_position.z))
+	# Project every candidate at the authored 27 default zoom. Orthographic
+	# screen offsets are translation-invariant, so each candidate is scored by
+	# shifting its cell rect and the hostile AABBs to the fixed capture target.
+	camera.size = INITIAL_CAMERA_SIZE
+	camera.reset_physics_interpolation()
+	for _frame in 2:
+		await get_tree().process_frame
+	var hostile_rects := _visible_hostile_sprite_rects(camera)
+	var target_screen := Vector2(150.0, 300.0)
 	var gate_cell := Vector2i(-1, -1)
-	var gate_score := -INF
+	var best_overlap := INF
+	var best_state := -1
+	var best_nearest := -1.0
+	var candidate_count := 0
 	for index in range(0, lost_cells.size() - 1, 2):
 		var cell := Vector2i(lost_cells[index], lost_cells[index + 1])
 		if cell.x < 0 or cell.y < 0 or cell.x >= width or cell.y >= height:
@@ -677,24 +729,45 @@ func _capture_lost_gate_defeat() -> bool:
 		var state := states[cell.y * width + cell.x]
 		if state <= 0:
 			continue
+		var holder := _main.get_node_or_null(
+			"Battlefield/LostGates/LostGate_%d_%d" % [cell.x, cell.y]) as Node3D
+		var sprite := holder.get_node_or_null("Sprite") as Sprite3D if holder != null else null
+		if sprite == null:
+			continue
+		candidate_count += 1
+		var cell_world := Vector3(float(cell.x) + 0.5, 0.0, float(cell.y) + 0.5)
+		var delta := target_screen - camera.unproject_position(cell_world)
+		var base_rect := _projected_screen_rect(camera, sprite)
+		var shifted_gate := Rect2(base_rect.position + delta, base_rect.size)
+		var overlap_area := 0.0
+		for hostile_rect in hostile_rects:
+			var shifted_hostile := Rect2(hostile_rect.position + delta, hostile_rect.size)
+			if shifted_gate.intersects(shifted_hostile):
+				var intersection := shifted_gate.intersection(shifted_hostile)
+				overlap_area += intersection.size.x * intersection.size.y
 		var nearest := 1000000.0
-		for position in hostile_positions:
-			nearest = minf(nearest, position.distance_to(Vector2(cell.x + 0.5, cell.y + 0.5)))
-		var score := float(state) * 1000.0 + minf(nearest, 100.0)
-		if score > gate_score:
-			gate_score = score
+		for node in get_tree().get_nodes_in_group("unit_views"):
+			var view := node as Node3D
+			if view != null and int(view.get_meta("team_id", -1)) != 1 \
+					and view.is_visible_in_tree():
+				var position := Vector2(view.global_position.x, view.global_position.z)
+				nearest = minf(nearest, position.distance_to(Vector2(cell.x + 0.5, cell.y + 0.5)))
+		var better := gate_cell.x < 0 \
+			or overlap_area < best_overlap - 0.5 \
+			or (absf(overlap_area - best_overlap) <= 0.5 \
+				and (state > best_state \
+					or (state == best_state and nearest > best_nearest)))
+		if better:
 			gate_cell = cell
-	if gate_cell.x < 0:
+			best_overlap = overlap_area
+			best_state = state
+			best_nearest = nearest
+	if gate_cell.x < 0 or candidate_count == 0:
 		_fail("lost-Gate capture found no explored/visible lost Gate among %s" % [lost_cells])
 		return false
 	var gate_world := Vector3(float(gate_cell.x) + 0.5, 0.0, float(gate_cell.y) + 0.5)
-	camera.size = INITIAL_CAMERA_SIZE
-	camera.reset_physics_interpolation()
-	for _frame in 2:
-		await get_tree().process_frame
 	# The Result banner owns the center cloth and the bottom bar; the left
 	# strip is clear so the broken Gate sprite reads unobstructed.
-	var target_screen := Vector2(150.0, 300.0)
 	var origin := camera.project_ray_origin(target_screen)
 	var direction := camera.project_ray_normal(target_screen)
 	if absf(direction.y) < 0.0001:
@@ -729,14 +802,47 @@ func _capture_lost_gate_defeat() -> bool:
 		if holder == null or not holder.is_visible_in_tree():
 			return "lost-Gate capture lost the broken-Gate sprite at %s" % gate_cell
 		var sprites := holder.find_children("*", "Sprite3D", true, false)
-		var texture: Texture2D = null
+		var sprite: Sprite3D = null
 		if sprites.size() == 1:
-			texture = (sprites[0] as Sprite3D).texture as Texture2D
+			sprite = sprites[0] as Sprite3D
+		var texture: Texture2D = sprite.texture if sprite != null else null
 		if texture == null or not texture.resource_path.ends_with("painted/gate_destroyed.png"):
 			return "lost-Gate capture lost the painted broken-Gate texture"
+		if not sprite.no_depth_test or sprite.render_priority <= 0 \
+				or sprite.alpha_cut != SpriteBase3D.ALPHA_CUT_DISABLED:
+			return "lost-Gate capture sprite is not above world units: no_depth_test=%s priority=%d alpha_cut=%d" % [
+				sprite.no_depth_test, sprite.render_priority, sprite.alpha_cut]
 		if camera.is_position_behind(holder.global_position) \
 				or camera.unproject_position(holder.global_position).distance_to(target_screen) > 2.0:
 			return "lost-Gate capture lost the broken Gate in frame"
+		# Re-measure the live capture: the chosen cell must be the least
+		# overlapped lost Gate, and every hostile sprite that still intersects
+		# it must draw below the always-on-top broken-Gate sprite.
+		var gate_rect := _projected_screen_rect(camera, sprite)
+		if not gate_rect.has_area():
+			return "lost-Gate capture has no projected broken-Gate rect"
+		var overlap_area := 0.0
+		for node in get_tree().get_nodes_in_group("unit_views"):
+			var view := node as Node3D
+			if view == null or int(view.get_meta("team_id", -1)) == 1 \
+					or not view.is_visible_in_tree():
+				continue
+			var hostile_sprite := view.call("sprite") as Sprite3D
+			if hostile_sprite == null or not hostile_sprite.is_visible_in_tree():
+				continue
+			var hostile_rect := _projected_screen_rect(camera, hostile_sprite)
+			if not gate_rect.intersects(hostile_rect):
+				continue
+			if hostile_sprite.no_depth_test \
+					and hostile_sprite.render_priority >= sprite.render_priority:
+				return "lost-Gate capture hostile %s draws above the broken Gate" % view.name
+			var intersection := gate_rect.intersection(hostile_rect)
+			overlap_area += intersection.size.x * intersection.size.y
+		if best_overlap <= 0.0 and overlap_area > 0.0:
+			return "lost-Gate capture overlaps visible hostile sprite rects by %.1f px" % overlap_area
+		if overlap_area > best_overlap + 0.5:
+			return "lost-Gate capture chose %.1f px hostile overlap; best lost Gate had %.1f px" % [
+				overlap_area, best_overlap]
 		return ""
 	var capture_error := str(state_error.call())
 	if capture_error.is_empty():
@@ -765,8 +871,8 @@ func _capture_lost_gate_defeat() -> bool:
 	if not app.is_physics_processing():
 		_fail("lost-Gate capture did not resume the fixed driver")
 		return false
-	print("HPA1108_LOST_GATE cell=%s screen=%s captures=1280x720,1920x1080" % [
-		gate_cell, landed])
+	print("HPA1108_LOST_GATE cell=%s screen=%s overlap=%.1f captures=1280x720,1920x1080" % [
+		gate_cell, landed, best_overlap])
 	return true
 
 ## The live North Gate view (smallest footprint-anchor y among Gate

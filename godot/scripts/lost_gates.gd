@@ -32,7 +32,14 @@ func _process(_delta: float) -> void:
 		sprite.texture = TEXTURE
 		sprite.billboard = BaseMaterial3D.BILLBOARD_DISABLED
 		sprite.shaded = false
-		sprite.alpha_cut = SpriteBase3D.ALPHA_CUT_OPAQUE_PREPASS
+		# Drawn above world units so aliens on the fallen Gate cell cannot bury
+		# it; transparent blending honours render_priority (alpha-cut ignores
+		# it in Godot 4.7). The mild lift keeps the rubble legible through the
+		# Result screen's dim wash.
+		sprite.alpha_cut = SpriteBase3D.ALPHA_CUT_DISABLED
+		sprite.no_depth_test = true
+		sprite.render_priority = 1
+		sprite.modulate = Color(1.45, 1.36, 1.22, 1.0)
 		sprite.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		BuildingView.layout_painted_sprite(sprite, 1.0, 1.0, pitch)
 		holder.add_child(sprite)
