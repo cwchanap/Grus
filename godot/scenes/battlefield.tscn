@@ -1,9 +1,10 @@
-[gd_scene load_steps=5 format=3]
+[gd_scene load_steps=6 format=3]
 
 [ext_resource type="Script" path="res://scripts/fog_of_war.gd" id="1_fog"]
 [ext_resource type="Script" path="res://scripts/ruins.gd" id="2_ruins"]
 [ext_resource type="Texture2D" path="res://assets/winter/snow_albedo.png" id="3_snow"]
 [ext_resource type="Script" path="res://scripts/battlefield.gd" id="4_battlefield"]
+[ext_resource type="Script" path="res://scripts/lost_gates.gd" id="5_lost_gates"]
 
 [sub_resource type="StandardMaterial3D" id="Material_ground"]
 albedo_texture = ExtResource("3_snow")
@@ -17,6 +18,9 @@ material_override = SubResource("Material_ground")
 
 [node name="Ruins" type="Node3D" parent="."]
 script = ExtResource("2_ruins")
+
+[node name="LostGates" type="Node3D" parent="."]
+script = ExtResource("5_lost_gates")
 
 [node name="FogOfWar" type="Node3D" parent="."]
 script = ExtResource("1_fog")

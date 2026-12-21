@@ -390,8 +390,9 @@ func _painted_unit_occlusion_error() -> String:
 		await get_tree().process_frame
 		var structure_model := view.get_node_or_null("Model") as Node3D
 		var label := "%s %s" % [structure[0], "complete" if structure[1] else "site"]
-		# Just outside the cell's back (-z) or front (+z) edge.
-		for side in ([-0.6, 0.6] if structure[1] else [-0.6]):
+		# Just behind the north cell edge (the wall's north edge) or just in
+		# front of the south cell edge.
+		for side in ([-0.5, 0.6] if structure[1] else [-0.5]):
 			var overlaps := 0
 			for index in UNIT_MODEL_KINDS.size():
 				var kind := str(UNIT_MODEL_KINDS[index])
@@ -429,7 +430,11 @@ func _painted_unit_occlusion_error() -> String:
 				if not wrong.is_empty():
 					view.free()
 					return wrong
-			if overlaps < 5:
+			# The 488 px wall art hides the lowest ~6 px of a unit standing
+			# on the north cell edge (133+ overlapping texels on this grid
+			# across the seven unit kinds), while a unit centred behind it
+			# clears the wall; require a real covered band, not one texel.
+			if overlaps < 100:
 				view.free()
 				return "%s occlusion probe at z%+.1f found only %d overlapping texels" % [label, side, overlaps]
 		view.free()

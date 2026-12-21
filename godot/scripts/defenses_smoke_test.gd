@@ -226,9 +226,9 @@ func _run() -> void:
 		return
 
 	# Every completed defense carries a visible Model in its finished
-	# representation — the retained GLB for Wall/Gate, the painted kind
-	# sprite for everything else — never the construction site, scaled and
-	# grounded inside its catalogue footprint.
+	# representation — the painted kind sprite, Wall/Gate with their
+	# directional sheet — never the construction site, scaled and grounded
+	# inside its catalogue footprint.
 	for id in _defense_ids:
 		var defense_view := _building_view(id)
 		if defense_view == null:

@@ -599,6 +599,35 @@ func _recenter_world_clickable(world_point: Vector3, recenters := 2) -> Vector2:
 			return Vector2.INF
 	return Vector2.INF
 
+## HPA-1108 lost-Gate reconcile check: every `lost_gate_cells()` pair has
+## exactly one gate_destroyed sprite centred on its cell, with no extras.
+func _lost_gate_sprite_error(root: Node3D, cells: PackedInt32Array) -> String:
+	if cells.size() % 2 != 0:
+		return "lost_gate_cells payload is not flat x/y pairs: %s" % [cells]
+	var seen := {}
+	for node in root.find_children("*", "Sprite3D", true, false):
+		var sprite := node as Sprite3D
+		var texture_path := sprite.texture.resource_path if sprite.texture != null else ""
+		if not texture_path.ends_with("painted/gate_destroyed.png"):
+			return "lost Gate sprite %s carries %s" % [sprite.name, texture_path]
+		var holder := sprite.get_parent() as Node3D
+		if holder == null:
+			return "lost Gate sprite %s has no cell holder" % sprite.name
+		var cell := Vector2i(int(roundf(holder.position.x - 0.5)), int(roundf(holder.position.z - 0.5)))
+		if holder.position.distance_to(Vector3(cell.x + 0.5, 0.0, cell.y + 0.5)) > 0.001:
+			return "lost Gate holder %s is not centred on cell %s: %s" % [
+				holder.name, str(cell), holder.position]
+		if seen.has(cell):
+			return "duplicate lost Gate sprite at %s" % str(cell)
+		seen[cell] = true
+	if seen.size() != cells.size() / 2:
+		return "lost Gate sprites %d != listed cells %d" % [seen.size(), cells.size() / 2]
+	for index in range(0, cells.size(), 2):
+		var cell := Vector2i(cells[index], cells[index + 1])
+		if not seen.has(cell):
+			return "lost Gate cell %s has no gate_destroyed sprite" % str(cell)
+	return ""
+
 ## The live North Gate view (smallest footprint-anchor y among Gate
 ## views), or null — derived from the seeded ring views, never a copied
 ## fixture coordinate.
@@ -2895,6 +2924,27 @@ func _run() -> void:
 			"surviving aliens never destroyed the sole Research Center")
 	_defeat_wait_open = false
 	if not defeat_reached:
+		return
+	# HPA-1108: completed Gates fall before the Research Center; the bridge
+	# lists every lost Gate cell and the battlefield's LostGates node holds
+	# exactly one gate_destroyed sprite at each listed cell.
+	var lost_cells: PackedInt32Array = GrusBridge.lost_gate_cells()
+	if lost_cells.is_empty():
+		_fail("Defeat occurred with no lost Gate in lost_gate_cells()")
+		return
+	var lost_gates_root := _main.get_node_or_null("Battlefield/LostGates") as Node3D
+	if lost_gates_root == null:
+		_fail("battlefield has no LostGates node")
+		return
+	var lost_error := _lost_gate_sprite_error(lost_gates_root, lost_cells)
+	for _frame in range(60):
+		if lost_error.is_empty():
+			break
+		await get_tree().physics_frame
+		var current_cells: PackedInt32Array = GrusBridge.lost_gate_cells()
+		lost_error = _lost_gate_sprite_error(lost_gates_root, current_cells)
+	if not lost_error.is_empty():
+		_fail(lost_error)
 		return
 	# HPA-1108: Result targets none music; both tracks stop at once.
 	if not await _wait_until(func():

@@ -17,12 +17,12 @@ use grus_sim::{
     ANALYZE_COST, ANALYZE_RESEARCH_GAIN, BASE_GATHER_RATE, Building, BuildingId, BuildingIndex,
     BuildingKind, CARRY_LIMIT, Carry, CombatEvent, CombatEventTotal, CombatEvents, CombatTarget,
     CommandResult, ConstructionState, EntryZone, Footprint, GridMap, GridPos, Health, HeatState,
-    LastRouteReject, MAP_HEIGHT, MAP_WIDTH, MapFixture, MatchPhase, MatchSession, MoveOrder,
-    PlayerCommand, ProductionJob, ProductionKind, ProductionQueue, RESEARCH_BASE_PER_SECOND,
-    RESEARCH_TARGET_POINTS, RESEARCH_WAVE_BOOST_PERCENT, RESOURCES, RUINS, RallyPoint,
-    RejectReason, ResourceId, ResourceIndex, ResourceSource, SIM_STEP_SECONDS, SimPosition,
-    TeamEconomy, TeamId, Underground, Unit, UnitCommand, UnitCommandKind, UnitId, UnitIndex,
-    UnitKind, VisibilityMap, WAVE_INTERVAL_SECONDS, WAVE_PREPARATION_SECONDS, WaveState,
+    LastRouteReject, LostGates, MAP_HEIGHT, MAP_WIDTH, MapFixture, MatchPhase, MatchSession,
+    MoveOrder, PlayerCommand, ProductionJob, ProductionKind, ProductionQueue,
+    RESEARCH_BASE_PER_SECOND, RESEARCH_TARGET_POINTS, RESEARCH_WAVE_BOOST_PERCENT, RESOURCES,
+    RUINS, RallyPoint, RejectReason, ResourceId, ResourceIndex, ResourceSource, SIM_STEP_SECONDS,
+    SimPosition, TeamEconomy, TeamId, Underground, Unit, UnitCommand, UnitCommandKind, UnitId,
+    UnitIndex, UnitKind, VisibilityMap, WAVE_INTERVAL_SECONDS, WAVE_PREPARATION_SECONDS, WaveState,
     WorkerTask, active_phase, apply_player_command, benchmark_building_count, builder_counts,
     clear_match_world, explore_area, explored_by, extend_with_benchmark_workload, gameplay_active,
     idle_worker_ids, live_alien_ids, population_cap, population_used, produces, refresh_visibility,
@@ -56,6 +56,15 @@ struct PlacementCommandResult {
 /// only a `seconds` delta and tracks no tick counter of its own.
 #[derive(Default, Resource)]
 struct SimTick(u64);
+
+/// Flat `[x, y, ...]` payload behind `lost_gate_cells`, kept engine-free so
+/// the bridge unit test can drive the exact wire order without Godot.
+fn lost_gate_cells_payload(world: &World) -> Vec<i32> {
+    world
+        .get_resource::<LostGates>()
+        .map(|lost| lost.0.iter().flat_map(|cell| [cell.x, cell.y]).collect())
+        .unwrap_or_default()
+}
 
 #[derive(Resource)]
 struct CommandFeedback {
@@ -603,6 +612,15 @@ impl GrusBridgeNode {
                 .unwrap_or(0)
         })
         .unwrap_or(0)
+    }
+
+    /// Cells of destroyed completed Team-1 Gates as flat inclusive `[x, y, ...]`
+    /// grid pairs in destruction order. Empty when no Gate is lost; placement
+    /// on a cell and any match reset clear the sim's `LostGates` resource.
+    #[func]
+    fn lost_gate_cells(&self) -> PackedInt32Array {
+        with_app(|app| PackedInt32Array::from_iter(lost_gate_cells_payload(app.world())))
+            .unwrap_or_default()
     }
 
     /// Monotonic applied-tick counter for cheap per-frame polling: a
@@ -3026,6 +3044,15 @@ mod tests {
                 "retired/foreign name {retired} must reject"
             );
         }
+    }
+
+    #[test]
+    fn lost_gate_cells_payload_flattens_cells_in_order() {
+        let mut world = World::new();
+        assert!(lost_gate_cells_payload(&world).is_empty());
+
+        world.insert_resource(LostGates(vec![GridPos::new(4, 7), GridPos::new(11, 2)]));
+        assert_eq!(lost_gate_cells_payload(&world), vec![4, 7, 11, 2]);
     }
 
     #[test]

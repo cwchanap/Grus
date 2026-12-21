@@ -1,17 +1,14 @@
 # Winter-city art — HPA-290
 
-Six self-contained glTF 2.0 binary assets with one shared material per prop — per-piece colors ride `COLOR_0` vertex colors, so every model renders as a single surface — plus the snow albedo used by `battlefield.tscn`. No external model downloads, plug-ins or runtime generation.
+Three self-contained glTF 2.0 binary resource props with one shared material per prop — per-piece colors ride `COLOR_0` vertex colors, so every model renders as a single surface — plus the snow albedo used by `battlefield.tscn`. No external model downloads, plug-ins or runtime generation. Ruins and structures render painted PNG sprites from `godot/assets/structures/painted/` (HPA-1108).
 
 | Asset | Triangles | Use |
 | --- | ---: | --- |
-| `collapsed_building.glb` | 396 | Broken concrete facade, empty windows, collapsed floor, snow and rebar |
-| `wrecked_vehicle.glb` | 276 | Snowbound transport wreck with broken windows and rusted hood |
-| `frozen_debris.glb` | 208 | Frozen masonry and fallen steel girder |
 | `ration_cache.glb` | 120 | Food: stacked orange ration cases with ivory straps |
 | `scrap_ruin.glb` | 84 | Scrap: rusted metal salvage frame and loose girders |
 | `coal_seam.glb` | 112 | Coal: angular charcoal outcrop with a snow crest |
 
-Obstacle bases fill X/Z −0.5..0.5 edge-to-edge — the Blender source asserts it, since `ruins.gd` scales each prop's footprint to the authoritative blocked rectangle — with Y 0..2. `ruins.gd` derives centers and horizontal scale from `GrusBridge.obstacle_rects()`; variants cycle in bridge order. Every resource fits one cell with a ground-level origin; gathering picks against the projected art bounds, so the whole silhouette stays clickable at any window size or zoom.
+Every resource fits one cell with a ground-level origin; gathering picks against the projected art bounds, so the whole silhouette stays clickable at any window size or zoom.
 
 Node name/type suffixes and LOD generation are disabled in the `.glb.import` files (`-col`, `-rigid`, `-navmesh` style names can never add physics, navigation or occluders to static art), and `winter_glb_import.gd` enables vertex-color albedo on the imported material — Godot imports `COLOR_0` but does not honor it without that opt-in. The gameplay smoke still sweeps every imported prop for gameplay nodes. Resource roots retain the bridge's visibility, picking and depletion behavior.
 

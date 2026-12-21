@@ -2,12 +2,12 @@ extends Node3D
 
 ## The bridge pushes building state on first sight and transitions: `complete`
 ## flips the shared painted construction-site sprite for the kind's finished
-## presentation — a painted Sprite3D for eight kinds, the retained GLB
-## PackedScene for Wall/Gate — exactly once, while quantized construction
-## progress grows the painted kind's clipped sprite bottom-up over the site.
-## `cold` toggles a reversible icy tint on sprite kinds. Neither flag is
-## polled — Rust is authoritative — and pushes arriving before the stamped
-## building_kind metadata just cache until _process first sees it.
+## presentation — a painted Sprite3D for every catalogue kind, with Wall and
+## Gate choosing their directional sheet — exactly once, while quantized
+## construction progress grows the clipped sprite bottom-up over the site.
+## `cold` toggles a reversible icy tint. Neither flag is polled — Rust is
+## authoritative — and pushes arriving before the stamped building_kind
+## metadata just cache until _process first sees it.
 const SITE_TEXTURE := preload("res://assets/structures/painted/construction_site.png")
 const PAINTED := {
 	"ResearchCenter": preload("res://assets/structures/painted/research_center.png"),
@@ -19,11 +19,18 @@ const PAINTED := {
 	"FlameTower": preload("res://assets/structures/painted/flame_tower.png"),
 	"CrystalLance": preload("res://assets/structures/painted/crystal_lance.png"),
 }
-## Finished Wall/Gate keep their 3D models for the 1×1 seam/corridor
-## contract; they never render a sprite.
-const MODELS := {
-	"Wall": preload("res://assets/structures/wall.glb"),
-	"Gate": preload("res://assets/structures/gate.glb"),
+## Wall and Gate directional sheets (HPA-1105/HPA-1108); the same paths
+## `painted_texture_path` builds for smoke assertions and the placement ghost.
+const SHAPED_PAINTED := {
+	"Wall": {
+		"horizontal": preload("res://assets/structures/painted/wall_horizontal.png"),
+		"vertical": preload("res://assets/structures/painted/wall_vertical.png"),
+		"corner": preload("res://assets/structures/painted/wall_corner.png"),
+	},
+	"Gate": {
+		"horizontal": preload("res://assets/structures/painted/gate_horizontal.png"),
+		"vertical": preload("res://assets/structures/painted/gate_vertical.png"),
+	},
 }
 ## Sprite presentation: the quad pitches to match the active Camera3D's view
 ## tilt (default 54° when no camera is active) and its bottom image edge sits on
@@ -44,7 +51,7 @@ const BAR_STACK_GAP := 0.08
 ## silhouette picking read the same mask).
 const ALPHA_THRESHOLD := 0.1
 ## Cold reads as a subtle reversible icy tint on painted sprite kinds;
-## warm returns to WHITE. Wall/Gate GLBs never take it.
+## warm returns to WHITE.
 const COLD_TINT := Color(0.72, 0.83, 1.0, 1.0)
 
 @onready var health_bar: MeshInstance3D = $HealthBar
@@ -66,6 +73,10 @@ var _progress := 0.0
 var _actively_building := false
 var _health_ratio := 1.0
 var _sprite_root_scale := Vector2.ZERO
+## Wall/Gate directional sheet: "horizontal", "vertical" or "corner"
+## (Gate never uses corner). Recomputed by the controller from live
+## neighbours; persists across completion and late attaches.
+var wall_shape := "horizontal"
 
 func _ready() -> void:
 	add_to_group("building_views")
@@ -300,8 +311,6 @@ func _apply_construction_progress() -> void:
 ## the finished Model for a short real-time beat. Seeded/early-complete views
 ## never reach this path.
 func _spawn_fading_site() -> void:
-	if not PAINTED.has(_styled_kind):
-		return
 	var model := get_node_or_null("Model") as Node3D
 	if model == null:
 		return
@@ -324,17 +333,16 @@ func _attach_model() -> bool:
 	var instance: Node = null
 	if not _complete:
 		instance = _site_model()
-	elif PAINTED.has(_styled_kind):
-		instance = _painted_sprite_node(PAINTED[_styled_kind])
-	elif MODELS.has(_styled_kind):
-		_sprite_root_scale = Vector2.ZERO
-		instance = (MODELS[_styled_kind] as PackedScene).instantiate()
 	else:
-		_sprite_root_scale = Vector2.ZERO
-		# A kind whose art has not landed yet must still render and be
-		# debuggable — an invisible building would silently stand.
-		push_warning("building_view: no model for building_kind '%s', using placeholder" % _styled_kind)
-		instance = _placeholder()
+		var texture := _painted_texture(_styled_kind, wall_shape)
+		if texture != null:
+			instance = _painted_sprite_node(texture)
+		else:
+			_sprite_root_scale = Vector2.ZERO
+			# A kind whose art has not landed yet must still render and be
+			# debuggable — an invisible building would silently stand.
+			push_warning("building_view: no model for building_kind '%s', using placeholder" % _styled_kind)
+			instance = _placeholder()
 	if instance == null:
 		# The bridge root transform (footprint scale) has not landed yet;
 		# keep polling and retry the attach once it has.
@@ -375,13 +383,45 @@ static func layout_painted_sprite(sprite: Sprite3D, width: float, depth: float, 
 
 ## Resource path of the painted texture for a catalogue kind. PAINTED kinds
 ## use `painted/<snake>.png`; Wall and Gate select their directional sheet by
-## `shape` ("horizontal" or "vertical"); unknown kinds return "".
+## `shape` ("horizontal", "vertical" or "corner"); unknown kinds return "".
 static func painted_texture_path(kind: String, shape: String = "horizontal") -> String:
 	if kind == "Wall" or kind == "Gate":
 		return "res://assets/structures/painted/%s_%s.png" % [kind.to_snake_case(), shape]
 	if PAINTED.has(kind):
 		return "res://assets/structures/painted/%s.png" % kind.to_snake_case()
 	return ""
+
+## Resolved texture behind `painted_texture_path`, with the horizontal sheet
+## as the fallback for an unknown Wall/Gate shape.
+static func _painted_texture(kind: String, shape: String = "horizontal") -> Texture2D:
+	if SHAPED_PAINTED.has(kind):
+		var sheets: Dictionary = SHAPED_PAINTED[kind]
+		return sheets.get(shape, sheets["horizontal"])
+	return PAINTED.get(kind)
+
+## Swap a Wall/Gate's directional sheet on the existing sprites in place:
+## the finished Sprite or the unfinished site's RiseSprite, re-clipped and
+## re-seated. Never replaces Model; the shape persists for a late attach.
+func set_wall_shape(shape: String) -> void:
+	wall_shape = shape
+	if _styled_kind != "Wall" and _styled_kind != "Gate":
+		return
+	var texture := _painted_texture(_styled_kind, wall_shape)
+	if texture == null:
+		return
+	var model := get_node_or_null("Model") as Node3D
+	if model == null:
+		return
+	if _complete:
+		var sprite := model.get_node_or_null("Sprite") as Sprite3D
+		if sprite != null:
+			sprite.texture = texture
+	else:
+		var rise := model.get_node_or_null("RiseSprite") as Sprite3D
+		if rise != null:
+			rise.texture = texture
+			_apply_rise_clip(rise)
+	_seat_health_bar()
 
 func _sprite_pitch_degrees() -> float:
 	return sprite_pitch_degrees(get_viewport())
@@ -443,7 +483,8 @@ func _painted_sprite(holder: Node3D, node_name: String, texture: Texture2D,
 	return sprite
 
 ## Unfinished painted kinds show the shared construction site with the
-## finished sprite clipped bottom-up on top; Wall/Gate stay site-only.
+## finished sprite clipped bottom-up on top — Wall and Gate included, using
+## their current directional sheet.
 func _site_model() -> Node3D:
 	var width := scale.x
 	var depth := scale.z
@@ -453,8 +494,9 @@ func _site_model() -> Node3D:
 	var pitch := _sprite_pitch_degrees()
 	var site := _painted_sprite(holder, "SiteSprite", SITE_TEXTURE, width, depth, pitch)
 	site.render_priority = 0
-	if PAINTED.has(_styled_kind):
-		var rise := _painted_sprite(holder, "RiseSprite", PAINTED[_styled_kind], width, depth, pitch)
+	var texture := _painted_texture(_styled_kind, wall_shape)
+	if texture != null:
+		var rise := _painted_sprite(holder, "RiseSprite", texture, width, depth, pitch)
 		rise.region_enabled = true
 		rise.render_priority = 1
 		rise.position += rise.basis.z * RISE_DEPTH_NUDGE
@@ -514,10 +556,8 @@ func _placeholder() -> Node3D:
 	holder.add_child(mesh_instance)
 	return holder
 
-## Cold reaches only the painted sprites, as the shared reversible icy
-## tint (warm == WHITE); the retained Wall/Gate GLBs keep their plain
-## shading — Rust never marks them cold and they must not gain a fake
-## frost effect.
+## Cold reaches the painted sprites as the shared reversible icy tint
+## (warm == WHITE).
 func _apply_cold() -> void:
 	var model := get_node_or_null("Model") as Node3D
 	if model == null:
@@ -534,8 +574,8 @@ func _apply_cold() -> void:
 ## coordinates must not be written directly). While unfinished both bars
 ## project along camera-up by hy*cos(pitch) + hz_world*sin(pitch) so their
 ## screen-space rectangles never overlap across footprints; completed views
-## keep the existing +0.15 health seat and hide the progress bar. Retained
-## Wall/Gate GLBs keep the mesh AABB path.
+## keep the existing +0.15 health seat and hide the progress bar. The
+## sprite-less placeholder keeps the mesh AABB path.
 func _seat_health_bar() -> void:
 	var model := get_node_or_null("Model") as Node3D
 	if model == null:
