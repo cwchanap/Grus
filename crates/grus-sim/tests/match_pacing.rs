@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use bevy::prelude::World;
+use bevy::prelude::{Entity, World};
 use grus_sim::catalog::{
     building_spec, excavation_cost_and_seconds, repair_hp_per_scrap, repairable, room_spec,
     unit_spec,
@@ -845,6 +845,41 @@ impl ScriptedRun {
             + self.restored_gate_hp as f64 / f64::from(repair_hp_per_scrap(BuildingKind::Gate))
     }
 
+    fn repair_task_kind(&self, entity: Entity) -> Option<BuildingKind> {
+        let building = match self.world.get::<WorkerTask>(entity)? {
+            WorkerTask::ToConstruction { building, .. }
+            | WorkerTask::Constructing { building, .. } => *building,
+            _ => return None,
+        };
+        let building_entity = self
+            .world
+            .get_resource::<BuildingIndex>()?
+            .entity(building)?;
+        let state = self.world.get::<Building>(building_entity)?;
+        (state.construction.complete && repairable(state.kind)).then_some(state.kind)
+    }
+
+    fn repair_builder_ids(&self) -> Vec<UnitId> {
+        let mut ids = Vec::new();
+        let Some(index) = self.world.get_resource::<UnitIndex>() else {
+            return ids;
+        };
+        for (id, entity) in index.iter() {
+            let Some(unit) = self.world.get::<Unit>(*entity) else {
+                continue;
+            };
+            if unit.team != TEAM || unit.kind != UnitKind::Worker {
+                continue;
+            }
+            if self.repair_task_kind(*entity).is_some() {
+                ids.push(*id);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     fn repair_builder_cells(&self) -> Vec<GridPos> {
         let mut cells = Vec::new();
         let Some(index) = self.world.get_resource::<UnitIndex>() else {
@@ -857,24 +892,7 @@ impl ScriptedRun {
             if unit.team != TEAM || unit.kind != UnitKind::Worker {
                 continue;
             }
-            let building = match self.world.get::<WorkerTask>(*entity) {
-                Some(
-                    WorkerTask::ToConstruction { building, .. }
-                    | WorkerTask::Constructing { building, .. },
-                ) => *building,
-                _ => continue,
-            };
-            let Some(building_entity) = self
-                .world
-                .get_resource::<BuildingIndex>()
-                .and_then(|index| index.entity(building))
-            else {
-                continue;
-            };
-            let Some(state) = self.world.get::<Building>(building_entity) else {
-                continue;
-            };
-            if !state.construction.complete || !repairable(state.kind) {
+            if self.repair_task_kind(*entity).is_none() {
                 continue;
             }
             if let Some(position) = self.world.get::<SimPosition>(*entity) {
@@ -886,13 +904,28 @@ impl ScriptedRun {
         cells
     }
 
-    fn assert_repair_builders_confined(&self) {
+    fn assert_repair_builders_confined(&self, tracked_ids: &[UnitId]) {
         let interior = starting_wall_interior();
         for cell in self.repair_builder_cells() {
             assert!(
                 cell_in(interior, cell),
                 "repair builder left the city interior at {cell:?} (interior {interior:?})"
             );
+        }
+        if let Some(index) = self.world.get_resource::<UnitIndex>() {
+            for id in tracked_ids {
+                let Some(entity) = index.entity(*id) else {
+                    continue;
+                };
+                let Some(position) = self.world.get::<SimPosition>(entity) else {
+                    continue;
+                };
+                let cell = self.map.world_to_cell(position.current);
+                assert!(
+                    cell_in(interior, cell),
+                    "released repair builder {id:?} left the city interior at {cell:?} (interior {interior:?})"
+                );
+            }
         }
     }
 
@@ -921,9 +954,9 @@ impl ScriptedRun {
 
     fn tick(&mut self) {
         self.scripted_before_tick();
-        let phase_before = active_phase(&self.world);
         let wave_before = self.world.resource::<WaveState>().next_wave;
         let health_before = self.wall_gate_health();
+        let repair_before = self.repair_builder_ids();
 
         step_tick(&mut self.world, &mut self.map, SIM_STEP_SECONDS);
         self.ticks += 1;
@@ -936,10 +969,10 @@ impl ScriptedRun {
             && wave_before <= REQUIRED_PLAYING_WAVE
             && wave_after > REQUIRED_PLAYING_WAVE
         {
-            self.playing_at_wave_16_launch = Some(phase_before == MatchPhase::Playing);
+            self.playing_at_wave_16_launch = Some(phase_after == MatchPhase::Playing);
         }
         self.scripted_after_tick(wave_before, wave_after, phase_after);
-        self.assert_repair_builders_confined();
+        self.assert_repair_builders_confined(&repair_before);
         self.track_scrap_patience();
 
         if self.ticks.is_multiple_of(TICKS_PER_TIMELINE) {
@@ -1044,6 +1077,14 @@ fn three_lab_casual_reaches_late_waves() {
         }
     }
     run.print_timeline("final");
+    let phase = active_phase(&run.world);
+    let next_wave = run.world.resource::<WaveState>().next_wave;
+    assert!(
+        matches!(phase, MatchPhase::Result(_)) || next_wave > CASUAL_LAST_WAVE,
+        "casual journey hit the {TICK_CAP}-tick safety cap before Result or wave {CASUAL_LAST_WAVE} \
+         (phase {phase:?}, next_wave {next_wave}, t={:.1} s)",
+        run.t
+    );
 
     assert_eq!(
         run.playing_at_wave_16_launch,
