@@ -115,11 +115,11 @@ One PR on `jack65786656/hpa-1108-playtest-fixes-gate-repair-pacing-hud`, opened 
 - [ ] `main.tscn` `HUD/CommandStatus`: add a dark `StyleBoxFlat` `normal` style, keep the left and bottom anchoring, the 24 px height and the outline, and let the width follow the text, up to 504 px.
 - [ ] `battlefield_controller.gd`:
   - Rebuild `PlacementPreview` as a Node3D. Its `Footprint` `MeshInstance3D` sits at y = 0.02 with the existing `material_override` tints, and `_preview_box` points at it.
-  - Add the sprite and the ring: a `ShaderMaterial` dashed circle on a `QuadMesh` (`FACE_Y`) with radius = catalogue `range`, plus a `Label3D` "Range N".
+  - Add the sprite and the ring: a `ShaderMaterial` dashed footprint-offset boundary on a `QuadMesh` (`FACE_Y`), `range` cells from the nearest footprint edge or corner, plus a `Label3D` "Range N".
   - Show the ghost on `_on_build_pressed`.
   - Use `reject_text` on the click path.
   - Use display names in the queued, armed and "Placing X: …" strings.
-  - Cache building ranges.
+  - Cache building range and footprint rows.
 - [ ] `building_view.gd`: extract the static `layout_painted_sprite(sprite, width, depth, pitch)` and `sprite_pitch_degrees(viewport)`. The instance path calls them, and its behaviour does not change.
 - [ ] `frostline_hud.gd` research card: while `eta_seconds >= 5400` show "N% · R.R points/s". `smoke_helpers.research_label_eta_seconds` returns -1 in that state.
 - [ ] Smoke updates. Change exact strings to the new words; keep `begins_with` checks on the new prefixes.

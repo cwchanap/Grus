@@ -157,8 +157,8 @@ var _menu := "root"
 ## Producer building kinds come from the Rust catalogue via
 ## catalogue_snapshot — GDScript hardcodes no gameplay data.
 var _producer_kinds: Array[String] = []
-## Catalogue combat ranges keyed by building kind; kinds without `range` have
-## no entry and no ghost range ring.
+## Catalogue combat range and footprint rows keyed by building kind; kinds
+## without `range` have no entry and no ghost range ring.
 var _building_ranges: Dictionary = {}
 ## The kind currently configured on the placement ghost's sprite and ring.
 var _ghost_kind := ""
@@ -214,7 +214,11 @@ func _ready() -> void:
 	for kind in buildings:
 		var entry: Dictionary = buildings[kind]
 		if entry.has("range"):
-			_building_ranges[kind] = float(entry.get("range", 0.0))
+			_building_ranges[kind] = {
+				"range": float(entry.get("range", 0.0)),
+				"width": float(entry.get("width", 1.0)),
+				"height": float(entry.get("height", 1.0)),
+			}
 	_feedback_revision = int(GrusBridge.command_feedback_revision())
 	command_status.text = str(GrusBridge.command_feedback())
 	_fit_command_status()
@@ -1893,22 +1897,31 @@ func _configure_ghost(kind: String) -> void:
 	_preview_sprite.texture = texture
 	_preview_sprite.modulate = Color(1.0, 1.0, 1.0, 0.6)
 	_preview_sprite.visible = texture != null
-	var range_value := float(_building_ranges.get(kind, 0.0))
+	var range_shape: Dictionary = _building_ranges.get(kind, {})
+	var range_value := float(range_shape.get("range", 0.0))
 	_preview_ring.visible = range_value > 0.0
 	_preview_range_label.visible = range_value > 0.0
 	_preview_range_chip.visible = range_value > 0.0
 	if range_value > 0.0:
-		# The quad's half-extent is in shader normalised units; scaling by
-		# range / radius puts the shader's ring centreline at exactly the
-		# catalogue range while leaving room for its thickness.
-		var unit_radius := 0.94
+		# Combat measures building range from the closest footprint point, so
+		# the shader draws the rectangle offset curve rather than a centre
+		# circle. The quad covers that curve plus the line's finite thickness.
+		var footprint_half := Vector2(
+			float(range_shape.get("width", 1.0)) * 0.5,
+			float(range_shape.get("height", 1.0)) * 0.5)
 		var ring_material := _preview_ring.material_override as ShaderMaterial
+		var line_padding := 0.24
 		if ring_material != null:
-			var raw_radius = ring_material.get_shader_parameter("radius")
-			if raw_radius is float or raw_radius is int:
-				unit_radius = float(raw_radius)
-		var ring_scale := range_value / maxf(unit_radius, 0.001)
-		_preview_ring.scale = Vector3(ring_scale, 1.0, ring_scale)
+			var raw_thickness = ring_material.get_shader_parameter("thickness")
+			if raw_thickness is float or raw_thickness is int:
+				line_padding = float(raw_thickness) + 0.2
+		var quad_half := footprint_half + Vector2(
+			range_value + line_padding, range_value + line_padding)
+		if ring_material != null:
+			ring_material.set_shader_parameter("footprint_half", footprint_half)
+			ring_material.set_shader_parameter("quad_half", quad_half)
+			ring_material.set_shader_parameter("range", range_value)
+		_preview_ring.scale = Vector3(quad_half.x, 1.0, quad_half.y)
 		_preview_range_label.text = "Range %s" % String.num(range_value, 1).trim_suffix(".0")
 
 func _update_placement_preview(screen_position: Vector2) -> void:
