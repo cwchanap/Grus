@@ -198,7 +198,8 @@ fn literals(source: &str, comment: &str) -> Vec<Literal> {
             continue;
         }
         let c = rest.chars().next().expect("non-empty");
-        if c != '"' {
+        // GDScript quotes with ' as well; in Rust that starts a char literal.
+        if c != '"' && !(c == '\'' && comment == "#") {
             i += c.len_utf8();
             continue;
         }
@@ -208,7 +209,7 @@ fn literals(source: &str, comment: &str) -> Vec<Literal> {
         while let Some(c) = chars.next() {
             length += c.len_utf8();
             match c {
-                '"' => break,
+                end if end == rest.as_bytes()[0] as char => break,
                 '\\' => {
                     let escaped = chars.next().expect("escape");
                     length += escaped.len_utf8();
@@ -234,6 +235,41 @@ fn literals(source: &str, comment: &str) -> Vec<Literal> {
         i += length;
     }
     found
+}
+
+/// Two or more words outside the blanks, and not inline markup such as SVG.
+/// Such a literal is treated as player text wherever it sits: appended to a
+/// list, passed on or held in a const.
+fn is_sentence(text: &str) -> bool {
+    let mut depth = 0;
+    let outside: String = text
+        .chars()
+        .filter(|c| match c {
+            '[' | '{' => {
+                depth += 1;
+                false
+            }
+            ']' | '}' => {
+                depth -= 1;
+                false
+            }
+            _ => depth == 0,
+        })
+        .collect();
+    !text.starts_with('<') && outside.split_whitespace().filter(|w| has_words(w)).count() >= 2
+}
+
+/// Whether the literal sits inside an `assert` or `push_*` call, which may
+/// span lines.
+fn is_developer_message(before: &str) -> bool {
+    ["assert(", "push_error(", "push_warning("]
+        .iter()
+        .any(|call| {
+            before.rfind(call).is_some_and(|at| {
+                let inside = &before[at + call.len()..];
+                inside.matches('(').count() >= inside.matches(')').count()
+            })
+        })
 }
 
 /// Whether `before` ends in a call to `name(`, not to a longer identifier.
@@ -379,12 +415,15 @@ fn every_script_text_has_a_row() {
                 continue;
             }
             let developer_only = literal.value.contains("res://")
-                || ["push_error", "push_warning", "assert(", ".name = "]
-                    .iter()
-                    .any(|marker| literal.line.contains(marker));
-            if literal.after.starts_with('%') && !developer_only {
+                || literal.line.contains(".name = ")
+                || is_developer_message(&literal.before);
+            let formatted = literal.after.starts_with('%') || literal.after.starts_with(".format(");
+            if developer_only {
+                continue;
+            }
+            if formatted {
                 unwrapped.push(format!("{file}: {:?}", literal.value));
-            } else if is_shown_text(&literal) {
+            } else if is_shown_text(&literal) || is_sentence(&literal.value) {
                 found.push((file.clone(), (literal.value, String::new())));
             } else if is_icon_kind(&literal.before) {
                 let name = crate::display_name(&literal.value);

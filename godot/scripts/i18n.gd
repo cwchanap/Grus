@@ -26,19 +26,19 @@ static func apply_startup_locale(launched_game: bool) -> void:
 			locale = locale_for_system(OS.get_locale())
 	TranslationServer.set_locale(locale)
 
-static func saved_language(path := SETTINGS_PATH) -> String:
+static func saved_language() -> String:
 	var config := ConfigFile.new()
-	if config.load(path) != OK:
+	if config.load(SETTINGS_PATH) != OK:
 		return ""
 	var saved := str(config.get_value("ui", "language", ""))
 	return saved if LANGUAGES.has(saved) else ""
 
-static func choose(locale: String, path := SETTINGS_PATH) -> void:
+static func choose(locale: String) -> void:
 	TranslationServer.set_locale(locale)
 	var config := ConfigFile.new()
-	config.load(path)
+	config.load(SETTINGS_PATH)
 	config.set_value("ui", "language", locale)
-	config.save(path)
+	config.save(SETTINGS_PATH)
 
 static func t(text: String, context := "") -> String:
 	return str(TranslationServer.translate(text, context))

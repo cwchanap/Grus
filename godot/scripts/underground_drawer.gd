@@ -136,7 +136,6 @@ func _ready() -> void:
 		cost_label.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
 		cost_label.offset_top = -16.0
 		cost_label.offset_bottom = 0.0
-		cost_label.text = "[center]%s[/center]" % HudHelpers.cost_markup(ug_entry, 12)
 		kind_button.add_child(cost_label)
 		var level_label := Label.new()
 		level_label.name = "KindLevelLabel"
@@ -182,7 +181,8 @@ func _notification(what: int) -> void:
 		if not _snapshot.is_empty():
 			refresh(_snapshot, _phase)
 
-## Names and tooltips of the room-kind tiles.
+## Names, prices and tooltips of the room-kind tiles. The price is here because
+## its icons carry translated alt text.
 func _render_kind_texts() -> void:
 	for index in _kind_buttons.size():
 		var button := _kind_buttons[index]
@@ -194,6 +194,8 @@ func _render_kind_texts() -> void:
 		else:
 			button.accessibility_name = short_name
 			name_label.text = short_name
+		var cost_label := button.get_node("KindCostLabel") as RichTextLabel
+		cost_label.text = "[center]%s[/center]" % HudHelpers.cost_markup(_rooms[index], 12)
 		button.tooltip_text = _kind_tooltip(_rooms[index])
 
 ## Wide-slot copy of the active theme's steel Tile plate for occupied rooms:
@@ -519,15 +521,12 @@ func _refresh_armed_detail() -> void:
 		display_name(str(entry.get("name", ""))), _effect_text(entry),
 		int(entry.get("seconds", 0))]
 
-## The Rust-computed effect and benefit lines in the chosen language; a
-## snapshot without the structured form keeps its plain text.
+## The Rust-computed effect and benefit lines, in the chosen language.
 func _effect_text(entry: Dictionary) -> String:
-	var message: Array = entry.get("effect_message", [])
-	return str(entry.get("effect", "")) if message.is_empty() else I18n.render(message)
+	return I18n.render(entry.get("effect_message", []))
 
 func _benefit_text(slot: Dictionary) -> String:
-	var message: Array = slot.get("benefit_message", [])
-	return str(slot.get("benefit", "")) if message.is_empty() else I18n.render(message)
+	return I18n.render(slot.get("benefit_message", []))
 
 ## The full kind tooltip: catalogue name, cost, build time and the
 ## Rust-computed effect line — straight off the static catalogue row,
