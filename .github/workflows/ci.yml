@@ -311,6 +311,18 @@ jobs:
             echo "::error::underground smoke contract held but godot exited $rc"
             exit 1
           fi
+      - name: Run HPA-751 translation smoke
+        # Walks the main screens in English, Japanese and Traditional Chinese;
+        # ~50s observed in a 4-core cloud container, so the 180s bucket.
+        run: |
+          set -o pipefail
+          timeout 180s godot --headless --path godot res://scenes/i18n_smoke_test.tscn 2>&1 | tee i18n-smoke.log || rc=$?
+          rc=${rc:-0}
+          grep -q "GRUS_I18N_SMOKE_OK" i18n-smoke.log || exit 1
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::translation smoke contract held but godot exited $rc"
+            exit 1
+          fi
       - name: Test packaging stale-archive guard
         # Pure-bash contract test: stubs cargo/godot in a scratch repo and
         # asserts a failed package run never leaves a stale release archive.
@@ -436,7 +448,7 @@ jobs:
         run: |
           command -v gdb || { sudo apt-get update -qq && sudo apt-get install -y gdb; }
           cp target/libgrus_godot_noe2e.so godot/bin/libgrus_godot.so
-          for scene in smoke_test reset_test economy_smoke_test combat_lifecycle_smoke_test wave_smoke_test defenses_smoke_test underground_smoke_test; do
+          for scene in smoke_test reset_test economy_smoke_test combat_lifecycle_smoke_test wave_smoke_test defenses_smoke_test underground_smoke_test i18n_smoke_test; do
             echo "=== gdb run: $scene" | tee -a gdb-teardown.log
             timeout -k 10s 240s gdb -batch -ex run -ex 'thread apply all bt' --args godot --headless --path godot "res://scenes/$scene.tscn" 2>&1 | tee -a gdb-teardown.log || true
           done
