@@ -4,7 +4,7 @@ extends Node
 ## fails on English left on screen in the latter two, or on text cut off in
 ## width or height. Also drives the Start-screen language picker.
 ## With a real renderer and GRUS_I18N_SHOTS=<dir> it saves a screenshot of
-## every screen. Tooltips are only checked by eye, in those screenshots.
+## every screen. Whether a tooltip fits is only checked by eye, in those.
 
 const I18n := preload("res://scripts/i18n.gd")
 const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
