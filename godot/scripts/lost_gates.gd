@@ -5,11 +5,12 @@ extends Node3D
 ## painted gate_destroyed sprite per listed cell, so placement clearing a
 ## cell and any match reset need no Godot-side cleanup hook.
 ##
-## Fog and occlusion stay normal during play: unexplored cells are hidden,
-## explored/visible cells render depth-tested like the other world sprites.
-## Only the Result phase lets a currently Visible destroyed Gate draw above
-## world units (so the Defeat frame stays legible over the alien crowd);
-## non-visible cells keep the fog gate even there.
+## Fog and occlusion stay normal during play: only cells currently Visible
+## draw depth-tested like the other world sprites; unexplored and
+## explored-not-visible cells are hidden. Only the Result phase lets a
+## currently Visible destroyed Gate draw above world units (so the Defeat
+## frame stays legible over the alien crowd); non-visible cells stay hidden
+## there too.
 const BuildingView := preload("res://scripts/building_view.gd")
 const TEXTURE := preload("res://assets/structures/painted/gate_destroyed.png")
 
@@ -36,12 +37,13 @@ func _ready() -> void:
 		"map_layout_snapshot must carry positive dimensions")
 
 ## Which presentation one lost-Gate cell gets from its fog state and the
-## session phase: hidden under fog; depth-tested normal during play; the
-## above-units overlay only in Result for a currently Visible cell.
+## session phase: hidden whenever the cell is not currently Visible; the
+## depth-tested normal art during play and the above-units overlay in Result
+## only for a Visible (state 2) cell.
 static func presentation_for(state: int, result_phase: bool) -> String:
-	if result_phase:
-		return MODE_OVERLAY if state == 2 else MODE_HIDDEN
-	return MODE_NORMAL if state > 0 else MODE_HIDDEN
+	if state == 2:
+		return MODE_OVERLAY if result_phase else MODE_NORMAL
+	return MODE_HIDDEN
 
 static func apply_presentation(sprite: Sprite3D, mode: String) -> void:
 	if sprite == null:
@@ -64,17 +66,37 @@ static func apply_cell(holder: Node3D, sprite: Sprite3D, state: int, result_phas
 
 func _process(_delta: float) -> void:
 	var cells: PackedInt32Array = GrusBridge.lost_gate_cells()
+	if cells.is_empty():
+		apply_visibility_frame(cells, 0, "", {})
+		return
+	var revision := int(GrusBridge.visibility_revision())
+	var phase := str(GrusBridge.session_snapshot().get("phase", ""))
+	var snapshot := {}
+	if revision >= 0 and (phase == "Start" or revision != _visibility_revision):
+		snapshot = GrusBridge.visibility_snapshot()
+	apply_visibility_frame(cells, revision, phase, snapshot)
+
+## Narrow testing seam: drive the same reconcile/refresh/presentation path
+## with supplied cells, visibility revision, phase and snapshot. `_process`
+## calls this with the live bridge values; smoke tests use it to transition
+## the live LostGates node through synthetic fog revisions and restarts.
+func apply_visibility_frame(cells: PackedInt32Array, revision: int,
+		phase: String, snapshot: Dictionary = {}) -> void:
 	var wanted := {}
 	for index in range(0, cells.size() - 1, 2):
 		wanted[Vector2i(cells[index], cells[index + 1])] = true
 	for cell in _holders.keys():
 		if not wanted.has(cell):
-			(_holders[cell] as Node).queue_free()
-			_holders.erase(cell)
+			_remove_holder(cell)
 	if wanted.is_empty():
+		# No lost Gates remains the reset boundary: revisions restart with the
+		# next match, so never carry this match's fog states across the gap.
+		_invalidate_visibility()
 		return
-	_refresh_visibility()
-	var result_phase := str(GrusBridge.session_snapshot().get("phase", "")) == "Result"
+	if phase == "Start":
+		_invalidate_visibility()
+	_refresh_visibility(revision, snapshot)
+	var result_phase := phase == "Result"
 	var pitch := BuildingView.sprite_pitch_degrees(get_viewport())
 	for cell in wanted:
 		var holder: Node3D
@@ -98,8 +120,20 @@ func _process(_delta: float) -> void:
 			_holders[cell] = holder
 		apply_cell(holder, sprite, _cell_state(cell), result_phase)
 
-func _refresh_visibility() -> void:
-	var revision := int(GrusBridge.visibility_revision())
+func _remove_holder(cell: Vector2i) -> void:
+	var holder := _holders[cell] as Node
+	_holders.erase(cell)
+	if holder.get_parent() == self:
+		remove_child(holder)
+	holder.queue_free()
+
+func _invalidate_visibility() -> void:
+	_visibility_revision = -2
+	_states = PackedInt32Array()
+	_width = 0
+	_height = 0
+
+func _refresh_visibility(revision: int, snapshot: Dictionary) -> void:
 	if revision == _visibility_revision:
 		return
 	if revision < 0:
@@ -109,16 +143,15 @@ func _refresh_visibility() -> void:
 		_width = 0
 		_height = 0
 		return
-	var snap: Dictionary = GrusBridge.visibility_snapshot()
-	var width := int(snap.get("width", -1))
-	var height := int(snap.get("height", -1))
-	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
-	if int(snap.get("revision", -1)) != revision \
+	var width := int(snapshot.get("width", -1))
+	var height := int(snapshot.get("height", -1))
+	var states: PackedInt32Array = snapshot.get("states", PackedInt32Array())
+	if int(snapshot.get("revision", -1)) != revision \
 			or width != _map_width or height != _map_height \
 			or states.size() != _map_width * _map_height:
 		push_error("lost gates visibility payload mismatch: expected revision %d on a %dx%d map (%d states); got revision %d on %dx%d (%d states)" % [
 			revision, _map_width, _map_height, _map_width * _map_height,
-			int(snap.get("revision", -1)), width, height, states.size()])
+			int(snapshot.get("revision", -1)), width, height, states.size()])
 		return
 	_visibility_revision = revision
 	_states = states
