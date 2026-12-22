@@ -11218,6 +11218,11 @@ func _run() -> void:
 			ghost_range_label.text, ghost_range_chip.texture != null,
 			ghost_range_chip.render_priority, ghost_range_label.render_priority])
 		return
+	if ghost_material.render_priority <= 0 or ghost_sprite.render_priority <= 0 \
+			or ring_material.render_priority <= 0:
+		_fail("placement ghost does not sort above fog: footprint=%d sprite=%d ring=%d" % [
+			ghost_material.render_priority, ghost_sprite.render_priority, ring_material.render_priority])
+		return
 	var ghost_sprite_rect := _node_projected_rect(camera, ghost_sprite)
 	var ghost_chip_rect := _billboard_sprite_screen_rect(camera, ghost_range_chip)
 	if not ghost_sprite_rect.has_area() or not ghost_chip_rect.has_area() \
