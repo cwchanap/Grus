@@ -329,6 +329,7 @@ func _index_views() -> void:
 	var building_views := {}
 	var structure_views: Array[Node3D] = []
 	var structure_cells := {}
+	var structure_position_parts: Array[String] = []
 	for node in get_tree().get_nodes_in_group("building_views"):
 		var id := int(node.get_meta("building_id", -1))
 		var kind := str(node.get_meta("building_kind", ""))
@@ -338,7 +339,9 @@ func _index_views() -> void:
 			building_views[id] = view
 			if id > 0 and (kind == "Wall" or kind == "Gate"):
 				structure_views.append(view)
-				structure_cells[Vector2i(int(view.global_position.x), int(view.global_position.z))] = kind
+				var structure_cell := Vector2i(floori(view.global_position.x), floori(view.global_position.z))
+				structure_cells[structure_cell] = kind
+				structure_position_parts.append("%d,%d,%s" % [structure_cell.x, structure_cell.y, kind])
 	_unit_kinds = unit_kinds
 	_unit_views = unit_views
 	_friendly_unit_views = friendly_units
@@ -348,12 +351,12 @@ func _index_views() -> void:
 	var id_sum := 0
 	for view in structure_views:
 		id_sum += view.get_instance_id()
-	var signature := "%d:%d" % [structure_views.size(), id_sum]
+	var signature := "%d:%d:%s" % [structure_views.size(), id_sum, ";".join(structure_position_parts)]
 	if signature != _structure_signature:
 		_structure_signature = signature
 		for view in structure_views:
 			var kind := str(view.get_meta("building_kind", ""))
-			var cell := Vector2i(int(view.global_position.x), int(view.global_position.z))
+			var cell := Vector2i(floori(view.global_position.x), floori(view.global_position.z))
 			view.call("set_wall_shape", wall_shape_for(kind, cell, structure_cells))
 
 func _consume_placement_results() -> bool:
@@ -1928,8 +1931,9 @@ func _update_placement_preview(screen_position: Vector2) -> void:
 	_preview_box.position = Vector3(center.x, 0.02, center.z)
 	_preview_box.scale = Vector3(width, 1.0, height)
 	_preview_body.position = center
-	BuildingView.layout_painted_sprite(_preview_sprite, width, height,
-		BuildingView.sprite_pitch_degrees(get_viewport()))
+	if _preview_sprite.texture != null:
+		BuildingView.layout_painted_sprite(_preview_sprite, width, height,
+			BuildingView.sprite_pitch_degrees(get_viewport()))
 	var material := _preview_box.material_override as StandardMaterial3D
 	if bool(preview.get("valid", false)):
 		material.albedo_color = Color(0.3, 0.85, 0.3, 0.4)

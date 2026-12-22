@@ -42,6 +42,12 @@ class RetryBuildingView extends "res://scripts/building_view.gd":
 			return false
 		return super._attach_model()
 
+class ShapeProbeView extends Node3D:
+	var wall_shape := "horizontal"
+
+	func set_wall_shape(shape: String) -> void:
+		wall_shape = shape
+
 ## Smoke-wide remaining-time budget, armed in _ready (one frame before
 ## _run). On CI the job kills this scene at 180 s (.github/workflows/ci.yml),
 ## so the envelope there is 170 s — every bounded wait derives from this ONE
@@ -94,7 +100,37 @@ func _wall_shape_rule_error() -> String:
 		if actual != str(case["expected"]):
 			return "%s shape rule returned %s, expected %s" % [
 				str(case["label"]), actual, str(case["expected"])]
+	if BuildingView.painted_texture_path("Gate", "corner") != BuildingView.painted_texture_path("Gate", "horizontal"):
+		return "an unsupported Gate shape must resolve to the horizontal painted sheet"
 	return ""
+
+## Regression probe for the transform/metadata race: two Wall views indexed
+## while still at the origin must have their shapes recomputed once their real
+## neighbouring positions land, even though their count and instance ids did
+## not change.
+func _structure_signature_position_error(controller: Node3D) -> String:
+	var first := ShapeProbeView.new()
+	var second := ShapeProbeView.new()
+	var probes: Array[ShapeProbeView] = [first, second]
+	for index in range(probes.size()):
+		var probe := probes[index]
+		probe.name = "ShapeProbe%d" % index
+		probe.set_meta("building_id", 9001 + index)
+		probe.set_meta("building_kind", "Wall")
+		add_child(probe)
+		probe.add_to_group("building_views")
+	controller.call("_index_views")
+	first.global_position = Vector3(0.5, 0.0, 0.5)
+	second.global_position = Vector3(1.5, 0.0, 0.5)
+	controller.call("_index_views")
+	var error := ""
+	if first.wall_shape != "horizontal" or second.wall_shape != "horizontal":
+		error = "Wall shapes did not follow late view transforms: first=%s second=%s" % [
+			first.wall_shape, second.wall_shape]
+	for probe in probes:
+		probe.free()
+	controller.call("_index_views")
+	return error
 
 ## Restart check: the reseeded ring's live Wall/Gate views must again carry
 ## the shapes the neighbour rule assigns, with vertical Walls and corners.
@@ -5463,6 +5499,10 @@ func _run() -> void:
 	var shape_rule_error := _wall_shape_rule_error()
 	if not shape_rule_error.is_empty():
 		_fail(shape_rule_error)
+		return
+	var structure_signature_error := _structure_signature_position_error(get_node("Main") as Node3D)
+	if not structure_signature_error.is_empty():
+		_fail(structure_signature_error)
 		return
 	if not _assert_frostline_assets():
 		return
