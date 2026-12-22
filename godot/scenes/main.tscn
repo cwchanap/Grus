@@ -1,4 +1,4 @@
-[gd_scene load_steps=21 format=3]
+[gd_scene load_steps=22 format=3]
 
 [ext_resource type="PackedScene" path="res://scenes/battlefield.tscn" id="1_battlefield"]
 [ext_resource type="Script" path="res://scripts/battlefield_controller.gd" id="2_controller"]
@@ -22,6 +22,7 @@
 [ext_resource type="PackedScene" path="res://scenes/weather.tscn" id="20_weather"]
 [ext_resource type="Shader" path="res://scripts/placement_range_ring.gdshader" id="21_range_ring"]
 [ext_resource type="Script" path="res://scripts/language_picker.gd" id="22_language"]
+[ext_resource type="FontFile" path="res://assets/fonts/Barlow-Regular.ttf" id="23_barlow"]
 
 [sub_resource type="QuadMesh" id="QuadMesh_placement"]
 size = Vector2(1, 1)
@@ -195,6 +196,7 @@ no_depth_test = true
 pixel_size = 0.014
 render_priority = 2
 text = "Range"
+font = ExtResource("23_barlow")
 horizontal_alignment = 1
 vertical_alignment = 1
 

@@ -127,6 +127,7 @@ cargo test -p grus-godot --lib --features e2e --locked -- --test-threads=1
 Godot headless smokes (each is a real end-to-end contract, not a stub):
 
 ```bash
+godot --headless --path godot res://scenes/i18n_smoke_test.tscn      # HPA-751 main screens in en/ja/zh_TW; fails on untranslated or cut-off text
 godot --headless --path godot res://scenes/smoke_test.tscn           # input/selection/move/HUD/cadence + fog/minimap scout leg + research HUD + story intro
 godot --headless --path godot res://scenes/reset_test.tscn           # fixture reset → 4 units / 397 buildings / 30 resources
 godot --headless --path godot res://scenes/economy_smoke_test.tscn   # full HPA-471 economy loop at 20x sim speed
@@ -190,6 +191,10 @@ Underground needs no workers or cold/fuel modifier. Credit only resource rooms c
 - **Sim speed** is `Engine.time_scale` (godot-bevy's fixed driver derives its delta from `_physics_process`), not `Time<Virtual>` alone — `set_sim_speed` writes both; the economy smoke runs at 20×.
 - **The story intro plays after START, only in the launched game:** `battlefield_controller.gd` sets `intro_on_start` when `main.tscn` is the current scene and `BEVY_E2E` is unset; START then plays the intro and `start_match()` runs when it closes (end, SKIP or Esc), never on a quit. Smoke and benchmark scenes instance `main.tscn` as a child, so START begins the match at once there; the main smoke turns `intro_on_start` on for its own START leg and opens the intro through STORY elsewhere. STORY replays it and lands back on Start.
 - `setup_fixture` is guarded on `UnitIndex` already existing, so a bridge reset before the first fixed tick does not double-seed.
+
+## Languages
+
+**New player-facing text needs all three languages (English, Japanese, Traditional Chinese) in the same PR.** `godot/i18n/strings.csv` holds every text with the English wording as the key (`?context` disambiguates). Literal `text` in scenes is translated by Godot; scripts wrap strings in `tr()` / `I18n.t()` with `%s` placeholders; bridge sentences are `Phrase` templates with `{name}` blanks (`crates/grus-godot/src/message.rs`), sent next to the English sentence. `cargo test -p grus-godot` (`i18n_coverage`) fails on a missing row or placeholder, and `i18n_smoke_test.tscn` on English left on screen or cut-off text. Story captions and names are written in the Grus wiki on Notion, which is their source of truth. Japanese and Chinese glyphs come from the Noto fallbacks (`godot/assets/fonts/README.md`).
 
 ## Tests
 

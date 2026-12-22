@@ -308,7 +308,9 @@ func _render_static_texts() -> void:
 	analyze_button.text = tr("Analyze\n%d→+%d") % [_analyze_crystals, _analyze_gain]
 	analyze_button.tooltip_text = tr("Convert %d Crystals into %d research points") % [
 		_analyze_crystals, _analyze_gain]
-	_center_story_button()
+	# Deferred: the button reshapes its new word after this node hears of the
+	# language change, and would stretch around the old one.
+	_center_story_button.call_deferred()
 
 ## The controller binds WASD panning and Q/E orders by physical key position.
 ## Show the keycap those positions have in the active layout (AZERTY reads
@@ -354,7 +356,10 @@ func _style_story_button() -> void:
 func _center_story_button() -> void:
 	var label_width := story_button.get_theme_font("font").get_string_size(
 		tr("STORY"), HORIZONTAL_ALIGNMENT_LEFT, -1, STORY_FONT_SIZE).x
-	var side := floorf(maxf(story_button.size.x - (16.0 + 10.0 + label_width), 0.0) * 0.5)
+	# The authored width: a wider word from the last language may still be
+	# stretching the button.
+	var width := story_button.offset_right - story_button.offset_left
+	var side := floorf(maxf(width - (16.0 + 10.0 + label_width), 0.0) * 0.5)
 	for state in ["normal", "hover", "pressed"]:
 		var plate := story_button.get_theme_stylebox(state) as StyleBoxFlat
 		plate.content_margin_left = side

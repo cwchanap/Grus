@@ -284,10 +284,11 @@ fn every_row_translates_both_languages_and_keeps_placeholders() {
     for ((key, context), (ja, zh)) in &rows {
         let mut wanted = placeholders(key);
         for (row, row_context, blank) in MAY_DROP {
-            if row == key && row_context == context {
-                if let Some(at) = wanted.iter().rposition(|found| found == blank) {
-                    wanted.remove(at);
-                }
+            if row == key
+                && row_context == context
+                && let Some(at) = wanted.iter().rposition(|found| found == blank)
+            {
+                wanted.remove(at);
             }
         }
         for (language, text) in [("ja", ja), ("zh_TW", zh)] {
