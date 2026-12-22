@@ -2020,10 +2020,19 @@ func _hover_tooltip_popup_rect(owner: Control) -> Rect2:
 			return Rect2(popup.position, popup.size)
 	return Rect2()
 
-## Whether the visible Bunkhouse tooltip sits clear of every City Name strip.
+## Whether the visible Bunkhouse tooltip sits clear of every City Name strip,
+## above the build row and inside the viewport (HUD placement, not hover
+## position).
 func _board_a_tooltip_error(tooltip_rect: Rect2, build_grid: Control) -> String:
 	if not tooltip_rect.has_area():
 		return "board A has no visible Bunkhouse tooltip popup"
+	var viewport_rect := Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size)
+	if not viewport_rect.encloses(tooltip_rect):
+		return "board A tooltip %s leaves the viewport %s" % [tooltip_rect, viewport_rect]
+	var row_top := build_grid.get_global_rect().position.y
+	if tooltip_rect.end.y > row_top + 0.5:
+		return "board A tooltip bottom %.1f is not above the build row top %.1f" % [
+			tooltip_rect.end.y, row_top]
 	for node in build_grid.get_children():
 		var button := node as Button
 		if button == null or not button.is_visible_in_tree() \
@@ -2088,18 +2097,19 @@ func _capture_hpa1108_board_a(camera: Camera3D, revision: int,
 	if int(GrusBridge.command_feedback_revision()) != revision:
 		_fail("board A: the blocked click leaked a command revision")
 		return false
-	# Godot flips the embedded tooltip above the pointer near the bottom edge
-	# (10 px gap), so hovering just inside the Bunkhouse tile's top edge puts
-	# the popup clear of the Name row like the mockup; the Name label's
-	# mouse_filter is IGNORE, so the Button still receives the hover.
-	var bunkhouse_rect := bunkhouse_tile.get_global_rect()
+	# A normal center hover is the harshest case for the engine's default
+	# tooltip placement; the HUD itself must move the popup above the row.
 	var tile_hover := InputEventMouseMotion.new()
-	tile_hover.position = Vector2(bunkhouse_rect.get_center().x,
-		bunkhouse_rect.position.y + 2.0)
+	tile_hover.position = bunkhouse_tile.get_global_rect().get_center()
 	get_tree().root.push_input(tile_hover)
 	if not await _wait_until(func():
 			return SmokeHelpers.hover_tooltip_text(bunkhouse_tile) == bunkhouse_tile.tooltip_text,
 			5.0, "board A: the Bunkhouse tooltip never appeared on real hover"):
+		return false
+	if not await _wait_until(func():
+			return _board_a_tooltip_error(
+				_hover_tooltip_popup_rect(bunkhouse_tile), build_grid).is_empty(),
+			2.0, "board A: a center tile hover tooltip did not settle above the City Name row"):
 		return false
 	await get_tree().process_frame
 	var board_a_state := func() -> String:
@@ -2627,12 +2637,79 @@ func _capture_hpa1108_states(camera: Camera3D) -> bool:
 	print("HPA1108_CAPTURES boards=city-tooltip-blocked-plate,tower-north-gate world=city-start,north-gate,ring-corner,west-gate,ruins captures=1280x720,1920x1080")
 	return true
 
+## Snapshot of pre-restart progress used as restart evidence by
+## `_capture_ring_after_restart`: taken immediately before the real Restart.
+func _ring_restart_evidence() -> Dictionary:
+	var rc := _building_view(1)
+	var wave: Dictionary = GrusBridge.wave_snapshot()
+	return {
+		"research_points": float(GrusBridge.research_snapshot().get("points", 0.0)),
+		"wave": int(wave.get("wave", 0)),
+		"wave_elapsed_seconds": float(wave.get("elapsed_seconds", 0.0)),
+		"research_center_instance": rc.get_instance_id() if rc != null else 0,
+	}
+
+## Proves the live Playing match was reseeded by a real restart: the pre
+## restart progress was non-trivial, research/wave clocks reset, the fixture
+## census matches 4/397/30, no lost gates survived and the Research Center is
+## a new view instance.
+func _ring_restart_state_error(evidence: Dictionary) -> String:
+	for key in ["research_points", "wave", "wave_elapsed_seconds", "research_center_instance"]:
+		if not evidence.has(key):
+			return "restart evidence is missing %s" % key
+	var pre_research := float(evidence["research_points"])
+	var pre_wave := int(evidence["wave"])
+	var pre_elapsed := float(evidence["wave_elapsed_seconds"])
+	var pre_rc := int(evidence["research_center_instance"])
+	if pre_research <= 0.0 and pre_wave <= 0 and pre_elapsed <= 1.0:
+		return "restart evidence has no pre-restart progress to reset: research=%.1f wave=%d elapsed=%.1f" % [
+			pre_research, pre_wave, pre_elapsed]
+	var phase := str(GrusBridge.session_snapshot().get("phase", ""))
+	if phase != "Playing":
+		return "restart capture is not in the reopened Playing match: %s" % phase
+	var research: Dictionary = GrusBridge.research_snapshot()
+	var post_research := float(research.get("points", -1.0))
+	var research_limit := maxf(5.0, pre_research * 0.05)
+	if post_research < 0.0 or post_research > research_limit:
+		return "restart evidence: research did not reset from pre %.1f to near zero (now %.1f)" % [
+			pre_research, post_research]
+	var wave: Dictionary = GrusBridge.wave_snapshot()
+	if wave.is_empty():
+		return "restart evidence: wave snapshot is missing"
+	if int(wave.get("wave", -1)) != 0 or int(wave.get("next_wave", -1)) != 1:
+		return "restart evidence: wave did not reset to the first-wave prep: %s" % [wave]
+	if not (wave.get("incoming_zones", []) as Array).is_empty() \
+			or int(wave.get("live_aliens", -1)) != 0:
+		return "restart evidence: reset match has incoming zones or live aliens: %s" % [wave]
+	var post_elapsed := float(wave.get("elapsed_seconds", -1.0))
+	if post_elapsed < 0.0 or post_elapsed > 30.0 \
+			or (pre_elapsed > 1.0 and post_elapsed >= pre_elapsed):
+		return "restart evidence: match clock did not reset (pre %.1f, now %.1f)" % [
+			pre_elapsed, post_elapsed]
+	var rc := _building_view(1)
+	if rc == null or not rc.is_visible_in_tree() \
+			or str(rc.get_meta("building_kind", "")) != "ResearchCenter":
+		return "restart evidence: reseeded Research Center view is missing"
+	if pre_rc != 0 and rc.get_instance_id() == pre_rc:
+		return "restart evidence: Research Center view was not reseeded"
+	var building_count := get_tree().get_nodes_in_group("building_views").size()
+	var unit_count := get_tree().get_nodes_in_group("unit_views").size()
+	var resource_count := get_tree().get_nodes_in_group("resource_views").size()
+	if building_count != SmokeHelpers.survival_building_count() \
+			or unit_count != 4 or resource_count != SmokeHelpers.resource_count():
+		return "restart evidence: fixture census is %d units/%d buildings/%d resources" % [
+			unit_count, building_count, resource_count]
+	if not GrusBridge.lost_gate_cells().is_empty():
+		return "restart evidence: lost gates survived the restart"
+	return ""
+
 ## HPA-1108 restart acceptance capture: after the real Restart reopens the
 ## match, the reseeded ring is captured at the ring corner on the authored 27
 ## default zoom (corner plus its horizontal and vertical neighbours in one
 ## frame), then the pre-capture camera framing is restored exactly.
-## Capture-only.
-func _capture_ring_after_restart(camera: Camera3D) -> bool:
+## Capture-only: `restart_evidence` is the pre-restart progress snapshot; the
+## predicate proves the captured state is the reset reseeded fixture.
+func _capture_ring_after_restart(camera: Camera3D, restart_evidence: Dictionary = {}) -> bool:
 	var main := get_node("Main") as Node3D
 	var revision := int(GrusBridge.command_feedback_revision())
 	# Park the real pointer mid-window so a pointer resting on a window edge
@@ -2644,6 +2721,10 @@ func _capture_ring_after_restart(camera: Camera3D) -> bool:
 			return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing" \
 				and not (get_node("Main/HUD/SessionBackdrop") as CanvasItem).visible,
 			5.0, "the restarted match never returned to Playing for the ring capture"):
+		return false
+	var restart_error := _ring_restart_state_error(restart_evidence)
+	if not restart_error.is_empty():
+		_fail(restart_error)
 		return false
 	var snapshot := _capture_presentation_snapshot(main, camera)
 	var app := get_node("/root/BevyAppSingleton") as Node
@@ -2667,6 +2748,9 @@ func _capture_ring_after_restart(camera: Camera3D) -> bool:
 		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
 				or not _camera_at_cell(main, corner_cell):
 			return "ring-after-restart capture camera left %s at size %.1f" % [corner_cell, camera.size]
+		var restart_state_error := _ring_restart_state_error(restart_evidence)
+		if not restart_state_error.is_empty():
+			return restart_state_error
 		var ring_error := _ring_shape_error()
 		if not ring_error.is_empty():
 			return ring_error
@@ -2705,7 +2789,11 @@ func _capture_ring_after_restart(camera: Camera3D) -> bool:
 	if not app.is_physics_processing():
 		_fail("restart capture did not resume the fixed driver")
 		return false
-	print("HPA1108_RING_AFTER_RESTART corner=%s captures=1280x720,1920x1080" % corner_cell)
+	print("HPA1108_RING_AFTER_RESTART corner=%s pre_research=%.1f pre_elapsed=%.1f pre_wave=%d fixture=4/%d/%d captures=1280x720,1920x1080" % [
+		corner_cell, float(restart_evidence.get("research_points", 0.0)),
+		float(restart_evidence.get("wave_elapsed_seconds", 0.0)),
+		int(restart_evidence.get("wave", 0)),
+		SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count()])
 	return true
 
 func _move_scout(unit_id: int, target: Vector2, what: String) -> bool:
@@ -12437,6 +12525,7 @@ func _run() -> void:
 	if restart_action == null:
 		_fail("main HUD has no Restart button for the restart shape check")
 		return
+	var restart_pre_evidence := _ring_restart_evidence()
 	restart_action.pressed.emit()
 	if not await SmokeHelpers.fixture_views_settled(get_tree(), 600, 10.0, _smoke_deadline_msec):
 		_fail("restart did not restore the settled survival fixture after defense placement")
@@ -12508,7 +12597,7 @@ func _run() -> void:
 	if not GrusBridge.start_match():
 		_fail("radius-steal leg could not reopen the match")
 		return
-	if SmokeHelpers.capture_enabled() and not await _capture_ring_after_restart(camera):
+	if SmokeHelpers.capture_enabled() and not await _capture_ring_after_restart(camera, restart_pre_evidence):
 		return
 	var steal_rc := _building_view(1)
 	if steal_rc == null or (steal_rc.get_node_or_null("Model") as Node3D) == null:
