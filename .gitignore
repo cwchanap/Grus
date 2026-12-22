@@ -30,3 +30,6 @@ build/
 oauth-client.json
 client_secret*.json
 service-account.json
+
+# Built from godot/i18n/strings.csv by `godot --import`.
+godot/i18n/*.translation

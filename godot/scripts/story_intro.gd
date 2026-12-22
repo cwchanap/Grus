@@ -139,8 +139,9 @@ func _show_panel(index: int) -> void:
 	_voice_due = true
 	_caption.text = str(panel["caption"])
 	var last := index == PANELS.size() - 1
-	_hint.text = "[right]Click or Space to %s  [color=#38d3e6]›[/color][/right]" % (
-		"begin" if last else "continue")
+	# Two whole literals, so Godot can translate each.
+	_hint.text = "[right]Click or Space to begin  [color=#38d3e6]›[/color][/right]" if last \
+			else "[right]Click or Space to continue  [color=#38d3e6]›[/color][/right]"
 	_dots.queue_redraw()
 	_animate(0.0)
 

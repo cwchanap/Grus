@@ -9,6 +9,7 @@ const CombatFx := preload("res://scripts/combat_fx.gd")
 ## and camera-ray silhouette picking.
 const BuildingView := preload("res://scripts/building_view.gd")
 const StoryIntro := preload("res://scripts/story_intro.gd")
+const I18n := preload("res://scripts/i18n.gd")
 
 const CLICK_RADIUS := 20.0
 const DRAG_THRESHOLD := 6.0
@@ -219,8 +220,12 @@ func _ready() -> void:
 				"width": float(entry.get("width", 1.0)),
 				"height": float(entry.get("height", 1.0)),
 			}
+	# Smokes, benchmark and e2e instance this scene and stay in English; only
+	# the launched game picks a language (and plays the intro after START).
+	var launched_game := tree.current_scene == self and not OS.has_environment("BEVY_E2E")
+	I18n.apply_startup_locale(launched_game)
 	_feedback_revision = int(GrusBridge.command_feedback_revision())
-	command_status.text = str(GrusBridge.command_feedback())
+	command_status.text = _shown_feedback()
 	_fit_command_status()
 	_preview_range_chip.texture = _range_chip_texture()
 	_ug_drawer.room_requested.connect(_on_room_requested)
@@ -251,7 +256,7 @@ func _ready() -> void:
 	quit_button.pressed.connect(_on_quit_pressed)
 	story_button.pressed.connect(_on_story_pressed)
 	_intro.closed.connect(_on_intro_closed)
-	intro_on_start = tree.current_scene == self and not OS.has_environment("BEVY_E2E")
+	intro_on_start = launched_game
 
 func _exit_tree() -> void:
 	var tree := get_tree()
@@ -266,7 +271,7 @@ func _process(delta: float) -> void:
 	var feedback := str(GrusBridge.command_feedback())
 	if revision != _feedback_revision and feedback == "Ready":
 		_feedback_revision = revision
-		command_status.text = feedback
+		command_status.text = _shown_feedback()
 		_clear_reset_state()
 	var scrolled := _scroll_camera(delta) or _camera_drag_moved
 	_camera_drag_moved = false
@@ -285,7 +290,7 @@ func _process(delta: float) -> void:
 	if revision != _feedback_revision:
 		_feedback_revision = revision
 		if not placement_feedback_handled:
-			command_status.text = feedback
+			command_status.text = _shown_feedback()
 	_refresh_session()
 	_previous_unit_kinds = _unit_kinds
 	_reconcile_selection()
@@ -393,7 +398,8 @@ func _consume_placement_results() -> bool:
 				handled_feedback = true
 			continue
 		handled_feedback = true
-		command_status.text = feedback
+		var message: Array = result.get("message", [])
+		command_status.text = feedback if message.is_empty() else I18n.render(message)
 		if accepted and _placement_kind != "Wall" and _placement_kind != "Gate":
 			_cancel_placement()
 	_pending_placement_requests = unresolved
@@ -1641,7 +1647,7 @@ func _restart_match() -> void:
 		return
 	GrusBridge.restart_match()
 	_feedback_revision = int(GrusBridge.command_feedback_revision())
-	command_status.text = str(GrusBridge.command_feedback())
+	command_status.text = _shown_feedback()
 	_clear_reset_state()
 
 func _selected_worker_ids() -> Array[int]:
@@ -1793,7 +1799,8 @@ func _on_build_pressed(kind: String) -> void:
 	_armed_order = ""
 	_placement_generation += 1
 	_placement_kind = kind
-	command_status.text = "Placing %s: left-click to place, right-click or Esc to cancel" % HudHelpers.display_name(kind)
+	command_status.text = tr("Placing %s: left-click to place, right-click or Esc to cancel") \
+			% HudHelpers.local_name(kind)
 	_configure_ghost(kind)
 	_update_placement_preview(get_viewport().get_mouse_position())
 
@@ -1850,14 +1857,20 @@ func _cancel_placement() -> void:
 	_placement_kind = ""
 	_set_ghost_visible(false)
 
+## The bridge's latest sentence in the chosen language.
+func _shown_feedback() -> String:
+	return I18n.render(GrusBridge.command_feedback_message())
+
 ## The dark status plate grows with its text up to the authored 504 px row.
 func _fit_command_status() -> void:
-	if command_status.text == _fitted_command_text:
+	# Godot translates literal status texts as it draws them.
+	var shown := tr(command_status.text)
+	if shown == _fitted_command_text:
 		return
-	_fitted_command_text = command_status.text
+	_fitted_command_text = shown
 	var font := command_status.get_theme_font("font")
 	var font_size := command_status.get_theme_font_size("font_size")
-	var text_width := font.get_string_size(command_status.text,
+	var text_width := font.get_string_size(shown,
 		HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
 	var edge := float(command_status.get_theme_constant("outline_size")) * 2.0
 	var plate := command_status.get_theme_stylebox("normal")
@@ -1922,7 +1935,7 @@ func _configure_ghost(kind: String) -> void:
 			ring_material.set_shader_parameter("quad_half", quad_half)
 			ring_material.set_shader_parameter("range", range_value)
 		_preview_ring.scale = Vector3(quad_half.x, 1.0, quad_half.y)
-		_preview_range_label.text = "Range %s" % String.num(range_value, 1).trim_suffix(".0")
+		_preview_range_label.text = tr("Range %s") % String.num(range_value, 1).trim_suffix(".0")
 
 func _update_placement_preview(screen_position: Vector2) -> void:
 	var target = _ground_target(screen_position)
@@ -1968,9 +1981,9 @@ func _try_placement(screen_position: Vector2) -> void:
 	var anchor_y := floori(target.y)
 	var preview: Dictionary = GrusBridge.placement_preview(_placement_kind, anchor_x, anchor_y)
 	if not bool(preview.get("valid", false)):
-		var refusal := str(preview.get("reject_text", ""))
+		var refusal := I18n.render(preview.get("reject_message", []))
 		if refusal.is_empty():
-			refusal = "Can't build there"
+			refusal = tr("Can't build there")
 		_last_placement_refusal = {"generation": _placement_generation, "text": refusal}
 		command_status.text = refusal
 		return
@@ -1996,7 +2009,7 @@ func _on_train_pressed(kind: String) -> void:
 		command_status.text = "Select a production building first"
 		return
 	if GrusBridge.enqueue_unit(selected_building_id, kind):
-		command_status.text = "%s training queued" % HudHelpers.display_name(kind)
+		command_status.text = tr("%s training queued") % HudHelpers.local_name(kind)
 	else:
 		command_status.text = "Training rejected"
 
@@ -2073,7 +2086,7 @@ func _on_idle_pressed() -> void:
 	if view != null:
 		camera.position.x = view.global_position.x
 		camera.position.z = view.global_position.z
-	command_status.text = "Selected idle worker #%d" % worker_id
+	command_status.text = tr("Selected idle worker #%d") % worker_id
 
 ## Tab toggles the underground panel; the panel itself consumes mouse input
 ## (Control STOP filter) so clicks never leak into ground selection,
@@ -2106,7 +2119,7 @@ func _refresh_underground_panel() -> void:
 ## the already-created room-kind toggles only to keep its own status hint.
 func _on_underground_kind_toggled(pressed: bool, kind: String) -> void:
 	if pressed:
-		command_status.text = "%s armed — click an eligible slot" % _ug_drawer.display_name(kind)
+		command_status.text = tr("%s armed — click an eligible slot") % _ug_drawer.display_name(kind)
 
 ## One paid excavation intent from the drawer — the same queued-command/
 ## feedback path as every other order; the sim owns the single-dig rule and
@@ -2126,7 +2139,7 @@ func _on_room_requested(level: int, slot: int, kind: String) -> void:
 	if not _playing() or kind == "":
 		return
 	if GrusBridge.build_room(level, slot, kind):
-		command_status.text = "%s queued (L%d slot %d)" % [
+		command_status.text = tr("%s queued (L%d slot %d)") % [
 			_ug_drawer.display_name(kind), level, slot + 1]
 	else:
 		command_status.text = "Room command rejected"

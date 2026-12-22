@@ -43,6 +43,7 @@ const HudHelpers := preload("res://scripts/hud_helpers.gd")
 @onready var queue_sockets: Container = $SelectionPanel/QueueSockets
 @onready var session_panel: Panel = $SessionPanel
 @onready var session_label: Label = $SessionPanel/SessionLabel
+@onready var language_picker: Control = $SessionPanel/LanguagePicker
 @onready var session_emblem: TextureRect = $SessionPanel/SessionEmblem
 @onready var session_title: Label = $SessionPanel/SessionTitle
 @onready var session_subtitle: Label = $SessionPanel/SessionSubtitle
@@ -106,6 +107,7 @@ const RESULT_TITLE_ANCHORS := {
 	"victory": Vector2(0.5, 0.575),
 	"defeat": Vector2(0.5, 0.525),
 }
+const STORY_FONT_SIZE := 20
 ## One shared backdrop alpha: Pause keeps the neutral wash, while Result tints
 ## it with the outcome cloth's own warm/cold vocabulary.
 const SESSION_DIM_COLOR := Color(0.02, 0.03, 0.05, 0.5)
@@ -116,7 +118,6 @@ const RESULT_DIM_TINTS := {
 ## The wave card's tooltip keeps the full incoming names as a second pointer
 ## surface. The visible warning row and the readout's accessible description
 ## carry the same snapshot-derived wording without hover.
-const WAVE_TOOLTIP := "Wave prep, live aliens and the next wave countdown"
 ## The inline clock icon plus its trailing space, for the exact/compact wave
 ## index decision only.
 const WAVE_ICON_WIDTH := 22.0
@@ -146,6 +147,13 @@ var _result_research_text := ""
 var _result_population_text := ""
 var _result_crystals_text := ""
 var _result_time_text := ""
+## The scene's controls strip, kept as the translation key with its
+## `{attack}`, `{stop}` and `{camera}` key blanks.
+var _controls_template := ""
+## Catalogue rows behind the research card's one-time texts, re-rendered when
+## the language changes.
+var _analyze_crystals := 0
+var _analyze_gain := 0
 ## Settled Result phase flag from refresh_session: per-frame refreshers that
 ## re-assert visibility (the frost overlay) gate on it so the outcome
 ## composition stays uncovered.
@@ -163,7 +171,7 @@ var _start_label_font := 0
 var _pause_layout := false
 
 func _ready() -> void:
-	_localize_physical_key_hints()
+	_controls_template = controls_label.text
 	_start_card_rect = Rect2(session_panel.position, session_panel.size)
 	_start_label_rect = Rect2(session_label.position, session_label.size)
 	_start_resume_rect = Rect2(resume_button.position, resume_button.size)
@@ -195,16 +203,15 @@ func _ready() -> void:
 	_build_glow_textures()
 	_build_vignette()
 	_research_target_points = int(research_catalogue.get("target_points", 0))
-	research_panel.tooltip_text = "Research points toward the %s-point victory target" % _format_int(_research_target_points)
-	research_detail.text = "%s to win" % _format_int(_research_target_points)
 	for marker_kind in ["FlameTower", "CrystalLance"]:
 		var marker_entry: Dictionary = buildings.get(marker_kind, {})
 		var points := int(marker_entry.get("unlock_points", 0))
 		var icon := HudHelpers.icon_for_kind("buildings", marker_kind)
 		if points > 0 and icon != null:
+			# English here; translated when drawn.
 			_research_marker_entries.append({
-				"label": marker_kind,
-				"short": String(marker_kind).replace("Tower", "").replace("CrystalLance", "Lance"),
+				"label": HudHelpers.display_name(marker_kind),
+				"short": "Flame" if marker_kind == "FlameTower" else "Lance",
 				"points": points,
 				"icon": icon.resource_path,
 			})
@@ -217,19 +224,13 @@ func _ready() -> void:
 			"points": wave_growth_points,
 			"icon": wave_icon.resource_path,
 		})
-	var marker_tooltip := PackedStringArray()
-	for marker in _research_marker_entries:
-		marker_tooltip.append("%s at %d research" % [marker["label"], marker["points"]])
-	research_markers.tooltip_text = " · ".join(marker_tooltip)
 	var analyze_cost: Dictionary = research_catalogue.get("analyze_cost", {})
-	var analyze_crystals := int(analyze_cost.get("crystals", 0))
-	var analyze_gain := int(research_catalogue.get("analyze_gain_points", 0))
+	_analyze_crystals = int(analyze_cost.get("crystals", 0))
+	_analyze_gain = int(research_catalogue.get("analyze_gain_points", 0))
 	research_bar.max_value = maxf(float(_research_target_points), 1.0)
 	# The reflowed card keeps Analyze inside the research card while the Tab
 	# drawer is open; a two-line label preserves the catalogue price/gain.
-	analyze_button.text = "Analyze\n%d→+%d" % [analyze_crystals, analyze_gain]
 	analyze_button.add_theme_font_size_override("font_size", 12)
-	analyze_button.tooltip_text = "Convert %d Crystals into %d research points" % [analyze_crystals, analyze_gain]
 	analyze_button.icon = HudHelpers.icon_for_kind("status", "ResearchRate")
 	analyze_button.add_theme_constant_override("icon_max_width", 20)
 	pause_button.icon = HudHelpers.icon_for_kind("actions", "Pause")
@@ -285,38 +286,52 @@ func _ready() -> void:
 	quit_button.add_theme_font_size_override("font_size", 18)
 	quit_button.text = "QUIT"
 	_style_story_button()
+	_render_static_texts()
+
+## Every text built from a template, once at load and again when the language
+## changes. Literal texts are translated by Godot itself, and the per-frame
+## refreshers pick the new language up on their next pass.
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_TRANSLATION_CHANGED and is_node_ready():
+		_render_static_texts()
+
+func _render_static_texts() -> void:
+	_render_key_hints()
+	_render_tile_texts()
+	var target_text := _format_int(_research_target_points)
+	research_panel.tooltip_text = tr("Research points toward the %s-point victory target") % target_text
+	research_detail.text = tr("%s to win") % target_text
+	var marker_tooltip := PackedStringArray()
+	for marker in _research_marker_entries:
+		marker_tooltip.append(tr("%s at %d research") % [tr(marker["label"]), marker["points"]])
+	research_markers.tooltip_text = " · ".join(marker_tooltip)
+	analyze_button.text = tr("Analyze\n%d→+%d") % [_analyze_crystals, _analyze_gain]
+	analyze_button.tooltip_text = tr("Convert %d Crystals into %d research points") % [
+		_analyze_crystals, _analyze_gain]
+	_center_story_button()
 
 ## The controller binds WASD panning and Q/E orders by physical key position.
 ## Show the keycap those positions have in the active layout (AZERTY reads
 ## ZQSD/A/E); positions with empty or multi-character key names keep the
 ## one-character QWERTY fallback rather than overflowing the keycaps.
-func _localize_physical_key_hints() -> void:
+func _render_key_hints() -> void:
 	var key_hints := HudHelpers.physical_key_hints()
 	var q_text := str(key_hints["q"])
 	var e_text := str(key_hints["e"])
-	var wasd_text := str(key_hints["wasd"])
 	var attack_button := get_node("CommandPanel/OrderGrid/AttackMoveButton") as Button
 	var stop_button := get_node("CommandPanel/OrderGrid/StopButton") as Button
 	(attack_button.get_node("ShortcutBadge") as Label).text = q_text
-	attack_button.tooltip_text = "Attack-move: arm, then right-click a ground target (%s)" % q_text
-	attack_button.accessibility_name = "Attack-move (%s)" % q_text
+	attack_button.tooltip_text = tr("Attack-move: arm, then right-click a ground target (%s)") % q_text
+	attack_button.accessibility_name = tr("Attack-move (%s)") % q_text
 	(stop_button.get_node("ShortcutBadge") as Label).text = e_text
-	stop_button.tooltip_text = "Stop immediately (%s)" % e_text
-	stop_button.accessibility_name = "Stop (%s)" % e_text
-	controls_label.text = controls_label.text \
-		.replace("Attack-move: Q then right click", "Attack-move: %s then right click" % q_text) \
-		.replace("Stop: E", "Stop: %s" % e_text) \
-		.replace("Camera: WASD / arrows", "Camera: %s / arrows" % wasd_text)
+	stop_button.tooltip_text = tr("Stop immediately (%s)") % e_text
+	stop_button.accessibility_name = tr("Stop (%s)") % e_text
+	controls_label.text = tr(_controls_template).format(
+		{"attack": q_text, "stop": e_text, "camera": str(key_hints["wasd"])})
 
 ## STORY replays the intro (HPA-1208): a dark steel secondary action with a
 ## cyan edge and play mark under the bright START, as in the intro mockup.
 func _style_story_button() -> void:
-	# A Button puts a left icon at the content edge, so equal side margins
-	# centre the mark and the word together.
-	var font_size := 20
-	var label_width := story_button.get_theme_font("font").get_string_size(
-		"STORY", HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
-	var side := floorf(maxf(story_button.size.x - (16.0 + 10.0 + label_width), 0.0) * 0.5)
 	for state in ["normal", "hover", "pressed"]:
 		var plate := StyleBoxFlat.new()
 		plate.bg_color = Color(0.13, 0.16, 0.19) if state == "normal" else Color(0.18, 0.22, 0.26)
@@ -325,16 +340,25 @@ func _style_story_button() -> void:
 		plate.set_corner_radius_all(4)
 		plate.shadow_color = Color(0.22, 0.83, 0.9, 0.25)
 		plate.shadow_size = 7
-		plate.content_margin_left = side
-		plate.content_margin_right = side
 		story_button.add_theme_stylebox_override(state, plate)
-	story_button.add_theme_font_size_override("font_size", font_size)
+	story_button.add_theme_font_size_override("font_size", STORY_FONT_SIZE)
 	story_button.add_theme_constant_override("h_separation", 10)
 	var mark := Image.new()
 	mark.load_svg_from_string('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">'
 		+ '<path d="M3 2l11 6-11 6z" fill="#38d3e6"/></svg>')
 	story_button.icon = ImageTexture.create_from_image(mark)
 	story_button.text = "STORY"
+
+## A Button puts a left icon at the content edge, so equal side margins centre
+## the mark and the translated word together.
+func _center_story_button() -> void:
+	var label_width := story_button.get_theme_font("font").get_string_size(
+		tr("STORY"), HORIZONTAL_ALIGNMENT_LEFT, -1, STORY_FONT_SIZE).x
+	var side := floorf(maxf(story_button.size.x - (16.0 + 10.0 + label_width), 0.0) * 0.5)
+	for state in ["normal", "hover", "pressed"]:
+		var plate := story_button.get_theme_stylebox(state) as StyleBoxFlat
+		plate.content_margin_left = side
+		plate.content_margin_right = side
 
 ## The engine adds each embedded tooltip PopupPanel as a child of the
 ## hovered Control. Build/training tiles sit along the bottom edge, so place
@@ -415,7 +439,8 @@ func refresh_build_placement(placement_kind: String) -> void:
 ## stays owned by _set_train_producer: its hidden ancestor row suppresses it
 ## while a submenu is open without touching the producer state.
 func render_build_menu(menu: String) -> void:
-	_build_heading.text = "BUILD" if menu == "root" else "BUILD / %s" % menu.to_upper()
+	_build_heading.text = "BUILD" if menu == "root" \
+			else ("BUILD / CITY" if menu == "city" else "BUILD / DEFENSE")
 	_root_row.visible = menu == "root"
 	_build_grid.visible = menu != "root"
 	_back_button.visible = menu != "root"
@@ -438,19 +463,11 @@ func _build_common_tiles(buildings: Dictionary, units: Dictionary) -> void:
 		if building_icon != null:
 			button.icon = building_icon
 			button.add_theme_constant_override("icon_max_width", 28)
-		var name_label := button.get_node_or_null("Name") as Label
-		if name_label != null:
-			name_label.text = HudHelpers.display_name(kind)
 		button.set_meta("cost", entry)
 		_set_tile_cost(button, entry)
-		button.tooltip_text = "%s\n%s" % [HudHelpers.display_name(kind), _building_tooltip(kind, entry)]
-		button.accessibility_name = "Build %s" % HudHelpers.display_name(kind)
 		# The catalogue-derived research threshold rides the button meta; the
 		# per-frame lock refresh compares it against the live point total.
-		var unlock_points := int(entry.get("unlock_points", 0))
-		button.set_meta("unlock_points", unlock_points)
-		if unlock_points > 0:
-			button.tooltip_text += "\nUnlocks at %d research" % unlock_points
+		button.set_meta("unlock_points", int(entry.get("unlock_points", 0)))
 		_add_counter_icon(button, entry)
 	for button in _train_grid.get_children():
 		button.theme_type_variation = &"CommandTile"
@@ -460,15 +477,36 @@ func _build_common_tiles(buildings: Dictionary, units: Dictionary) -> void:
 		if unit_icon != null:
 			button.icon = unit_icon
 			button.add_theme_constant_override("icon_max_width", 28)
-		var unit_name_label := button.get_node_or_null("Name") as Label
-		if unit_name_label != null:
-			unit_name_label.text = HudHelpers.display_name(kind)
 		button.set_meta("cost", entry)
 		button.set_meta("producer", str(entry.get("producer", "")))
 		_set_tile_cost(button, entry)
-		button.tooltip_text = "%s\n%s" % [HudHelpers.display_name(kind), _unit_tooltip(entry)]
-		button.accessibility_name = "Train %s" % HudHelpers.display_name(kind)
 		_add_counter_icon(button, entry)
+
+## Names and tooltips of the build and train tiles.
+func _render_tile_texts() -> void:
+	for grid in [_build_grid, _train_grid]:
+		for button in grid.get_children():
+			var kind := str(button.get_meta("kind"))
+			var building: bool = grid == _build_grid
+			var entry: Dictionary = (_building_entries if building else _unit_entries).get(kind, {})
+			var shown := HudHelpers.local_name(kind)
+			var name_label := button.get_node_or_null("Name") as Label
+			if name_label != null:
+				name_label.text = shown
+			button.tooltip_text = "%s\n%s" % [
+				shown, _building_tooltip(entry) if building else _unit_tooltip(entry)]
+			button.accessibility_name = (tr("Build %s") if building else tr("Train %s")) % shown
+			var unlock_points := int(entry.get("unlock_points", 0))
+			if building and unlock_points > 0:
+				button.tooltip_text += tr("\nUnlocks at %d research") % unlock_points
+			var counter := button.get_node_or_null("CounterIcon") as TextureRect
+			if counter != null:
+				counter.tooltip_text = _counter_text(entry)
+
+func _counter_text(entry: Dictionary) -> String:
+	return tr("Strong vs %s (+%d)") % [
+		HudHelpers.local_name(str(entry.get("counter_target", ""))),
+		int(entry.get("counter_bonus", 0))]
 
 ## The HPA-695 action-tile scene draws its catalogue price under the icon;
 ## the markup keeps the painted resource vocabulary without a second cost
@@ -483,28 +521,29 @@ func _set_tile_cost(button: Button, cost: Dictionary) -> void:
 func _combat_line(entry: Dictionary) -> String:
 	if not entry.has("damage"):
 		return ""
-	var line := "\nDamage %d · Range %s" % [
+	var line := tr("\nDamage %d · Range %s") % [
 		int(entry.get("damage", 0)), _number(float(entry.get("range", 0.0)))]
 	var target := str(entry.get("counter_target", ""))
 	if target != "":
-		line += " · Strong vs %s (+%d)" % [target, int(entry.get("counter_bonus", 0))]
+		line += tr(" · Strong vs %s (+%d)") % [
+			HudHelpers.local_name(target), int(entry.get("counter_bonus", 0))]
 	return line
 
 func _number(value: float) -> String:
 	return String.num(value, 1).trim_suffix(".0")
 
 func _unit_tooltip(entry: Dictionary) -> String:
-	return "Cost: %s\nTrain: %ds\nHP: %d%s" % [
+	return tr("Cost: %s\nTrain: %ds\nHP: %d%s") % [
 		HudHelpers.cost_text(entry), int(entry.get("seconds", 0)),
 		int(entry.get("max_health", 0)), _combat_line(entry)]
 
-func _building_tooltip(kind: String, entry: Dictionary) -> String:
-	var text := "Cost: %s\nBuild: %ds\nHP: %d" % [
+func _building_tooltip(entry: Dictionary) -> String:
+	var text := tr("Cost: %s\nBuild: %ds\nHP: %d") % [
 		HudHelpers.cost_text(entry), int(entry.get("seconds", 0)), int(entry.get("max_health", 0))]
 	var supply := int(entry.get("heat_supply", 0))
 	var demand := int(entry.get("heat_demand", 0))
 	if supply > 0 or demand > 0:
-		text += "\nHeat: +%d supply · %d demand" % [supply, demand]
+		text += tr("\nHeat: +%d supply · %d demand") % [supply, demand]
 	text += _combat_line(entry)
 	return text
 
@@ -524,7 +563,6 @@ func _add_counter_icon(button: Button, entry: Dictionary) -> void:
 	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-	rect.tooltip_text = "Strong vs %s (+%d)" % [target, int(entry.get("counter_bonus", 0))]
 	rect.set_anchors_preset(Control.PRESET_TOP_RIGHT)
 	rect.offset_left = -26.0
 	rect.offset_top = 19.0
@@ -691,7 +729,7 @@ func refresh_economy(economy: Dictionary) -> void:
 	# value down to 99 while the sim reports any efficiency shortfall.
 	if surface_percent >= 100 and surface < 1.0:
 		surface_percent = 99
-	_set_bbcode(economy_label, "%s%d   %s%d   %s%d   %s%d   %s%d / %d   %s%d / %d · surface %d%%" % [
+	_set_bbcode(economy_label, tr("%s%d   %s%d   %s%d   %s%d   %s%d / %d   %s%d / %d · surface %d%%") % [
 		_inline_icon("resources", "Food", 28),
 		int(economy.get("food", 0)),
 		_inline_icon("resources", "Scrap", 28),
@@ -720,18 +758,18 @@ func refresh_economy(economy: Dictionary) -> void:
 		var denominator := maxi(demand, 1)
 		heat_bar.max_value = float(denominator)
 		heat_bar.value = float(mini(supply, denominator))
-		var detail := "Heat supply %d / demand %d · surface %d%%" % [
+		var detail := tr("Heat supply %d / demand %d · surface %d%%") % [
 			supply, demand, surface_percent]
 		heat_bar.tooltip_text = detail
 		cold_chip.tooltip_text = detail
 		_set_bbcode(cold_chip, "%s %d%%" % [
 			_inline_icon("status", "SurfaceCold", 20).strip_edges(), surface_percent])
-	idle_button.text = "Idle: %d — Next" % int(economy.get("idle_workers", 0))
-	_result_population_text = "%sPop %d" % [
+	idle_button.text = tr("Idle: %d — Next") % int(economy.get("idle_workers", 0))
+	_result_population_text = tr("%sPop %d") % [
 		_inline_icon("status", "Population", 26),
 		int(economy.get("population_used", 0)),
 	]
-	_result_crystals_text = "%sCrystals %d" % [
+	_result_crystals_text = tr("%sCrystals %d") % [
 		_inline_icon("resources", "Crystals", 26),
 		int(economy.get("crystals", 0)),
 	]
@@ -763,7 +801,7 @@ func refresh_wave(wave: Dictionary) -> void:
 	# the snapshot's own total; the regular-wave interval is not projected.
 	var prep_seconds := int(roundf(float(wave.get("timer_total_seconds", 0.0))))
 	if prep_seconds > 0 and int(wave.get("wave", 0)) == 0:
-		survive_detail.text = "First wave in %d:%02d" % [prep_seconds / 60, prep_seconds % 60]
+		survive_detail.text = tr("First wave in %d:%02d") % [prep_seconds / 60, prep_seconds % 60]
 	var incoming_names := PackedStringArray()
 	for zone in wave.get("incoming_zones", []):
 		incoming_names.append(str(zone.get("name", "")))
@@ -787,19 +825,19 @@ func refresh_wave(wave: Dictionary) -> void:
 	# a short scientific form; the exact indices stay in the readout's
 	# accessible description (the card tooltip carries the full incoming names
 	# as a second pointer surface, not the indices).
-	var current_text := "Prep"
+	var current_text := tr("Prep")
 	if wave_number != 0:
-		current_text = "Wave %d" % wave_number
+		current_text = tr("Wave %d") % wave_number
 		if _wave_line_width(current_text) > wave_label.size.x:
-			current_text = "Wave %s" % _compact_wave_index(wave_number)
-	var next_text := "Next wave %d in %d:%02d" % [next_wave, int(remaining / 60), remaining % 60]
+			current_text = tr("Wave %s") % _compact_wave_index(wave_number)
+	var next_text := tr("Next wave %d in %d:%02d") % [next_wave, int(remaining / 60), remaining % 60]
 	if _wave_line_width(next_text) + WAVE_ICON_WIDTH > wave_label.size.x:
-		next_text = "Next wave %s in %d:%02d" % [
+		next_text = tr("Next wave %s in %d:%02d") % [
 			_compact_wave_index(next_wave), int(remaining / 60), remaining % 60]
 	_set_bbcode(wave_label, "\n".join(PackedStringArray([
 		current_text,
 		"%s%s" % [_inline_icon("status", "WaveCountdown"), next_text],
-		"Aliens %d" % live_aliens,
+		tr("Aliens %d") % live_aliens,
 	])))
 	# The incoming directions own a visible readout of their own, so the full
 	# names never become tooltip-only. The card tooltip keeps them as a second
@@ -808,30 +846,38 @@ func refresh_wave(wave: Dictionary) -> void:
 	# hides the card first, then this refresh runs with frozen warning zones.
 	var in_match_hud := wave_panel.visible
 	wave_warning.visible = warning and in_match_hud
-	var warning_text := "%sIncoming: %s" % [
-		_inline_icon("status", "IncomingZone"), ", ".join(incoming_names)] if warning else ""
+	var shown_names := PackedStringArray()
+	for zone_name in incoming_names:
+		shown_names.append(tr(zone_name))
+	var zones := tr(", ").join(shown_names)
+	var warning_text := tr("%sIncoming: %s") % [
+		_inline_icon("status", "IncomingZone"), zones] if warning else ""
 	_set_bbcode(wave_warning, warning_text)
 	# Full snapshot semantics without hover: the exact indices always, plus the
 	# full direction names while announced and the in-match HUD is visible.
 	# These are the properties an accessibility consumer reads; this project
 	# tests the values, not a reader.
-	var description := "Wave %d, next wave %d, %d aliens" % [wave_number, next_wave, live_aliens]
+	var description := tr("Wave %d, next wave %d, %d aliens") % [wave_number, next_wave, live_aliens]
 	if warning and in_match_hud:
-		description += ", incoming from %s" % ", ".join(incoming_names)
+		description = tr("Wave {wave}, next wave {next_wave}, {aliens} aliens, incoming from {zones}").format(
+			{"wave": wave_number, "next_wave": next_wave, "aliens": live_aliens, "zones": zones})
 	wave_label.accessibility_name = "Wave status"
 	wave_label.accessibility_description = description
 	wave_panel.accessibility_description = description
-	wave_panel.tooltip_text = WAVE_TOOLTIP
+	# The card tooltip keeps the full incoming names as a second pointer
+	# surface beside the visible warning row and the accessible description.
+	var wave_tooltip := tr("Wave prep, live aliens and the next wave countdown")
+	wave_panel.tooltip_text = wave_tooltip
 	if warning:
-		wave_panel.tooltip_text = "Incoming: %s\n%s" % [", ".join(incoming_names), WAVE_TOOLTIP]
+		wave_panel.tooltip_text = tr("Incoming: %s\n%s") % [zones, wave_tooltip]
 	if _minimap != null and _minimap.has_method("set_wave_snapshot"):
 		_minimap.set_wave_snapshot(wave)
-	_result_wave_text = "%sWave %d" % [
+	_result_wave_text = tr("%sWave %d") % [
 		_inline_icon("status", "WaveCountdown", 26),
 		wave_number,
 	]
 	var elapsed := int(float(wave.get("elapsed_seconds", 0.0)))
-	_result_time_text = "Time %d:%02d" % [elapsed / 60, elapsed % 60]
+	_result_time_text = tr("Time %d:%02d") % [elapsed / 60, elapsed % 60]
 	_render_result_stats()
 
 ## Research Center health chip: the Research Center is the only lose condition,
@@ -847,8 +893,8 @@ func refresh_rc_alert(health_ratio: float, under_attack: bool) -> void:
 	if not show_chip:
 		return
 	var percent := int(ceilf(health_ratio * 100.0))
-	rc_alert_label.text = "Research Center %s · %d%%" % [
-		"under attack!" if under_attack else "damaged", percent]
+	rc_alert_label.text = (tr("Research Center under attack! · {percent}%") if under_attack \
+			else tr("Research Center damaged · {percent}%")).format({"percent": percent})
 	rc_health_bar.value = health_ratio
 
 ## A friendly building took a hit: ping its cell on the minimap.
@@ -904,23 +950,22 @@ func refresh_research_controls(research: Dictionary, playing: bool, core_availab
 	var percent := floori(clampf(points, 0.0, target) / target * 100.0)
 	var eta := float(research.get("eta_seconds", -1.0))
 	var rate := float(research.get("rate_per_second", 0.0))
-	var second_line := ""
+	# Two larger lines keep every snapshot value inside the card's left column
+	# beside Analyze; grouped thousands match the Start objective and the
+	# approved mockups' numeric readout.
+	var shown_points := _format_int(floori(points))
+	var shown_target := _format_int(_research_target_points)
 	if eta >= 5400.0:
 		# Far from the target, a long countdown reads as a rate instead.
-		second_line = "%d%% · %.1f points/s" % [percent, rate]
+		research_label.text = tr("Research %s/%s\n%d%% · %.1f points/s") % [
+			shown_points, shown_target, percent, rate]
 	else:
 		var eta_text := "—"
 		if eta >= 0.0:
 			var total := maxi(ceili(eta), 0)
 			eta_text = "%d:%02d" % [total / 60, total % 60]
-		second_line = "%d%% · ETA %s" % [percent, eta_text]
-	# Two larger lines keep every snapshot value inside the card's left column
-	# beside Analyze; grouped thousands match the Start objective and the
-	# approved mockups' numeric readout.
-	research_label.text = "Research %s/%s\n%s" % [
-		_format_int(floori(points)), _format_int(_research_target_points),
-		second_line,
-	]
+		research_label.text = tr("Research %s/%s\n%d%% · ETA %s") % [
+			shown_points, shown_target, percent, eta_text]
 	var marker_parts := PackedStringArray()
 	for marker in _research_marker_entries:
 		var reached := points >= float(marker["points"])
@@ -930,8 +975,8 @@ func refresh_research_controls(research: Dictionary, playing: bool, core_availab
 		# stays unchanged).
 		marker_parts.append("[color=%s][img=16x16 alt=\"%s\"]%s[/img] %s%s %d[/color]" % [
 			"#8fd18f" if reached else "#c3ced6",
-			marker["label"], marker["icon"], "✓ " if reached else "",
-			marker["short"], int(marker["points"])])
+			tr(marker["label"]), marker["icon"], "✓ " if reached else "",
+			tr(marker["short"]), int(marker["points"])])
 	_set_bbcode(research_markers, " ".join(marker_parts))
 	# Analyze is enabled while Playing whenever the live Team-1 Research
 	# Center view exists — selection-independent; affordability is
@@ -944,7 +989,7 @@ func refresh_research_controls(research: Dictionary, playing: bool, core_availab
 	for button in _build_grid.get_children():
 		var required := float(button.get_meta("unlock_points", 0))
 		button.disabled = required > 0.0 and points < required
-	_result_research_text = "%sResearch %s/%s" % [
+	_result_research_text = tr("%sResearch %s/%s") % [
 		_inline_icon("status", "ResearchProgress", 26),
 		_format_int(floori(points)),
 		_format_int(_research_target_points),
@@ -963,13 +1008,14 @@ func refresh_selection(selected_ids: Array[int], selected_building_id: int, buil
 		var id := selected_ids[0]
 		var kind := str(unit_kinds.get(id, ""))
 		var entry: Dictionary = _unit_entries.get(kind, {})
-		selection_name.text = "%s #%d" % [HudHelpers.display_name(kind) if kind != "" else "Unit", id]
+		var shown := HudHelpers.local_name(kind) if kind != "" else tr("Unit")
+		selection_name.text = "%s #%d" % [shown, id]
 		portrait_icon.texture = HudHelpers.icon_for_kind("units", kind)
 		_render_health(unit_health, int(entry.get("max_health", 0)))
 		if entry.is_empty():
-			selection_panel.tooltip_text = "%s (Enemy)" % HudHelpers.display_name(kind) if kind != "" else "Enemy unit"
+			selection_panel.tooltip_text = tr("%s (Enemy)") % shown if kind != "" else tr("Enemy unit")
 		else:
-			selection_panel.tooltip_text = "%s\n%s" % [HudHelpers.display_name(kind), _unit_tooltip(entry)]
+			selection_panel.tooltip_text = "%s\n%s" % [shown, _unit_tooltip(entry)]
 		var status := _task_text(unit_task)
 		selection_label.text = status if status != "" else "Ready"
 		_set_train_producer("")
@@ -998,7 +1044,8 @@ func refresh_selection(selected_ids: Array[int], selected_building_id: int, buil
 		_hide_queue()
 		portrait_icon.texture = null
 		selection_panel.tooltip_text = ""
-		selection_name.text = "%s ×%d" % [HudHelpers.display_name(common) if common != "" else "Units", selected_ids.size()]
+		selection_name.text = "%s ×%d" % [
+			HudHelpers.local_name(common) if common != "" else tr("Units"), selected_ids.size()]
 		selection_label.text = "Multiple units selected"
 		_set_train_producer("")
 		return
@@ -1009,16 +1056,16 @@ func refresh_selection(selected_ids: Array[int], selected_building_id: int, buil
 		var friendly := int(building.get("team_id", -1)) == 1
 		var can_train := complete and friendly
 		_set_train_producer(kind if can_train else "")
-		selection_name.text = HudHelpers.display_name(kind) if friendly \
-				else "Enemy %s" % HudHelpers.display_name(kind)
+		var shown := HudHelpers.local_name(kind)
+		selection_name.text = shown if friendly else tr("Enemy %s") % shown
 		portrait_icon.texture = HudHelpers.icon_for_kind("buildings", kind)
 		_render_health(building_health, int(entry.get("max_health", 0)))
-		selection_panel.tooltip_text = "%s\n%s" % [HudHelpers.display_name(kind), _building_tooltip(kind, entry)]
+		selection_panel.tooltip_text = "%s\n%s" % [shown, _building_tooltip(entry)]
 		var lines := PackedStringArray()
 		if complete:
-			lines.append("Construction complete")
+			lines.append(tr("Construction complete"))
 		else:
-			lines.append("Construction %d%%" % roundi(float(building.get("construction_progress", 0.0)) * 100.0))
+			lines.append(tr("Construction %d%%") % roundi(float(building.get("construction_progress", 0.0)) * 100.0))
 		if friendly and not complete:
 			# An incomplete site has no rally or queue: its second line is the
 			# live builder census (the only state worth showing) so the
@@ -1027,11 +1074,11 @@ func refresh_selection(selected_ids: Array[int], selected_building_id: int, buil
 		else:
 			var blocked := int(building.get("blocked_reason", 0))
 			if blocked != 0:
-				lines.append("Blocked (code %d)" % blocked)
+				lines.append(tr("Blocked (code %d)") % blocked)
 			if int(building.get("rally_x", -1)) >= 0:
-				lines.append("Rally: (%d, %d)" % [int(building.get("rally_x", -1)), int(building.get("rally_y", -1))])
+				lines.append(tr("Rally: (%d, %d)") % [int(building.get("rally_x", -1)), int(building.get("rally_y", -1))])
 			else:
-				lines.append("Rally: none")
+				lines.append(tr("Rally: none"))
 		selection_label.text = "\n".join(lines)
 		if can_train and _producer_kinds.has(kind):
 			_render_queue(building)
@@ -1055,15 +1102,17 @@ func refresh_selection(selected_ids: Array[int], selected_building_id: int, buil
 func _builders_line(building: Dictionary) -> String:
 	var assigned := int(building.get("builder_count", 0))
 	var working := int(building.get("working_builder_count", 0))
-	var text := "Builders %d / %d · %d× speed" % [assigned, _max_builders_per_site, working]
-	if working <= 0:
-		return text + (" · Waiting for workers" if assigned <= 0 else " · Workers en route")
+	var text := tr("Builders {assigned} / {max} · {speed}× speed · Waiting for workers") \
+			if assigned <= 0 else tr("Builders {assigned} / {max} · {speed}× speed · Workers en route")
 	# remaining is -1 while the phase is frozen: reuse the queue head's em
 	# dash, never a negative countdown.
 	var remaining := int(building.get("construction_remaining_seconds", -1))
-	if remaining < 0:
-		return text + " · —"
-	return text + " · %d s left" % remaining
+	if working > 0:
+		text = tr("Builders {assigned} / {max} · {speed}× speed · —") \
+				if remaining < 0 else tr("Builders {assigned} / {max} · {speed}× speed · {seconds} s left")
+	return text.format({
+		"assigned": assigned, "max": _max_builders_per_site, "speed": working,
+		"seconds": remaining})
 
 ## One live unit/building health readout: clampi(round(ratio * max), 0, max),
 ## hidden whenever there is no single live view or no catalogue maximum.
@@ -1083,27 +1132,22 @@ func _render_health(ratio: float, max_health: int) -> void:
 ## non-worker, which then reads Ready.
 func _task_text(task: Dictionary) -> String:
 	var name := str(task.get("task", ""))
-	if name == "":
-		return ""
 	var text := name
 	match name:
 		"ToSource":
-			text = "Moving to source"
+			text = tr("Moving to source · source #{source}")
 		"Gathering":
-			text = "Gathering"
+			text = tr("Gathering · source #{source}")
 		"ToDropoff":
-			text = "Returning to depot"
+			text = tr("Returning to depot · source #{source}")
 		"ToConstruction":
-			text = "Moving to build site"
+			text = tr("Moving to build site · building #{building}")
 		"Constructing":
-			text = "Constructing"
+			text = tr("Constructing · building #{building}")
 		"Idle":
-			text = "Idle"
-	if int(task.get("source", -1)) > 0:
-		text += " · source #%d" % int(task.get("source", -1))
-	elif int(task.get("building", -1)) > 0:
-		text += " · building #%d" % int(task.get("building", -1))
-	return text
+			text = tr("Idle")
+	return text.format({
+		"source": int(task.get("source", -1)), "building": int(task.get("building", -1))})
 
 ## First five FIFO jobs in sockets, heat-scaled head remaining seconds from the
 ## Rust building snapshot, and the +N chip for anything beyond the fifth socket.
@@ -1141,18 +1185,19 @@ func _render_queue(building: Dictionary) -> void:
 			var remaining := float(building.get("queue_remaining", 0.0))
 			if remaining < 0.0:
 				time.text = "—"
-				panel.accessibility_name = "Training %s — stalled" % HudHelpers.display_name(kind)
+				panel.accessibility_name = tr("Training %s — stalled") % HudHelpers.local_name(kind)
 			else:
 				var seconds := maxi(ceili(remaining), 0)
-				time.text = "%ds" % seconds
-				panel.accessibility_name = "Training %s — %ds remaining" % [HudHelpers.display_name(kind), seconds]
+				time.text = tr("%ds") % seconds
+				panel.accessibility_name = tr("Training %s — %ds remaining") % [
+					HudHelpers.local_name(kind), seconds]
 			icon.modulate = Color(1, 1, 1, 1)
 			progress_bar.max_value = 100.0
 			progress_bar.value = clampf(progress * 100.0, 0.0, 100.0)
 			progress_bar.visible = true
 		else:
 			time.text = ""
-			panel.accessibility_name = "Queued %s" % HudHelpers.display_name(kind)
+			panel.accessibility_name = tr("Queued %s") % HudHelpers.local_name(kind)
 			icon.modulate = Color(0.75, 0.82, 0.88, 0.95)
 			progress_bar.visible = false
 	_queue_overflow.visible = queue.size() > QUEUE_SOCKET_COUNT
@@ -1232,6 +1277,7 @@ func refresh_session(phase: String, winner_team: int) -> void:
 	session_subtitle.visible = start
 	objectives.visible = start
 	controls_label.visible = start
+	language_picker.visible = start
 	# The old free-form Start instruction label survives only as the Paused
 	# wording; Start's objectives carry the three lines.
 	session_label.visible = paused
@@ -1258,7 +1304,7 @@ func refresh_session(phase: String, winner_team: int) -> void:
 		_render_result_stats()
 	match phase:
 		"Start":
-			session_label.text = "Survive the alien waves\nProtect the Research Center\nReach %s research" % _format_int(_research_target_points)
+			session_label.text = tr("Survive the alien waves\nProtect the Research Center\nReach %s research") % _format_int(_research_target_points)
 			start_button.visible = true
 			story_button.visible = true
 			resume_button.visible = false

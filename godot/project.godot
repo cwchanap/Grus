@@ -30,6 +30,11 @@ theme/custom="res://assets/ui/frostline/frostline_theme.tres"
 common/physics_ticks_per_second=20
 common/physics_interpolation=true
 
+[internationalization]
+
+locale/translations=PackedStringArray("res://i18n/strings.ja.translation", "res://i18n/strings.zh_TW.translation")
+locale/include_text_server_data=true
+
 [rendering]
 
 renderer/rendering_method="gl_compatibility"

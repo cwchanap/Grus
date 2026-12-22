@@ -1,0 +1,420 @@
+//! Fails when player-facing text in the scenes, scripts or bridge has no
+//! Japanese or Traditional Chinese row in `godot/i18n/strings.csv`, or when a
+//! translation loses a placeholder. Text that only shows up at runtime is
+//! walked by `godot/scenes/i18n_smoke_test.tscn`.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+
+use grus_sim::catalog::{BuildingKind, ResourceKind, RoomKind, UnitKind};
+
+/// Same in every language: the title, key names and number formats.
+const SAME_IN_ALL_LANGUAGES: &[&str] = &["GRUS", "Esc", "Q", "E", "L%d", "%se%d"];
+
+/// `(key, context, blank)` a translation may leave out: the narrow room slot
+/// shows the rate beside the room's own icon.
+const MAY_DROP: &[(&str, &str, &str)] = &[("+{rate} {resource}/s", "slot", "{resource}")];
+
+/// Scene text that code overwrites before anyone sees it.
+const RUNTIME_PLACEHOLDERS: &[&str] = &[
+    "ECS bridge initializing…",
+    "Attack-move (Q)",
+    "Stop (E)",
+    "Attack-move: arm, then right-click a ground target (Q)",
+    "Stop immediately (E)",
+    "Research points toward the 9,000-point victory target",
+    "Wave",
+    "Range",
+    "Markers",
+    "Research",
+    "Analyze",
+    "Start",
+    "Restart",
+    "Quit",
+    "Excavate",
+    "— to win",
+    "First wave in —",
+    "Survive the alien waves",
+    "Idle: 0 — Next",
+    "Research Center under attack!",
+    "UNDERGROUND",
+    "Arm a room kind",
+];
+
+const TEXT_PROPERTIES: &[&str] = &[
+    "text",
+    "tooltip_text",
+    "accessibility_name",
+    "accessibility_description",
+    "placeholder_text",
+];
+
+type Key = (String, String);
+
+fn repo_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Minimal RFC 4180 reader: quoted cells, doubled quotes, embedded newlines.
+fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                cell.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => row.push(std::mem::take(&mut cell)),
+            '\r' if !quoted => {}
+            '\n' if !quoted => {
+                row.push(std::mem::take(&mut cell));
+                rows.push(std::mem::take(&mut row));
+            }
+            _ => cell.push(c),
+        }
+    }
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        rows.push(row);
+    }
+    rows
+}
+
+/// `(key, context) -> (ja, zh_TW)`.
+fn translations() -> HashMap<Key, (String, String)> {
+    let path = repo_dir().join("godot/i18n/strings.csv");
+    let text = fs::read_to_string(&path).expect("godot/i18n/strings.csv is readable");
+    let mut rows = parse_csv(&text).into_iter();
+    assert_eq!(
+        rows.next().expect("strings.csv has a header"),
+        ["keys", "?context", "ja", "zh_TW"]
+    );
+    let mut map = HashMap::new();
+    for row in rows {
+        assert_eq!(row.len(), 4, "malformed strings.csv row: {row:?}");
+        let key = (row[0].clone(), row[1].clone());
+        assert!(
+            map.insert(key, (row[2].clone(), row[3].clone())).is_none(),
+            "duplicate strings.csv row for {:?} [{}]",
+            row[0],
+            row[1]
+        );
+    }
+    map
+}
+
+/// Format specifiers, `{named}` blanks and BBCode tag names, sorted: what a
+/// translation must keep.
+fn placeholders(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '%' => {
+                let mut end = i + 1;
+                while end < chars.len()
+                    && (chars[end].is_ascii_digit() || "-+.".contains(chars[end]))
+                {
+                    end += 1;
+                }
+                if end < chars.len() && "sdf%".contains(chars[end]) {
+                    found.push(chars[i..=end].iter().collect());
+                    i = end;
+                }
+            }
+            '{' | '[' => {
+                let close = if chars[i] == '{' { '}' } else { ']' };
+                if let Some(length) = chars[i..].iter().position(|c| *c == close) {
+                    let tag: String = chars[i..=i + length].iter().collect();
+                    // BBCode attributes (alt text) may be translated.
+                    found.push(tag.split([' ', '=', ']']).next().unwrap_or("").to_string());
+                    i += length;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found.sort();
+    found
+}
+
+/// Whether `text` holds anything to translate once its blanks are removed.
+fn has_words(text: &str) -> bool {
+    let mut depth = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth -= 1,
+            '%' => {
+                while chars
+                    .next_if(|c| c.is_ascii_digit() || "-+.".contains(*c))
+                    .is_some()
+                {}
+                chars.next();
+            }
+            c if depth == 0 && c.is_ascii_alphabetic() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn needs_row(text: &str) -> bool {
+    has_words(text) && !SAME_IN_ALL_LANGUAGES.contains(&text)
+}
+
+struct Literal {
+    value: String,
+    /// Source before the opening quote, trailing whitespace trimmed.
+    before: String,
+    /// Source after the closing quote, leading whitespace trimmed.
+    after: String,
+    line: String,
+}
+
+/// Every `"..."` literal outside comments, with the code around it.
+fn literals(source: &str, comment: &str) -> Vec<Literal> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < source.len() {
+        let rest = &source[i..];
+        if rest.starts_with(comment) {
+            i += rest.find('\n').unwrap_or(rest.len());
+            continue;
+        }
+        let c = rest.chars().next().expect("non-empty");
+        if c != '"' {
+            i += c.len_utf8();
+            continue;
+        }
+        let mut value = String::new();
+        let mut length = 1;
+        let mut chars = rest[1..].chars();
+        while let Some(c) = chars.next() {
+            length += c.len_utf8();
+            match c {
+                '"' => break,
+                '\\' => {
+                    let escaped = chars.next().expect("escape");
+                    length += escaped.len_utf8();
+                    value.push(match escaped {
+                        'n' => '\n',
+                        't' => '\t',
+                        other => other,
+                    });
+                }
+                other => value.push(other),
+            }
+        }
+        let line_start = source[..i].rfind('\n').map_or(0, |at| at + 1);
+        let line_end = rest[length..]
+            .find('\n')
+            .map_or(source.len(), |at| i + length + at);
+        found.push(Literal {
+            value,
+            before: source[..i].trim_end().to_string(),
+            after: source[i + length..].trim_start().to_string(),
+            line: source[line_start..line_end].to_string(),
+        });
+        i += length;
+    }
+    found
+}
+
+/// Whether `before` ends in a call to `name(`, not to a longer identifier.
+fn is_call(before: &str, name: &str) -> bool {
+    before.strip_suffix('(').is_some_and(|head| {
+        head.strip_suffix(name)
+            .is_some_and(|head| !head.ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+    })
+}
+
+fn is_property_assignment(before: &str) -> bool {
+    let Some(head) = before.strip_suffix('=') else {
+        return false;
+    };
+    let head = head.trim_end();
+    TEXT_PROPERTIES
+        .iter()
+        .any(|property| head.ends_with(property))
+}
+
+fn production_files(directory: &str, extension: &str) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(repo_dir().join(directory)).expect("godot directory") {
+        let path = entry.expect("directory entry").path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let test_only =
+            name.contains("_test.") || name.starts_with("benchmark") || name == "smoke_helpers.gd";
+        if path.extension().is_some_and(|found| found == extension) && !test_only {
+            files.push((name, fs::read_to_string(&path).expect("readable source")));
+        }
+    }
+    files.sort();
+    files
+}
+
+fn assert_translated(found: Vec<(String, Key)>) {
+    let rows = translations();
+    let missing: Vec<String> = found
+        .into_iter()
+        .filter(|(_, key)| !rows.contains_key(key))
+        .map(|(origin, (text, context))| format!("{origin}: {text:?} [{context}]"))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "text with no row in godot/i18n/strings.csv:\n{}",
+        missing.join("\n")
+    );
+}
+
+#[test]
+fn every_row_translates_both_languages_and_keeps_placeholders() {
+    let rows = translations();
+    let mut broken = Vec::new();
+    for ((key, context), (ja, zh)) in &rows {
+        let mut wanted = placeholders(key);
+        for (row, row_context, blank) in MAY_DROP {
+            if row == key && row_context == context {
+                if let Some(at) = wanted.iter().rposition(|found| found == blank) {
+                    wanted.remove(at);
+                }
+            }
+        }
+        for (language, text) in [("ja", ja), ("zh_TW", zh)] {
+            if text.trim().is_empty() && !key.trim().is_empty() {
+                broken.push(format!("{key:?}: no {language} text"));
+            } else if wanted != placeholders(text) {
+                broken.push(format!(
+                    "{key:?}: {language} changes the placeholders: {text:?}"
+                ));
+            }
+        }
+    }
+    broken.sort();
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
+#[test]
+fn every_scene_text_has_a_row() {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for (file, source) in production_files("godot/scenes", "tscn") {
+        for literal in literals(&source, ";") {
+            if !is_property_assignment(&literal.before) || !needs_row(&literal.value) {
+                continue;
+            }
+            if RUNTIME_PLACEHOLDERS.contains(&literal.value.as_str()) {
+                continue;
+            }
+            if seen.insert(literal.value.clone()) {
+                found.push((file.clone(), (literal.value, String::new())));
+            }
+        }
+    }
+    assert!(!found.is_empty(), "the scene scan found nothing");
+    assert_translated(found);
+}
+
+#[test]
+fn every_script_text_has_a_row() {
+    let mut found = Vec::new();
+    let mut unwrapped = Vec::new();
+    for (file, source) in production_files("godot/scripts", "gd") {
+        for literal in literals(&source, "#") {
+            let key_call = is_call(&literal.before, "tr") || is_call(&literal.before, "I18n.t");
+            let context = literal
+                .after
+                .strip_prefix(',')
+                .map(str::trim_start)
+                .filter(|_| key_call)
+                .and_then(|after| after.strip_prefix('"'))
+                .and_then(|after| after.split('"').next())
+                .unwrap_or("");
+            if key_call {
+                found.push((file.clone(), (literal.value, context.to_string())));
+                continue;
+            }
+            if !needs_row(&literal.value) {
+                continue;
+            }
+            let developer_only = literal.value.contains("res://")
+                || ["push_error", "push_warning", "assert(", ".name = "]
+                    .iter()
+                    .any(|marker| literal.line.contains(marker));
+            if literal.after.starts_with('%') && !developer_only {
+                unwrapped.push(format!("{file}: {:?}", literal.value));
+            } else if is_property_assignment(&literal.before) {
+                found.push((file.clone(), (literal.value, String::new())));
+            }
+        }
+    }
+    assert!(
+        unwrapped.is_empty(),
+        "formatted text that skips tr(), so Godot cannot translate it:\n{}",
+        unwrapped.join("\n")
+    );
+    assert!(!found.is_empty(), "the script scan found nothing");
+    assert_translated(found);
+}
+
+#[test]
+fn every_bridge_sentence_has_a_row() {
+    let mut found = Vec::new();
+    for (file, source) in [
+        ("lib.rs", include_str!("lib.rs")),
+        ("message.rs", include_str!("message.rs")),
+    ] {
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        for literal in literals(production, "//") {
+            if is_call(&literal.before, "Phrase::new") {
+                found.push((file.to_string(), (literal.value, String::new())));
+            } else if is_call(&literal.before, "Phrase::in_context") {
+                let context = literal
+                    .after
+                    .trim_start_matches(',')
+                    .trim_start()
+                    .trim_start_matches('"')
+                    .split('"')
+                    .next()
+                    .unwrap_or("");
+                found.push((file.to_string(), (literal.value, context.to_string())));
+            }
+        }
+    }
+    assert!(!found.is_empty(), "the bridge scan found nothing");
+
+    let words = |origin: &str, text: String| (origin.to_string(), (text, String::new()));
+    for reason in crate::ALL_REJECT_REASONS {
+        found.push(words("reject_text", crate::reject_text(reason).to_string()));
+    }
+    for kind in UnitKind::ALL {
+        found.push(words("unit", crate::display_name(&format!("{kind:?}"))));
+    }
+    for kind in BuildingKind::ALL {
+        found.push(words("building", crate::display_name(&format!("{kind:?}"))));
+    }
+    for kind in RoomKind::ALL {
+        found.push(words("room", crate::display_name(&format!("{kind:?}"))));
+    }
+    for resource in [ResourceKind::Food, ResourceKind::Scrap, ResourceKind::Coal] {
+        found.push(words("resource", format!("{resource:?}")));
+    }
+    found.push(words("resource", "Crystals".to_string()));
+    for direction in ["North", "South", "East", "West"] {
+        found.push(words("wave direction", direction.to_string()));
+    }
+    assert_translated(found);
+}
