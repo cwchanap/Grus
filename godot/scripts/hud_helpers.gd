@@ -3,19 +3,19 @@ extends RefCounted
 ## Shared presentation helpers for the HUD and underground drawer: icon
 ## lookup cache, currency order/formatting, affordability, and integer grouping.
 
+const I18n := preload("res://scripts/i18n.gd")
+
 const CURRENCIES := ["food", "scrap", "coal", "crystals"]
-const CURRENCY_SHORT := {
-	"food": "F",
-	"scrap": "S",
-	"coal": "C",
-	"crystals": "Cr",
-}
 
 static var _icon_cache: Dictionary = {}
 
-## The player-facing name for a catalogue kind id ("GunTurret" -> "Gun Turret").
+## The English name for a catalogue kind id ("GunTurret" -> "Gun Turret").
 static func display_name(kind: String) -> String:
 	return kind.capitalize()
+
+## The same name in the chosen language.
+static func local_name(kind: String) -> String:
+	return I18n.t(display_name(kind))
 
 ## Physical-position shortcut labels for Q/E and WASD panning. Headless runs
 ## and labels that cannot fit the one-character keycaps keep the authored
@@ -60,7 +60,7 @@ static func inline_icon(group: String, kind: String, size := 18) -> String:
 	if icon == null:
 		return ""
 	return "[img=%dx%d alt=\"%s\"]%s[/img] " % [
-		size, size, kind.capitalize(), icon.resource_path]
+		size, size, local_name(kind), icon.resource_path]
 
 ## The catalogue's producer building kinds, in one place for the controller
 ## (rally/train context) and the HUD (train-row filter): a unit with no
@@ -78,16 +78,9 @@ static func cost_text(cost: Dictionary) -> String:
 	for resource in CURRENCIES:
 		var amount := int(cost.get(resource, 0))
 		if amount > 0:
-			parts.append("%d %s" % [amount, resource.capitalize()])
-	return ", ".join(parts) if not parts.is_empty() else "free"
-
-static func cost_short(cost: Dictionary) -> String:
-	var parts := PackedStringArray()
-	for resource in CURRENCIES:
-		var amount := int(cost.get(resource, 0))
-		if amount > 0:
-			parts.append("%d%s" % [amount, str(CURRENCY_SHORT[resource])])
-	return " ".join(parts) if not parts.is_empty() else "free"
+			parts.append(I18n.t("{amount} {resource}").format(
+				{"amount": amount, "resource": local_name(resource)}))
+	return I18n.t(", ").join(parts) if not parts.is_empty() else I18n.t("free")
 
 static func cost_markup(cost: Dictionary, icon_size := 15) -> String:
 	var parts := PackedStringArray()

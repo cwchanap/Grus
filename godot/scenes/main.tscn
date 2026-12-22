@@ -1,4 +1,4 @@
-[gd_scene load_steps=20 format=3]
+[gd_scene load_steps=21 format=3]
 
 [ext_resource type="PackedScene" path="res://scenes/battlefield.tscn" id="1_battlefield"]
 [ext_resource type="Script" path="res://scripts/battlefield_controller.gd" id="2_controller"]
@@ -21,6 +21,7 @@
 [ext_resource type="Script" path="res://scripts/backdrop_drift.gd" id="19_drift"]
 [ext_resource type="PackedScene" path="res://scenes/weather.tscn" id="20_weather"]
 [ext_resource type="Shader" path="res://scripts/placement_range_ring.gdshader" id="21_range_ring"]
+[ext_resource type="Script" path="res://scripts/language_picker.gd" id="22_language"]
 
 [sub_resource type="QuadMesh" id="QuadMesh_placement"]
 size = Vector2(1, 1)
@@ -1405,6 +1406,15 @@ focus_mode = 0
 tooltip_text = "Replay the story intro"
 text = "STORY"
 
+[node name="LanguagePicker" type="HBoxContainer" parent="HUD/SessionPanel"]
+layout_mode = 0
+offset_left = 20.0
+offset_top = 462.0
+offset_right = 380.0
+offset_bottom = 498.0
+theme_override_constants/separation = 0
+script = ExtResource("22_language")
+
 [node name="ResumeButton" type="Button" parent="HUD/SessionPanel"]
 visible = false
 layout_mode = 0
@@ -1441,7 +1451,7 @@ theme_override_font_sizes/normal_font_size = 14
 bbcode_enabled = true
 scroll_active = false
 autowrap_mode = 0
-text = "[center][img=18x18 alt=\"Left mouse button\"]res://assets/ui/icons/status/mouse_left.png[/img] Select: left click / drag / Shift   ·   [img=18x18 alt=\"Right mouse button\"]res://assets/ui/icons/status/mouse_right.png[/img] Command: right click (on release)   ·   Attack-move: Q then right click   ·   Stop: E
-[img=18x18 alt=\"Pause action\"]res://assets/ui/icons/actions/pause.png[/img] Pause: Esc when no menu/targeting is open   ·   Underground: Tab   ·   [img=18x18 alt=\"Mouse wheel\"]res://assets/ui/icons/status/mouse_wheel.png[/img] Camera: WASD / arrows · wheel · right or middle drag · edge   ·   Minimap: click to recenter[/center]"
+text = "[center][img=18x18 alt=\"Left mouse button\"]res://assets/ui/icons/status/mouse_left.png[/img] Select: left click / drag / Shift   ·   [img=18x18 alt=\"Right mouse button\"]res://assets/ui/icons/status/mouse_right.png[/img] Command: right click (on release)   ·   Attack-move: {attack} then right click   ·   Stop: {stop}
+[img=18x18 alt=\"Pause action\"]res://assets/ui/icons/actions/pause.png[/img] Pause: Esc when no menu/targeting is open   ·   Underground: Tab   ·   [img=18x18 alt=\"Mouse wheel\"]res://assets/ui/icons/status/mouse_wheel.png[/img] Camera: {camera} / arrows · wheel · right or middle drag · edge   ·   Minimap: click to recenter[/center]"
 
 [node name="StoryIntro" parent="HUD" instance=ExtResource("18_story_intro")]

@@ -6258,8 +6258,8 @@ func _run() -> void:
 	# HPA-698 finding 1: every milestone marker is a named image, not a bare
 	# glyph — the existing label is its catalogue-worded alternative.
 	var marker_alt_error := SmokeHelpers.inline_image_alt_error(research_markers, {
-		"res://assets/ui/icons/buildings/flame_tower.png": "FlameTower",
-		"res://assets/ui/icons/buildings/crystal_lance.png": "CrystalLance",
+		"res://assets/ui/icons/buildings/flame_tower.png": "Flame Tower",
+		"res://assets/ui/icons/buildings/crystal_lance.png": "Crystal Lance",
 		"res://assets/ui/icons/status/incoming_zone.png": "Wave growth",
 	}, "ResearchMarkers")
 	if not marker_alt_error.is_empty():
@@ -6267,7 +6267,7 @@ func _run() -> void:
 		return
 	# The milestone row's hover explanation must be reachable from the real
 	# pointer, not hidden behind a mouse-ignoring child of the research card.
-	var expected_marker_tooltip := "FlameTower at %d research · CrystalLance at %d research · Wave growth at %d research" % [
+	var expected_marker_tooltip := "Flame Tower at %d research · Crystal Lance at %d research · Wave growth at %d research" % [
 		flame_points, lance_points, wave_points]
 	var marker_tooltip := research_markers.get_tooltip(
 		research_markers.get_global_rect().get_center() - research_markers.global_position)

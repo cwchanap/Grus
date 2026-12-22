@@ -33,6 +33,11 @@ use grus_sim::{
 
 #[cfg(feature = "e2e")]
 mod e2e;
+#[cfg(test)]
+mod i18n_coverage;
+mod message;
+
+use message::{Message, Phrase};
 
 #[derive(Default, Resource)]
 struct PendingCommands(Vec<PendingCommand>);
@@ -47,7 +52,7 @@ struct PlacementCommandResults(HashMap<i64, PlacementCommandResult>);
 
 struct PlacementCommandResult {
     accepted: bool,
-    feedback: String,
+    message: Message,
 }
 
 /// Monotonic count of applied fixed ticks: the cheap polling handle the
@@ -69,7 +74,7 @@ fn lost_gate_cells_payload(world: &World) -> Vec<i32> {
 #[derive(Resource)]
 struct CommandFeedback {
     revision: u64,
-    text: String,
+    message: Message,
     last_reject_code: Option<RejectReason>,
 }
 
@@ -91,7 +96,7 @@ impl Default for CommandFeedback {
     fn default() -> Self {
         Self {
             revision: 0,
-            text: "Ready".to_string(),
+            message: Phrase::new("Ready").into(),
             last_reject_code: None,
         }
     }
@@ -304,7 +309,11 @@ impl GrusBridgeNode {
         let mut dict = VarDictionary::new();
         dict.set("complete", true);
         dict.set("accepted", result.accepted);
-        dict.set("feedback", &GString::from(result.feedback.as_str()));
+        dict.set(
+            "feedback",
+            &GString::from(result.message.to_string().as_str()),
+        );
+        dict.set("message", &result.message.to_array());
         dict
     }
 
@@ -771,13 +780,13 @@ impl GrusBridgeNode {
 
     #[func]
     fn command_feedback(&self) -> GString {
-        with_app(|app| {
-            app.world()
-                .get_resource::<CommandFeedback>()
-                .map(|feedback| GString::from(feedback.text.as_str()))
-                .unwrap_or_else(|| GString::from("Bridge unavailable"))
-        })
-        .unwrap_or_else(|| GString::from("Bridge unavailable"))
+        GString::from(latest_feedback().to_string().as_str())
+    }
+
+    /// The same sentence as template + values, for `I18n.render`.
+    #[func]
+    fn command_feedback_message(&self) -> Array<VarDictionary> {
+        latest_feedback().to_array()
     }
 
     /// Typed code of the latest rejection, `-1` when nothing was rejected.
@@ -1116,17 +1125,19 @@ impl GrusBridgeNode {
                     dict.set("valid", true);
                     dict.set("reject_code", -1_i32);
                     dict.set("reject_text", &GString::from(""));
+                    dict.set("reject_message", &Message::default().to_array());
                 }
                 Err(reason) => {
                     dict.set("valid", false);
                     dict.set("reject_code", reason as i32);
-                    let text = format_placement_reject(
+                    let message = format_placement_reject(
                         world,
                         kind,
                         GridPos::new(anchor_x, anchor_y),
                         reason,
                     );
-                    dict.set("reject_text", &GString::from(text.as_str()));
+                    dict.set("reject_text", &GString::from(message.to_string().as_str()));
+                    dict.set("reject_message", &message.to_array());
                 }
             }
             dict
@@ -1274,7 +1285,9 @@ fn catalogue_snapshot_dict() -> VarDictionary {
         // The rendered effect line, computed in Rust like every other
         // catalogue field: GDScript tooltips render it verbatim and never
         // rebuild the priority/order logic a second time.
-        entry.set("effect", &GString::from(room_effect_text(&spec).as_str()));
+        let effect = room_effect_message(&spec);
+        entry.set("effect", &GString::from(effect.to_string().as_str()));
+        entry.set("effect_message", &effect.to_array());
         rooms.set(&kind_name(kind), &entry.to_variant());
         room_kinds.push(&kind_name(kind));
     }
@@ -1351,7 +1364,7 @@ struct UndergroundSlotView {
     /// Build seconds left.
     remaining: f32,
     /// The Rust-computed benefit line a completed room renders.
-    benefit: String,
+    benefit: Message,
 }
 
 /// One completed level of the dynamic underground read.
@@ -1386,8 +1399,8 @@ struct UndergroundView {
 
 /// The single display effect a room advertises, in the one catalogue
 /// priority order — population, stockpile output, research, then heat.
-/// The kind tooltip (`room_effect_text`) and the completed slot's benefit
-/// line (`room_benefit_text`) both pick through this, so they can never
+/// The kind tooltip (`room_effect_message`) and the completed slot's benefit
+/// line (`room_benefit_message`) both pick through this, so they can never
 /// disagree about which effect a multi-effect room leads with.
 enum RoomEffect {
     Population(u32),
@@ -1414,34 +1427,44 @@ fn room_effect(spec: &RoomSpec) -> Option<RoomEffect> {
 /// straight off the catalogue row, geothermal depth bonus included
 /// through the same shared `RoomSpec::heat_supply_at` the heat system
 /// consumes.
-fn room_benefit_text(kind: RoomKind, level: u32) -> String {
+fn room_benefit_message(kind: RoomKind, level: u32) -> Message {
     let spec = room_spec(kind);
     match room_effect(&spec) {
-        Some(RoomEffect::Population(pop)) => format!("+{pop} pop"),
-        Some(RoomEffect::Output(resource, rate)) => format!("+{rate} {resource:?}/s"),
-        Some(RoomEffect::Research(rate)) => format!("+{rate} rp/s"),
-        Some(RoomEffect::Heat) => format!("+{} heat", spec.heat_supply_at(level)),
-        None => String::new(),
+        Some(RoomEffect::Population(pop)) => Phrase::new("+{pop} pop").number("pop", pop),
+        Some(RoomEffect::Output(resource, rate)) => {
+            Phrase::in_context("+{rate} {resource}/s", "slot")
+                .number("rate", rate)
+                .term("resource", Phrase::new(format!("{resource:?}")))
+        }
+        Some(RoomEffect::Research(rate)) => Phrase::new("+{rate} rp/s").number("rate", rate),
+        Some(RoomEffect::Heat) => {
+            Phrase::new("+{heat} heat").number("heat", spec.heat_supply_at(level))
+        }
+        None => return Message::default(),
     }
+    .into()
 }
 
 /// The explanatory effect line the static catalogue row carries for kind
 /// tooltips: same `room_effect` pick as the benefit line, but the
 /// geothermal row explains its min-level base and per-level bonus instead
 /// of quoting a fixed depth value.
-fn room_effect_text(spec: &RoomSpec) -> String {
+fn room_effect_message(spec: &RoomSpec) -> Message {
     match room_effect(spec) {
-        Some(RoomEffect::Population(pop)) => format!("+{pop} pop"),
-        Some(RoomEffect::Output(resource, rate)) => format!("+{rate} {resource:?}/s"),
-        Some(RoomEffect::Research(rate)) => format!("+{rate} research/s"),
-        Some(RoomEffect::Heat) => format!(
-            "+{} heat at L{} (+{}/level deeper)",
-            spec.heat_supply_at(spec.min_level),
-            spec.min_level,
-            spec.heat_supply_per_level
-        ),
-        None => String::new(),
+        Some(RoomEffect::Population(pop)) => Phrase::new("+{pop} pop").number("pop", pop),
+        Some(RoomEffect::Output(resource, rate)) => Phrase::new("+{rate} {resource}/s")
+            .number("rate", rate)
+            .term("resource", Phrase::new(format!("{resource:?}"))),
+        Some(RoomEffect::Research(rate)) => Phrase::new("+{rate} research/s").number("rate", rate),
+        Some(RoomEffect::Heat) => {
+            Phrase::new("+{heat} heat at L{level} (+{per_level}/level deeper)")
+                .number("heat", spec.heat_supply_at(spec.min_level))
+                .number("level", spec.min_level)
+                .number("per_level", spec.heat_supply_per_level)
+        }
+        None => return Message::default(),
     }
+    .into()
 }
 
 /// The read itself. `next_cost`/`next_seconds` always describe `target` —
@@ -1488,9 +1511,9 @@ fn underground_view(world: &World) -> UndergroundView {
                             progress,
                             remaining,
                             benefit: if complete {
-                                room_benefit_text(room.kind, level_number)
+                                room_benefit_message(room.kind, level_number)
                             } else {
-                                String::new()
+                                Message::default()
                             },
                         }
                     }
@@ -1542,7 +1565,8 @@ fn underground_snapshot_dict(world: &World) -> VarDictionary {
             slot_dict.set("complete", slot.complete);
             slot_dict.set("progress", f64::from(slot.progress));
             slot_dict.set("remaining", f64::from(slot.remaining));
-            slot_dict.set("benefit", &GString::from(slot.benefit.as_str()));
+            slot_dict.set("benefit", &GString::from(slot.benefit.to_string().as_str()));
+            slot_dict.set("benefit_message", &slot.benefit.to_array());
             slots.push(&slot_dict);
         }
         level_dict.set("slots", &slots.to_variant());
@@ -2561,7 +2585,7 @@ fn clear_gameplay_world(world: &mut World) {
     }
     if let Some(mut feedback) = world.get_resource_mut::<CommandFeedback>() {
         feedback.revision = feedback.revision.wrapping_add(1);
-        feedback.text = "Ready".to_string();
+        feedback.message = Phrase::new("Ready").into();
         feedback.last_reject_code = None;
     }
     if let Some(mut route_reject) = world.get_resource_mut::<LastRouteReject>() {
@@ -2579,7 +2603,7 @@ fn apply_pending_commands(world: &mut World) {
         return;
     }
 
-    let mut latest_feedback: Option<(String, Option<RejectReason>)> = None;
+    let mut latest_feedback: Option<(Message, Option<RejectReason>)> = None;
     world.resource_scope(|world, mut map: Mut<GridMap>| {
         for pending in commands {
             let placement = match &pending.command {
@@ -2603,7 +2627,7 @@ fn apply_pending_commands(world: &mut World) {
                     request_id,
                     PlacementCommandResult {
                         accepted: result.reject.is_none(),
-                        feedback: feedback.clone(),
+                        message: feedback.clone(),
                     },
                 );
             }
@@ -2611,13 +2635,38 @@ fn apply_pending_commands(world: &mut World) {
         }
     });
 
-    if let Some((text, reject_code)) = latest_feedback {
+    if let Some((message, reject_code)) = latest_feedback {
         let mut feedback = world.resource_mut::<CommandFeedback>();
         feedback.revision = feedback.revision.wrapping_add(1);
-        feedback.text = text;
+        feedback.message = message;
         feedback.last_reject_code = reject_code;
     }
 }
+
+/// Every variant, for the tests that walk the reject wording.
+#[cfg(test)]
+const ALL_REJECT_REASONS: [RejectReason; 20] = [
+    RejectReason::UnknownUnit,
+    RejectReason::NotOwned,
+    RejectReason::NotWorker,
+    RejectReason::Unreachable,
+    RejectReason::Crowded,
+    RejectReason::SourceMissing,
+    RejectReason::BuildingMissing,
+    RejectReason::Locked,
+    RejectReason::InsufficientResources,
+    RejectReason::OutOfBounds,
+    RejectReason::Occupied,
+    RejectReason::WrongProducer,
+    RejectReason::PopulationFull,
+    RejectReason::NoSpawnSpace,
+    RejectReason::NotCombatant,
+    RejectReason::TargetMissing,
+    RejectReason::InvalidTarget,
+    RejectReason::SessionLocked,
+    RejectReason::Unexplored,
+    RejectReason::ExcavationInProgress,
+];
 
 /// Plain words for one typed reject — exhaustive so a new variant cannot
 /// reach the status plate as a raw camel-case identifier.
@@ -2646,6 +2695,20 @@ fn reject_text(reason: RejectReason) -> &'static str {
     }
 }
 
+fn latest_feedback() -> Message {
+    with_app(|app| {
+        app.world()
+            .get_resource::<CommandFeedback>()
+            .map(|feedback| feedback.message.clone())
+    })
+    .flatten()
+    .unwrap_or_else(|| Phrase::new("Bridge unavailable").into())
+}
+
+fn reject_phrase(reason: RejectReason) -> Phrase {
+    Phrase::new(reject_text(reason))
+}
+
 /// The single "Can't build there" wording shared by `placement_preview` and
 /// the placement command result. An `Occupied` block names the visible
 /// building in the way; a fog-hidden enemy is never named.
@@ -2654,13 +2717,16 @@ fn format_placement_reject(
     kind: BuildingKind,
     anchor: GridPos,
     reason: RejectReason,
-) -> String {
-    if reason == RejectReason::Occupied
-        && let Some(blocker) = blocking_building_name(world, kind, anchor)
-    {
-        return format!("Can't build there: the {blocker} is in the way");
-    }
-    format!("Can't build there: {}", reject_text(reason))
+) -> Message {
+    let why = match blocking_building_name(world, kind, anchor) {
+        Some(blocker) if reason == RejectReason::Occupied => {
+            Phrase::new("the {building} is in the way").term("building", Phrase::new(blocker))
+        }
+        _ => reject_phrase(reason),
+    };
+    Phrase::new("Can't build there: {reason}")
+        .term("reason", why)
+        .into()
 }
 
 /// Display name of the lowest-id visible building overlapping the planned
@@ -2691,11 +2757,13 @@ fn blocking_building_name(world: &World, kind: BuildingKind, anchor: GridPos) ->
         .map(|(_, kind)| display_name(&kind_name_str(*kind)))
 }
 
-fn format_command_result(result: &CommandResult) -> String {
+fn format_command_result(result: &CommandResult) -> Message {
     // Single-command rejections (Place/Enqueue/SetRally/Gather-global) name
     // the typed reject code; without this they would read as accepted.
     if let Some(reason) = result.reject {
-        return format!("Can't do that: {}", reject_text(reason));
+        return Phrase::new("Can't do that: {reason}")
+            .term("reason", reject_phrase(reason))
+            .into();
     }
 
     let unreachable = result
@@ -2719,17 +2787,18 @@ fn format_command_result(result: &CommandResult) -> String {
         // nothing per-unit; a bare "accepted" must not read as
         // "0 unit(s)" and clobber the controller's optimistic status.
         return if result.accepted_units.is_empty() {
-            "Command accepted".to_string()
+            Phrase::new("Command accepted").into()
         } else {
-            format!(
-                "Command accepted for {} unit(s)",
-                result.accepted_units.len()
-            )
+            Phrase::new("Command accepted for {count} unit(s)")
+                .number("count", result.accepted_units.len())
+                .into()
         };
     }
 
     if result.accepted_units.is_empty() && unreachable == result.rejected_units.len() {
-        return format!("Destination unreachable for {unreachable} unit(s)");
+        return Phrase::new("Destination unreachable for {count} unit(s)")
+            .number("count", unreachable)
+            .into();
     }
 
     // Per-unit rejects outside the three counted kinds (e.g. Crowded,
@@ -2748,17 +2817,21 @@ fn format_command_result(result: &CommandResult) -> String {
             None => uncounted.push((*reason, 1)),
         }
     }
-    let mut text = format!(
-        "Command: {} accepted, {} unreachable, {} not owned, {} missing",
-        result.accepted_units.len(),
-        unreachable,
-        not_owned,
-        unknown
+    let mut message = Message::from(
+        Phrase::new("Command: {accepted} accepted, {unreachable} unreachable, {not_owned} not owned, {missing} missing")
+            .number("accepted", result.accepted_units.len())
+            .number("unreachable", unreachable)
+            .number("not_owned", not_owned)
+            .number("missing", unknown),
     );
     for (reason, count) in uncounted {
-        text += &format!(", {count} {}", reject_text(reason));
+        message.0.push(
+            Phrase::new(", {count} {reason}")
+                .number("count", count)
+                .term("reason", reject_phrase(reason)),
+        );
     }
-    text
+    message
 }
 
 // ponytail: advance_sim takes one coarse Time<Fixed>::delta() per tick
@@ -2841,7 +2914,9 @@ fn drain_route_reject_feedback(world: &mut World) {
     };
     let mut feedback = world.resource_mut::<CommandFeedback>();
     feedback.revision = feedback.revision.wrapping_add(1);
-    feedback.text = format!("Worker can't get there: {}", reject_text(reason));
+    feedback.message = Phrase::new("Worker can't get there: {reason}")
+        .term("reason", reject_phrase(reason))
+        .into();
     feedback.last_reject_code = Some(reason);
 }
 
@@ -4082,21 +4157,23 @@ mod tests {
         // Single-object commands accept nothing per-unit: a bare "accepted"
         // rather than "0 unit(s)".
         assert_eq!(
-            format_command_result(&CommandResult::default()),
+            format_command_result(&CommandResult::default()).to_string(),
             "Command accepted"
         );
         assert_eq!(
             format_command_result(&CommandResult {
                 reject: Some(RejectReason::Occupied),
                 ..CommandResult::default()
-            }),
+            })
+            .to_string(),
             "Can't do that: something is in the way"
         );
         assert_eq!(
             format_command_result(&CommandResult {
                 accepted_units: vec![UnitId(1), UnitId(2)],
                 ..CommandResult::default()
-            }),
+            })
+            .to_string(),
             "Command accepted for 2 unit(s)"
         );
         assert_eq!(
@@ -4106,7 +4183,8 @@ mod tests {
                     (UnitId(2), RejectReason::Unreachable),
                 ],
                 ..CommandResult::default()
-            }),
+            })
+            .to_string(),
             "Destination unreachable for 2 unit(s)"
         );
         // Rejects outside the counted kinds still surface their typed code.
@@ -4117,7 +4195,8 @@ mod tests {
                     (UnitId(2), RejectReason::Crowded),
                 ],
                 ..CommandResult::default()
-            }),
+            })
+            .to_string(),
             "Command: 0 accepted, 0 unreachable, 0 not owned, 0 missing, 2 too many workers on that job"
         );
         // Distinct uncounted codes each keep their own count and label — the
@@ -4130,7 +4209,8 @@ mod tests {
                     (UnitId(2), RejectReason::Crowded),
                 ],
                 ..CommandResult::default()
-            }),
+            })
+            .to_string(),
             "Command: 1 accepted, 0 unreachable, 0 not owned, 0 missing, 1 that unit isn't a worker, 1 too many workers on that job"
         );
     }
@@ -4145,28 +4225,6 @@ mod tests {
 
     #[test]
     fn reject_text_is_plain_words_for_every_variant() {
-        const ALL: [RejectReason; 20] = [
-            RejectReason::UnknownUnit,
-            RejectReason::NotOwned,
-            RejectReason::NotWorker,
-            RejectReason::Unreachable,
-            RejectReason::Crowded,
-            RejectReason::SourceMissing,
-            RejectReason::BuildingMissing,
-            RejectReason::Locked,
-            RejectReason::InsufficientResources,
-            RejectReason::OutOfBounds,
-            RejectReason::Occupied,
-            RejectReason::WrongProducer,
-            RejectReason::PopulationFull,
-            RejectReason::NoSpawnSpace,
-            RejectReason::NotCombatant,
-            RejectReason::TargetMissing,
-            RejectReason::InvalidTarget,
-            RejectReason::SessionLocked,
-            RejectReason::Unexplored,
-            RejectReason::ExcavationInProgress,
-        ];
         assert_eq!(
             reject_text(RejectReason::InsufficientResources),
             "not enough resources"
@@ -4183,7 +4241,7 @@ mod tests {
             reject_text(RejectReason::PopulationFull),
             "population is full — build a Bunkhouse or Shelter"
         );
-        for reason in ALL {
+        for reason in ALL_REJECT_REASONS {
             let text = reject_text(reason);
             assert!(!text.is_empty(), "{reason:?} has no reject text");
             assert!(
@@ -4223,7 +4281,8 @@ mod tests {
                 BuildingKind::Bunkhouse,
                 core_anchor,
                 RejectReason::Occupied
-            ),
+            )
+            .to_string(),
             "Can't build there: the Research Center is in the way"
         );
         assert_eq!(
@@ -4232,7 +4291,8 @@ mod tests {
                 BuildingKind::Bunkhouse,
                 GridPos::new(-1, -1),
                 RejectReason::OutOfBounds
-            ),
+            )
+            .to_string(),
             "Can't build there: that's outside the map"
         );
         assert_eq!(
@@ -4241,7 +4301,8 @@ mod tests {
                 BuildingKind::Bunkhouse,
                 GridPos::new(10, 10),
                 RejectReason::Unexplored
-            ),
+            )
+            .to_string(),
             "Can't build there: you haven't explored there"
         );
 
@@ -4270,7 +4331,8 @@ mod tests {
             BuildingKind::Bunkhouse,
             enemy_anchor,
             RejectReason::Occupied,
-        );
+        )
+        .to_string();
         assert_eq!(hidden_text, "Can't build there: something is in the way");
         assert!(!hidden_text.contains("Depot"));
 
@@ -4286,7 +4348,8 @@ mod tests {
                 BuildingKind::Bunkhouse,
                 enemy_anchor,
                 RejectReason::Occupied
-            ),
+            )
+            .to_string(),
             "Can't build there: the Depot is in the way"
         );
     }
@@ -4370,7 +4433,7 @@ mod tests {
 
         let feedback = world.resource::<CommandFeedback>();
         assert_eq!(
-            feedback.text,
+            feedback.message.to_string(),
             "Command: 0 accepted, 0 unreachable, 0 not owned, 0 missing, 1 that unit isn't a worker, 1 too many workers on that job"
         );
         assert_eq!(
@@ -4417,11 +4480,11 @@ mod tests {
             .expect("tracked placement result is retained");
         assert!(!placement.accepted);
         assert_eq!(
-            placement.feedback,
+            placement.message.to_string(),
             "Can't build there: that's outside the map"
         );
         assert_eq!(
-            world.resource::<CommandFeedback>().text,
+            world.resource::<CommandFeedback>().message.to_string(),
             "Command accepted for 1 unit(s)",
             "the unrelated later result remains the shared latest feedback"
         );
@@ -4841,7 +4904,7 @@ mod tests {
         let feedback = world.resource::<CommandFeedback>();
         assert_eq!(feedback.revision, 1);
         assert_eq!(
-            feedback.text,
+            feedback.message.to_string(),
             "Worker can't get there: there's no route there"
         );
         assert_eq!(feedback.last_reject_code, Some(RejectReason::Unreachable));
@@ -5190,7 +5253,10 @@ mod tests {
         apply_pending_commands(&mut world);
 
         let feedback = world.resource::<CommandFeedback>();
-        assert_eq!(feedback.text, "Can't do that: not enough resources");
+        assert_eq!(
+            feedback.message.to_string(),
+            "Can't do that: not enough resources"
+        );
         assert_eq!(
             feedback.last_reject_code,
             Some(RejectReason::InsufficientResources)
@@ -5340,20 +5406,44 @@ mod tests {
     /// depth bonus (base at `min_level`, +per-level deeper) computed here
     /// so GDScript holds no room-effects table.
     #[test]
-    fn room_benefit_text_names_each_catalogue_effect() {
-        assert_eq!(room_benefit_text(RoomKind::Shelter, 1), "+10 pop");
-        assert_eq!(room_benefit_text(RoomKind::Greenhouse, 1), "+0.5 Food/s");
-        assert_eq!(room_benefit_text(RoomKind::CoalVein, 2), "+0.4 Coal/s");
-        assert_eq!(room_benefit_text(RoomKind::DeepMine, 4), "+0.4 Scrap/s");
-        assert_eq!(room_benefit_text(RoomKind::Lab, 3), "+1.35 rp/s");
-        assert_eq!(room_benefit_text(RoomKind::GeothermalTap, 3), "+15 heat");
-        assert_eq!(room_benefit_text(RoomKind::GeothermalTap, 4), "+20 heat");
-        assert_eq!(room_benefit_text(RoomKind::GeothermalTap, 7), "+35 heat");
+    fn room_benefit_message_names_each_catalogue_effect() {
+        assert_eq!(
+            room_benefit_message(RoomKind::Shelter, 1).to_string(),
+            "+10 pop"
+        );
+        assert_eq!(
+            room_benefit_message(RoomKind::Greenhouse, 1).to_string(),
+            "+0.5 Food/s"
+        );
+        assert_eq!(
+            room_benefit_message(RoomKind::CoalVein, 2).to_string(),
+            "+0.4 Coal/s"
+        );
+        assert_eq!(
+            room_benefit_message(RoomKind::DeepMine, 4).to_string(),
+            "+0.4 Scrap/s"
+        );
+        assert_eq!(
+            room_benefit_message(RoomKind::Lab, 3).to_string(),
+            "+1.35 rp/s"
+        );
+        assert_eq!(
+            room_benefit_message(RoomKind::GeothermalTap, 3).to_string(),
+            "+15 heat"
+        );
+        assert_eq!(
+            room_benefit_message(RoomKind::GeothermalTap, 4).to_string(),
+            "+20 heat"
+        );
+        assert_eq!(
+            room_benefit_message(RoomKind::GeothermalTap, 7).to_string(),
+            "+35 heat"
+        );
         // The shared saturating helper, not a bridge-local copy: an absurd
         // depth renders its saturated supply instead of panicking or
         // wrapping.
         assert_eq!(
-            room_benefit_text(RoomKind::GeothermalTap, u32::MAX),
+            room_benefit_message(RoomKind::GeothermalTap, u32::MAX).to_string(),
             "+4294967295 heat"
         );
     }
@@ -5448,12 +5538,12 @@ mod tests {
         assert!(!shelter.complete);
         assert!((shelter.progress - 0.5).abs() < 1e-6);
         assert!((shelter.remaining - 7.5).abs() < 1e-6);
-        assert_eq!(shelter.benefit, "");
+        assert_eq!(shelter.benefit.to_string(), "");
         let lab = &view.levels[2].slots[3];
         assert!(lab.complete);
         assert_eq!(lab.progress, 1.0);
         assert_eq!(lab.remaining, 0.0);
-        assert_eq!(lab.benefit, "+1.35 rp/s");
+        assert_eq!(lab.benefit.to_string(), "+1.35 rp/s");
         assert_eq!(level.slots[1].kind, None);
         assert_eq!(level.slots[2].kind, None);
         assert_eq!(level.slots[3].kind, None);
@@ -5537,7 +5627,10 @@ mod tests {
         // The later BuildRoom reject is the shared latest line — the level
         // the dig is still opening is simply missing (`OutOfBounds`).
         let feedback = world.resource::<CommandFeedback>();
-        assert_eq!(feedback.text, "Can't do that: that's outside the map");
+        assert_eq!(
+            feedback.message.to_string(),
+            "Can't do that: that's outside the map"
+        );
         assert_eq!(feedback.last_reject_code, Some(RejectReason::OutOfBounds));
         assert_eq!(feedback.revision, 1);
         let underground = world.resource::<Underground>();

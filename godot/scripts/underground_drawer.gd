@@ -8,19 +8,10 @@ extends Panel
 ## kind and emits `room_requested` for slot builds.
 
 const HudHelpers := preload("res://scripts/hud_helpers.gd")
+const I18n := preload("res://scripts/i18n.gd")
 
 signal room_requested(level: int, slot: int, kind: String)
 
-## Cosmetic button labels only — the authoritative kind wire names ride the
-## catalogue entries and bridge commands.
-const DISPLAY_NAMES := {
-	"Shelter": "Shelter",
-	"Greenhouse": "Green",
-	"CoalVein": "Coal",
-	"GeothermalTap": "Tap",
-	"Lab": "Lab",
-	"DeepMine": "Mine",
-}
 ## Text painted over the Frostline frames gets a dark outline and, for the
 ## kind tiles, a translucent strip: the existing art stays, but names, prices
 ## and construction readouts no longer compete with the frame detail.
@@ -104,8 +95,6 @@ func _ready() -> void:
 		# Available kinds paint the normal steel Tile, armed the cyan pressed
 		# Tile and not-yet-unlocked kinds the locked Tile (mockup-4 states).
 		kind_button.theme_type_variation = &"Tile"
-		var short_name := display_name(kind)
-		kind_button.text = short_name
 		var room_icon := HudHelpers.icon_for_kind("underground", kind)
 		if room_icon != null:
 			kind_button.icon = room_icon
@@ -113,8 +102,6 @@ func _ready() -> void:
 			kind_button.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
 			kind_button.vertical_icon_alignment = VERTICAL_ALIGNMENT_TOP
 			kind_button.add_theme_color_override("icon_disabled_color", Color(1, 1, 1, 0.85))
-			kind_button.text = ""
-			kind_button.accessibility_name = short_name
 			# Clear label area over the painted bottom bevel; the icon above it
 			# stays on the untouched tile art.
 			var label_backing := ColorRect.new()
@@ -127,7 +114,6 @@ func _ready() -> void:
 			kind_button.add_child(label_backing)
 			var name_label := Label.new()
 			name_label.name = "KindLabel"
-			name_label.text = short_name
 			name_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 			name_label.add_theme_font_size_override("font_size", 13)
 			name_label.add_theme_color_override("font_outline_color", TEXT_OUTLINE)
@@ -150,7 +136,7 @@ func _ready() -> void:
 		cost_label.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
 		cost_label.offset_top = -16.0
 		cost_label.offset_bottom = 0.0
-		cost_label.text = "[center]%s[/center]" % _cost_short(ug_entry)
+		cost_label.text = "[center]%s[/center]" % HudHelpers.cost_markup(ug_entry, 12)
 		kind_button.add_child(cost_label)
 		var level_label := Label.new()
 		level_label.name = "KindLevelLabel"
@@ -181,7 +167,6 @@ func _ready() -> void:
 		level_label.offset_top = 2.0
 		level_label.offset_bottom = 19.0
 		kind_button.add_child(level_label)
-		kind_button.tooltip_text = _kind_tooltip(ug_entry)
 		kind_button.toggled.connect(_on_kind_toggled.bind(index))
 		_kinds.add_child(kind_button)
 		_kind_buttons.append(kind_button)
@@ -189,6 +174,27 @@ func _ready() -> void:
 	if excavate_icon != null:
 		_excavate.icon = excavate_icon
 		_excavate.add_theme_constant_override("icon_max_width", 20)
+	_render_kind_texts()
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_TRANSLATION_CHANGED and is_node_ready():
+		_render_kind_texts()
+		if not _snapshot.is_empty():
+			refresh(_snapshot, _phase)
+
+## Names and tooltips of the room-kind tiles.
+func _render_kind_texts() -> void:
+	for index in _kind_buttons.size():
+		var button := _kind_buttons[index]
+		var short_name := display_name(str(_rooms[index].get("name", "")))
+		var name_label := button.get_node_or_null("KindLabel") as Label
+		# A tile without art falls back to its own text.
+		if name_label == null:
+			button.text = short_name
+		else:
+			button.accessibility_name = short_name
+			name_label.text = short_name
+		button.tooltip_text = _kind_tooltip(_rooms[index])
 
 ## Wide-slot copy of the active theme's steel Tile plate for occupied rooms:
 ## same texture path and 9-slice frame, slimmer edge and dimmed modulation so
@@ -226,8 +232,22 @@ func reset() -> void:
 	for kind_button in _kind_buttons:
 		kind_button.set_pressed_no_signal(false)
 
+## The short painted name; command status lines use it too.
 func display_name(kind: String) -> String:
-	return str(DISPLAY_NAMES.get(kind, kind))
+	match kind:
+		"Shelter":
+			return tr("Shelter")
+		"Greenhouse":
+			return tr("Green")
+		"CoalVein":
+			return tr("Coal", "room")
+		"GeothermalTap":
+			return tr("Tap")
+		"Lab":
+			return tr("Lab")
+		"DeepMine":
+			return tr("Mine")
+	return kind
 
 ## Keep one row per snapshot level. Growth only ever appends (a level row
 ## appears exactly when a dig completes), so existing slot buttons — and
@@ -337,32 +357,32 @@ func _refresh_header(snap: Dictionary, phase: String) -> void:
 	var remaining_seconds := maxi(ceili(float(snap.get("remaining", 0.0))), 0)
 	var dig_line := ""
 	if excavating:
-		dig_line = "L%d dig · %d%% · %ds left" % [
+		dig_line = tr("L%d dig · %d%% · %ds left") % [
 			target, roundi(float(snap.get("progress", 0.0)) * 100.0), remaining_seconds]
 	else:
-		dig_line = "L%d dig · %s · %ds" % [target, cost_text, int(snap.get("next_seconds", 0))]
+		dig_line = tr("L%d dig · %s · %ds") % [target, cost_text, int(snap.get("next_seconds", 0))]
 	# Two bounded lines keep the room-kind row's icon room while giving the
 	# snapshot's full price/time its own line: the fixed 404 px header holds
 	# every u32 depth, price and duration this snapshot can project. While
 	# playing the header names Esc; a non-playing drawer says it is
 	# inspection-only instead (the Pause/Result overlay names the phase).
-	_header.text = "UNDERGROUND · depth %d · %s\n%s" % [
-		depth, "Esc closes" if playing else "inspection only", dig_line]
+	_header.text = tr("UNDERGROUND · depth %d · %s\n%s") % [
+		depth, tr("Esc closes") if playing else tr("inspection only"), dig_line]
 	# The themed bar mirrors the snapshot's single active dig, never a timer
 	# of its own; it sits outside the clipped level rows and hides when idle.
 	_dig_progress.visible = excavating
 	_dig_time.visible = excavating
 	if excavating:
 		_dig_progress.value = float(snap.get("progress", 0.0))
-		_dig_time.text = "%ds left" % remaining_seconds
+		_dig_time.text = tr("%ds left") % remaining_seconds
 		_excavate.disabled = true
-		_excavate.text = "Digging L%d · %d%%" % [
+		_excavate.text = tr("Digging L%d · %d%%") % [
 			target, roundi(float(snap.get("progress", 0.0)) * 100.0)]
 	else:
 		_excavate.disabled = not playing
 		# The header line always carries the full price/time; the button keeps
 		# the terse form so deeper (longer) prices can never clip.
-		_excavate.text = "Excavate L%d" % target
+		_excavate.text = tr("Excavate L%d") % target
 
 ## A kind Button becomes selectable once the completed depth reaches its
 ## catalogue min_level; the pressed look marks the armed kind.
@@ -407,9 +427,9 @@ func _refresh_slots(snap: Dictionary, phase: String) -> void:
 				benefit_backing.visible = false
 				if armed and level_number < armed_min:
 					button.text = "L%d" % armed_min
-					button.tooltip_text = "%s requires L%d" % [
-						str(armed_entry.get("name", "")), armed_min]
-					button.accessibility_name = "%s requires L%d" % [
+					button.tooltip_text = tr("%s requires L%d") % [
+						HudHelpers.local_name(str(armed_entry.get("name", ""))), armed_min]
+					button.accessibility_name = tr("%s requires L%d") % [
 						display_name(str(armed_entry.get("name", ""))), armed_min]
 					button.disabled = true
 					button.icon = HudHelpers.icon_for_kind("status", "Locked")
@@ -438,19 +458,20 @@ func _refresh_slots(snap: Dictionary, phase: String) -> void:
 				button.add_theme_color_override("icon_disabled_color", Color(1, 1, 1, 0.85))
 			if bool(slot.get("complete", false)):
 				button.text = display
-				benefit.text = str(slot.get("benefit", ""))
+				var shown_benefit := _benefit_text(slot)
+				benefit.text = shown_benefit
 				benefit.visible = not benefit.text.is_empty()
 				benefit_backing.visible = benefit.visible
 				percent.visible = false
-				button.tooltip_text = "%s — complete: %s" % [kind, str(slot.get("benefit", ""))]
+				button.tooltip_text = tr("%s — complete: %s") % [HudHelpers.local_name(kind), shown_benefit]
 			else:
 				button.text = display
 				percent.text = "%d%%" % roundi(float(slot.get("progress", 0.0)) * 100.0)
 				percent.visible = true
 				benefit.visible = false
 				benefit_backing.visible = false
-				button.tooltip_text = "%s — building, %ds left" % [
-					kind, maxi(ceili(float(slot.get("remaining", 0.0))), 0)]
+				button.tooltip_text = tr("%s — building, %ds left") % [
+					HudHelpers.local_name(kind), maxi(ceili(float(slot.get("remaining", 0.0))), 0)]
 			button.disabled = true
 			_set_slot_plate(button, _tile_normal, "occupied")
 
@@ -494,19 +515,24 @@ func _refresh_armed_detail() -> void:
 		_armed_detail.text = "Arm a room kind — hover a tile for cost and effect"
 		return
 	var entry: Dictionary = _rooms[_armed_index]
-	_armed_detail.text = "[color=#8fd18f]%s[/color] · %s · %ds" % [
-		display_name(str(entry.get("name", ""))), str(entry.get("effect", "")),
+	_armed_detail.text = tr("[color=#8fd18f]%s[/color] · %s · %ds") % [
+		display_name(str(entry.get("name", ""))), _effect_text(entry),
 		int(entry.get("seconds", 0))]
 
-## Terse catalogue price for the kind tile across all four currencies; the
-## full named currency line stays in the tooltip and the header Excavate row.
-func _cost_short(cost: Dictionary) -> String:
-	return HudHelpers.cost_short(cost)
+## The Rust-computed effect and benefit lines in the chosen language; a
+## snapshot without the structured form keeps its plain text.
+func _effect_text(entry: Dictionary) -> String:
+	var message: Array = entry.get("effect_message", [])
+	return str(entry.get("effect", "")) if message.is_empty() else I18n.render(message)
+
+func _benefit_text(slot: Dictionary) -> String:
+	var message: Array = slot.get("benefit_message", [])
+	return str(slot.get("benefit", "")) if message.is_empty() else I18n.render(message)
 
 ## The full kind tooltip: catalogue name, cost, build time and the
 ## Rust-computed effect line — straight off the static catalogue row,
 ## never retyped here.
 func _kind_tooltip(entry: Dictionary) -> String:
-	return "%s — Requires L%d\nCost: %s · Build: %ds\n%s" % [
-		str(entry.get("name", "")), int(entry.get("min_level", 1)), HudHelpers.cost_text(entry),
-		int(entry.get("seconds", 0)), str(entry.get("effect", ""))]
+	return tr("%s — Requires L%d\nCost: %s · Build: %ds\n%s") % [
+		HudHelpers.local_name(str(entry.get("name", ""))), int(entry.get("min_level", 1)),
+		HudHelpers.cost_text(entry), int(entry.get("seconds", 0)), _effect_text(entry)]
