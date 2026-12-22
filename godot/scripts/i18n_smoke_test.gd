@@ -4,7 +4,7 @@ extends Node
 ## fails on English left on screen in the latter two, or on text cut off in
 ## width or height. Also drives the Start-screen language picker.
 ## With a real renderer and GRUS_I18N_SHOTS=<dir> it saves a screenshot of
-## every screen.
+## every screen. Tooltips are only checked by eye, in those screenshots.
 
 const I18n := preload("res://scripts/i18n.gd")
 const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
@@ -18,6 +18,7 @@ var _hud: CanvasLayer
 var _language := "en"
 var _failures: Array[String] = []
 var _english := RegEx.new()
+var _alt := RegEx.new()
 var _shot_dir := ""
 var _english_overflow := {}
 ## Languages whose walk reached its last line: a script error inside it ends
@@ -32,6 +33,7 @@ func _run() -> void:
 	window.content_scale_size = TEST_VIEWPORT_SIZE
 	window.size = TEST_VIEWPORT_SIZE
 	_english.compile("[A-Za-z]{2,}")
+	_alt.compile("alt=\"([^\"]*)\"")
 	_shot_dir = OS.get_environment("GRUS_I18N_SHOTS")
 	if DisplayServer.get_name() == "headless":
 		_shot_dir = ""
@@ -79,9 +81,9 @@ func _check_language_choice() -> void:
 		_expect((picker.get_node(language) as Button).button_pressed, "%s is not shown chosen" % language)
 	var start := _hud.get_node("SessionPanel/StartButton") as Button
 	_expect(start.atr(start.text) != start.text, "START did not change with the language")
-	# A restart reads the saved choice; a smoke or e2e launch stays English.
 	await _check_status_follows_picker(picker)
 	await _check_range_label_follows_picker(picker)
+	# A restart reads the saved choice; a smoke or e2e launch stays English.
 	I18n.choose("ja")
 	TranslationServer.set_locale("en")
 	I18n.apply_startup_locale(true)
@@ -254,7 +256,13 @@ func _check(node: Node, screen: String) -> void:
 					control.atr(control.accessibility_name),
 					control.atr(control.accessibility_description)]:
 				_check_english(text, where)
-		if not shown.is_empty():
+			# A screen reader reads an inline icon's alt text.
+			if control is RichTextLabel:
+				for found in _alt.search_all((control as RichTextLabel).text):
+					_check_english(found.get_string(1), where)
+		# A long word widens its container and can push the row off the card
+		# with no single control cut off, so containers are measured too.
+		if not shown.is_empty() or control is Container:
 			_check_fit(control, shown, where, "%s %s" % [screen, _stable_path(control)])
 	for child in node.get_children():
 		_check(child, screen)

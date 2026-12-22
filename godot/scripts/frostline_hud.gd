@@ -115,9 +115,6 @@ const RESULT_DIM_TINTS := {
 	"victory": Color(0.03, 0.11, 0.14, 0.5),
 	"defeat": Color(0.16, 0.035, 0.03, 0.5),
 }
-## The wave card's tooltip keeps the full incoming names as a second pointer
-## surface. The visible warning row and the readout's accessible description
-## carry the same snapshot-derived wording without hover.
 ## The inline clock icon plus its trailing space, for the exact/compact wave
 ## index decision only.
 const WAVE_ICON_WIDTH := 22.0
@@ -469,7 +466,6 @@ func _build_common_tiles(buildings: Dictionary, units: Dictionary) -> void:
 			button.icon = building_icon
 			button.add_theme_constant_override("icon_max_width", 28)
 		button.set_meta("cost", entry)
-		_set_tile_cost(button, entry)
 		# The catalogue-derived research threshold rides the button meta; the
 		# per-frame lock refresh compares it against the live point total.
 		button.set_meta("unlock_points", int(entry.get("unlock_points", 0)))
@@ -484,10 +480,10 @@ func _build_common_tiles(buildings: Dictionary, units: Dictionary) -> void:
 			button.add_theme_constant_override("icon_max_width", 28)
 		button.set_meta("cost", entry)
 		button.set_meta("producer", str(entry.get("producer", "")))
-		_set_tile_cost(button, entry)
 		_add_counter_icon(button, entry)
 
-## Names and tooltips of the build and train tiles.
+## Names, prices and tooltips of the build and train tiles. The price is here
+## because its icons carry translated alt text.
 func _render_tile_texts() -> void:
 	for grid in [_build_grid, _train_grid]:
 		for button in grid.get_children():
@@ -498,6 +494,7 @@ func _render_tile_texts() -> void:
 			var name_label := button.get_node_or_null("Name") as Label
 			if name_label != null:
 				name_label.text = shown
+			_set_tile_cost(button, entry)
 			button.tooltip_text = "%s\n%s" % [
 				shown, _building_tooltip(entry) if building else _unit_tooltip(entry)]
 			button.accessibility_name = (tr("Build %s") if building else tr("Train %s")) % shown

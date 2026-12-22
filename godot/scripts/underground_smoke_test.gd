@@ -1541,6 +1541,7 @@ func _run() -> void:
 		probe_row.slots[slot_index] = {
 			"kind": kind, "complete": true, "progress": 1.0, "remaining": 0.0,
 			"benefit": str(_catalogue["underground"]["rooms"][kind]["effect"]),
+			"benefit_message": _catalogue["underground"]["rooms"][kind]["effect_message"],
 		}
 	probe.levels.append(probe_row)
 	_main.set_process(false)
@@ -1612,7 +1613,7 @@ func _run() -> void:
 	# is already built, so no Button is rebuilt under this refresh.
 	probe_row.slots[2] = {
 		"kind": "Shelter", "complete": false, "progress": 0.99,
-		"remaining": 1.0, "benefit": "",
+		"remaining": 1.0, "benefit": "", "benefit_message": [],
 	}
 	_panel.refresh(probe, phase)
 	await _settle()

@@ -223,6 +223,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
 godot --headless --path godot --editor --quit-after 120
+godot --headless --path godot res://scenes/i18n_smoke_test.tscn
 godot --headless --path godot res://scenes/smoke_test.tscn
 godot --headless --path godot res://scenes/reset_test.tscn
 godot --headless --path godot res://scenes/economy_smoke_test.tscn
