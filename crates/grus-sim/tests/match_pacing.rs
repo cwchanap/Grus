@@ -108,8 +108,8 @@ struct ScriptedRun {
     // Timeline measurements.
     initial_scrap_remaining: u32,
     purchase_scrap_spent: u64,
-    restored_wall_hp: u64,
-    restored_gate_hp: u64,
+    restored_hp: u64,
+    repair_scrap_spent: u64,
     above_scrap_ticks: u64,
     max_above_scrap_ticks: u64,
     wave_16_launch: Option<Wave16Checkpoint>,
@@ -213,8 +213,8 @@ impl ScriptedRun {
             idle_crew: Vec::new(),
             initial_scrap_remaining,
             purchase_scrap_spent: 0,
-            restored_wall_hp: 0,
-            restored_gate_hp: 0,
+            restored_hp: 0,
+            repair_scrap_spent: 0,
             above_scrap_ticks: 0,
             max_above_scrap_ticks: 0,
             wave_16_launch: None,
@@ -776,11 +776,11 @@ impl ScriptedRun {
             if restored == 0 {
                 continue;
             }
-            match kind {
-                BuildingKind::Wall => self.restored_wall_hp += restored,
-                BuildingKind::Gate => self.restored_gate_hp += restored,
-                _ => {}
-            }
+            self.restored_hp += restored;
+            let hp_per_scrap = u64::from(repair_hp_per_scrap(*kind));
+            // The sim charges 1 Scrap per chunk before clamping the final
+            // chunk to max HP, so a partial chunk is still a full payment.
+            self.repair_scrap_spent += restored.div_ceil(hp_per_scrap);
         }
     }
 
@@ -851,11 +851,6 @@ impl ScriptedRun {
         format!(
             "food={food} coal={coal} scrap={scrap} repair={repair} build={building} idle={idle} other={other}"
         )
-    }
-
-    fn repair_scrap_spent(&self) -> f64 {
-        self.restored_wall_hp as f64 / f64::from(repair_hp_per_scrap(BuildingKind::Wall))
-            + self.restored_gate_hp as f64 / f64::from(repair_hp_per_scrap(BuildingKind::Gate))
     }
 
     fn repair_task_kind(&self, entity: Entity) -> Option<BuildingKind> {
@@ -1033,7 +1028,7 @@ impl ScriptedRun {
             .and_then(|entity| self.world.get::<Health>(entity))
             .map_or(0, |health| health.current);
         eprintln!(
-            "match-pacing[{:?}] {label} t={:.1}s wave_next={} wave_elapsed={:.1}s research={:.1}% core={} food={} coal={} scrap={} scrap_gathered={} scrap_purchases={} scrap_repair={:.2} gate_hp=[{}] lost_gates={} lost_cells={:?} repair_cells={:?} workers=[{}]",
+            "match-pacing[{:?}] {label} t={:.1}s wave_next={} wave_elapsed={:.1}s research={:.1}% core={} food={} coal={} scrap={} scrap_gathered={} scrap_purchases={} scrap_repair={} gate_hp=[{}] lost_gates={} lost_cells={:?} repair_cells={:?} workers=[{}]",
             self.policy,
             self.t,
             wave.next_wave,
@@ -1045,7 +1040,7 @@ impl ScriptedRun {
             stockpile.scrap,
             gathered_scrap,
             self.purchase_scrap_spent,
-            self.repair_scrap_spent(),
+            self.repair_scrap_spent,
             gate_hp.join(" "),
             lost_cells.len(),
             lost_cells,
@@ -1145,7 +1140,7 @@ fn three_lab_casual_reaches_late_waves() {
         "the casual journey must have scheduled defensive purchases after the three Labs"
     );
     assert!(
-        run.restored_wall_hp + run.restored_gate_hp > 0,
+        run.restored_hp > 0,
         "automatic repair must restore building HP at least once"
     );
     let max_above_seconds = run.max_above_scrap_ticks as f64 * f64::from(SIM_STEP_SECONDS);
