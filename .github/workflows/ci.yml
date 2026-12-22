@@ -319,6 +319,9 @@ jobs:
           timeout 180s godot --headless --path godot res://scenes/i18n_smoke_test.tscn 2>&1 | tee i18n-smoke.log || rc=$?
           rc=${rc:-0}
           grep -q "GRUS_I18N_SMOKE_OK" i18n-smoke.log || exit 1
+          # A script error ends only its own function, so the walk can go on
+          # and still print the marker.
+          if grep -q "SCRIPT ERROR" i18n-smoke.log; then exit 1; fi
           if [ "$rc" -ne 0 ]; then
             echo "::error::translation smoke contract held but godot exited $rc"
             exit 1

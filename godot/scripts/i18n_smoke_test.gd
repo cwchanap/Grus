@@ -107,6 +107,8 @@ func _walk() -> void:
 	var intro := _hud.get_node("StoryIntro") as Control
 	for panel in 5:
 		await _wait(0.2)
+		_expect(intro.call("panel_index") == panel,
+			"%s: the intro is not on panel %d" % [_language, panel + 1])
 		await _screen("intro_%d" % (panel + 1), intro)
 		if panel < 4:
 			await _key(KEY_SPACE)
@@ -170,6 +172,8 @@ func _walk() -> void:
 	await _screen("underground_armed")
 	await _click(_hud.get_node("UndergroundPanel/ScrollContainer/LevelsBox").get_child(0).get_child(1))
 	await _wait(0.5)
+	var slot: Dictionary = GrusBridge.underground_snapshot().levels[0].slots[0]
+	_expect(str(slot.get("kind", "")) != "", "%s: no room is building" % _language)
 	await _screen("underground_building")
 	await _hover_screen("underground_tooltip", kinds.get_child(3))
 	GrusBridge.set_sim_speed(20.0)
