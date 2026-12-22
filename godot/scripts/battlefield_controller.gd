@@ -1606,6 +1606,10 @@ func _finish_quit(tree: SceneTree) -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		request_quit()
+	# The plate holds a rendered sentence, which Godot cannot translate again.
+	# Only the Start screen switches language, where it shows the feedback.
+	elif what == NOTIFICATION_TRANSLATION_CHANGED and is_node_ready():
+		command_status.text = _shown_feedback()
 
 ## Restart clears every transient Godot-side fact while the bridge reseeds:
 ## selection, control groups, placement, attack-move arming, the armed
