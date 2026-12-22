@@ -14,7 +14,7 @@
 "Paused","","一時停止","已暫停"
 "Victory","","勝利","勝利"
 "Defeat","","敗北","戰敗"
-"Replay the story intro","","オープニングをもう一度見る","重看開場故事"
+"Replay the story intro","","ストーリーをもう一度見る","重看開場故事"
 "[center][img=18x18 alt=""Left mouse button""]res://assets/ui/icons/status/mouse_left.png[/img] Select: left click / drag / Shift   ·   [img=18x18 alt=""Right mouse button""]res://assets/ui/icons/status/mouse_right.png[/img] Command: right click (on release)   ·   Attack-move: {attack} then right click   ·   Stop: {stop}
 [img=18x18 alt=""Pause action""]res://assets/ui/icons/actions/pause.png[/img] Pause: Esc when no menu/targeting is open   ·   Underground: Tab   ·   [img=18x18 alt=""Mouse wheel""]res://assets/ui/icons/status/mouse_wheel.png[/img] Camera: {camera} / arrows · wheel · right or middle drag · edge   ·   Minimap: click to recenter[/center]","","[center][img=18x18 alt=""Left mouse button""]res://assets/ui/icons/status/mouse_left.png[/img] 選択：左クリック / ドラッグ / Shift   ·   [img=18x18 alt=""Right mouse button""]res://assets/ui/icons/status/mouse_right.png[/img] 指示：右クリック（離した時）   ·   攻撃移動：{attack} → 右クリック   ·   停止：{stop}   ·   地下：Tab
 [img=18x18 alt=""Pause action""]res://assets/ui/icons/actions/pause.png[/img] 一時停止：Esc（メニュー・対象選択中以外）   ·   [img=18x18 alt=""Mouse wheel""]res://assets/ui/icons/status/mouse_wheel.png[/img] カメラ：{camera} / 矢印 · ホイール · 右/中ドラッグ · 画面端   ·   ミニマップ：クリックで視点移動[/center]","[center][img=18x18 alt=""Left mouse button""]res://assets/ui/icons/status/mouse_left.png[/img] 選取：左鍵 / 拖曳 / Shift   ·   [img=18x18 alt=""Right mouse button""]res://assets/ui/icons/status/mouse_right.png[/img] 指令：右鍵（放開時）   ·   攻擊移動：{attack} 後按右鍵   ·   停止：{stop}
@@ -132,7 +132,7 @@ Unlocks at %d research","","
 "Flame","","火炎","火焰"
 "Lance","","ランス","晶矛"
 "Wave","","敵強化","敵方增強"
-"Convert %d Crystals into %d research points","","結晶%d個を研究ポイント%dに変換","將 %d 個結晶轉換為 %d 研究點數"
+"Convert %d Crystals into %d research points","","結晶%d個を研究ポイント%dに変換","將 %d 個結晶轉換為 %d 點研究點數"
 "Analyze
 %d→+%d","","解析
 %d→+%d","分析
@@ -190,7 +190,7 @@ Unlocks at %d research","","
 "Moving to build site · building #{building}","","建設地へ移動中 · 建物 #{building}","前往工地 · 建築 #{building}"
 "Constructing · building #{building}","","建設中 · 建物 #{building}","建造中 · 建築 #{building}"
 "Idle","","待機中","閒置中"
-"%ds","","%d秒","%d 秒"
+"%ds","","%d秒","%d秒"
 "Training %s — stalled","","訓練中：%s — 停滞","訓練中：%s — 停滯"
 "Training %s — %ds remaining","","訓練中：%s — 残り%d秒","訓練中：%s — 剩 %d 秒"
 "Queued %s","","順番待ち：%s","排隊中：%s"

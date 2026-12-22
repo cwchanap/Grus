@@ -50,6 +50,9 @@ const TEXT_PROPERTIES: &[&str] = &[
     "placeholder_text",
 ];
 
+/// Dictionary entries in scripts whose value is drawn as text.
+const TEXT_KEYS: &[&str] = &["\"caption\":", "\"label\":", "\"short\":"];
+
 type Key = (String, String);
 
 fn repo_dir() -> PathBuf {
@@ -109,11 +112,13 @@ fn translations() -> HashMap<Key, (String, String)> {
     map
 }
 
-/// Format specifiers, `{named}` blanks and BBCode tag names, sorted: what a
-/// translation must keep.
+/// What a translation must keep: the format specifiers in order (GDScript
+/// fills them by position), then the `{named}` blanks and BBCode tag names
+/// sorted, since those may move.
 fn placeholders(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut found = Vec::new();
+    let mut named = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         match chars[i] {
@@ -134,7 +139,7 @@ fn placeholders(text: &str) -> Vec<String> {
                 if let Some(length) = chars[i..].iter().position(|c| *c == close) {
                     let tag: String = chars[i..=i + length].iter().collect();
                     // BBCode attributes (alt text) may be translated.
-                    found.push(tag.split([' ', '=', ']']).next().unwrap_or("").to_string());
+                    named.push(tag.split([' ', '=', ']']).next().unwrap_or("").to_string());
                     i += length;
                 }
             }
@@ -142,7 +147,8 @@ fn placeholders(text: &str) -> Vec<String> {
         }
         i += 1;
     }
-    found.sort();
+    named.sort();
+    found.extend(named);
     found
 }
 
@@ -248,6 +254,28 @@ fn is_property_assignment(before: &str) -> bool {
         .any(|property| head.ends_with(property))
 }
 
+/// Whether a script literal ends up on screen: assigned to a text property or
+/// a [`TEXT_KEYS`] entry, directly or as the other branch of `a if c else b`.
+fn is_shown_text(literal: &Literal) -> bool {
+    let before = literal.before.as_str();
+    if is_property_assignment(before) || TEXT_KEYS.iter().any(|key| before.ends_with(key)) {
+        return true;
+    }
+    (before.ends_with("else") || before.ends_with("else ("))
+        && (TEXT_KEYS.iter().any(|key| literal.line.contains(key))
+            || TEXT_PROPERTIES
+                .iter()
+                .any(|property| literal.line.contains(&format!("{property} = "))))
+}
+
+/// The kind in `inline_icon(group, "Kind")`, which names the icon's alt text.
+fn is_icon_kind(before: &str) -> bool {
+    before
+        .strip_suffix("\",")
+        .and_then(|head| head.rsplit_once('"'))
+        .is_some_and(|(call, _group)| call.trim_end().ends_with("inline_icon("))
+}
+
 fn production_files(directory: &str, extension: &str) -> Vec<(String, String)> {
     let mut files = Vec::new();
     for entry in fs::read_dir(repo_dir().join(directory)).expect("godot directory") {
@@ -331,6 +359,8 @@ fn every_script_text_has_a_row() {
     let mut found = Vec::new();
     let mut unwrapped = Vec::new();
     for (file, source) in production_files("godot/scripts", "gd") {
+        // One statement per line, so a continued `else` stays with its property.
+        let source = source.replace("\\\n", " ");
         for literal in literals(&source, "#") {
             let key_call = is_call(&literal.before, "tr") || is_call(&literal.before, "I18n.t");
             let context = literal
@@ -354,8 +384,11 @@ fn every_script_text_has_a_row() {
                     .any(|marker| literal.line.contains(marker));
             if literal.after.starts_with('%') && !developer_only {
                 unwrapped.push(format!("{file}: {:?}", literal.value));
-            } else if is_property_assignment(&literal.before) {
+            } else if is_shown_text(&literal) {
                 found.push((file.clone(), (literal.value, String::new())));
+            } else if is_icon_kind(&literal.before) {
+                let name = crate::display_name(&literal.value);
+                found.push((file.clone(), (name, String::new())));
             }
         }
     }
@@ -398,8 +431,14 @@ fn every_bridge_sentence_has_a_row() {
     assert!(!found.is_empty(), "the bridge scan found nothing");
 
     let words = |origin: &str, text: String| (origin.to_string(), (text, String::new()));
-    for reason in crate::ALL_REJECT_REASONS {
-        found.push(words("reject_text", crate::reject_text(reason).to_string()));
+    // Its match is exhaustive, so every reject reason's wording is in its body.
+    let reject_text = include_str!("lib.rs")
+        .split("\nfn reject_text(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("lib.rs has reject_text");
+    for literal in literals(reject_text, "//") {
+        found.push(words("reject_text", literal.value));
     }
     for kind in UnitKind::ALL {
         found.push(words("unit", crate::display_name(&format!("{kind:?}"))));

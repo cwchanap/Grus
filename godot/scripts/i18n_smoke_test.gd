@@ -20,6 +20,9 @@ var _failures: Array[String] = []
 var _english := RegEx.new()
 var _shot_dir := ""
 var _english_overflow := {}
+## Languages whose walk reached its last line: a script error inside it ends
+## only the walk, so without this the test would still pass.
+var _walked: Array[String] = []
 
 func _ready() -> void:
 	call_deferred("_run")
@@ -54,6 +57,7 @@ func _run() -> void:
 		await _walk()
 		GrusBridge.restart_match()
 		await _wait_for_phase("Start")
+	_expect(_walked == Array(I18n.LANGUAGES), "a walk stopped early; finished: %s" % [_walked])
 
 	if not _failures.is_empty():
 		for failure in _failures:
@@ -76,11 +80,25 @@ func _check_language_choice() -> void:
 	var start := _hud.get_node("SessionPanel/StartButton") as Button
 	_expect(start.atr(start.text) != start.text, "START did not change with the language")
 	# A restart reads the saved choice; a smoke or e2e launch stays English.
+	await _check_status_follows_picker(picker)
+	I18n.choose("ja")
 	TranslationServer.set_locale("en")
 	I18n.apply_startup_locale(true)
 	_expect(TranslationServer.get_locale() == "ja", "the choice did not survive a restart")
 	I18n.apply_startup_locale(false)
 	_expect(TranslationServer.get_locale() == "en", "a test launch must run in English")
+
+## The status plate holds a rendered sentence, so it has to be redrawn when the
+## language changes on the Start screen.
+func _check_status_follows_picker(picker: Node) -> void:
+	TranslationServer.set_locale("ja")
+	GrusBridge.restart_match()
+	await _wait_for_phase("Start")
+	var status := _main.get("command_status") as Label
+	await _wait(0.2)
+	_expect(status.text == I18n.t("Ready"), "the status plate is not in Japanese: %s" % status.text)
+	await _click(picker.get_node("zh_TW"))
+	_expect(status.text == I18n.t("Ready"), "the status plate kept the old language: %s" % status.text)
 
 func _walk() -> void:
 	await _screen("start")
@@ -141,8 +159,12 @@ func _walk() -> void:
 	await _wait(0.5)
 	await _screen("underground_digging")
 	GrusBridge.set_sim_speed(20.0)
-	await _wait(2.5)
+	for attempt in 100:
+		if int(GrusBridge.underground_snapshot().get("depth", 0)) >= 1:
+			break
+		await _wait(0.1)
 	GrusBridge.set_sim_speed(1.0)
+	await _wait(0.2)
 	var kinds := _hud.get_node("UndergroundPanel/KindsBox")
 	await _click(kinds.get_child(0))
 	await _screen("underground_armed")
@@ -178,10 +200,14 @@ func _walk() -> void:
 		await _screen("victory" if winner == 1 else "defeat")
 	_hud.call("refresh_session", "Paused", 0)
 	_main.set_process(true)
+	_walked.append(_language)
 
 func _screen(screen: String, root: Node = null) -> void:
 	await _settle()
-	_check(_hud if root == null else root, screen)
+	var top: Node = _hud if root == null else root
+	_expect(root == null or (root as CanvasItem).is_visible_in_tree(),
+		"%s/%s: the screen is not open" % [_language, screen])
+	_check(top, screen)
 	await _shot(screen)
 
 func _hover_screen(screen: String, target: Control) -> void:

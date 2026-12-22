@@ -2643,31 +2643,6 @@ fn apply_pending_commands(world: &mut World) {
     }
 }
 
-/// Every variant, for the tests that walk the reject wording.
-#[cfg(test)]
-const ALL_REJECT_REASONS: [RejectReason; 20] = [
-    RejectReason::UnknownUnit,
-    RejectReason::NotOwned,
-    RejectReason::NotWorker,
-    RejectReason::Unreachable,
-    RejectReason::Crowded,
-    RejectReason::SourceMissing,
-    RejectReason::BuildingMissing,
-    RejectReason::Locked,
-    RejectReason::InsufficientResources,
-    RejectReason::OutOfBounds,
-    RejectReason::Occupied,
-    RejectReason::WrongProducer,
-    RejectReason::PopulationFull,
-    RejectReason::NoSpawnSpace,
-    RejectReason::NotCombatant,
-    RejectReason::TargetMissing,
-    RejectReason::InvalidTarget,
-    RejectReason::SessionLocked,
-    RejectReason::Unexplored,
-    RejectReason::ExcavationInProgress,
-];
-
 /// Plain words for one typed reject — exhaustive so a new variant cannot
 /// reach the status plate as a raw camel-case identifier.
 fn reject_text(reason: RejectReason) -> &'static str {
@@ -4225,6 +4200,28 @@ mod tests {
 
     #[test]
     fn reject_text_is_plain_words_for_every_variant() {
+        const ALL: [RejectReason; 20] = [
+            RejectReason::UnknownUnit,
+            RejectReason::NotOwned,
+            RejectReason::NotWorker,
+            RejectReason::Unreachable,
+            RejectReason::Crowded,
+            RejectReason::SourceMissing,
+            RejectReason::BuildingMissing,
+            RejectReason::Locked,
+            RejectReason::InsufficientResources,
+            RejectReason::OutOfBounds,
+            RejectReason::Occupied,
+            RejectReason::WrongProducer,
+            RejectReason::PopulationFull,
+            RejectReason::NoSpawnSpace,
+            RejectReason::NotCombatant,
+            RejectReason::TargetMissing,
+            RejectReason::InvalidTarget,
+            RejectReason::SessionLocked,
+            RejectReason::Unexplored,
+            RejectReason::ExcavationInProgress,
+        ];
         assert_eq!(
             reject_text(RejectReason::InsufficientResources),
             "not enough resources"
@@ -4241,7 +4238,7 @@ mod tests {
             reject_text(RejectReason::PopulationFull),
             "population is full — build a Bunkhouse or Shelter"
         );
-        for reason in ALL_REJECT_REASONS {
+        for reason in ALL {
             let text = reject_text(reason);
             assert!(!text.is_empty(), "{reason:?} has no reject text");
             assert!(

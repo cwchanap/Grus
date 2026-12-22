@@ -17,8 +17,8 @@ signal closed
 ## Video, art and voice paths, not preloads: they load only while the intro
 ## plays. Panels 1-4 are 9-second video clips (generated from the painted
 ## panels and the Start key art); panel 5 is a painted still. Each panel holds
-## long enough for its Japanese voice line (captions stay English until the
-## game is localised); the last panel waits for the player.
+## long enough for its Japanese voice line, whatever language the caption is
+## in; the last panel waits for the player.
 const PANELS := [
 	{"video": "res://assets/ui/frostline/intro/video/panel_1.ogv",
 		"voice": "res://assets/audio/voice/intro_ja/line_1.ogg", "seconds": 7.0,
