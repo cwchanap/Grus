@@ -3705,6 +3705,46 @@ fn fuel_dependent_cold_scales_advanced_tower_cooldown_drain() {
 }
 
 #[test]
+fn lost_gates_ignore_non_team_one_completed_gates() {
+    let mut world = World::new();
+    let mut map = GridMap::new(32, 64);
+    let cell = GridPos::new(5, 5);
+    let spec = building_spec(BuildingKind::Gate);
+    let footprint = Footprint::new(cell, spec.width, spec.height);
+    for footprint_cell in footprint.cells() {
+        map.set_blocked(footprint_cell, true);
+    }
+    let id = BuildingId(1);
+    let entity = world
+        .spawn((
+            Building {
+                id,
+                team: TeamId(2),
+                kind: BuildingKind::Gate,
+                construction: ConstructionState {
+                    progress_seconds: 0.0,
+                    complete: true,
+                },
+            },
+            footprint,
+            Health {
+                current: spec.max_health,
+                max: spec.max_health,
+            },
+        ))
+        .id();
+    world.insert_resource(BuildingIndex::default());
+    world.resource_mut::<BuildingIndex>().insert(id, entity);
+
+    destroy_building(&mut world, &mut map, entity);
+
+    assert!(
+        world.get_resource::<LostGates>().is_none(),
+        "a non-Team-1 Gate must not enter Team 1's lost-Gate list"
+    );
+}
+
+#[test]
 fn lost_gates_record_completed_gate_deaths_and_clear_on_placement_and_reset() {
     let mut world = World::new();
     let mut map = GridMap::new(32, 64);

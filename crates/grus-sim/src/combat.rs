@@ -1140,11 +1140,18 @@ pub(crate) fn destroy_building(world: &mut World, map: &mut GridMap, entity: Ent
     let Some(footprint) = world.get::<Footprint>(entity).copied() else {
         return;
     };
-    let building = world
-        .get::<Building>(entity)
-        .map(|building| (building.id, building.kind, building.construction.complete));
-    let building_id = building.map(|(id, _, _)| id);
-    if building.is_some_and(|(_, kind, complete)| kind == BuildingKind::Gate && complete) {
+    let building = world.get::<Building>(entity).map(|building| {
+        (
+            building.id,
+            building.kind,
+            building.team,
+            building.construction.complete,
+        )
+    });
+    let building_id = building.map(|(id, _, _, _)| id);
+    if building.is_some_and(|(_, kind, team, complete)| {
+        team == TeamId(1) && kind == BuildingKind::Gate && complete
+    }) {
         world
             .get_resource_or_insert_with(LostGates::default)
             .0
