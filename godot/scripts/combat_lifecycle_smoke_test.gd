@@ -641,16 +641,16 @@ func _cell_state(snap: Dictionary, cell: Vector2i) -> int:
 		return -1
 	return states[cell.y * width + cell.x]
 
-## HPA-1108 fog/phase presentation contract for LostGates: normal
-## depth-tested rendering during play (hidden while unexplored), and the
-## above-units overlay only in Result for a currently Visible cell. The
-## pure mapping is checked for every fog state x phase first, then every
-## live listed cell is matched against the live snapshot and phase.
+## HPA-1108 fog/phase presentation contract for LostGates: only a currently
+## Visible cell draws (depth-tested normal art during play, the above-units
+## overlay in Result); explored-not-visible and unexplored cells are hidden.
+## The pure mapping is checked for every fog state x phase on probes first,
+## then every live listed cell is matched against the live snapshot and phase.
 func _lost_gate_presentation_error(root: Node3D, cells: PackedInt32Array,
 		phase: String, snap: Dictionary) -> String:
 	var expected_modes := [
 		[0, false, LostGatesScript.MODE_HIDDEN],
-		[1, false, LostGatesScript.MODE_NORMAL],
+		[1, false, LostGatesScript.MODE_HIDDEN],
 		[2, false, LostGatesScript.MODE_NORMAL],
 		[0, true, LostGatesScript.MODE_HIDDEN],
 		[1, true, LostGatesScript.MODE_HIDDEN],
@@ -723,6 +723,146 @@ func _lost_gate_presentation_error(root: Node3D, cells: PackedInt32Array,
 					str(cell), sprite.alpha_cut, sprite.no_depth_test, sprite.render_priority]
 		elif sprite.no_depth_test or sprite.render_priority > 0:
 			return "hidden lost Gate cell %s still carries the above-units overlay" % str(cell)
+	return ""
+
+func _synthetic_gate_visibility_snapshot(base_snap: Dictionary, revision: int,
+		cell: Vector2i, state: int) -> Dictionary:
+	var width := int(base_snap.get("width", 0))
+	var height := int(base_snap.get("height", 0))
+	var base_states: PackedInt32Array = base_snap.get("states", PackedInt32Array())
+	if width <= 0 or height <= 0 or base_states.size() != width * height \
+			or cell.x < 0 or cell.y < 0 or cell.x >= width or cell.y >= height:
+		return {}
+	var states := base_states.duplicate()
+	states[cell.y * width + cell.x] = state
+	return {"revision": revision, "width": width, "height": height, "states": states}
+
+func _gate_mark_state_error(root: Node3D, cell: Vector2i, expected: String,
+		what: String, expected_holder_id := 0) -> String:
+	var holder := root.get_node_or_null("LostGate_%d_%d" % [cell.x, cell.y]) as Node3D
+	if holder == null:
+		return "lost-Gate transition %s: cell %s has no holder" % [what, str(cell)]
+	if expected_holder_id != 0 and holder.get_instance_id() != expected_holder_id:
+		return "lost-Gate transition %s: cell %s holder was replaced instead of updated in place" % [
+			what, str(cell)]
+	var sprite := holder.get_node_or_null("Sprite") as Sprite3D
+	if sprite == null:
+		return "lost-Gate transition %s: cell %s has no Sprite" % [what, str(cell)]
+	var visible := holder.is_visible_in_tree()
+	if expected == LostGatesScript.MODE_HIDDEN:
+		if visible:
+			return "lost-Gate transition %s: cell %s should be hidden" % [what, str(cell)]
+		if sprite.no_depth_test or sprite.render_priority > 0 \
+				or sprite.alpha_cut != SpriteBase3D.ALPHA_CUT_OPAQUE_PREPASS:
+			return "lost-Gate transition %s: hidden cell %s kept overlay props" % [what, str(cell)]
+	elif expected == LostGatesScript.MODE_NORMAL:
+		if not visible:
+			return "lost-Gate transition %s: cell %s should be visible depth-tested" % [what, str(cell)]
+		if sprite.alpha_cut != SpriteBase3D.ALPHA_CUT_OPAQUE_PREPASS \
+				or sprite.no_depth_test or sprite.render_priority != 0 \
+				or not sprite.modulate.is_equal_approx(Color.WHITE):
+			return "lost-Gate transition %s: cell %s is not normal depth-tested art" % [what, str(cell)]
+	elif expected == LostGatesScript.MODE_OVERLAY:
+		if not visible:
+			return "lost-Gate transition %s: cell %s should show the Result overlay" % [what, str(cell)]
+		if sprite.alpha_cut != SpriteBase3D.ALPHA_CUT_DISABLED \
+				or not sprite.no_depth_test or sprite.render_priority <= 0:
+			return "lost-Gate transition %s: cell %s lacks overlay props" % [what, str(cell)]
+	else:
+		return "lost-Gate transition %s: unknown expected mode %s" % [what, expected]
+	return ""
+
+## HPA-1108 live fog-transition check: drives successive visibility revisions
+## through the live LostGates node's shared reconcile/refresh seam on the same
+## existing holder/sprite mark, then exercises cache invalidation across an
+## empty-list restart whose new match reuses the same visibility revision.
+## Restores the live Defeat presentation before returning.
+func _lost_gate_transition_error(root: Node3D, cells: PackedInt32Array,
+		base_phase: String, base_snap: Dictionary) -> String:
+	if cells.size() < 2:
+		return "lost-Gate transition needs a live listed cell"
+	var cell := Vector2i(cells[0], cells[1])
+	var live_holder := root.get_node_or_null("LostGate_%d_%d" % [cell.x, cell.y]) as Node3D
+	if live_holder == null or live_holder.get_node_or_null("Sprite") == null:
+		return "lost-Gate transition live holder at %s is missing" % str(cell)
+	var original_holder_id := live_holder.get_instance_id()
+	var result_phase := base_phase == "Result"
+	var overlay_or_normal: String = LostGatesScript.MODE_OVERLAY if result_phase \
+		else LostGatesScript.MODE_NORMAL
+	var steps := [
+		["Playing", 2, LostGatesScript.MODE_NORMAL, "play Visible -> normal"],
+		["Playing", 1, LostGatesScript.MODE_HIDDEN, "play Visible -> Explored -> hidden"],
+		["Playing", 2, LostGatesScript.MODE_NORMAL, "play Explored -> Visible toggles back"],
+		["Playing", 0, LostGatesScript.MODE_HIDDEN, "play Visible -> Unexplored -> hidden"],
+		["Playing", 2, LostGatesScript.MODE_NORMAL, "play Unexplored -> Visible toggles back"],
+		[base_phase, 2, overlay_or_normal, "phase switch at same revision"],
+		[base_phase, 1, LostGatesScript.MODE_HIDDEN, "Result Visible -> Explored -> hidden"],
+		[base_phase, 2, overlay_or_normal, "Result Explored -> Visible toggles back"],
+		[base_phase, 0, LostGatesScript.MODE_HIDDEN, "Result Visible -> Unexplored -> hidden"],
+		[base_phase, 2, overlay_or_normal, "Result Unexplored -> Visible toggles back"],
+	]
+	var revision := maxi(int(base_snap.get("revision", 0)) + 1000, 1_000_000)
+	for index in range(steps.size()):
+		var step: Array = steps[index]
+		if index != 5:
+			revision += 1
+		var snapshot := _synthetic_gate_visibility_snapshot(
+			base_snap, revision, cell, int(step[1]))
+		if snapshot.is_empty():
+			return "lost-Gate transition could not build snapshot for %s" % str(step[3])
+		root.call("apply_visibility_frame", cells, revision, str(step[0]), snapshot)
+		var mark_error := _gate_mark_state_error(
+			root, cell, str(step[2]), str(step[3]), original_holder_id)
+		if not mark_error.is_empty():
+			return mark_error
+	# Same revision in a new match: match 1 Visible (normal), empty list
+	# clears the cache, match 2 reuses the revision number with Explored.
+	var restart_revision := revision + 50
+	var first_snapshot := _synthetic_gate_visibility_snapshot(base_snap, restart_revision, cell, 2)
+	if first_snapshot.is_empty():
+		return "lost-Gate transition could not build restart-1 snapshot"
+	root.call("apply_visibility_frame", cells, restart_revision, "Playing", first_snapshot)
+	var match_one_error := _gate_mark_state_error(root, cell, LostGatesScript.MODE_NORMAL,
+		"same-revision match 1 Visible", original_holder_id)
+	if not match_one_error.is_empty():
+		return match_one_error
+	root.call("apply_visibility_frame", PackedInt32Array(), 0, "Playing", {})
+	if root.get_node_or_null("LostGate_%d_%d" % [cell.x, cell.y]) != null:
+		return "lost-Gate transition restart clear left the old holder in the tree"
+	var second_cells := PackedInt32Array([cell.x, cell.y])
+	var second_snapshot := _synthetic_gate_visibility_snapshot(base_snap, restart_revision, cell, 1)
+	if second_snapshot.is_empty():
+		return "lost-Gate transition could not build restart-2 snapshot"
+	root.call("apply_visibility_frame", second_cells, restart_revision, "Playing", second_snapshot)
+	var match_two_holder := root.get_node_or_null("LostGate_%d_%d" % [cell.x, cell.y]) as Node3D
+	if match_two_holder == null or match_two_holder.get_instance_id() == original_holder_id:
+		return "lost-Gate transition same-revision restart did not build a new mark"
+	var match_two_error := _gate_mark_state_error(root, cell, LostGatesScript.MODE_HIDDEN,
+		"same-revision match 2 Explored (stale visibility cache?)")
+	if not match_two_error.is_empty():
+		return match_two_error
+	# Clear again and reuse the SAME revision with Visible: catches a stale
+	# hidden cache surviving the empty-list gap too.
+	root.call("apply_visibility_frame", PackedInt32Array(), 0, "Playing", {})
+	var third_snapshot := _synthetic_gate_visibility_snapshot(base_snap, restart_revision, cell, 2)
+	if third_snapshot.is_empty():
+		return "lost-Gate transition could not build restart-3 snapshot"
+	root.call("apply_visibility_frame", second_cells, restart_revision, "Playing", third_snapshot)
+	var match_three_error := _gate_mark_state_error(root, cell, LostGatesScript.MODE_NORMAL,
+		"same-revision match 3 Visible (stale hidden cache?)")
+	if not match_three_error.is_empty():
+		return match_three_error
+	root.call("apply_visibility_frame", second_cells, restart_revision, "Result", third_snapshot)
+	var match_three_result_error := _gate_mark_state_error(root, cell, LostGatesScript.MODE_OVERLAY,
+		"same-revision match 3 Result overlay")
+	if not match_three_result_error.is_empty():
+		return match_three_result_error
+	# Restore the real live Defeat state and re-prove the live presentation.
+	root.call("apply_visibility_frame", cells, int(base_snap.get("revision", -1)),
+		base_phase, base_snap)
+	var restore_error := _lost_gate_presentation_error(root, cells, base_phase, base_snap)
+	if not restore_error.is_empty():
+		return "lost-Gate transition restore failed: %s" % restore_error
 	return ""
 
 ## HPA-1108 lost-Gate acceptance capture at the Defeat frame: the destroyed
@@ -3291,6 +3431,13 @@ func _run() -> void:
 		return
 	if not presentation_error.is_empty():
 		_fail(presentation_error)
+		return
+	var live_phase := str(GrusBridge.session_snapshot().get("phase", ""))
+	var transition_error := _lost_gate_transition_error(
+		lost_gates_root, GrusBridge.lost_gate_cells(), live_phase,
+		GrusBridge.visibility_snapshot())
+	if not transition_error.is_empty():
+		_fail(transition_error)
 		return
 	# HPA-1108 lost-Gate acceptance capture at the Defeat frame: the broken
 	# Gate sprite beside the Result overlay at the default zoom. Opt-in and
