@@ -1608,8 +1608,10 @@ func _notification(what: int) -> void:
 		request_quit()
 	# The plate holds a rendered sentence, which Godot cannot translate again.
 	# Only the Start screen switches language, where it shows the feedback.
+	# The ghost is built once per kind, so forget it to redraw its range label.
 	elif what == NOTIFICATION_TRANSLATION_CHANGED and is_node_ready():
 		command_status.text = _shown_feedback()
+		_ghost_kind = ""
 
 ## Restart clears every transient Godot-side fact while the bridge reseeds:
 ## selection, control groups, placement, attack-move arming, the armed

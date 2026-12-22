@@ -81,6 +81,7 @@ func _check_language_choice() -> void:
 	_expect(start.atr(start.text) != start.text, "START did not change with the language")
 	# A restart reads the saved choice; a smoke or e2e launch stays English.
 	await _check_status_follows_picker(picker)
+	await _check_range_label_follows_picker(picker)
 	I18n.choose("ja")
 	TranslationServer.set_locale("en")
 	I18n.apply_startup_locale(true)
@@ -99,6 +100,18 @@ func _check_status_follows_picker(picker: Node) -> void:
 	_expect(status.text == I18n.t("Ready"), "the status plate is not in Japanese: %s" % status.text)
 	await _click(picker.get_node("zh_TW"))
 	_expect(status.text == I18n.t("Ready"), "the status plate kept the old language: %s" % status.text)
+
+## The placement ghost builds its range label once per building kind, so a
+## language change has to rebuild it.
+func _check_range_label_follows_picker(picker: Node) -> void:
+	await _click(picker.get_node("en"))
+	_main.call("_configure_ghost", "GunTurret")
+	var label := _main.get_node("PlacementPreview/Body/RangeLabel") as Label3D
+	var distance := label.text.trim_prefix("Range ")
+	await _click(picker.get_node("ja"))
+	_main.call("_configure_ghost", "GunTurret")
+	_expect(label.text == I18n.t("Range %s") % distance,
+		"the range label kept the old language: %s" % label.text)
 
 func _walk() -> void:
 	await _screen("start")
