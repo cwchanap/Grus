@@ -22,6 +22,7 @@ const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
 const StoryIntro := preload("res://scripts/story_intro.gd")
 const UnitView := preload("res://scripts/unit_view.gd")
 const CombatFxScript := preload("res://scripts/combat_fx.gd")
+const LostGatesScript := preload("res://scripts/lost_gates.gd")
 
 ## HPA-1108 exact cue inventory: cue id -> [ogg resource path, voice count,
 ## stream loop]. Combat one-shots take two voices; everything else is one.
@@ -613,10 +614,6 @@ func _lost_gate_sprite_error(root: Node3D, cells: PackedInt32Array) -> String:
 		var texture_path := sprite.texture.resource_path if sprite.texture != null else ""
 		if not texture_path.ends_with("painted/gate_destroyed.png"):
 			return "lost Gate sprite %s carries %s" % [sprite.name, texture_path]
-		if not sprite.no_depth_test or sprite.render_priority <= 0 \
-				or sprite.alpha_cut != SpriteBase3D.ALPHA_CUT_DISABLED:
-			return "lost Gate sprite %s is not drawn above world units: no_depth_test=%s priority=%d alpha_cut=%d" % [
-				sprite.name, sprite.no_depth_test, sprite.render_priority, sprite.alpha_cut]
 		var holder := sprite.get_parent() as Node3D
 		if holder == null:
 			return "lost Gate sprite %s has no cell holder" % sprite.name
@@ -633,6 +630,99 @@ func _lost_gate_sprite_error(root: Node3D, cells: PackedInt32Array) -> String:
 		var cell := Vector2i(cells[index], cells[index + 1])
 		if not seen.has(cell):
 			return "lost Gate cell %s has no gate_destroyed sprite" % str(cell)
+	return ""
+
+func _cell_state(snap: Dictionary, cell: Vector2i) -> int:
+	var width := int(snap.get("width", 0))
+	var height := int(snap.get("height", 0))
+	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
+	if width <= 0 or height <= 0 or cell.x < 0 or cell.y < 0 \
+			or cell.x >= width or cell.y >= height or states.size() < width * height:
+		return -1
+	return states[cell.y * width + cell.x]
+
+## HPA-1108 fog/phase presentation contract for LostGates: normal
+## depth-tested rendering during play (hidden while unexplored), and the
+## above-units overlay only in Result for a currently Visible cell. The
+## pure mapping is checked for every fog state x phase first, then every
+## live listed cell is matched against the live snapshot and phase.
+func _lost_gate_presentation_error(root: Node3D, cells: PackedInt32Array,
+		phase: String, snap: Dictionary) -> String:
+	var expected_modes := [
+		[0, false, LostGatesScript.MODE_HIDDEN],
+		[1, false, LostGatesScript.MODE_NORMAL],
+		[2, false, LostGatesScript.MODE_NORMAL],
+		[0, true, LostGatesScript.MODE_HIDDEN],
+		[1, true, LostGatesScript.MODE_HIDDEN],
+		[2, true, LostGatesScript.MODE_OVERLAY],
+	]
+	for spec in expected_modes:
+		var state := int(spec[0])
+		var result_phase := bool(spec[1])
+		var expected := str(spec[2])
+		var actual: String = LostGatesScript.presentation_for(state, result_phase)
+		if actual != expected:
+			return "lost-Gate fog mapping state=%d result=%s is %s, expected %s" % [
+				state, result_phase, actual, expected]
+		# Drive the same cell-application seam the live _process uses across
+		# every fog/phase transition (unexplored, explored-not-visible,
+		# visible; Playing vs Result) on a probe holder.
+		var probe_holder := Node3D.new()
+		var probe_sprite := Sprite3D.new()
+		probe_holder.add_child(probe_sprite)
+		LostGatesScript.apply_cell(probe_holder, probe_sprite, state, result_phase)
+		var probe_visible := probe_holder.visible
+		if probe_visible != (expected != LostGatesScript.MODE_HIDDEN):
+			probe_holder.free()
+			return "lost-Gate transition state=%d result=%s visibility=%s, expected %s" % [
+				state, result_phase, probe_visible, expected]
+		if expected == LostGatesScript.MODE_NORMAL \
+				and (probe_sprite.no_depth_test or probe_sprite.render_priority != 0 \
+					or probe_sprite.alpha_cut != SpriteBase3D.ALPHA_CUT_OPAQUE_PREPASS):
+			probe_holder.free()
+			return "lost-Gate transition state=%d result=%s lacks normal depth-tested art" % [
+				state, result_phase]
+		if expected == LostGatesScript.MODE_OVERLAY \
+				and (not probe_sprite.no_depth_test or probe_sprite.render_priority <= 0 \
+					or probe_sprite.alpha_cut != SpriteBase3D.ALPHA_CUT_DISABLED):
+			probe_holder.free()
+			return "lost-Gate transition state=%d result=%s lacks the above-units overlay" % [
+				state, result_phase]
+		if expected == LostGatesScript.MODE_HIDDEN \
+				and (probe_sprite.no_depth_test or probe_sprite.render_priority > 0):
+			probe_holder.free()
+			return "lost-Gate transition state=%d result=%s kept the overlay on a hidden cell" % [
+				state, result_phase]
+		probe_holder.free()
+	var result_phase := phase == "Result"
+	for index in range(0, cells.size() - 1, 2):
+		var cell := Vector2i(cells[index], cells[index + 1])
+		var holder := root.get_node_or_null("LostGate_%d_%d" % [cell.x, cell.y]) as Node3D
+		if holder == null:
+			return "lost Gate cell %s has no holder" % str(cell)
+		var sprite := holder.get_node_or_null("Sprite") as Sprite3D
+		if sprite == null:
+			return "lost Gate cell %s has no Sprite" % str(cell)
+		var state := _cell_state(snap, cell)
+		var expected: String = LostGatesScript.presentation_for(state, result_phase)
+		var visible := holder.is_visible_in_tree()
+		if visible != (expected != LostGatesScript.MODE_HIDDEN):
+			return "lost Gate cell %s state=%d phase=%s visibility=%s, expected %s" % [
+				str(cell), state, phase, visible, expected]
+		if expected == LostGatesScript.MODE_NORMAL:
+			if sprite.alpha_cut != SpriteBase3D.ALPHA_CUT_OPAQUE_PREPASS \
+					or sprite.no_depth_test or sprite.render_priority != 0 \
+					or not sprite.modulate.is_equal_approx(Color.WHITE):
+				return "lost Gate cell %s is not depth-tested normal art: alpha_cut=%d no_depth=%s priority=%d modulate=%s" % [
+					str(cell), sprite.alpha_cut, sprite.no_depth_test,
+					sprite.render_priority, sprite.modulate]
+		elif expected == LostGatesScript.MODE_OVERLAY:
+			if sprite.alpha_cut != SpriteBase3D.ALPHA_CUT_DISABLED \
+					or not sprite.no_depth_test or sprite.render_priority <= 0:
+				return "lost Gate cell %s lacks the Result overlay presentation: alpha_cut=%d no_depth=%s priority=%d" % [
+					str(cell), sprite.alpha_cut, sprite.no_depth_test, sprite.render_priority]
+		elif sprite.no_depth_test or sprite.render_priority > 0:
+			return "hidden lost Gate cell %s still carries the above-units overlay" % str(cell)
 	return ""
 
 ## HPA-1108 lost-Gate acceptance capture at the Defeat frame: the destroyed
@@ -727,7 +817,7 @@ func _capture_lost_gate_defeat() -> bool:
 		if cell.x < 0 or cell.y < 0 or cell.x >= width or cell.y >= height:
 			continue
 		var state := states[cell.y * width + cell.x]
-		if state <= 0:
+		if state != 2:
 			continue
 		var holder := _main.get_node_or_null(
 			"Battlefield/LostGates/LostGate_%d_%d" % [cell.x, cell.y]) as Node3D
@@ -763,7 +853,7 @@ func _capture_lost_gate_defeat() -> bool:
 			best_state = state
 			best_nearest = nearest
 	if gate_cell.x < 0 or candidate_count == 0:
-		_fail("lost-Gate capture found no explored/visible lost Gate among %s" % [lost_cells])
+		_fail("lost-Gate capture found no Visible lost Gate among %s" % [lost_cells])
 		return false
 	var gate_world := Vector3(float(gate_cell.x) + 0.5, 0.0, float(gate_cell.y) + 0.5)
 	# The Result banner owns the center cloth and the bottom bar; the left
@@ -797,6 +887,8 @@ func _capture_lost_gate_defeat() -> bool:
 				break
 		if not listed:
 			return "lost-Gate capture lost its listed lost Gate cell %s" % gate_cell
+		if _cell_state(GrusBridge.visibility_snapshot(), gate_cell) != 2:
+			return "lost-Gate capture cell %s is no longer Visible for the Result overlay" % gate_cell
 		var holder := _main.get_node_or_null(
 			"Battlefield/LostGates/LostGate_%d_%d" % [gate_cell.x, gate_cell.y]) as Node3D
 		if holder == null or not holder.is_visible_in_tree():
@@ -3184,14 +3276,21 @@ func _run() -> void:
 		_fail("battlefield has no LostGates node")
 		return
 	var lost_error := _lost_gate_sprite_error(lost_gates_root, lost_cells)
+	var presentation_error := ""
 	for _frame in range(60):
-		if lost_error.is_empty():
+		lost_cells = GrusBridge.lost_gate_cells()
+		lost_error = _lost_gate_sprite_error(lost_gates_root, lost_cells)
+		var phase := str(GrusBridge.session_snapshot().get("phase", ""))
+		presentation_error = _lost_gate_presentation_error(
+			lost_gates_root, lost_cells, phase, GrusBridge.visibility_snapshot())
+		if lost_error.is_empty() and presentation_error.is_empty():
 			break
 		await get_tree().physics_frame
-		var current_cells: PackedInt32Array = GrusBridge.lost_gate_cells()
-		lost_error = _lost_gate_sprite_error(lost_gates_root, current_cells)
 	if not lost_error.is_empty():
 		_fail(lost_error)
+		return
+	if not presentation_error.is_empty():
+		_fail(presentation_error)
 		return
 	# HPA-1108 lost-Gate acceptance capture at the Defeat frame: the broken
 	# Gate sprite beside the Result overlay at the default zoom. Opt-in and

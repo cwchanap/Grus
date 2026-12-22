@@ -189,6 +189,7 @@ func _ready() -> void:
 	for button in [_city_button, _defense_button]:
 		button.add_theme_constant_override("icon_max_width", 32)
 	_build_order_tiles()
+	_watch_tile_tooltips()
 	_build_queue_sockets()
 	wave_clock.texture = HudHelpers.icon_for_kind("status", "WaveCountdown")
 	_build_glow_textures()
@@ -334,6 +335,47 @@ func _style_story_button() -> void:
 		+ '<path d="M3 2l11 6-11 6z" fill="#38d3e6"/></svg>')
 	story_button.icon = ImageTexture.create_from_image(mark)
 	story_button.text = "STORY"
+
+## The engine adds each embedded tooltip PopupPanel as a child of the
+## hovered Control. Build/training tiles sit along the bottom edge, so place
+## any tile tooltip just above its row (left-aligned with the tile and clamped
+## inside the viewport) for every pointer position; the authored tooltip_text
+## and TooltipPanel theme still supply the text and plate.
+func _watch_tile_tooltips() -> void:
+	for grid in [_build_grid, _train_grid]:
+		for node in grid.get_children():
+			var button := node as Button
+			if button != null:
+				button.child_entered_tree.connect(_on_tile_child_entered)
+
+func _on_tile_child_entered(child: Node) -> void:
+	if child is PopupPanel:
+		call_deferred("_place_tile_tooltips")
+
+func _process(_delta: float) -> void:
+	_place_tile_tooltips()
+
+func _place_tile_tooltips() -> void:
+	var viewport_width := get_viewport().get_visible_rect().size.x
+	for grid in [_build_grid, _train_grid]:
+		if not grid.is_visible_in_tree():
+			continue
+		var row_top := (grid as Control).get_global_rect().position.y
+		for node in grid.get_children():
+			var button := node as Button
+			if button == null or not button.is_visible_in_tree():
+				continue
+			for child in button.get_children():
+				var popup := child as PopupPanel
+				if popup == null or not popup.visible:
+					continue
+				var tile_rect := button.get_global_rect()
+				var maximum_x := maxf(8.0, viewport_width - float(popup.size.x) - 8.0)
+				var target := Vector2i(
+					roundi(clampf(tile_rect.position.x, 8.0, maximum_x)),
+					roundi(maxf(8.0, row_top - float(popup.size.y) - 8.0)))
+				if popup.position != target:
+					popup.position = target
 
 func _build_order_tiles() -> void:
 	for button in _order_grid.get_children():
