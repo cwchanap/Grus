@@ -266,10 +266,25 @@ fn is_developer_message(before: &str) -> bool {
         .iter()
         .any(|call| {
             before.rfind(call).is_some_and(|at| {
-                let inside = &before[at + call.len()..];
-                inside.matches('(').count() >= inside.matches(')').count()
+                // Still open only if the depth never returns to zero.
+                let mut depth = 1;
+                before[at + call.len()..].chars().all(|c| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth > 0
+                })
             })
         })
+}
+
+#[test]
+fn developer_exemption_ends_with_the_call() {
+    assert!(is_developer_message("assert(size > zero(), "));
+    assert!(is_developer_message("push_error(\n\t\"a\" + "));
+    assert!(!is_developer_message("assert(a)\n\tparts.append("));
 }
 
 /// Whether `before` ends in a call to `name(`, not to a longer identifier.
@@ -414,7 +429,7 @@ fn every_script_text_has_a_row() {
             if !needs_row(&literal.value) {
                 continue;
             }
-            let developer_only = literal.value.contains("res://")
+            let developer_only = literal.value.starts_with("res://")
                 || literal.line.contains(".name = ")
                 || is_developer_message(&literal.before);
             let formatted = literal.after.starts_with('%') || literal.after.starts_with(".format(");
