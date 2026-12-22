@@ -2241,8 +2241,11 @@ func _capture_hpa1108_board_b(camera: Camera3D, revision: int,
 	var turret_entry: Dictionary = (GrusBridge.catalogue_snapshot().get("buildings", {}) as Dictionary) \
 		.get("GunTurret", {})
 	var turret_range := float(turret_entry.get("range", 0.0))
-	if turret_range <= 0.0:
-		_fail("board B: catalogue exposes no Gun Turret range")
+	var turret_half := Vector2(
+		float(turret_entry.get("width", 0.0)) * 0.5,
+		float(turret_entry.get("height", 0.0)) * 0.5)
+	if turret_range <= 0.0 or turret_half.x <= 0.0 or turret_half.y <= 0.0:
+		_fail("board B: catalogue exposes no Gun Turret range or footprint")
 		return false
 	var anchor := Vector2i(-1, -1)
 	for ring in range(2, 12):
@@ -2347,10 +2350,11 @@ func _capture_hpa1108_board_b(camera: Camera3D, revision: int,
 		if camera.is_position_behind(gate_world) \
 				or not viewport_rect.has_point(camera.unproject_position(gate_world)):
 			return "board B North Gate is not in frame at %s" % camera.unproject_position(gate_world)
-		for ring_point in [ring_centre, ring_centre + Vector3(turret_range, 0.0, 0.0),
-				ring_centre + Vector3(-turret_range, 0.0, 0.0),
-				ring_centre + Vector3(0.0, 0.0, turret_range),
-				ring_centre + Vector3(0.0, 0.0, -turret_range)]:
+		for ring_point in [ring_centre,
+				ring_centre + Vector3(turret_half.x + turret_range, 0.0, 0.0),
+				ring_centre + Vector3(-turret_half.x - turret_range, 0.0, 0.0),
+				ring_centre + Vector3(0.0, 0.0, turret_half.y + turret_range),
+				ring_centre + Vector3(0.0, 0.0, -turret_half.y - turret_range)]:
 			if camera.is_position_behind(ring_point) \
 					or not viewport_rect.has_point(camera.unproject_position(ring_point)):
 				return "board B range ring point %s leaves the frame" % ring_point
@@ -11218,44 +11222,74 @@ func _run() -> void:
 		return
 	var ring_mesh := ghost_ring.mesh as QuadMesh
 	var ring_material := ghost_ring.material_override as ShaderMaterial
-	var ring_unit_radius := 0.0
+	var ring_footprint_half := Vector2.ZERO
+	var ring_quad_half := Vector2.ZERO
+	var ring_shader_range := 0.0
 	var ring_thickness := 0.0
 	var ring_dashes := 0.0
 	var ring_color := Color.WHITE
 	if ring_material != null:
-		var raw_radius = ring_material.get_shader_parameter("radius")
+		var raw_footprint_half = ring_material.get_shader_parameter("footprint_half")
+		var raw_quad_half = ring_material.get_shader_parameter("quad_half")
+		var raw_range = ring_material.get_shader_parameter("range")
 		var raw_thickness = ring_material.get_shader_parameter("thickness")
 		var raw_dashes = ring_material.get_shader_parameter("dashes")
 		var raw_color = ring_material.get_shader_parameter("ring_color")
-		if raw_radius is float or raw_radius is int:
-			ring_unit_radius = float(raw_radius)
+		if raw_footprint_half is Vector2:
+			ring_footprint_half = raw_footprint_half
+		if raw_quad_half is Vector2:
+			ring_quad_half = raw_quad_half
+		if raw_range is float or raw_range is int:
+			ring_shader_range = float(raw_range)
 		if raw_thickness is float or raw_thickness is int:
 			ring_thickness = float(raw_thickness)
 		if raw_dashes is float or raw_dashes is int:
 			ring_dashes = float(raw_dashes)
 		if raw_color is Color:
 			ring_color = raw_color
-	var ring_radius := 0.0
+	var ring_mesh_quad_half := Vector2.ZERO
 	if ring_mesh != null:
-		ring_radius = ring_mesh.size.x * 0.5 * ghost_ring.scale.x * ring_unit_radius
+		ring_mesh_quad_half = Vector2(
+			ring_mesh.size.x * 0.5 * ghost_ring.scale.x,
+			ring_mesh.size.y * 0.5 * ghost_ring.scale.z)
+	var expected_footprint_half := Vector2(
+		float(turret_entry.get("width", 0.0)) * 0.5,
+		float(turret_entry.get("height", 0.0)) * 0.5)
+	# The combat metric clamps the target point to the building rectangle;
+	# express that same closest-point calculation around the footprint centre.
+	var rectangle_distance := func(point: Vector2) -> float:
+		var closest := Vector2(
+			clampf(point.x, -expected_footprint_half.x, expected_footprint_half.x),
+			clampf(point.y, -expected_footprint_half.y, expected_footprint_half.y))
+		return closest.distance_to(point)
+	var axial_point := Vector2(expected_footprint_half.x + expected_range, 0.0)
+	var diagonal_point := expected_footprint_half + Vector2(1.0, 1.0).normalized() * expected_range
+	var axial_distance := float(rectangle_distance.call(axial_point))
+	var diagonal_distance := float(rectangle_distance.call(diagonal_point))
 	if ring_mesh == null or ring_mesh.orientation != PlaneMesh.FACE_Y \
 			or ring_material == null \
-			or ring_unit_radius <= 0.0 or ring_thickness <= 0.0 \
-			or ring_thickness > 0.01 or ring_dashes < 60.0 \
+			or ring_shader_range <= 0.0 or not is_equal_approx(ring_shader_range, expected_range) \
+			or not ring_footprint_half.is_equal_approx(expected_footprint_half) \
+			or not ring_mesh_quad_half.is_equal_approx(ring_quad_half) \
+			or axial_point.x > ring_quad_half.x + 0.001 \
+			or diagonal_point.x > ring_quad_half.x + 0.001 \
+			or diagonal_point.y > ring_quad_half.y + 0.001 \
+			or absf(axial_distance - expected_range) > 0.001 \
+			or absf(diagonal_distance - expected_range) > 0.001 \
+			or ring_thickness <= 0.0 or ring_thickness > 0.06 or ring_dashes < 60.0 \
 			or ring_color.g <= ring_color.r + 0.2 or ring_color.g <= ring_color.b + 0.2 \
 			or ring_color.a < 0.5 \
-			or ring_unit_radius + ring_thickness > 1.0 + 0.0001 \
 			or not ghost_ring.visible \
-			or not is_equal_approx(ring_radius, expected_range) \
 			or not ghost_range_label.visible or ghost_range_label.text != "Range 8" \
 			or not ghost_range_chip.is_visible_in_tree() or ghost_range_chip.texture == null \
 			or not ghost_range_chip.billboard or not ghost_range_chip.no_depth_test \
 			or not ghost_range_label.billboard or not ghost_range_label.no_depth_test \
 			or ghost_range_chip.render_priority >= ghost_range_label.render_priority \
 			or ghost_range_label.position.distance_to(ghost_range_chip.position) > 0.01:
-		_fail("ghost range ring is not the fine green 8-cell ring with a Range 8 chip: radius=%f unit=%f thickness=%f dashes=%f color=%s label=%s chip=%s priority=%d/%d" % [
-			ring_radius, ring_unit_radius, ring_thickness, ring_dashes, ring_color,
-			ghost_range_label.text, ghost_range_chip.texture != null,
+		_fail("ghost range ring is not the fine green footprint-distance ring with a Range 8 chip: half=%s/%s quad=%s/%s range=%f axial=%f diagonal=%f thickness=%f dashes=%f color=%s label=%s chip=%s priority=%d/%d" % [
+			ring_footprint_half, expected_footprint_half, ring_quad_half, ring_mesh_quad_half,
+			ring_shader_range, axial_distance, diagonal_distance, ring_thickness, ring_dashes,
+			ring_color, ghost_range_label.text, ghost_range_chip.texture != null,
 			ghost_range_chip.render_priority, ghost_range_label.render_priority])
 		return
 	if ghost_material.render_priority <= 0 or ghost_sprite.render_priority <= 0 \

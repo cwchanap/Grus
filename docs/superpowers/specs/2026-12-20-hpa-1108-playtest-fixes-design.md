@@ -146,9 +146,9 @@ Gameplay data still flows from Bevy to Godot. Everything below is presentation, 
 
 - `PlacementPreview` becomes a Node3D. Its `Footprint` child is a flat `MeshInstance3D` quad at y = 0.02 with the existing green or red `material_override`. The controller's `_preview_box` points at this child, so smokes that read `_preview_box.material_override` keep working.
 - It also holds a `Sprite3D` with the kind's painted texture at 60% alpha. Walls and Gates use their horizontal sprite.
-- For kinds whose catalogue entry has `range`, it adds a range ring: a ground quad with a small dashed-circle shader, centred on the footprint centre (where the sim measures range), with radius = `range` cells. A `Label3D` chip reads "Range N".
+- For kinds whose catalogue entry has `range`, it adds a range ring: a ground quad with a small dashed rounded-rectangle shader, centred on the footprint centre, whose boundary is `range` cells from the nearest footprint edge or corner (the sim's combat range metric). A `Label3D` chip reads "Range N".
 - The sprite layout comes from a new static `BuildingView.layout_painted_sprite(sprite, width, depth, pitch)`, extracted from `_apply_painted_sprite_layout`. The ghost, building views, lost-Gate marks and ruins all use it.
-- The controller caches catalogue building ranges.
+- The controller caches catalogue building range and footprint rows.
 
 **Status plate**
 

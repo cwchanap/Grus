@@ -40,8 +40,7 @@ orientation = 1
 render_priority = 1
 shader = ExtResource("21_range_ring")
 shader_parameter/ring_color = Color(0.451, 0.898, 0.561, 0.9)
-shader_parameter/radius = 0.94
-shader_parameter/thickness = 0.0045
+shader_parameter/thickness = 0.04
 shader_parameter/dashes = 90.0
 
 [sub_resource type="StyleBoxFlat" id="StyleBoxFlat_command_status"]
