@@ -385,8 +385,10 @@ static func layout_painted_sprite(sprite: Sprite3D, width: float, depth: float, 
 ## use `painted/<snake>.png`; Wall and Gate select their directional sheet by
 ## `shape` ("horizontal", "vertical" or "corner"); unknown kinds return "".
 static func painted_texture_path(kind: String, shape: String = "horizontal") -> String:
-	if kind == "Wall" or kind == "Gate":
-		return "res://assets/structures/painted/%s_%s.png" % [kind.to_snake_case(), shape]
+	if SHAPED_PAINTED.has(kind):
+		var sheets: Dictionary = SHAPED_PAINTED[kind]
+		var resolved := shape if sheets.has(shape) else "horizontal"
+		return "res://assets/structures/painted/%s_%s.png" % [kind.to_snake_case(), resolved]
 	if PAINTED.has(kind):
 		return "res://assets/structures/painted/%s.png" % kind.to_snake_case()
 	return ""
