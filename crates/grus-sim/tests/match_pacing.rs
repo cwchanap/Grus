@@ -79,6 +79,14 @@ fn safe_sources(fixture: &MapFixture, kind: ResourceKind) -> Vec<ResourceId> {
         .collect()
 }
 
+/// Wave-16 launch evidence captured on the exact crossing tick: the session
+/// phase and the completed Labs (level, kind) at that point in the journey.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Wave16Checkpoint {
+    playing: bool,
+    completed_labs: Vec<(u32, RoomKind)>,
+}
+
 struct ScriptedRun {
     policy: Policy,
     fixture: MapFixture,
@@ -104,7 +112,7 @@ struct ScriptedRun {
     restored_gate_hp: u64,
     above_scrap_ticks: u64,
     max_above_scrap_ticks: u64,
-    playing_at_wave_16_launch: Option<bool>,
+    wave_16_launch: Option<Wave16Checkpoint>,
 }
 
 impl ScriptedRun {
@@ -209,7 +217,7 @@ impl ScriptedRun {
             restored_gate_hp: 0,
             above_scrap_ticks: 0,
             max_above_scrap_ticks: 0,
-            playing_at_wave_16_launch: None,
+            wave_16_launch: None,
         }
     }
 
@@ -221,12 +229,17 @@ impl ScriptedRun {
         self.world.resource::<Underground>().clone()
     }
 
-    fn completed_labs(&self) -> usize {
+    fn completed_lab_levels(&self) -> Vec<(u32, RoomKind)> {
         self.world
             .resource::<Underground>()
             .completed_rooms()
             .filter(|(_, room)| room.kind == RoomKind::Lab)
-            .count()
+            .map(|(level, room)| (level, room.kind))
+            .collect()
+    }
+
+    fn completed_labs(&self) -> usize {
+        self.completed_lab_levels().len()
     }
 
     fn l3_labs_placed(&self) -> usize {
@@ -965,11 +978,14 @@ impl ScriptedRun {
         let phase_after = active_phase(&self.world);
         let wave_after = self.world.resource::<WaveState>().next_wave;
         self.measure_repair(&health_before);
-        if self.playing_at_wave_16_launch.is_none()
+        if self.wave_16_launch.is_none()
             && wave_before <= REQUIRED_PLAYING_WAVE
             && wave_after > REQUIRED_PLAYING_WAVE
         {
-            self.playing_at_wave_16_launch = Some(phase_after == MatchPhase::Playing);
+            self.wave_16_launch = Some(Wave16Checkpoint {
+                playing: phase_after == MatchPhase::Playing,
+                completed_labs: self.completed_lab_levels(),
+            });
         }
         self.scripted_after_tick(wave_before, wave_after, phase_after);
         self.assert_repair_builders_confined(&repair_before);
@@ -1086,18 +1102,33 @@ fn three_lab_casual_reaches_late_waves() {
         run.t
     );
 
-    assert_eq!(
-        run.playing_at_wave_16_launch,
-        Some(true),
+    let wave_16 = run
+        .wave_16_launch
+        .as_ref()
+        .expect("the casual journey never crossed the launch of wave 16");
+    assert!(
+        wave_16.playing,
         "the session must be Playing on the tick wave 16 launches"
     );
-    let completed_labs: Vec<(u32, RoomKind)> = run
-        .world
-        .resource::<Underground>()
-        .completed_rooms()
-        .filter(|(_, room)| room.kind == RoomKind::Lab)
-        .map(|(level, room)| (level, room.kind))
-        .collect();
+    assert_eq!(
+        wave_16.completed_labs.len(),
+        3,
+        "wave 16 must launch with exactly three completed Labs, got {:?}",
+        wave_16.completed_labs
+    );
+    assert!(
+        wave_16
+            .completed_labs
+            .iter()
+            .all(|(level, kind)| *level == 3 && *kind == RoomKind::Lab),
+        "all three Labs completed by wave 16 must be on L3, got {:?}",
+        wave_16.completed_labs
+    );
+    eprintln!(
+        "casual wave-16 checkpoint: playing={} completed_labs={:?}",
+        wave_16.playing, wave_16.completed_labs
+    );
+    let completed_labs = run.completed_lab_levels();
     assert_eq!(
         completed_labs.len(),
         3,

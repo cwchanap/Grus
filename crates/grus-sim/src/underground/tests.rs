@@ -1021,8 +1021,8 @@ fn match_clear_then_reseed_returns_a_populated_underground_to_default() {
 /// The checkpoint-3 proof journey: three paid digs reach L3 through the
 /// canonical tick, a paid Geothermal Tap and Lab complete there, and the
 /// authoritative heat snapshot and research rate carry their combined
-/// effects (+15 supply, +1 point/s); the shared match clear + reseed then
-/// returns everything to the seeded default.
+/// effects (+15 supply, +1.35 points/s — the L3 Lab rate); the shared match
+/// clear + reseed then returns everything to the seeded default.
 #[test]
 fn paid_journey_to_l3_tap_and_lab_through_the_canonical_tick() {
     let (mut world, mut map) = battlefield();
