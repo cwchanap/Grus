@@ -30,12 +30,14 @@ orientation = 1
 resource_local_to_scene = true
 transparency = 1
 albedo_color = Color(0.3, 0.85, 0.3, 0.4)
+render_priority = 1
 
 [sub_resource type="QuadMesh" id="QuadMesh_range_ring"]
 size = Vector2(2, 2)
 orientation = 1
 
 [sub_resource type="ShaderMaterial" id="ShaderMaterial_range_ring"]
+render_priority = 1
 shader = ExtResource("21_range_ring")
 shader_parameter/ring_color = Color(0.451, 0.898, 0.561, 0.9)
 shader_parameter/radius = 0.94
@@ -175,6 +177,7 @@ modulate = Color(1, 1, 1, 0.6)
 billboard = 0
 shaded = false
 alpha_cut = 0
+render_priority = 1
 
 [node name="RangeRing" type="MeshInstance3D" parent="PlacementPreview/Body"]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.03, 0)
