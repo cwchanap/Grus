@@ -5696,8 +5696,9 @@ fn idle_sweep_makes_no_path_searches_for_full_or_unavailable_work() {
         GridPos::new(40, 40),
     );
     let full_slots = Footprint::new(GridPos::new(40, 40), 1, 1).perimeter_cells();
+    let mut staffed = Vec::new();
     for (index, id) in [2u32, 3, 4, 5].into_iter().enumerate() {
-        spawn_test_worker(
+        staffed.push(spawn_test_worker(
             &mut world,
             id,
             Vec2::new(10.5 + index as f32, 12.5),
@@ -5706,7 +5707,7 @@ fn idle_sweep_makes_no_path_searches_for_full_or_unavailable_work() {
                 slot: full_slots[index],
                 resume: None,
             },
-        );
+        ));
     }
     let idle = spawn_test_worker(&mut world, 6, Vec2::new(20.5, 20.5), WorkerTask::Idle);
     let base = map.path_call_count();
@@ -5770,6 +5771,13 @@ fn idle_sweep_makes_no_path_searches_for_full_or_unavailable_work() {
     world.entity_mut(idle).insert(WorkerTask::Gathering {
         source: ResourceId(9),
     });
+    // Completing the Wall released its en-route builders to Idle; park them
+    // as well so the sweep has no eligible worker at all.
+    for entity in staffed {
+        world.entity_mut(entity).insert(WorkerTask::Gathering {
+            source: ResourceId(9),
+        });
+    }
     step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
     assert_eq!(
         map.path_call_count(),
@@ -6953,6 +6961,36 @@ fn repair_staffing_takes_only_idle_workers_not_nearer_gatherers() {
         world.get::<WorkerTask>(idle),
         Some(WorkerTask::ToConstruction { building, .. }) if *building == wall
     ));
+}
+
+#[test]
+fn full_health_repair_releases_en_route_builder_without_progress() {
+    let (mut world, mut map) = repair_test_world(100);
+    let site = open_interior_site(&map);
+    let max = building_spec(BuildingKind::Wall).max_health;
+    let (wall, wall_entity) =
+        spawn_damaged_completed(&mut world, &mut map, BuildingKind::Wall, site, max);
+    let slot = Footprint::new(site, 1, 1).perimeter_cells()[0];
+    let worker_cell = GridPos::new(site.x, site.y + 5);
+    let worker = spawn_test_worker(
+        &mut world,
+        1,
+        map.cell_center(worker_cell),
+        WorkerTask::ToConstruction {
+            building: wall,
+            slot,
+            resume: None,
+        },
+    );
+    assert!(world.get::<RepairProgress>(wall_entity).is_none());
+
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    assert!(
+        assigned_builders(&world, wall).is_empty(),
+        "a full-health repair site must release even without RepairProgress"
+    );
 }
 
 #[test]

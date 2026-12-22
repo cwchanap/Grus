@@ -1390,9 +1390,9 @@ pub(crate) fn step_construction_tick(
             if health.current >= health.max {
                 if world.get::<RepairProgress>(building_entity).is_some() {
                     world.entity_mut(building_entity).remove::<RepairProgress>();
-                    if census.assigned(team, id) > 0 {
-                        finished_repairs.insert(id);
-                    }
+                }
+                if census.assigned(team, id) > 0 {
+                    finished_repairs.insert(id);
                 }
                 continue;
             }
