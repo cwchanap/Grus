@@ -60,6 +60,12 @@ fn repo_dir() -> PathBuf {
 }
 
 /// Minimal RFC 4180 reader: quoted cells, doubled quotes, embedded newlines.
+/// LF line ends: a Windows checkout may have CRLF, and the scanners match on
+/// "\n".
+fn lf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
 fn parse_csv(text: &str) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
@@ -92,7 +98,7 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
 /// `(key, context) -> (ja, zh_TW)`.
 fn translations() -> HashMap<Key, (String, String)> {
     let path = repo_dir().join("godot/i18n/strings.csv");
-    let text = fs::read_to_string(&path).expect("godot/i18n/strings.csv is readable");
+    let text = lf(&fs::read_to_string(&path).expect("godot/i18n/strings.csv is readable"));
     let mut rows = parse_csv(&text).into_iter();
     assert_eq!(
         rows.next().expect("strings.csv has a header"),
@@ -364,7 +370,8 @@ fn production_files(directory: &str, extension: &str) -> Vec<(String, String)> {
         let test_only =
             name.contains("_test.") || name.starts_with("benchmark") || name == "smoke_helpers.gd";
         if path.extension().is_some_and(|found| found == extension) && !test_only {
-            files.push((name, fs::read_to_string(&path).expect("readable source")));
+            let source = fs::read_to_string(&path).expect("readable source");
+            files.push((name, lf(&source)));
         }
     }
     files.sort();
@@ -488,13 +495,13 @@ fn every_script_text_has_a_row() {
 fn every_bridge_sentence_has_a_row() {
     let mut found = Vec::new();
     for (file, source) in [
-        ("lib.rs", include_str!("lib.rs")),
-        ("message.rs", include_str!("message.rs")),
+        ("lib.rs", lf(include_str!("lib.rs"))),
+        ("message.rs", lf(include_str!("message.rs"))),
     ] {
         let production = source
             .split("\n#[cfg(test)]\nmod tests")
             .next()
-            .unwrap_or(source);
+            .unwrap_or(&source);
         for literal in literals(production, "//") {
             if is_call(&literal.before, "Phrase::new") {
                 found.push((file.to_string(), (literal.value, String::new())));
@@ -513,7 +520,8 @@ fn every_bridge_sentence_has_a_row() {
 
     let words = |origin: &str, text: String| (origin.to_string(), (text, String::new()));
     // Its match is exhaustive, so every reject reason's wording is in its body.
-    let reject_text = include_str!("lib.rs")
+    let lib = lf(include_str!("lib.rs"));
+    let reject_text = lib
         .split("\nfn reject_text(")
         .nth(1)
         .and_then(|rest| rest.split("\n}\n").next())

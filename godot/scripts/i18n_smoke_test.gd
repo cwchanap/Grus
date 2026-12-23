@@ -7,6 +7,7 @@ extends Node
 ## every screen. Whether a tooltip fits is only checked by eye, in those.
 
 const I18n := preload("res://scripts/i18n.gd")
+const HudHelpers := preload("res://scripts/hud_helpers.gd")
 const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
 const TEST_VIEWPORT_SIZE := Vector2i(1280, 720)
 ## Latin text that stays in Japanese and Chinese: the title, key names, unit
@@ -292,7 +293,9 @@ func _shown_text(control: Control) -> String:
 	return ""
 
 func _check_english(text: String, where: String) -> void:
-	for found in _english.search_all(text):
+	# The camera keys are named by the active layout, such as ZQSD on AZERTY.
+	var camera_keys := str(HudHelpers.physical_key_hints()["wasd"])
+	for found in _english.search_all(text.replace(camera_keys, "")):
 		if not ALLOWED_ENGLISH.has(found.get_string()):
 			_expect(false, "%s: English left on screen: %s" % [where, text.c_escape()])
 			return
