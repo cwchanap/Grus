@@ -198,8 +198,13 @@ fn literals(source: &str, comment: &str) -> Vec<Literal> {
             continue;
         }
         let c = rest.chars().next().expect("non-empty");
-        // GDScript quotes with ' as well; in Rust that starts a char literal.
-        if c != '"' && !(c == '\'' && comment == "#") {
+        // GDScript quotes with ' as well. In Rust that starts a char literal,
+        // which is skipped so that '"' does not open a string.
+        if c == '\'' && comment == "//" {
+            i += char_literal_len(rest).unwrap_or(1);
+            continue;
+        }
+        if c != '"' && c != '\'' {
             i += c.len_utf8();
             continue;
         }
@@ -235,6 +240,20 @@ fn literals(source: &str, comment: &str) -> Vec<Literal> {
         i += length;
     }
     found
+}
+
+/// The length of the Rust char literal at the start of `rest`, or `None` for a
+/// lifetime, which has no closing quote.
+fn char_literal_len(rest: &str) -> Option<usize> {
+    let mut chars = rest[1..].chars();
+    let first = chars.next()?;
+    if first == '\\' {
+        // Past the escaped character, so '\'' closes on its last quote.
+        chars.next()?;
+        let close = chars.as_str().find('\'')?;
+        return Some(rest.len() - chars.as_str().len() + close + 1);
+    }
+    (chars.next()? == '\'').then(|| 2 + first.len_utf8())
 }
 
 /// Two or more words outside the blanks, and not inline markup such as SVG.
@@ -278,6 +297,16 @@ fn is_developer_message(before: &str) -> bool {
                 })
             })
         })
+}
+
+#[test]
+fn rust_char_literals_do_not_open_strings() {
+    let source = r#"let q = '"'; fn f<'a, 'b>() {} let e = '\''; say("two words");"#;
+    let values: Vec<String> = literals(source, "//")
+        .into_iter()
+        .map(|literal| literal.value)
+        .collect();
+    assert_eq!(values, ["two words"]);
 }
 
 #[test]
@@ -472,11 +501,9 @@ fn every_bridge_sentence_has_a_row() {
             } else if is_call(&literal.before, "Phrase::in_context") {
                 let context = literal
                     .after
-                    .trim_start_matches(',')
-                    .trim_start()
-                    .trim_start_matches('"')
-                    .split('"')
-                    .next()
+                    .strip_prefix(',')
+                    .and_then(|after| after.trim_start().strip_prefix('"'))
+                    .and_then(|after| after.split('"').next())
                     .unwrap_or("");
                 found.push((file.to_string(), (literal.value, context.to_string())));
             }

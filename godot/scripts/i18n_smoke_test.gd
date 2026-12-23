@@ -37,6 +37,8 @@ func _run() -> void:
 	_shot_dir = OS.get_environment("GRUS_I18N_SHOTS")
 	if DisplayServer.get_name() == "headless":
 		_shot_dir = ""
+	if not _shot_dir.is_empty():
+		DirAccess.make_dir_recursive_absolute(_shot_dir)
 	_main = get_node("Main") as Node3D
 	_hud = _main.get_node("HUD") as CanvasLayer
 	await get_tree().process_frame
@@ -183,7 +185,7 @@ func _walk() -> void:
 	GrusBridge.set_sim_speed(1.0)
 	await _wait(0.2)
 	var kinds := _hud.get_node("UndergroundPanel/KindsBox")
-	await _click(kinds.get_child(0))
+	await _click(kinds.get_child(1))  # Greenhouse, a room that produces a resource
 	await _screen("underground_armed")
 	await _click(_hud.get_node("UndergroundPanel/ScrollContainer/LevelsBox").get_child(0).get_child(1))
 	await _wait(0.5)
@@ -196,6 +198,9 @@ func _walk() -> void:
 	GrusBridge.set_sim_speed(1.0)
 	await _wait(0.2)
 	await _screen("underground_room")
+	var room := _hud.get_node("UndergroundPanel/ScrollContainer/LevelsBox").get_child(0).get_child(1) as Button
+	_expect(room.tooltip_text.contains(I18n.t("Food")),
+		"%s: the room tooltip does not name its resource: %s" % [_language, room.tooltip_text])
 	await _key(KEY_ESCAPE)
 
 	# The longest wave, alert and research readouts, drawn straight into the HUD.
@@ -258,7 +263,7 @@ func _check(node: Node, screen: String) -> void:
 				_check_english(text, where)
 			# A screen reader reads an inline icon's alt text.
 			if control is RichTextLabel:
-				for found in _alt.search_all((control as RichTextLabel).text):
+				for found in _alt.search_all(control.atr((control as RichTextLabel).text)):
 					_check_english(found.get_string(1), where)
 		# A long word widens its container and can push the row off the card
 		# with no single control cut off, so containers are measured too.
@@ -362,8 +367,9 @@ func _shot(screen: String) -> void:
 	if _shot_dir.is_empty():
 		return
 	await RenderingServer.frame_post_draw
-	get_viewport().get_texture().get_image().save_png(
-		"%s/%s_%s.png" % [_shot_dir, screen, _language])
+	var path := "%s/%s_%s.png" % [_shot_dir, screen, _language]
+	var error := get_viewport().get_texture().get_image().save_png(path)
+	_expect(error == OK, "cannot save %s: %s" % [path, error_string(error)])
 
 func _first_visible(grid: Node) -> Control:
 	for child in grid.get_children():

@@ -2693,11 +2693,15 @@ fn format_placement_reject(
     anchor: GridPos,
     reason: RejectReason,
 ) -> Message {
-    let why = match blocking_building_name(world, kind, anchor) {
-        Some(blocker) if reason == RejectReason::Occupied => {
+    // The lookup walks every building, and hovering a preview runs this.
+    let blocker = (reason == RejectReason::Occupied)
+        .then(|| blocking_building_name(world, kind, anchor))
+        .flatten();
+    let why = match blocker {
+        Some(blocker) => {
             Phrase::new("the {building} is in the way").term("building", Phrase::new(blocker))
         }
-        _ => reject_phrase(reason),
+        None => reject_phrase(reason),
     };
     Phrase::new("Can't build there: {reason}")
         .term("reason", why)
