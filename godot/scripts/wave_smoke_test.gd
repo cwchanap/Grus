@@ -7,53 +7,20 @@ const STAGE5_ALIEN_KINDS := ["Swarmer", "Spitter", "Brute", "Behemoth"]
 const UNIT_MODEL_KINDS := ["Worker", "Guard", "Rifleman"] + STAGE5_ALIEN_KINDS
 const UNIT_VIEW_SCENE := preload("res://scenes/unit_view.tscn")
 const BuildingView := preload("res://scripts/building_view.gd")
+const HudStyle := preload("res://scripts/hud/hud_style.gd")
+const WaveMedal := preload("res://scripts/hud/wave_medal.gd")
+const DIRECTIONS := ["North", "East", "South", "West"]
 
 var _stage5_passed := false
-var _wave_ring: Control
+var _wave: WaveMedal
 var _incoming_glow: Control
-
-func _visible_text(control: Control) -> String:
-	if control is RichTextLabel:
-		return (control as RichTextLabel).get_parsed_text()
-	return str(control.get("text"))
-
-func _rich_text_has_icon(control: Control, resource_path: String) -> bool:
-	return control is RichTextLabel and (control as RichTextLabel).text.contains(resource_path)
 
 func _ring_matches(snapshot: Dictionary) -> bool:
 	var total := float(snapshot.get("timer_total_seconds", 0.0))
 	if total <= 0.0:
 		return false
 	var expected := clampf(float(snapshot.get("seconds_remaining", 0.0)) / total, 0.0, 1.0)
-	return absf(float(_wave_ring.ring_ratio) - expected) <= 0.05
-
-func _glow_visibility() -> Dictionary:
-	var result := {}
-	for direction in ["North", "East", "South", "West"]:
-		result[direction] = (_incoming_glow.get_node(direction) as Control).visible
-	return result
-
-func _wave_hud_fits(control: Control) -> bool:
-	var rect := control.get_global_rect()
-	var content_size := control.get_minimum_size()
-	if control is RichTextLabel:
-		var rich_label := control as RichTextLabel
-		content_size = Vector2(rich_label.get_content_width(), rich_label.get_content_height())
-		if rich_label.get_visible_line_count() != rich_label.get_line_count():
-			return false
-	rect.size = rect.size.max(content_size)
-	return Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size).encloses(rect)
-
-## The compact card is narrower than the text it used to hold: every line must
-## stay inside the label's own rectangle, not merely inside the viewport.
-func _wave_text_fits(control: Control) -> bool:
-	var rich_label := control as RichTextLabel
-	if rich_label == null:
-		return false
-	if rich_label.get_visible_line_count() != rich_label.get_line_count():
-		return false
-	return rich_label.get_content_width() <= rich_label.size.x + 0.5 \
-			and rich_label.get_content_height() <= rich_label.size.y + 0.5
+	return absf(float(_wave.medal.ring_ratio) - expected) <= 0.05
 
 ## Cardinal edge-midpoint anchor for a copied warning probe, derived from
 ## the live layout dims — the same convention the sim's ENTRY_ZONES table
@@ -97,55 +64,88 @@ func _wave_warning_probe(snapshot: Dictionary, wave: int, next_wave: int,
 func _wave_idle_probe(snapshot: Dictionary, wave: int, next_wave: int) -> Dictionary:
 	return _wave_warning_probe(snapshot, wave, next_wave, [])
 
-## The wave readout contract for one rendered (live or copied) snapshot: the
-## countdown text fits its own rectangle, the warning's full direction names are
-## visible in the readout, and the same names are in the card/label accessible
-## descriptions rather than only in a pointer tooltip. When the warning is
-## cleared, the warning readout and its semantic names must be cleared too.
-func _wave_readout_error(main: Node3D, expected: Array, zones: Array, exact: Array,
-		where: String) -> String:
-	var wave_label := main.get_node("HUD/WaveLabel") as RichTextLabel
-	var warning := main.get_node_or_null("HUD/WaveWarning") as RichTextLabel
-	var card := main.get_node("HUD/WavePanel") as Control
-	if warning == null:
-		return "%s has no WaveWarning readout node" % where
-	var text := _visible_text(wave_label)
-	for needle in expected:
-		if not text.contains(str(needle)):
-			return "%s wave readout lost \"%s\": %s" % [where, needle, text]
-	if not _wave_text_fits(wave_label) or wave_label.text.split("\n").size() != 3:
-		return "%s main wave readout does not fit its rectangle on 3 lines: %s" % [where, text]
-	var warning_text := _visible_text(warning)
-	if zones.is_empty():
-		if warning.is_visible_in_tree() or not warning_text.is_empty():
-			return "%s cleared warning still reads \"%s\"" % [where, warning_text]
-		for description in [wave_label.accessibility_description, card.accessibility_description]:
-			if str(description).to_lower().contains("incoming"):
-				return "%s cleared warning kept an incoming description: %s" % [
-					where, description]
-	else:
-		if not warning.is_visible_in_tree():
-			return "%s warning readout is hidden" % where
-		if not card.get_global_rect().encloses(warning.get_global_rect()):
-			return "%s warning readout escapes the card: %s / %s" % [
-				where, warning.get_global_rect(), card.get_global_rect()]
-		if not _wave_text_fits(warning):
-			return "%s warning readout does not fit its rectangle: %s" % [
-				where, warning_text]
-		for zone_name in zones:
-			if not warning.text.contains("Incoming: ") \
-					or not warning.text.contains(str(zone_name)):
-				return "%s visible warning lost the full direction \"%s\": %s" % [
-					where, zone_name, warning.text]
-			for description in [wave_label.accessibility_description,
-					card.accessibility_description]:
-				if not str(description).contains(str(zone_name)):
-					return "%s accessible description lost \"%s\": %s" % [
-						where, zone_name, description]
-	for value in exact:
-		if not str(wave_label.accessibility_description).contains(str(value)):
-			return "%s accessible description lost the exact value \"%s\": %s" % [
-				where, value, wave_label.accessibility_description]
+## The next-wave medal against one (live or copied) snapshot: number, clock and
+## ring, amber once the sim names the sides, an arrow and edge glow per named
+## side, and the faces and counts of who comes.
+func _wave_medal_error(snapshot: Dictionary, where: String) -> String:
+	var medal := _wave.medal
+	var zones: Array = (snapshot.get("incoming_zones", []) as Array).map(
+		func(zone: Dictionary) -> String: return str(zone.get("name", "")))
+	var hot := not zones.is_empty()
+	var next_wave := int(snapshot.get("next_wave", -1))
+	if not medal.is_visible_in_tree() or medal.badge_text != str(next_wave) \
+			or medal.tooltip_text != "Wave %d" % next_wave or medal.accessibility_name.is_empty():
+		return "%s medal does not name wave %d: badge=%s hover=%s" % [
+			where, next_wave, medal.badge_text, medal.tooltip_text]
+	# A live clock can be one refresh behind the snapshot.
+	var parts := _wave.time.text.split(":")
+	var remaining := ceili(maxf(float(snapshot.get("seconds_remaining", 0.0)), 0.0))
+	if parts.size() != 2 or absi(int(parts[0]) * 60 + int(parts[1]) - remaining) > 1 \
+			or not _ring_matches(snapshot):
+		return "%s countdown %s / ring %s does not match %d s" % [
+			where, _wave.time.text, medal.ring_ratio, remaining]
+	if medal.ring_color != (HudStyle.AMBER if hot else HudStyle.CYAN) \
+			or medal.family != (HudStyle.Family.HOT if hot else HudStyle.Family.WAVE):
+		return "%s medal is %s amber with zones %s" % [where, "not" if hot else "still", zones]
+	for direction: String in DIRECTIONS:
+		var arrow: Control = _wave.arrows[direction]
+		if bool(arrow.get("lit")) != zones.has(direction) \
+				or arrow.tooltip_text != "Incoming Zone: %s" % direction:
+			return "%s %s arrow lit=%s with zones %s" % [where, direction, arrow.get("lit"), zones]
+		if (_incoming_glow.get_node(direction) as Control).is_visible_in_tree() != zones.has(direction):
+			return "%s %s edge glow does not match zones %s" % [where, direction, zones]
+	var roster: Array = snapshot.get("next_roster", [])
+	for index in _wave.roster.size():
+		var box := _wave.roster[index]
+		if box.visible != (index < roster.size()):
+			return "%s roster shows the wrong number of kinds for %s" % [where, roster]
+		if index >= roster.size():
+			continue
+		var kind := str(roster[index].get("kind", ""))
+		if box.kind != kind or box.count != int(roster[index].get("count", -1)) \
+				or box.tooltip_text != HudHelpers.local_name(kind):
+			return "%s roster box %d shows %d %s, the snapshot %s" % [
+				where, index, box.count, box.kind, roster[index]]
+	# The roster is weakest first; the medal wears the strongest face.
+	if not roster.is_empty() and medal.art != HudStyle.kind_art(str(roster.back().get("kind", ""))):
+		return "%s medal face is not the strongest of %s" % [where, roster]
+	return ""
+
+## The medal, a lit arrow and a roster box are what the pointer really hits.
+func _wave_hover_error() -> String:
+	for control: Control in [_wave.medal, _wave.arrows["North"], _wave.roster[0]]:
+		var motion := InputEventMouseMotion.new()
+		motion.position = control.get_global_rect().get_center()
+		get_tree().root.push_input(motion)
+		await get_tree().process_frame
+		if get_viewport().gui_get_hovered_control() != control or control.tooltip_text.is_empty():
+			return "%s is not the real hover target: %s" % [
+				control.name, get_viewport().gui_get_hovered_control()]
+	return ""
+
+## The wave that launches has exactly the roster the medal announced.
+func _launched_roster_error(announced: Array) -> String:
+	var expected := {}
+	var total := 0
+	for entry: Dictionary in announced:
+		expected[str(entry.get("kind", ""))] = int(entry.get("count", 0))
+		total += int(entry.get("count", 0))
+	var seen := {}
+	if total <= 0 or not await _wait_until(func():
+			if int(GrusBridge.wave_snapshot().get("wave", 0)) < 1:
+				return false
+			for alien in _alien_views():
+				var id := int(alien.get_meta("unit_id", -1))
+				if id > 0:
+					seen[id] = str(alien.get_meta("unit_kind", ""))
+			return seen.size() >= total,
+			60.0, "the announced wave never launched in full"):
+		return "no launched wave for the roster %s" % [announced]
+	var launched := {}
+	for kind: String in seen.values():
+		launched[kind] = int(launched.get(kind, 0)) + 1
+	if launched != expected or int(GrusBridge.wave_snapshot().get("wave", 0)) != 1:
+		return "wave 1 launched %s, the medal announced %s" % [launched, expected]
 	return ""
 
 func _run() -> void:
@@ -157,88 +157,23 @@ func _run() -> void:
 	if main == null:
 		_stage5_fail("main scene is missing")
 		return
-	var start_label := main.get_node_or_null("HUD/SessionPanel/SessionLabel") as Label
-	if start_label == null or not start_label.text.to_lower().contains("surviv"):
-		_stage5_fail("Start overlay does not describe survival: %s" % [start_label.text if start_label != null else "missing"])
-		return
-	var wave_label := main.get_node_or_null("HUD/WaveLabel") as Control
-	if wave_label == null:
-		_stage5_fail("wave HUD label is missing")
-		return
-	# HPA-698 fix round: the incoming directions get a readout of their own so
-	# their full names stay visible; the label's accessible description carries
-	# the exact wave indices for non-hover access.
-	var wave_warning := main.get_node_or_null("HUD/WaveWarning") as RichTextLabel
-	if wave_warning == null:
-		_stage5_fail("wave HUD has no separate incoming-warning readout")
-		return
-	_wave_ring = main.get_node_or_null("HUD/WaveRing")
+	_wave = main.get_node_or_null("HUD/TopBar/Wave") as WaveMedal
 	_incoming_glow = main.get_node_or_null("HUD/IncomingGlow")
-	if _wave_ring == null or _incoming_glow == null:
-		_stage5_fail("wave countdown ring or incoming edge glow is missing")
+	if _wave == null or _incoming_glow == null:
+		_stage5_fail("wave medal or incoming edge glow is missing")
 		return
 	if _incoming_glow.mouse_filter != Control.MOUSE_FILTER_IGNORE:
 		_stage5_fail("incoming edge glow is interactive instead of mouse IGNORE")
 		return
-	var wave_panel := main.get_node_or_null("HUD/WavePanel") as Control
-	if wave_panel == null or not wave_panel.get_global_rect().encloses(wave_label.get_global_rect()) \
-			or not wave_panel.get_global_rect().encloses(_wave_ring.get_global_rect()):
-		_stage5_fail("wave ring/label escape their panel: panel=%s ring=%s label=%s" % [
-			wave_panel.get_global_rect() if wave_panel != null else "missing",
-			_wave_ring.get_global_rect(), wave_label.get_global_rect()])
-		return
-	# HPA-698 visual follow-up: the wave card reads as part of the top rail, not
-	# as a second floating bar far below it. The opening targets above the card
-	# keep the economy smoke's clearance probe; this pins the composition.
-	var top_bar := main.get_node_or_null("HUD/EconomyPanel") as Control
-	if top_bar == null:
-		_stage5_fail("top bar is missing for the wave-card rail check")
-		return
-	var rail_gap := wave_panel.get_global_rect().position.y - top_bar.get_global_rect().end.y
-	if rail_gap < 0.0 or rail_gap > 8.0:
-		_stage5_fail("wave card sits %.1f px below the top bar; the top rail gaps it 0..8 px" % [rail_gap])
-		return
-	# The countdown must be rendered from a live bridge read, not the
-	# scene's placeholder text: poll until the label shows the snapshot's
-	# next_wave, then require the snapshot's own remaining time on screen.
-	var live_wave: Dictionary = {}
+	# The medal must render a live bridge read, not an empty scene state.
 	for _frame in 8:
-		live_wave = GrusBridge.wave_snapshot()
-		if _visible_text(wave_label).contains("Next wave %d" % int(live_wave.get("next_wave", -1))):
+		if _wave.medal.badge_text == str(int(GrusBridge.wave_snapshot().get("next_wave", -1))):
 			break
 		await get_tree().process_frame
-	var next_wave := int(live_wave.get("next_wave", -1))
-	var remaining := maxi(ceili(float(live_wave.get("seconds_remaining", 0.0))), 0)
-	var expected_time := "%d:%02d" % [int(remaining / 60), remaining % 60]
-	var start_text := _visible_text(wave_label)
-	if not _rich_text_has_icon(wave_label, "res://assets/ui/icons/status/wave_countdown.png"):
-		_stage5_fail("wave HUD is missing status/wave_countdown.png")
+	var medal_error := _wave_medal_error(GrusBridge.wave_snapshot(), "Start")
+	if not medal_error.is_empty():
+		_stage5_fail(medal_error)
 		return
-	if _rich_text_has_icon(wave_label, "res://assets/ui/icons/status/incoming_zone.png") \
-			or _rich_text_has_icon(wave_warning, "res://assets/ui/icons/status/incoming_zone.png"):
-		_stage5_fail("wave HUD shows incoming-zone art before a warning")
-		return
-	if not start_text.contains("Next wave %d" % next_wave) \
-			or not start_text.contains(expected_time) or not _wave_hud_fits(wave_label) \
-			or not _wave_text_fits(wave_label) \
-			or wave_label.text.split("\n").size() != 3:
-		_stage5_fail("wave HUD does not render the live snapshot countdown without clipping (want 'Next wave %d' + '%s' on 3 lines): %s" % [next_wave, expected_time, start_text])
-		return
-	# The warning readout is cleared before any zone; the readout's accessible
-	# description still names the exact live wave index without hover.
-	var initial_readout := _wave_readout_error(main, ["Prep", "Next wave %d" % next_wave],
-		[], [str(next_wave)], "initial wave readout")
-	if not initial_readout.is_empty():
-		_stage5_fail(initial_readout)
-		return
-	if not _ring_matches(live_wave) or bool(_wave_ring.warning):
-		_stage5_fail("idle wave ring does not render seconds_remaining/timer_total_seconds: ring=%s snapshot=%s" % [
-			_wave_ring.ring_ratio, live_wave])
-		return
-	for direction in _glow_visibility():
-		if bool(_glow_visibility()[direction]):
-			_stage5_fail("incoming edge glow %s is visible before any warning zone" % direction)
-			return
 	if not await _probe_alien_roles():
 		return
 
@@ -499,35 +434,13 @@ func _verify_warning_presentation(main: Node3D) -> void:
 	await get_tree().process_frame
 	var warning: Dictionary = warning_box["snapshot"]
 	var zones: Array = warning.get("incoming_zones", [])
-	var wave_label := main.get_node("HUD/WaveLabel") as Control
 	if int(warning.get("wave", -1)) != 0 or int(warning.get("next_wave", -1)) != 1 \
 			or zones.size() != 1 or str(zones[0].get("name", "")) != "North":
 		_stage5_fail("warning snapshot is not the first authored zone: %s" % [warning])
 		return
-	if not _ring_matches(warning) or not bool(_wave_ring.warning):
-		_stage5_fail("warning ring is not the amber snapshot ratio: ring=%s snapshot=%s" % [
-			_wave_ring.ring_ratio, warning])
-		return
-	var glow := _glow_visibility()
-	if not bool(glow["North"]) or bool(glow["East"]) or bool(glow["South"]) or bool(glow["West"]):
-		_stage5_fail("directional edge glow does not match the North warning zone: %s" % [glow])
-		return
-	# HPA-698 fix round: the incoming directions own a visible readout, so the
-	# full names stay readable and are also in the accessible descriptions
-	# without hover. The pointer tooltip remains a second surface.
-	var wave_warning := main.get_node("HUD/WaveWarning") as RichTextLabel
-	var wave_card := main.get_node("HUD/WavePanel") as Control
-	var live_readout := _wave_readout_error(main, ["Prep", "Next wave 1"],
-		["North"], ["1"], "live single-zone warning")
-	if not live_readout.is_empty():
-		_stage5_fail(live_readout)
-		return
-	if not _rich_text_has_icon(wave_warning, "res://assets/ui/icons/status/incoming_zone.png"):
-		_stage5_fail("incoming icon is not in the warning readout")
-		return
-	if not str(wave_card.tooltip_text).contains("Incoming: North"):
-		_stage5_fail("wave card tooltip lost the full warning zone name: %s" % [
-			wave_card.tooltip_text])
+	var live_error := _wave_medal_error(warning, "live North warning")
+	if not live_error.is_empty():
+		_stage5_fail(live_error)
 		return
 	# Live pings read before the synthetic probes: the parent holds a 5x
 	# clock, and the probe/session frame waits must not age the warning past
@@ -569,14 +482,12 @@ func _verify_warning_presentation(main: Node3D) -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	var expired_pings: PackedVector2Array = minimap.get("incoming_ping_points")
-	if not expired_pings.is_empty() \
-			or not _visible_text(wave_warning).contains("North") \
-			or not _rich_text_has_icon(wave_warning, "res://assets/ui/icons/status/incoming_zone.png"):
-		_stage5_fail("short-lived border ping did not expire while the authoritative HUD warning remained")
+	if not expired_pings.is_empty():
+		_stage5_fail("short-lived border ping did not expire: %s" % [expired_pings])
 		return
-	var still_warning: Dictionary = GrusBridge.wave_snapshot()
-	if not bool(_wave_ring.warning) or not _ring_matches(still_warning) or not bool(_glow_visibility()["North"]):
-		_stage5_fail("amber ring/edge glow dropped while incoming_zones still announced North: %s" % [still_warning])
+	var still_error := _wave_medal_error(GrusBridge.wave_snapshot(), "warning after the ping")
+	if not still_error.is_empty():
+		_stage5_fail(still_error)
 		return
 	# Real-render evidence of the live North warning while it is still the
 	# authoritative display: after the first wave launches this snapshot is
@@ -584,6 +495,16 @@ func _verify_warning_presentation(main: Node3D) -> void:
 	var warning_capture := await SmokeHelpers.capture_frame(get_tree(), "wave-warning")
 	if not warning_capture.is_empty():
 		_stage5_fail(warning_capture)
+		return
+	var launch_error := await _launched_roster_error(warning.get("next_roster", []))
+	if not launch_error.is_empty():
+		_stage5_fail(launch_error)
+		return
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var next_error := _wave_medal_error(GrusBridge.wave_snapshot(), "after the launch")
+	if not next_error.is_empty():
+		_stage5_fail(next_error)
 		return
 
 	# Everything below mutates presentation state or injects a pointer event.
@@ -610,124 +531,65 @@ func _verify_warning_presentation(main: Node3D) -> void:
 		await get_tree().physics_frame
 
 	# Presentation-only copied snapshots: wave 20's authored three-zone
-	# rotation, its cleared state, a realistic three-digit wave, the display
-	# fallback boundary and the i64 index bound. The controller's per-frame
-	# refresh is suspended so each probe survives its frames; the exact full
-	# values must stay in the readout's accessible description. No command,
-	# sim state or gameplay data changes.
+	# rotation with all four kinds, its cleared state and a three-digit wave.
+	# The controller's per-frame refresh is suspended so each probe survives
+	# its frames. No command, sim state or gameplay data changes.
+	var three_zone := _wave_warning_probe(warning, 19, 20, ["West", "North", "East"])
+	three_zone["next_roster"] = [{"kind": "Swarmer", "count": 40}, {"kind": "Spitter", "count": 12},
+		{"kind": "Brute", "count": 6}, {"kind": "Behemoth", "count": 1}]
 	var probe_errors := PackedStringArray()
-	var probes := [
-		["wave-20 three-zone warning", _wave_warning_probe(warning, 19, 20,
-			["West", "North", "East"]),
-			["Wave 19", "Next wave 20"], ["West", "North", "East"], ["19", "20"]],
-		["cleared warning", _wave_idle_probe(warning, 19, 20),
-			["Wave 19", "Next wave 20"], [], ["19", "20"]],
-		["three-digit wave", _wave_idle_probe(warning, 123, 124),
-			["Wave 123", "Next wave 124"], [], ["123", "124"]],
-		["large wave fallback", _wave_idle_probe(warning, 999999, 1000000),
-			[], [], ["999999", "1000000"]],
-		["i64 wave boundary", _wave_idle_probe(warning, 9223372036854775806,
-			9223372036854775807), [], [],
-			["9223372036854775806", "9223372036854775807"]],
-	]
+	var hud := main.get_node("HUD") as Node
 	main.set_process(false)
-	for probe in probes:
-		(main.get_node("HUD") as Node).call("refresh_wave", probe[1])
+	for probe in [["wave-20 three-zone warning", three_zone],
+			["cleared warning", _wave_idle_probe(warning, 19, 20)],
+			["three-digit wave", _wave_idle_probe(warning, 123, 124)]]:
+		hud.call("refresh_wave", probe[1])
 		await get_tree().process_frame
 		await get_tree().process_frame
-		var probe_error := _wave_readout_error(main, probe[2], probe[3], probe[4], probe[0])
+		var probe_error := _wave_medal_error(probe[1], probe[0])
 		if not probe_error.is_empty():
 			probe_errors.append(probe_error)
-		# Opt-in evidence of the authored wave-20 three-zone readout; synthetic
-		# copied snapshot, never a real wave 20. The probe window runs with
-		# the sim paused, so the HUD still wears the real Paused dim/card —
-		# a Playing warning never shows that. Establish the intended Playing
-		# presentation for this shot, assert the dim stayed down, capture,
-		# then restore Paused for the remaining probes.
-		if str(probe[0]) == "wave-20 three-zone warning":
-			var capture_hud := main.get_node("HUD") as Node
-			capture_hud.call("refresh_session", "Playing", -1)
-			await get_tree().process_frame
-			await get_tree().process_frame
-			var capture_dim := main.get_node("HUD/SessionBackdrop/Dim") as ColorRect
-			if capture_dim == null or capture_dim.visible:
-				probe_errors.append("wave-20 probe capture did not establish Playing presentation (dim=%s)" % [
-					str(capture_dim)])
-			else:
-				var probe_capture := await SmokeHelpers.capture_frame(get_tree(),
-					"wave-warning-three-zone-probe")
-				if not probe_capture.is_empty():
-					probe_errors.append(probe_capture)
-			capture_hud.call("refresh_session", "Paused", -1)
-	(main.get_node("HUD") as Node).call("refresh_wave", warning)
+	# R1: the controller's frame order is `_refresh_session` then `_refresh_hud`
+	# (so `show_phase` then `refresh_wave`). A frozen warning must not outlive
+	# the Result hide-list, and the same order must restore it while
+	# Playing/Paused and clear it after a restart-shaped surface.
+	for order_case in [["Result", 1, false], ["Playing", -1, true], ["Paused", -1, true]]:
+		var order_phase := str(order_case[0])
+		var want_visible: bool = order_case[2]
+		hud.call("show_phase", order_phase, int(order_case[1]))
+		hud.call("refresh_wave", three_zone)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if _wave.medal.is_visible_in_tree() != want_visible \
+				or (_incoming_glow.get_node("North") as Control).is_visible_in_tree() != want_visible:
+			probe_errors.append("%s after the session→wave order: warning visible=%s, want %s" % [
+				order_phase, _wave.medal.is_visible_in_tree(), want_visible])
+		if order_phase == "Playing":
+			var hover_error := await _wave_hover_error()
+			if not hover_error.is_empty():
+				probe_errors.append(hover_error)
+			# Opt-in evidence of the authored wave-20 three-zone medal; a
+			# synthetic copied snapshot, never a real wave 20.
+			var probe_capture := await SmokeHelpers.capture_frame(get_tree(),
+				"wave-warning-three-zone-probe")
+			if not probe_capture.is_empty():
+				probe_errors.append(probe_capture)
+	# Restart-shaped cleared surface through the same production order.
+	var restart_shape := _wave_idle_probe(warning, 0, 1)
+	hud.call("show_phase", "Playing", -1)
+	hud.call("refresh_wave", restart_shape)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var restart_error := _wave_medal_error(restart_shape, "restart-shaped surface")
+	if not restart_error.is_empty():
+		probe_errors.append(restart_error)
+	# Give the parent its paused screen back; the next controller frame
+	# refreshes the medal.
+	hud.call("show_phase", "Paused", -1)
 	main.set_process(true)
 	await get_tree().process_frame
 	if not probe_errors.is_empty():
 		_stage5_fail(probe_errors[0])
-		return
-	# R1: the controller's frame order is `_refresh_session` then `_refresh_hud`
-	# (so `refresh_session` then `refresh_wave`). A frozen warning must not
-	# outlive the Result hide-list, and the same order must restore it while
-	# Playing/Paused and clear it after a restart-shaped surface. Presentation-
-	# only copied snapshots; no command, sim state or gameplay data changes.
-	var session_errors := PackedStringArray()
-	var frozen_warning := _wave_warning_probe(warning, 19, 20, ["West", "North", "East"])
-	var hud := main.get_node("HUD") as Node
-	var warning_control := main.get_node("HUD/WaveWarning") as RichTextLabel
-	var readout_control := main.get_node("HUD/WaveLabel") as RichTextLabel
-	main.set_process(false)
-	for order_case in [["Result", 1, false], ["Playing", -1, true], ["Paused", -1, true]]:
-		var order_phase := str(order_case[0])
-		var want_visible: bool = order_case[2]
-		hud.call("refresh_session", order_phase, int(order_case[1]))
-		hud.call("refresh_wave", frozen_warning)
-		await get_tree().process_frame
-		await get_tree().process_frame
-		if warning_control.is_visible_in_tree() != want_visible:
-			session_errors.append("%s after the session→wave order: warning visible=%s, want %s" % [
-				order_phase, warning_control.is_visible_in_tree(), want_visible])
-		if not want_visible:
-			if wave_card.is_visible_in_tree() or readout_control.is_visible_in_tree():
-				session_errors.append("%s still exposes the wave card/readout" % order_phase)
-			for description_owner in [readout_control, wave_card]:
-				if str(description_owner.accessibility_description).to_lower().contains("incoming"):
-					session_errors.append("%s kept an incoming accessible description" % order_phase)
-			# Opt-in evidence of the fixed Result composition with a frozen
-			# warning; synthetic presentation-only Result, never a real win.
-			var result_capture := await SmokeHelpers.capture_frame(get_tree(),
-				"wave-result-warning-probe")
-			if not result_capture.is_empty():
-				session_errors.append(result_capture)
-		elif not _wave_text_fits(warning_control):
-			session_errors.append("%s: restored warning names do not fit" % order_phase)
-	# Restart-shaped cleared surface through the same production order.
-	hud.call("refresh_session", "Playing", -1)
-	hud.call("refresh_wave", _wave_idle_probe(warning, 0, 1))
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if warning_control.is_visible_in_tree() or not _visible_text(warning_control).is_empty():
-		session_errors.append("restart-shaped wave surface still shows the warning")
-	if str(readout_control.accessibility_description).to_lower().contains("incoming"):
-		session_errors.append("restart-shaped wave surface kept an incoming description")
-	# Restore the live Playing warning exactly as the next controller frame does.
-	hud.call("refresh_session", "Playing", -1)
-	hud.call("refresh_wave", warning)
-	main.set_process(true)
-	await get_tree().process_frame
-	if not session_errors.is_empty():
-		_stage5_fail(session_errors[0])
-		return
-	# HPA-698 access follow-up: the card clears the northwest corridor to its
-	# right at the authored framing; its static tooltip must still answer the
-	# real pointer, not just exist as a property string.
-	var panel_hover := InputEventMouseMotion.new()
-	panel_hover.position = wave_card.get_global_rect().get_center()
-	get_tree().root.push_input(panel_hover)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if get_viewport().gui_get_hovered_control() != wave_card:
-		_stage5_fail("wave card tooltip surface is not the real hover target: %s" % [
-			get_viewport().gui_get_hovered_control()])
 		return
 	if not _defeat_wait_open:
 		_stage5_fail("the defeat window closed before the stage-5 probes finished")
@@ -740,7 +602,7 @@ func _verify_warning_presentation(main: Node3D) -> void:
 func _success_marker() -> String:
 	if not _stage5_passed:
 		return ""
-	return "GRUS_WAVE_SMOKE_OK start_pause_clock_frozen=true warning_hud=true snapshot_anchor_pings=true fog_markers_gated=true role_probes=white_box journey=kill_crystal_defeat_restart"
+	return "GRUS_WAVE_SMOKE_OK start_pause_clock_frozen=true warning_hud=true snapshot_anchor_pings=true roster_launched=true fog_markers_gated=true role_probes=white_box journey=kill_crystal_defeat_restart"
 
 func _stage5_fail(message: String) -> void:
 	_stage5_passed = false
