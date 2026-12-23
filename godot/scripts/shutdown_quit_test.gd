@@ -54,26 +54,27 @@ func _wait_until(predicate: Callable, seconds := 5.0) -> bool:
 func _playing() -> bool:
 	return bool(_main.call("_playing"))
 
-## Menu, targeting generation and GUI focus — the facts a guarded navigation
-## handler must leave untouched. Direct signal emits bypass GUI focus changes,
-## so any difference here is the handler acting.
-func _nav_state() -> Dictionary:
-	var focus := get_viewport().gui_get_focus_owner()
+func _button(path: String) -> Button:
+	return _main.get_node("HUD/" + path) as Button
+
+## Placement, the armed order, the underground and any priced command: what a
+## guarded handler must leave untouched. Direct signal emits bypass input
+## guards, so any difference here is the handler acting.
+func _command_state() -> Dictionary:
 	return {
-		"menu": str(_main.get("_menu")),
 		"placement": str(_main.get("_placement_kind")),
 		"generation": int(_main.get("_placement_generation")),
-		"focus": "" if focus == null else str(focus.get_path()),
+		"order": str(_main.get("_armed_order")),
+		"priced": str(_main.get("_pressed_cost")),
+		"underground": (_main.get_node("HUD/Underground") as Control).visible,
 	}
 
-func _button(path: String) -> Button:
-	return _main.get_node(path) as Button
-
-func _tile(grid_path: String, kind: String) -> Button:
-	for child in _main.get_node(grid_path).get_children():
-		if child is Button and str(child.get_meta("kind", "")) == kind:
-			return child as Button
-	return null
+## Every order, build, train and research control, plus the way underground.
+func _press_commands() -> void:
+	for path in ["CityHud/BuildTray/BarracksButton", "CityHud/BuildTray/WorkerButton",
+			"BottomBar/Selection/GatherButton", "BottomBar/Selection/AttackMoveButton",
+			"TopBar/Research/AnalyzeButton", "BottomBar/UndergroundButton"]:
+		_button(path).pressed.emit()
 
 func _report(label: String) -> void:
 	if _failures.is_empty():
@@ -172,7 +173,7 @@ func _close_during_intro() -> void:
 	var intro := _main.get_node("HUD/StoryIntro") as StoryIntro
 	_note(_phase() == "Start", "close_intro: fixture is not in Start")
 	_main.set("intro_on_start", true)
-	_button("HUD/SessionPanel/StartButton").pressed.emit()
+	_button("Session/Start/StartButton").pressed.emit()
 	_note(intro.visible and intro.panel_index() == 0, "close_intro: START did not open the intro")
 	_note(_phase() == "Start", "close_intro: START began the match under the intro")
 	var voice := intro.voice()
@@ -194,8 +195,8 @@ func _close_during_intro() -> void:
 			"close_intro: a clip player is still loaded or playing after close")
 	_note(_phase() == "Start", "close_intro: quitting during the intro began the match")
 	# No new intro playback while quitting, from any entry point.
-	_button("HUD/SessionPanel/StoryButton").pressed.emit()
-	_button("HUD/SessionPanel/StartButton").pressed.emit()
+	_button("Session/Start/StoryButton").pressed.emit()
+	_button("Session/Start/StartButton").pressed.emit()
 	_main.call("_play_intro")
 	_note(not intro.visible and not voice.playing and _phase() == "Start",
 		"close_intro: the intro reopened or the match began during pending shutdown")
@@ -211,10 +212,10 @@ func _run_mode(mode: String) -> void:
 			_report(mode)
 		"close_paused":
 			_note(_phase() == "Start", "close_paused: fixture is not in Start")
-			_button("HUD/SessionPanel/StartButton").pressed.emit()
+			_button("Session/Start/StartButton").pressed.emit()
 			_note(await _wait_phase("Playing"), "close_paused: Start did not enter Playing")
 			_note(await _wait_until(_playing), "close_paused: controller did not report Playing")
-			_button("HUD/PauseButton").pressed.emit()
+			_button("TopBar/PauseButton").pressed.emit()
 			_note(await _wait_phase("Paused"), "close_paused: Pause did not enter Paused")
 			_note(await _wait_until(func() -> bool: return not _playing()),
 				"close_paused: controller kept reporting Playing")
@@ -224,7 +225,7 @@ func _run_mode(mode: String) -> void:
 			_note(_phase() == "Start", "stale_start: fixture is not in Start")
 			_note(str(_main.get("_session_phase")) == "Start",
 				"stale_start: controller cache was not Start before the action")
-			_button("HUD/SessionPanel/StartButton").pressed.emit()
+			_button("Session/Start/StartButton").pressed.emit()
 			_note(_phase() == "Playing", "stale_start: Start did not reach Rust Playing")
 			_note(str(_main.get("_session_phase")) != "Playing",
 				"stale_start: the controller cache refreshed before the close")
@@ -232,14 +233,14 @@ func _run_mode(mode: String) -> void:
 			_report(mode)
 		"stale_resume":
 			_note(_phase() == "Start", "stale_resume: fixture is not in Start")
-			_button("HUD/SessionPanel/StartButton").pressed.emit()
+			_button("Session/Start/StartButton").pressed.emit()
 			_note(await _wait_phase("Playing"), "stale_resume: Start did not enter Playing")
 			_note(await _wait_until(_playing), "stale_resume: controller did not report Playing")
-			_button("HUD/PauseButton").pressed.emit()
+			_button("TopBar/PauseButton").pressed.emit()
 			_note(await _wait_phase("Paused"), "stale_resume: Pause did not enter Paused")
 			_note(await _wait_until(func() -> bool: return not _playing()),
 				"stale_resume: controller kept reporting Playing")
-			_button("HUD/SessionPanel/ResumeButton").pressed.emit()
+			_button("Session/Pause/ResumeButton").pressed.emit()
 			_note(_phase() == "Playing", "stale_resume: Resume did not reach Rust Playing")
 			_note(str(_main.get("_session_phase")) == "Paused",
 				"stale_resume: the controller cache refreshed before the close")
@@ -263,104 +264,86 @@ func _run() -> void:
 
 	await _assert_drain_branches()
 
-	# Normal startup: no match yet, so a build tile must not arm placement.
+	# Normal startup: no match yet, so no command control does anything.
 	_note(_phase() != "Playing", "the fixture starts in Playing (phase %s)" % _phase())
 	_note(not _playing(), "the controller reports Playing before Start")
-	var barracks := _tile("HUD/CommandPanel/BuildGrid", "Barracks")
-	if _note(barracks != null, "the Barracks build tile is missing"):
-		barracks.pressed.emit()
-		_note(str(_main.get("_placement_kind")) == "", "a build tile armed placement before Start")
-	# Category/Back share the same pre-Playing guard: attempted navigation is
-	# inert before Start (menu, placement generation and focus untouched).
-	var pre_start_nav := _nav_state()
-	_button("HUD/CommandPanel/RootRow/CityButton").pressed.emit()
-	_button("HUD/CommandPanel/BackButton").pressed.emit()
-	_button("HUD/CommandPanel/RootRow/DefenseButton").pressed.emit()
-	_note(_nav_state() == pre_start_nav,
-		"build navigation changed menu/targeting/focus before Start: before=%s after=%s" % [
-			pre_start_nav, _nav_state()])
+	var pre_start := _command_state()
+	_press_commands()
+	_note(_command_state() == pre_start,
+		"a command control acted before Start: before=%s after=%s" % [pre_start, _command_state()])
 
 	# Normal session controls still work before the quit is committed.
 	_note(await _wait_phase("Start"), "restart/start fixture did not report Start")
-	_button("HUD/SessionPanel/StartButton").pressed.emit()
+	_button("Session/Start/StartButton").pressed.emit()
 	if _note(await _wait_phase("Playing"), "Start did not enter Playing"):
 		_note(await _wait_until(_playing), "the controller does not report Playing after Start")
-	_button("HUD/PauseButton").pressed.emit()
+	_button("TopBar/PauseButton").pressed.emit()
 	_note(await _wait_phase("Paused"), "Pause did not enter Paused")
-	_button("HUD/SessionPanel/ResumeButton").pressed.emit()
+	_button("Session/Pause/ResumeButton").pressed.emit()
 	_note(await _wait_phase("Playing"), "Resume did not return to Playing")
 
-	# Normal restart still reseeds the fixture and returns to Start.
-	_button("HUD/SessionPanel/RestartButton").pressed.emit()
+	# Normal restart still asks first, then reseeds the fixture and returns to Start.
+	_button("TopBar/PauseButton").pressed.emit()
+	_note(await _wait_phase("Paused"), "the second Pause did not enter Paused")
+	_note(await _wait_until(func() -> bool: return str(_main.get("_session_phase")) == "Paused"),
+		"the controller never showed Pause")
+	_button("Session/Pause/RestartButton").pressed.emit()
+	_note(_phase() == "Paused", "Restart did not ask for confirmation")
+	_button("Session/Confirm/YesButton").pressed.emit()
 	_note(await _wait_phase("Start"), "Restart did not return to Start")
 	_note(await SmokeHelpers.fixture_views_settled(get_tree(), 600, 5.0),
 		"Restart did not reseed the settled survival fixture")
-	_button("HUD/SessionPanel/StartButton").pressed.emit()
+	_button("Session/Start/StartButton").pressed.emit()
 	_note(await _wait_phase("Playing"), "Start after Restart did not enter Playing")
 	_note(await _wait_until(_playing),
 		"the controller does not report Playing after the second Start")
 
 	# Pending quit: freeze the Playing session through the Rust pause seam and
-	# reject every controller/GUI action until the drain ends. Open City first
-	# with no armed placement so the Barracks probe below still starts from an
-	# empty placement and every navigation attempt runs against a non-root menu.
+	# reject every controller/GUI action until the drain ends.
 	var units_before := get_tree().get_nodes_in_group("unit_views").size()
 	var buildings_before := get_tree().get_nodes_in_group("building_views").size()
-	_button("HUD/CommandPanel/RootRow/CityButton").pressed.emit()
-	_note(await _wait_until(func() -> bool: return str(_main.get("_menu")) == "city"),
-		"the City submenu did not open before the pending quit")
-	var pending_nav := _nav_state()
 	_main.notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
 	_note(bool(_main.get("_shutting_down")), "the close request did not enter pending shutdown")
 	_note(not _playing(), "pending shutdown still reports Playing")
 	_note(_phase() == "Paused", "pending shutdown did not pause the Playing session (phase %s)" % _phase())
 	# While quitting, the controller still caches the pre-close Playing phase;
-	# the shutdown guard, not the phase, must keep navigation inert.
+	# the shutdown guard, not the phase, must keep commands inert.
 	_note(str(_main.get("_session_phase")) == "Playing",
 		"pending shutdown refreshed the cached controller phase before the guard probes")
-	_button("HUD/CommandPanel/BackButton").pressed.emit()
-	_note(str(_main.get("_menu")) == "city",
-		"Back changed the menu during pending shutdown: %s" % _nav_state())
-	_button("HUD/CommandPanel/RootRow/DefenseButton").pressed.emit()
-	_note(_nav_state() == pending_nav,
-		"build navigation changed menu/targeting/focus during pending shutdown: before=%s after=%s" % [
-			pending_nav, _nav_state()])
 
 	var frozen_phase := _phase()
-	_button("HUD/SessionPanel/RestartButton").pressed.emit()
-	_note(_phase() == frozen_phase, "Restart changed the phase during pending shutdown: %s" % _phase())
-	_button("HUD/SessionPanel/StartButton").pressed.emit()
-	_note(_phase() == frozen_phase, "Start changed the phase during pending shutdown: %s" % _phase())
-	_button("HUD/SessionPanel/ResumeButton").pressed.emit()
-	_note(_phase() == frozen_phase, "Resume changed the phase during pending shutdown: %s" % _phase())
-	_button("HUD/PauseButton").pressed.emit()
-	_note(_phase() == frozen_phase, "Pause changed the phase during pending shutdown: %s" % _phase())
+	for path in ["Session/Pause/RestartButton", "Session/Confirm/YesButton",
+			"Session/Result/RestartButton", "Session/Start/StartButton",
+			"Session/Pause/ResumeButton", "TopBar/PauseButton"]:
+		_button(path).pressed.emit()
+		_note(_phase() == frozen_phase,
+			"%s changed the phase during pending shutdown: %s" % [path, _phase()])
 	_note(get_tree().get_nodes_in_group("unit_views").size() == units_before,
 		"a session button reseeded unit views during pending shutdown")
 	_note(get_tree().get_nodes_in_group("building_views").size() == buildings_before,
 		"a session button reseeded building views during pending shutdown")
 
-	if barracks != null:
-		barracks.pressed.emit()
-		_note(str(_main.get("_placement_kind")) == "",
-			"a build tile armed placement during pending shutdown")
-	# Clearing first proves the rejection text came from this press: an
-	# earlier "Match is not playing" leftover cannot satisfy the check, and a
-	# missing guard would leave a different status behind instead.
-	var analyze_status := _main.get_node("HUD/CommandStatus") as Label
-	analyze_status.text = ""
-	_main.call("_on_analyze_pressed")
-	_note(not _playing(), "an Analyze attempt re-enabled Playing")
-	_note(analyze_status.text == "Match is not playing",
-		"an Analyze attempt during pending shutdown did not report rejection (status %s)" % analyze_status.text)
+	# The underground button is left out: only real input, which is consumed
+	# while quitting, can reach it.
+	var pending := _command_state()
+	for path in ["CityHud/BuildTray/BarracksButton", "BottomBar/Selection/GatherButton",
+			"BottomBar/Selection/AttackMoveButton", "TopBar/Research/AnalyzeButton"]:
+		_button(path).pressed.emit()
+	_main.set("selected_building_id", 1)
+	_button("CityHud/BuildTray/WorkerButton").pressed.emit()
+	_note(_command_state() == pending,
+		"a command control acted during pending shutdown: before=%s after=%s" % [
+			pending, _command_state()])
 
-	var drawer := _main.get_node("HUD/UndergroundPanel") as Control
-	var drawer_visible := drawer.visible
 	var tab := InputEventKey.new()
 	tab.keycode = KEY_TAB
 	tab.pressed = true
-	_main._input(tab)
-	_note(drawer.visible == drawer_visible, "Tab toggled the drawer during pending shutdown")
+	get_window().push_input(tab)
+	var underground := _button("BottomBar/UndergroundButton")
+	SmokeHelpers.push_mouse_click(get_tree(), underground.get_global_rect().get_center(),
+		MOUSE_BUTTON_LEFT)
+	_note(not (_main.get_node("HUD/Underground") as Control).visible,
+		"real input opened the underground during pending shutdown")
 
 	# A real GUI click must not reach the minimap either: the controller-style
 	# input consumption has to stop the event before the Control's `_gui_input`.
