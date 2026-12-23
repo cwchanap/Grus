@@ -1,6 +1,6 @@
 # Underground cutaway art (HPA-752)
 
-Pictures for the full-screen underground in the picture-first HUD (HPA-868). Nothing loads them yet.
+Pictures for the full-screen underground in the picture-first HUD (HPA-868).
 
 | File | Size | Use |
 | --- | --- | --- |
