@@ -12,8 +12,6 @@ use godot::prelude::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Phrase {
     template: Cow<'static, str>,
-    /// Separates rows whose English is identical; empty for most.
-    context: &'static str,
     args: Vec<(&'static str, Arg)>,
 }
 
@@ -29,18 +27,7 @@ impl Phrase {
     pub(crate) fn new(template: impl Into<Cow<'static, str>>) -> Self {
         Self {
             template: template.into(),
-            context: "",
             args: Vec::new(),
-        }
-    }
-
-    pub(crate) fn in_context(
-        template: impl Into<Cow<'static, str>>,
-        context: &'static str,
-    ) -> Self {
-        Self {
-            context,
-            ..Self::new(template)
         }
     }
 
@@ -64,7 +51,6 @@ impl Phrase {
         }
         let mut dict = VarDictionary::new();
         dict.set("template", &GString::from(self.template.as_ref()));
-        dict.set("context", &GString::from(self.context));
         dict.set("args", &args);
         dict
     }

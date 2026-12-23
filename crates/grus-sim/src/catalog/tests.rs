@@ -652,7 +652,7 @@ fn room_availability_is_minimum_level_peaking_at_deep_mine() {
 #[test]
 fn geothermal_supply_scales_from_the_minimum_level_and_saturates() {
     // The one depth-scaled room effect, computed by the catalogue helper
-    // both the heat system and the panel benefit line share: base at the
+    // both the heat system and the shown room output share: base at the
     // kind's min_level, +5 per deeper level, the depth bonus saturating
     // to zero below min_level, and the total saturating instead of
     // wrapping or panicking at an absurd depth.

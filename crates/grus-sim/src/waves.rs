@@ -314,12 +314,41 @@ fn effective_wave_budget(world: &World, wave: u64) -> u64 {
     u64::try_from(boosted).unwrap_or(u64::MAX)
 }
 
-fn launch_wave(world: &mut World, map: &mut GridMap, wave: u64) {
+/// What one launch of `wave` buys, and the part of it that goes on the map
+/// right now: the research-boosted budget's roster and its cap-priority
+/// prefix, cut to the room left under the live-alien cap. The launch and the
+/// preview both read this plan, so they cannot disagree.
+fn plan_spawn(world: &World, wave: u64) -> (WaveRoster, Vec<UnitKind>) {
     let roster = plan_roster(wave, effective_wave_budget(world, wave));
-    let planned = roster.ordered_prefix(MAX_LIVE_ALIENS as usize);
     let live = live_alien_ids(world, TeamId(2)).len();
     let room = (MAX_LIVE_ALIENS as usize).saturating_sub(live);
-    let spawn_order: Vec<UnitKind> = planned.into_iter().take(room).collect();
+    (roster, roster.ordered_prefix(room))
+}
+
+/// The next wave as it would spawn if it launched now: counts by kind,
+/// weakest first, only the kinds that come. Empty without a wave clock or
+/// without room under the live-alien cap.
+pub fn next_wave_roster(world: &World) -> Vec<(UnitKind, usize)> {
+    let Some(state) = world.get_resource::<WaveState>() else {
+        return Vec::new();
+    };
+    let (_, spawn_order) = plan_spawn(world, state.next_wave);
+    [
+        UnitKind::Swarmer,
+        UnitKind::Spitter,
+        UnitKind::Brute,
+        UnitKind::Behemoth,
+    ]
+    .into_iter()
+    .filter_map(|kind| {
+        let count = spawn_order.iter().filter(|other| **other == kind).count();
+        (count > 0).then_some((kind, count))
+    })
+    .collect()
+}
+
+fn launch_wave(world: &mut World, map: &mut GridMap, wave: u64) {
+    let (roster, spawn_order) = plan_spawn(world, wave);
     if spawn_order.is_empty() {
         return;
     }

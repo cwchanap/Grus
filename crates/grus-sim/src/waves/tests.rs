@@ -709,6 +709,89 @@ fn extreme_boosted_budgets_saturate_instead_of_wrapping() {
     );
 }
 
+// ---- next-wave preview -------------------------------------------------
+
+type Composition = Vec<(UnitKind, usize)>;
+
+/// Previews the wave, lets the real clock launch it, and returns the preview
+/// beside the fresh aliens counted by kind, weakest first.
+fn preview_and_launch(
+    world: &mut World,
+    map: &mut GridMap,
+    wave: u64,
+) -> (Composition, Composition) {
+    world.insert_resource(WaveState {
+        elapsed: wave_deadline(wave) - f64::from(SIM_STEP_SECONDS),
+        next_wave: wave,
+    });
+    let before = live_alien_ids(world, TeamId(2));
+    let preview = next_wave_roster(world);
+
+    step_waves(world, map, SIM_STEP_SECONDS);
+
+    let fresh: Vec<UnitKind> = live_alien_ids(world, TeamId(2))
+        .into_iter()
+        .filter(|id| !before.contains(id))
+        .map(|id| {
+            let entity = world.resource::<UnitIndex>().entity(id).unwrap();
+            world.get::<Unit>(entity).unwrap().kind
+        })
+        .collect();
+    let launched = [
+        UnitKind::Swarmer,
+        UnitKind::Spitter,
+        UnitKind::Brute,
+        UnitKind::Behemoth,
+    ]
+    .into_iter()
+    .map(|kind| (kind, fresh.iter().filter(|other| **other == kind).count()))
+    .filter(|(_, count)| *count > 0)
+    .collect();
+    (preview, launched)
+}
+
+#[test]
+fn next_wave_preview_equals_the_launched_wave_plain_boosted_and_capped() {
+    let boost = f64::from(unlock_points(RESEARCH_WAVE_BOOST_PERCENT));
+    let cap = MAX_LIVE_ALIENS as usize;
+    // (wave, research points, aliens already alive, expected spawn count)
+    for (wave, points, alive, spawned) in [
+        (1, 0.0, 0, 10),
+        (10, 0.0, 0, plan_roster(10, wave_budget(10)).total_units()),
+        (10, boost, 0, 21),
+        (30, boost, 0, MAX_LIVE_ALIENS.into()),
+        (30, 0.0, cap - 20, 20),
+    ] {
+        let (mut world, mut map) = seeded_world();
+        world.resource_mut::<ResearchState>().points = points;
+        if alive > 0 {
+            add_team_two_aliens(&mut world, &map, alive);
+        }
+
+        let (preview, launched) = preview_and_launch(&mut world, &mut map, wave);
+
+        assert_eq!(preview, launched, "wave {wave}, {points} rp, {alive} alive");
+        assert_eq!(
+            preview.iter().map(|(_, count)| *count as u64).sum::<u64>(),
+            spawned,
+            "wave {wave}, {points} rp, {alive} alive"
+        );
+    }
+}
+
+#[test]
+fn next_wave_preview_is_empty_without_a_clock_or_room_under_the_cap() {
+    let (mut world, map) = seeded_world();
+    world.remove_resource::<WaveState>();
+    assert!(next_wave_roster(&world).is_empty());
+
+    world.insert_resource(WaveState::default());
+    assert_eq!(next_wave_roster(&world), [(UnitKind::Swarmer, 10)]);
+
+    add_team_two_aliens(&mut world, &map, MAX_LIVE_ALIENS as usize);
+    assert!(next_wave_roster(&world).is_empty());
+}
+
 #[test]
 fn zones_rotate_at_the_two_and_three_zone_breakpoints() {
     assert_eq!(zones_for(9), [EntryZone::North]);
