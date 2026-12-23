@@ -268,8 +268,8 @@ func _process(delta: float) -> void:
 		_click_focus_capture = false
 		_click_pre_focus_owner = null
 	var revision := int(GrusBridge.command_feedback_revision())
-	var feedback := str(GrusBridge.command_feedback())
-	if revision != _feedback_revision and feedback == "Ready":
+	# The revision goes first: reading the feedback builds the whole sentence.
+	if revision != _feedback_revision and GrusBridge.command_feedback() == "Ready":
 		_feedback_revision = revision
 		command_status.text = _shown_feedback()
 		_clear_reset_state()
