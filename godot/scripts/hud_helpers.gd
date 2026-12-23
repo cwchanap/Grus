@@ -1,6 +1,6 @@
 extends RefCounted
 
-## Shared presentation helpers for the HUD and underground drawer: icon
+## Shared presentation helpers for the HUD: icon
 ## lookup cache, currency order/formatting, affordability, and integer grouping.
 
 const I18n := preload("res://scripts/i18n.gd")
@@ -55,13 +55,6 @@ static func icon_for_kind(group: String, kind: String) -> Texture2D:
 		_icon_cache[path] = ResourceLoader.load(path) as Texture2D if ResourceLoader.exists(path) else null
 	return _icon_cache[path] as Texture2D
 
-static func inline_icon(group: String, kind: String, size := 18) -> String:
-	var icon := icon_for_kind(group, kind)
-	if icon == null:
-		return ""
-	return "[img=%dx%d alt=\"%s\"]%s[/img] " % [
-		size, size, local_name(kind), icon.resource_path]
-
 ## The catalogue's producer building kinds, in one place for the controller
 ## (rally/train context) and the HUD (train-row filter): a unit with no
 ## producer contributes nothing, so "" can never pass `_producer_kinds.has`.
@@ -72,23 +65,6 @@ static func producer_kinds(units: Dictionary) -> Array[String]:
 		if producer != "" and not kinds.has(producer):
 			kinds.append(producer)
 	return kinds
-
-static func cost_text(cost: Dictionary) -> String:
-	var parts := PackedStringArray()
-	for resource in CURRENCIES:
-		var amount := int(cost.get(resource, 0))
-		if amount > 0:
-			parts.append(I18n.t("{amount} {resource}").format(
-				{"amount": amount, "resource": local_name(resource)}))
-	return I18n.t(", ").join(parts) if not parts.is_empty() else I18n.t("free")
-
-static func cost_markup(cost: Dictionary, icon_size := 15) -> String:
-	var parts := PackedStringArray()
-	for resource in CURRENCIES:
-		var amount := int(cost.get(resource, 0))
-		if amount > 0:
-			parts.append("%s%d" % [inline_icon("resources", resource.capitalize(), icon_size).strip_edges(), amount])
-	return " ".join(parts)
 
 ## A countdown as minutes and seconds.
 static func clock(seconds: float) -> String:

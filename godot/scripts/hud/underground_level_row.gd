@@ -17,7 +17,7 @@ const GIRDER := Rect2(66, 118, 862, 8)
 var slots: Array[Slot] = []
 
 func _init(level := 1, count := 4) -> void:
-	name = "Level%d" % level
+	name = "Level" + str(level)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	position = Vector2(0, (level - 1) * PITCH)
 	add_child(medallion(level, HudStyle.Family.BROWN))
