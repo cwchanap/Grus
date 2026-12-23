@@ -28,7 +28,6 @@ var _research_points := 0.0
 var _research_target := 0.0
 ## This frame's figures for the Result screen.
 var _stats: Dictionary = {}
-var _hovered_card := ""
 var _placement_kind := ""
 var _phase := ""
 var _victory := false
@@ -43,7 +42,7 @@ func _ready() -> void:
 	build_tray.setup(catalogue)
 	hover_card.setup(catalogue)
 	_research_target = float((catalogue.get("research", {}) as Dictionary).get("target_points", 0))
-	build_tray.hovered.connect(_on_card_hovered)
+	build_tray.hovered.connect(hover_card.show_kind)
 	_style_minimap_frame()
 	_build_glow_textures()
 	_build_vignette()
@@ -108,7 +107,6 @@ func refresh_placement(placement_kind: String) -> void:
 			placement_hint.clear()
 		else:
 			placement_hint.name_pill(placement_kind)
-		_refresh_hover_card()
 	build_tray.refresh(_economy, _research_points, placement_kind)
 	if _pointer_on_tray():
 		placement_hint.clear()
@@ -188,14 +186,6 @@ func set_underground_open(open: bool) -> void:
 func _show_city() -> void:
 	for node: CanvasItem in [_city_hud, bottom_bar]:
 		node.visible = _phase != "Result" and not _underground
-
-func _on_card_hovered(kind: String) -> void:
-	_hovered_card = kind
-	_refresh_hover_card()
-
-## The card under the pointer, else the kind being placed.
-func _refresh_hover_card() -> void:
-	hover_card.show_kind(_hovered_card if _hovered_card != "" else _placement_kind)
 
 func _style_minimap_frame() -> void:
 	var box := StyleBoxFlat.new()

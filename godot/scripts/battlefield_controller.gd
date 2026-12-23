@@ -658,6 +658,9 @@ func _is_menu_target(position: Vector2) -> bool:
 	for door: Control in [underground_button, _underground.city_button]:
 		if door.is_visible_in_tree() and door.get_global_rect().has_point(position):
 			return true
+	# Underground, a minimap click goes back up and grows the map under the pointer.
+	if _underground_open() and $HUD/Minimap.get_global_rect().has_point(position):
+		return true
 	return _build_tray.is_menu_click_target(position)
 
 func _clear_right_gesture() -> void:
@@ -796,7 +799,8 @@ func _handle_key(event: InputEventKey) -> void:
 	if event.keycode == KEY_ESCAPE:
 		_handle_escape()
 		return
-	if _underground_open():
+	# Underground and behind the session screens the city takes no orders.
+	if _underground_open() or not _playing():
 		return
 	# Real key events carry both codes; injected smoke events sometimes carry
 	# only keycode. Orders use the physical position when it exists so WASD
