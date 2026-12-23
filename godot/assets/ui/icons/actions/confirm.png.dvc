@@ -1,0 +1,5 @@
+outs:
+- md5: 2ef14c980f362d922d067b7cd4dcd32c
+  size: 20322
+  hash: md5
+  path: confirm.png

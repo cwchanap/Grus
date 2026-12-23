@@ -1,0 +1,23 @@
+{
+  "room_empty": "room_empty_1.png",
+  "room_shelter": "room_shelter_2.png",
+  "room_greenhouse": "room_greenhouse_2.png",
+  "room_coal_vein": "room_coal_vein_4.png",
+  "room_geothermal_tap": "room_geothermal_tap_2.png",
+  "room_lab": "room_lab_1.png",
+  "room_deep_mine": "room_deep_mine_1.png",
+  "room_dig": "room_dig_2.png",
+  "rock_wall": "rock_wall_2.png",
+  "shaft": "shaft_1.png",
+  "surface_strip": [
+    "surface_strip_1.png",
+    "surface_strip_2.png"
+  ],
+  "range": "range_2.png",
+  "play": "play_1.png",
+  "restart": "restart_1.png",
+  "quit": "quit_2.png",
+  "story": "story_1.png",
+  "confirm": "confirm_2.png",
+  "cancel": "cancel_2.png"
+}

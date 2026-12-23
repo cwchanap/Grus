@@ -1,0 +1,5 @@
+outs:
+- md5: 5837f4943b04490beea5473090e4b996
+  size: 379924
+  hash: md5
+  path: room_empty.png
