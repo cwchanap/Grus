@@ -49,7 +49,7 @@ const PAINTED_MUZZLE_UV := {
 @onready var _preview_ring: MeshInstance3D = $PlacementPreview/Body/RangeRing
 @onready var _fx: Node3D = $CombatFx
 @onready var pause_button: Button = _hud.top_bar.pause_button
-@onready var underground_button: Button = _hud.bottom_bar.underground_button
+@onready var underground_button = _hud.bottom_bar.underground_button
 ## The full-screen underground keeps the armed room itself; Tab/Esc, the
 ## Playing gate and the commands stay here.
 @onready var _underground = $HUD/Underground
@@ -655,9 +655,8 @@ func _is_menu_target(position: Vector2) -> bool:
 	if _shutting_down or _intro.is_visible_in_tree() \
 			or (_session_phase != "Playing" and _session_phase != "Paused"):
 		return false
-	for door: Control in [underground_button, _underground.city_button]:
-		if door.is_visible_in_tree() and door.get_global_rect().has_point(position):
-			return true
+	if underground_button.covers(position) or _underground.city_button.covers(position):
+		return true
 	# Underground, a minimap click goes back up and grows the map under the pointer.
 	if _underground_open() and $HUD/Minimap.get_global_rect().has_point(position):
 		return true

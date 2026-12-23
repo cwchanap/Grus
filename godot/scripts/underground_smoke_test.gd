@@ -384,6 +384,25 @@ func _screen_isolation_leg(workers: Array[Node3D]) -> bool:
 			and _camera_focus().distance_to(cell) < 2.0,
 			"minimap click did not return to the city at %s: focus %s" % [cell, _camera_focus()]):
 		return false
+	# The round buttons beside the map leave its corners to it.
+	var map_rect := minimap.get_global_rect()
+	for round_button: Control in [_main.underground_button, _main.idle_button]:
+		var button_rect := round_button.get_global_rect()
+		var corner := button_rect.position + Vector2(2.0, 2.0)
+		if not map_rect.has_point(corner):
+			corner.y = button_rect.end.y - 3.0
+		if not _check(round_button.is_visible_in_tree() and map_rect.has_point(corner),
+				"%s does not overlap the minimap's edge" % round_button.name):
+			return false
+		var chosen: Array = _main.selected_ids.duplicate()
+		var target: Vector2 = (corner - map_rect.position) / map_rect.size \
+				* Vector2(_main._map_width, _main._map_height)
+		await _click_at(corner, MOUSE_BUTTON_LEFT)
+		if not _check(not _ug.visible and _main.selected_ids == chosen \
+				and _camera_focus().distance_to(target) < 2.0,
+				"%s took a click on the minimap at %s: selected=%s focus=%s wanted=%s" % [
+					round_button.name, corner, _main.selected_ids, _camera_focus(), target]):
+			return false
 	camera.global_position = home
 	camera.reset_physics_interpolation()
 	await _settle()
