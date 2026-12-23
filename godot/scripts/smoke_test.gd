@@ -564,8 +564,17 @@ func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 				break
 			# One recenter can still land between the still sample and the
 			# preflight; retry the real path a few times before rejecting.
+			# Builders of neighbouring sites can share a cell, and each swing
+			# (0.75 s) swaps the pose that covers the worker behind. A pass
+			# that cannot stage keeps looking across several swings, as a
+			# player would, instead of judging one pose.
 			var proven_occluded := false
-			for _attempt in range(3):
+			var last_attempt := ""
+			var attempts := 0
+			var retry_until := 0 if allow_staging \
+				else mini(Time.get_ticks_msec() + 5000, pick_deadline)
+			while attempts < 3 or Time.get_ticks_msec() < retry_until:
+				attempts += 1
 				SmokeHelpers.push_mouse_click(get_tree(),
 					_minimap_click_point(minimap,
 						Vector2(candidate.global_position.x, candidate.global_position.z)),
@@ -579,14 +588,16 @@ func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 				var under_hud := bool(preflight.get("under_hud", true))
 				var pick_view: Node3D = pick.get("view")
 				var pick_id := int(pick_view.get_meta("unit_id", -1)) if pick_view != null else -1
-				report.append("id=%d pos=%s point=%s pick_id=%d in_vp=%s hud=%s occl=%s" % [
-					unit_id, str(candidate.global_position), str(point), pick_id,
-					in_viewport, under_hud, str(preflight.get("occluded", false))])
+				last_attempt = "id=%d attempts=%d pos=%s point=%s pick_id=%d in_vp=%s hud=%s occl=%s" % [
+					unit_id, attempts, str(candidate.global_position), str(point), pick_id,
+					in_viewport, under_hud, str(preflight.get("occluded", false))]
 				if bool(preflight.get("occluded", false)):
 					proven_occluded = true
 				if bool(preflight.get("pickable", false)):
+					report.append(last_attempt)
 					return {"view": candidate, "point": point, "unit_id": unit_id,
 						"report": "; ".join(report)}
+			report.append(last_attempt)
 			# Relocation staging is only legitimate when the preflight proved
 			# a real building sits in front of the worker on the pick ray —
 			# and even then it must go through real input: box-select ignores
@@ -596,7 +607,7 @@ func _pick_verified_batch_worker(camera: Camera3D, controller: Node,
 			# loudly — it is genuinely unselectable, not a staging problem.
 			if round_i == 0:
 				if not allow_staging:
-					report.append("id=%d occluded and this pass does not stage" % unit_id)
+					report.append("id=%d stayed unpickable and this pass does not stage" % unit_id)
 					break
 				if not proven_occluded:
 					report.append("id=%d unpickable without proven building occlusion" % unit_id)
