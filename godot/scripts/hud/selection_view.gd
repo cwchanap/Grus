@@ -43,6 +43,8 @@ var _carry_limit := 0
 var _carried := 0
 ## The tray's left edge: orders that would reach it move above the portraits.
 var _right_limit := 774.0
+## A build tab is open over a selected producer: its queue and Rally give way.
+var _browsing := false
 
 func setup(catalogue: Dictionary) -> void:
 	_units = catalogue.get("units", {})
@@ -69,8 +71,9 @@ func setup(catalogue: Dictionary) -> void:
 	_retranslate()
 	clear()
 
-func set_right_limit(x: float) -> void:
-	_right_limit = x
+func set_tray(left_edge: float, browsing: bool) -> void:
+	_right_limit = left_edge - 4.0
+	_browsing = browsing
 
 ## `selection` is the controller's read of this frame:
 ## units [{kind, health}], task, task_resource, task_building,
@@ -107,7 +110,7 @@ func show_selection(selection: Dictionary, economy: Dictionary) -> void:
 		if friendly and not complete:
 			site_shown = true
 			site.show_site(building)
-		elif friendly and _producers.has(kind):
+		elif friendly and _producers.has(kind) and not _browsing:
 			queue_shown = true
 			queue.show_queue(building, economy)
 	elif not enemy.is_empty():
@@ -133,7 +136,6 @@ func show_selection(selection: Dictionary, economy: Dictionary) -> void:
 			box.visible = false
 	_place_orders(orders, shown)
 	rally_button.visible = queue_shown
-	_place_queue()
 
 func clear() -> void:
 	show_selection({}, {})
@@ -195,7 +197,8 @@ func _show_task(task: Dictionary, resource: String, building: String) -> void:
 		"ToDropoff":
 			var carried := str(task.get("carry_kind", ""))
 			from = [HudHelpers.icon_for_kind("resources", carried), HudHelpers.local_name(carried)]
-			to = [HudStyle.kind_art("Depot"), tr("Depot")]
+			if building != "":
+				to = [HudStyle.kind_art(building), HudHelpers.local_name(building)]
 		"ToConstruction", "Constructing":
 			if building != "":
 				from = [HudStyle.kind_art(building), HudHelpers.local_name(building)]
@@ -239,15 +242,6 @@ func _place_orders(orders: Array[RoundButton], portrait_count: int) -> void:
 		row = Vector2(PORTRAIT_AT.x, 476)
 	for i in orders.size():
 		HudLayout.pin(orders[i], HudLayout.BOTTOM_LEFT, Rect2(row + Vector2(i * 68.0, 0), Vector2(62, 62)))
-
-## A build tab opened from a producer reaches under its queue: lift it clear.
-func _place_queue() -> void:
-	var extra := get_viewport_rect().size.x - HudLayout.DESIGN.x
-	var lift := 160.0 if RALLY_AT.x + 58.0 > _right_limit + extra else 0.0
-	queue.offset_top = -lift
-	queue.offset_bottom = -lift
-	HudLayout.pin(rally_button, HudLayout.BOTTOM_LEFT,
-		Rect2(RALLY_AT - Vector2(0, lift), Vector2(58, 58)))
 
 func _show_counters(enemy_kind: String) -> void:
 	var strong: Array[String] = []

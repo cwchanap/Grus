@@ -28,6 +28,7 @@ var _values: Array[Chip] = []
 var _wave := 0
 var _population := 0
 var _population_cap := 0
+var _crystals := 0
 
 func _ready() -> void:
 	var art := Kit.picture(KEY_ART, TextureRect.STRETCH_KEEP_ASPECT_COVERED)
@@ -60,9 +61,11 @@ func _ready() -> void:
 		Kit.place(self, chip, STATS[i] + "Value", Rect2(x + 8, 572, 96, 32))
 		_values.append(chip)
 
-	restart_button = Kit.medallion(92, HudStyle.Family.TEAL, Kit.glyph("replay"), 0.38)
+	restart_button = Kit.medallion(92, HudStyle.Family.TEAL, Kit.action_icon("Restart"),
+		Kit.ICON_SCALE)
 	Kit.place(self, restart_button, "RestartButton", Rect2(540, 620, 92, 92))
-	quit_button = Kit.medallion(92, HudStyle.Family.DANGER, Kit.glyph("power"), 0.4)
+	quit_button = Kit.medallion(92, HudStyle.Family.DANGER, Kit.action_icon("Quit"),
+		Kit.ICON_SCALE)
 	Kit.place(self, quit_button, "QuitButton", Rect2(652, 620, 92, 92))
 	_apply_names()
 
@@ -93,11 +96,14 @@ func render(victory: bool, stats: Dictionary) -> void:
 	_population_cap = int(stats.get("population_cap", 0))
 	_medallions[1].art = HudStyle.kind_art("Brute" if victory else "Behemoth")
 	var research := clampf(float(stats.get("research_ratio", 0.0)), 0.0, 1.0)
-	_values[0].text = Kit.clock(float(stats.get("elapsed_seconds", 0.0)))
+	# Time played counts only whole seconds.
+	_values[0].text = HudHelpers.clock(floorf(float(stats.get("elapsed_seconds", 0.0))))
 	_values[1].text = str(_wave)
 	_values[2].text = "%d%%" % floori(research * 100.0 + 0.0001)
 	_values[3].text = HudHelpers.format_int(_population)
-	_values[4].text = HudHelpers.format_int(int(stats.get("crystals", 0)))
+	_crystals = int(stats.get("crystals", 0))
+	_values[4].text = HudHelpers.format_int(_crystals) if _crystals < 10000 \
+			else HudHelpers.compact(_crystals)
 	_apply_names()
 
 func _notification(what: int) -> void:
@@ -110,7 +116,9 @@ func _apply_names() -> void:
 		tr("Wave %d") % _wave,
 		tr("Research Progress"),
 		"%s %d / %d" % [tr("Population"), _population, _population_cap],
-		tr("Crystals"),
+		# A compact figure keeps its exact number on hover.
+		tr("Crystals") if _crystals < 10000 \
+				else "%s %s" % [tr("Crystals"), HudHelpers.format_int(_crystals)],
 	]
 	for i in STATS.size():
 		_medallions[i].set_hover_name(names[i])

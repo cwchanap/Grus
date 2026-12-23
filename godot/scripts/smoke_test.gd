@@ -3200,8 +3200,9 @@ func _press_until(keycode: Key, condition: Callable, message: String) -> bool:
 	return await _wait_until(condition, 10.0, message)
 
 ## The spec's Esc order, one layer per press: confirmation, resume, underground,
-## placement, armed order, back from a build tab, pause. Starts with a Gun
-## Turret armed on the Defense tab.
+## placement, back from a build tab, armed order, pause. Starts with a Gun
+## Turret armed on the Defense tab. An open tab hides the producer's queue and
+## Rally, so no tab is ever open over an armed order.
 func _run_escape_chain(main: Node3D) -> bool:
 	var camera := get_node("Main/Camera3D") as Camera3D
 	var tray := _tray()
@@ -3239,30 +3240,54 @@ func _run_escape_chain(main: Node3D) -> bool:
 			return int(main.selected_building_id) == 1 and tray.call("showing") == "training",
 			5.0, "selecting the Research Center did not show its training cards"):
 		return false
-	_click(tray.get_node("DefenseButton"))
+	var rally := get_node("Main/HUD/BottomBar/Selection/RallyButton") as Button
+	var queue := get_node("Main/HUD/BottomBar/Selection/Queue") as Control
+	var head_at := (queue.get_node("Queue0") as Control).get_global_rect().get_center()
+	_click(rally)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	_click(get_node("Main/HUD/BottomBar/Selection/RallyButton"))
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_armed_order")) != "rally" or tray.call("showing") != "defense":
-		_fail("Rally did not arm beside the open Defense tab")
+	if str(main.get("_armed_order")) != "rally" or not queue.is_visible_in_tree():
+		_fail("Rally did not arm beside the training cards")
 		return false
-	if not await _press_until(KEY_ESCAPE, func(): return str(main.get("_armed_order")) == "",
-			"Esc did not disarm the Rally order"):
+	# Open the Defense tab by keyboard: its tab takes over the focus, the queue
+	# and Rally give way and the hidden order disarms.
+	var defense_button := tray.get_node("DefenseButton") as Button
+	defense_button.grab_focus()
+	_key_tap(KEY_ENTER)
+	if not await _wait_until(func():
+			return tray.call("showing") == "defense" and str(main.get("_armed_order")) == "" \
+					and (tray.get_node("DefenseTab") as Button).has_focus(),
+			5.0, "opening the Defense tab by keyboard lost the focus or kept Rally armed"):
 		return false
-	for _frame in 3:
-		await get_tree().physics_frame
-	if tray.call("showing") != "defense" or _phase() != "Playing":
-		_fail("disarming the order also left the tab or paused")
+	var over_queue := InputEventMouseMotion.new()
+	over_queue.position = head_at
+	get_tree().root.push_input(over_queue)
+	await get_tree().process_frame
+	if queue.is_visible_in_tree() or rally.is_visible_in_tree() \
+			or get_viewport().gui_get_hovered_control() != null:
+		_fail("the queue and Rally still cover the map beside the open Defense tab: %s" \
+				% get_viewport().gui_get_hovered_control())
 		return false
 	if not await _press_until(KEY_ESCAPE, func(): return tray.call("showing") == "training",
 			"Esc did not go back from the Defense tab to the training cards"):
 		return false
 	for _frame in 3:
 		await get_tree().physics_frame
-	if _phase() != "Playing" or int(main.selected_building_id) != 1:
-		_fail("leaving the tab also paused or dropped the selection")
+	if _phase() != "Playing" or int(main.selected_building_id) != 1 \
+			or not queue.is_visible_in_tree() or not rally.is_visible_in_tree() \
+			or not defense_button.has_focus():
+		_fail("leaving the tab paused, dropped the selection or lost the queue or focus")
+		return false
+	_click(rally)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if not await _press_until(KEY_ESCAPE, func(): return str(main.get("_armed_order")) == "",
+			"Esc did not disarm the Rally order"):
+		return false
+	for _frame in 3:
+		await get_tree().physics_frame
+	if _phase() != "Playing":
+		_fail("disarming the order also paused")
 		return false
 	if not await _press_until(KEY_ESCAPE, func():
 			return _phase() == "Paused" and pause_screen.is_visible_in_tree(),
@@ -6014,9 +6039,8 @@ func _run() -> void:
 		return
 
 	# Phase edges kill the gesture: a Playing press dies at the pause edge
-	# (no masked pan, no release dispatch), while a Paused press may pan and
-	# still dies at the resume edge before its release. The worker is pinned
-	# idle first so its move goal is a stable -1 only a real dispatch could
+	# (no masked pan, no release dispatch), and a press on the Pause screen
+	# never starts one. The worker is pinned idle first so its move goal is a stable -1 only a real dispatch could
 	# change.
 	var gesture_stop_revision := int(GrusBridge.command_feedback_revision())
 	# Synchronous push like the script's other E probe: buffered taps plus

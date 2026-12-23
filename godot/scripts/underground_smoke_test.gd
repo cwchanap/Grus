@@ -180,7 +180,7 @@ func _dig_error(where: String, tolerance := 0.001, slack := 0) -> String:
 	for currency: String in HudHelpers.CURRENCIES:
 		if int(snap.next_cost.get(currency, 0)) > 0:
 			expected.append(str(int(snap.next_cost[currency])))
-	expected.append(Facts.clock(float(snap.next_seconds)))
+	expected.append(HudHelpers.clock(float(snap.next_seconds)))
 	var shown: Array = (button.get("_prices") as Array).map(
 		func(price: Array) -> String: return price[1])
 	if shown != expected:
@@ -331,6 +331,18 @@ func _screen_isolation_leg(workers: Array[Node3D]) -> bool:
 		return false
 	await _click(_ug.city_button)
 	if not _check(not _ug.visible, "the city button did not close the underground"):
+		return false
+	# A double click there closes the screen once; the second press must not
+	# fall through to the world and drop the selection.
+	var kept: Array = _main.selected_ids.duplicate()
+	var door: Vector2 = _ug.city_button.get_global_rect().get_center()
+	await _key(KEY_TAB)
+	await _click_at(door, MOUSE_BUTTON_LEFT)
+	SmokeHelpers.push_mouse_click(get_tree(), door, MOUSE_BUTTON_LEFT, true)
+	await _settle()
+	if not _check(not kept.is_empty() and not _ug.visible and _main.selected_ids == kept,
+			"a double click on the City button reached the world: %s -> %s" % [
+				kept, _main.selected_ids]):
 		return false
 	var tray: Control = _main.get_node("HUD/CityHud/BuildTray")
 	var turret: Button = tray.get_node("GunTurretButton")
@@ -801,10 +813,11 @@ func _run() -> void:
 		return
 	var hover: Control = _ug.get_node("HoverCard")
 	var lab: Dictionary = room_costs.Lab
-	var facts: Array = (hover.get("facts") as Array).map(func(fact: Array) -> String: return fact[1])
-	if not _check(hover.visible and str(hover.get("title")) == HudHelpers.local_name("Lab") \
+	var title: String = (hover.get("title") as Label).text
+	var facts: Array = (hover.get("stats") as Dictionary).values()
+	if not _check(hover.visible and title == HudHelpers.local_name("Lab") \
 			and facts == [str(int(lab.min_level)), str(int(lab.seconds)), Facts.rate_text(lab.output)],
-			"the armed Lab card does not show what it gives: %s %s" % [hover.get("title"), facts]):
+			"the armed Lab card does not show what it gives: %s %s" % [title, facts]):
 		return
 	var disabled_before := _stock()
 	var disabled_revision: int = GrusBridge.command_feedback_revision()

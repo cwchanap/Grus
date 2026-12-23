@@ -593,6 +593,7 @@ func _refresh_hud(delta: float) -> void:
 	var producer := _selected_producer_kind()
 	_hud.refresh_selection(_selection_data(building, building_health),
 		producer if _producer_kinds.has(producer) else "", selected_building_id)
+	_clear_invalid_armed_order()
 	_hud.refresh_orders(_armed_order, _playing())
 	var core_id := _research_center_id()
 	_hud.refresh_research(GrusBridge.research_snapshot(), _playing(), core_id > 0)
@@ -629,13 +630,19 @@ func _resource_kind(resource_id: int) -> String:
 				return str(node.get_meta("resource_kind", ""))
 	return ""
 
-## A double-click's second press can land on whichever tray button replaced the
-## first under the pointer. Swallow it before GUI routing; training cards are
-## not included: repeated clicks there queue more units.
+## A double-click's second press can land on whichever button replaced the
+## first under the pointer, or on the world once it hid. Swallow it before GUI
+## routing; training cards are not included: repeated clicks there queue more
+## units.
 func _menu_double_click_target(position: Vector2) -> bool:
 	if _shutting_down or _intro.is_visible_in_tree() \
 			or (_session_phase != "Playing" and _session_phase != "Paused"):
 		return false
+	# The underground's two doors hide each other, so their places count even
+	# while the button is gone.
+	for door: Control in [underground_button, _underground.city_button]:
+		if door.get_global_rect().has_point(position):
+			return true
 	return _build_tray.is_menu_click_target(position)
 
 func _clear_right_gesture() -> void:
@@ -710,20 +717,20 @@ func _unhandled_input(event: InputEvent) -> void:
 		if _placement_kind != "":
 			_update_placement_preview(motion.position)
 			return
-		if motion.button_mask & MOUSE_BUTTON_MASK_MIDDLE:
+		if motion.button_mask & MOUSE_BUTTON_MASK_MIDDLE and _camera_input_allowed():
 			_pan_camera(motion.relative)
 		return
 	if not event is InputEventMouseButton:
 		return
 	var mouse_event := event as InputEventMouseButton
 
-	if mouse_event.pressed and mouse_event.button_index == MOUSE_BUTTON_WHEEL_UP:
-		camera.size = maxf(MIN_CAMERA_SIZE, camera.size - ZOOM_STEP)
-		_camera_drag_moved = true
-		return
-	if mouse_event.pressed and mouse_event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-		camera.size = minf(MAX_CAMERA_SIZE, camera.size + ZOOM_STEP)
-		_camera_drag_moved = true
+	if mouse_event.button_index == MOUSE_BUTTON_WHEEL_UP \
+			or mouse_event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+		if mouse_event.pressed and _camera_input_allowed():
+			var step := ZOOM_STEP if mouse_event.button_index == MOUSE_BUTTON_WHEEL_DOWN \
+					else -ZOOM_STEP
+			camera.size = clampf(camera.size + step, MIN_CAMERA_SIZE, MAX_CAMERA_SIZE)
+			_camera_drag_moved = true
 		return
 
 	if mouse_event.button_index == MOUSE_BUTTON_LEFT:
@@ -820,13 +827,10 @@ func _handle_escape() -> void:
 		GrusBridge.set_paused(true)
 
 ## Continuous camera pan (edge/keys) and the right-drag gesture share one
-## gate. Start and Result cover the battlefield with a full-screen
-## composition, so a held key, an edge-resting pointer or a drag must not
-## drift the view out from under them; Paused keeps panning for deliberate
-## inspection. Gameplay dispatch keeps its own _playing() guard.
+## gate. Start, Pause and Result own the screen, so a held key, an
+## edge-resting pointer or a drag must not drift the view out from under them.
 func _camera_input_allowed() -> bool:
-	return not _shutting_down and not _underground_open() \
-			and (_session_phase == "Playing" or _session_phase == "Paused")
+	return not _shutting_down and not _underground_open() and _playing()
 
 ## Arrow keys or WASD, and a mouse resting on the window edge, pan the
 ## camera. The edge only counts while the window is focused, the pointer is
@@ -998,14 +1002,16 @@ func _set_enemy(unit_id: int) -> void:
 	selected_enemy_id = unit_id
 
 ## One modal order outlives a selection only while its context still exists:
-## soldiers for attack-move, workers for Gather, a selected producer for
-## Rally. Lost selection/context clears it, never a hidden fallback.
+## soldiers for attack-move, workers for Gather, a selected producer's Rally
+## button for Rally. Lost selection/context clears it, never a hidden fallback.
 func _clear_invalid_armed_order() -> void:
 	match _armed_order:
 		"":
 			return
 		"rally":
-			if not _producer_kinds.has(_selected_producer_kind()):
+			# An open build tab hides the Rally button.
+			if not _producer_kinds.has(_selected_producer_kind()) \
+					or _build_tray.showing() != "training":
 				_armed_order = ""
 		"gather":
 			if _selected_worker_ids().is_empty():

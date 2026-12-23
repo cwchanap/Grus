@@ -93,7 +93,8 @@ func refresh_underground_view(underground: Dictionary, playing: bool) -> void:
 ## selected, finished producer's kind or "".
 func refresh_selection(selection: Dictionary, producer: String, producer_id: int) -> void:
 	build_tray.set_producer(producer, producer_id if producer != "" else -1)
-	bottom_bar.selection.set_right_limit(build_tray.left_edge() - 4.0)
+	bottom_bar.selection.set_tray(build_tray.left_edge(),
+		producer != "" and build_tray.showing() != "training")
 	bottom_bar.selection.show_selection(selection, _economy)
 
 func refresh_orders(armed_order: String, playing: bool) -> void:
@@ -108,6 +109,8 @@ func refresh_placement(placement_kind: String) -> void:
 			placement_hint.name_pill(placement_kind)
 		_refresh_hover_card()
 	build_tray.refresh(_economy, _research_points, placement_kind)
+	# Right after a card press the pill would sit on the neighbours' prices.
+	placement_hint.pill.visible = not build_tray.covers(build_tray.get_global_mouse_position())
 
 ## The ghost's screen rect, and why it cannot go there (empty when it can).
 func show_placement_hint(footprint: Rect2, message: Array, reject_code: int,

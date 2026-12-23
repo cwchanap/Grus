@@ -34,6 +34,7 @@ func _init() -> void:
 		arrow.position = rect.position - ORIGIN
 		arrow.size = rect.size
 		arrow.turn = ARROWS[direction][1]
+		arrow.direction = direction
 		add_child(arrow)
 		arrows[direction] = arrow
 	medal.name = "WaveMedal"
@@ -108,23 +109,30 @@ func _retranslate() -> void:
 	medal.set_hover_name(tr("Wave %d") % _next_wave)
 	time.set_hover_name(tr("Wave Countdown"))
 	for direction in arrows:
-		var arrow: Arrow = arrows[direction]
-		arrow.tooltip_text = "%s: %s" % [tr("Incoming Zone"), tr(direction)]
-		arrow.accessibility_name = arrow.tooltip_text
+		(arrows[direction] as Arrow).retranslate()
 	for box in roster:
 		box.retranslate()
 
 class Arrow extends Control:
 	var turn := 0.0
+	var direction := ""
 	var lit := false
 
 	func _init() -> void:
 		theme = HudStyle.tooltip_theme()
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
 
 	func set_lit(value: bool) -> void:
 		if value != lit:
 			lit = value
+			retranslate()
 			queue_redraw()
+
+	## Only a lit arrow names a side as incoming; an unlit one takes no mouse.
+	func retranslate() -> void:
+		tooltip_text = "%s: %s" % [tr("Incoming Zone"), tr(direction)] if lit else ""
+		accessibility_name = tooltip_text
+		mouse_filter = Control.MOUSE_FILTER_STOP if lit else Control.MOUSE_FILTER_IGNORE
 
 	func _draw() -> void:
 		draw_set_transform(size * 0.5, turn)

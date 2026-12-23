@@ -22,13 +22,15 @@ func _ready() -> void:
 	panel.mouse_filter = MOUSE_FILTER_IGNORE
 	panel.add_theme_stylebox_override("panel", HudStyle.dock_box())
 	Kit.place(self, panel, "Plate", Rect2(451, 280, 378, 160))
-	_picture = Kit.medallion(104, HudStyle.Family.TEAL, null, 0.38)
+	_picture = Kit.medallion(104, HudStyle.Family.TEAL, null, Kit.ICON_SCALE)
 	_picture.passive = true
 	Kit.place(self, _picture, "Action", Rect2(479, 308, 104, 104))
 	Kit.place(self, Kit.picture(Kit.glyph("arrow")), "Arrow", Rect2(601, 350, 22, 20))
-	yes_button = Kit.medallion(76, HudStyle.Family.GOOD, Kit.glyph("check"), 0.48)
+	yes_button = Kit.medallion(76, HudStyle.Family.GOOD, Kit.action_icon("Confirm"),
+		Kit.ICON_SCALE)
 	Kit.place(self, yes_button, "YesButton", Rect2(641, 322, 76, 76))
-	no_button = Kit.medallion(76, HudStyle.Family.DANGER, Kit.glyph("cross"), 0.42)
+	no_button = Kit.medallion(76, HudStyle.Family.DANGER, Kit.action_icon("Cancel"),
+		Kit.ICON_SCALE)
 	Kit.place(self, no_button, "NoButton", Rect2(725, 322, 76, 76))
 	_apply_names()
 
@@ -36,8 +38,7 @@ func ask(which: StringName) -> void:
 	action = which
 	var quitting := which == QUIT
 	_picture.family = HudStyle.Family.DANGER if quitting else HudStyle.Family.TEAL
-	_picture.art = Kit.glyph("power" if quitting else "replay")
-	_picture.art_scale = 0.4 if quitting else 0.38
+	_picture.art = Kit.action_icon("Quit" if quitting else "Restart")
 	_apply_names()
 	visible = true
 	no_button.grab_focus(true)

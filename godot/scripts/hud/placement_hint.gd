@@ -1,11 +1,16 @@
 extends Control
 
 ## Beside the placement ghost: the mouse pill (left places, right cancels) and,
-## over a spot that will not take it, a cross and why.
+## over a spot that will not take it, a cross and why. Both stay inside the
+## window and off the ghost's centre.
 
 const HudStyle := preload("res://scripts/hud/hud_style.gd")
 const HudHelpers := preload("res://scripts/hud_helpers.gd")
 const Toast := preload("res://scripts/hud/refusal_toast.gd")
+
+## The pill's room from the ghost, and everything's from the window's edge.
+const GAP := 21.0
+const MARGIN := 8.0
 
 var pill := Control.new()
 var cross := Control.new()
@@ -20,6 +25,8 @@ func _init() -> void:
 	_box.inset_depth = 0.0
 	var left := HudStyle.icon("status", "MouseLeft")
 	var right := HudStyle.icon("status", "MouseRight")
+	var confirm := HudStyle.icon("actions", "Confirm")
+	var cancel := HudStyle.icon("actions", "Cancel")
 	pill.name = "MousePill"
 	pill.size = Vector2(104, 54)
 	pill.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -29,23 +36,20 @@ func _init() -> void:
 		_box.draw(item, Rect2(Vector2.ZERO, pill.size))
 		HudStyle.draw_art(item, left, Rect2(14, 6, 40, 40))
 		HudStyle.draw_art(item, right, Rect2(58, 6, 40, 40))
-		pill.draw_polyline(PackedVector2Array(
-			[Vector2(42, 37), Vector2(47, 43), Vector2(56, 32)]), HudStyle.GREEN, 4.0, true)
-		pill.draw_line(Vector2(87, 34), Vector2(97, 44), Color("ff6a50"), 4.0, true)
-		pill.draw_line(Vector2(97, 34), Vector2(87, 44), Color("ff6a50"), 4.0, true))
+		HudStyle.draw_art(item, confirm, Rect2(36, 28, 24, 22))
+		HudStyle.draw_art(item, cancel, Rect2(81, 29, 20, 20)))
 	add_child(pill)
 	cross.name = "GhostCross"
 	cross.size = Vector2(40, 40)
 	cross.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	cross.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	cross.draw.connect(func() -> void:
-		for line in [[Vector2(5, 5), Vector2(35, 35)], [Vector2(35, 5), Vector2(5, 35)]]:
-			cross.draw_line(line[0], line[1], Color("ff5a40"), 9.0, true))
+		HudStyle.draw_art(cross.get_canvas_item(), cancel, Rect2(Vector2.ZERO, cross.size)))
 	add_child(cross)
 	reason.name = "GhostReason"
 	reason.alignment = BoxContainer.ALIGNMENT_CENTER
 	reason.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	reason.add_theme_constant_override("separation", 8)
-	reason.size = Vector2(700, 34)
 	add_child(reason)
 
 ## `footprint` is the ghost's ground rect on screen; `parts` is why it cannot
@@ -53,16 +57,26 @@ func _init() -> void:
 func show_at(footprint: Rect2, parts: Array[Dictionary]) -> void:
 	visible = true
 	var center := footprint.get_center()
-	pill.position = Vector2(footprint.end.x + 21.0, center.y).round()
+	var room := get_viewport_rect().size - Vector2(MARGIN, MARGIN)
+	# Right of the ghost, or left of it against the window's right edge.
+	var x := footprint.end.x + GAP
+	if x + pill.size.x > room.x:
+		x = footprint.position.x - GAP - pill.size.x
+	pill.position = Vector2(clampf(x, MARGIN, room.x - pill.size.x),
+		clampf(center.y, MARGIN, room.y - pill.size.y)).round()
 	cross.visible = not parts.is_empty()
 	cross.position = (center - cross.size * 0.5).round()
 	if parts != _parts:
 		_parts = parts.duplicate()
 		Toast.fill(reason, parts, 34.0)
 	reason.visible = not parts.is_empty()
-	# Under the footprint, and clear of the mouse pill beside it.
+	reason.reset_size()
+	# Under the footprint and clear of the pill, above both at the bottom edge.
 	var top := maxf(footprint.end.y + 14.0, pill.position.y + pill.size.y + 6.0)
-	reason.position = Vector2(center.x - reason.size.x * 0.5, top).round()
+	if top + reason.size.y > room.y:
+		top = minf(footprint.position.y, pill.position.y) - 6.0 - reason.size.y
+	reason.position = Vector2(clampf(center.x - reason.size.x * 0.5, MARGIN,
+		room.x - reason.size.x), top).round()
 
 ## Accessibility names for the two halves of the pill.
 func name_pill(kind: String) -> void:

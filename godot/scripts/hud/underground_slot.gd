@@ -7,6 +7,7 @@ extends Button
 const HudStyle := preload("res://scripts/hud/hud_style.gd")
 const Chip := preload("res://scripts/hud/chip.gd")
 const Facts := preload("res://scripts/hud/underground_facts.gd")
+const HudHelpers := preload("res://scripts/hud_helpers.gd")
 
 const ART := {
 	"": preload("res://assets/ui/underground/room_empty.png"),
@@ -86,7 +87,7 @@ func show_slot(slot: Dictionary, can_build: bool) -> void:
 	_time.visible = building
 	if building:
 		_bar.value = float(slot.get("progress", 0.0))
-		_time.text = Facts.clock(float(slot.get("remaining", 0.0)))
+		_time.text = HudHelpers.clock(float(slot.get("remaining", 0.0)))
 
 func _place_chips() -> void:
 	_chip.position = Vector2(SIZE.x - 8.0 - _chip.size.x, SIZE.y - 6.0 - _chip.size.y)

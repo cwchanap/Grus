@@ -49,6 +49,9 @@ func setup(max_builders: int) -> void:
 	waiting_count.add_theme_font_override("font", HudStyle.FONT)
 	waiting_count.add_theme_font_size_override("font_size", 30)
 	waiting_count.add_theme_color_override("font_color", HudStyle.GOLD)
+	# A Label ignores the mouse by default; this one has a hover name.
+	waiting_count.mouse_filter = Control.MOUSE_FILTER_STOP
+	waiting_count.theme = HudStyle.tooltip_theme()
 	_pin(waiting_count, Rect2(508, 670, 60, 38))
 	_retranslate()
 
@@ -60,6 +63,7 @@ func show_site(building: Dictionary) -> void:
 		var socket := builders[i]
 		var filled := i < assigned
 		socket.art = _worker_art if filled else null
+		socket.set_hover_name(tr("Worker") if filled else tr("Empty slot"))
 		socket.family = HudStyle.Family.BROWN if filled else HudStyle.Family.EMPTY
 		# Still walking there.
 		socket.greyed = filled and i >= working
@@ -81,10 +85,9 @@ func _notification(what: int) -> void:
 		_retranslate()
 
 func _retranslate() -> void:
-	for socket in builders:
-		socket.set_hover_name(tr("Worker"))
 	bar.tooltip_text = tr("Construction progress")
 	bar.accessibility_name = bar.tooltip_text
 	time.set_hover_name(tr("Time left"))
 	waiting.set_hover_name(tr("Waiting for workers"))
 	waiting_count.tooltip_text = waiting.tooltip_text
+	waiting_count.accessibility_name = waiting.tooltip_text

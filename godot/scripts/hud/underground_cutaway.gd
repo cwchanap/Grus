@@ -8,8 +8,6 @@ extends Control
 signal excavate_requested
 ## `level` is 1-based, `slot` 0-based.
 signal room_requested(level: int, slot: int, kind: String)
-## "" = disarmed.
-signal room_armed(kind: String)
 signal city_requested
 
 const HudStyle := preload("res://scripts/hud/hud_style.gd")
@@ -18,7 +16,7 @@ const PictureCard := preload("res://scripts/hud/picture_card.gd")
 const LevelRow := preload("res://scripts/hud/underground_level_row.gd")
 const Slot := preload("res://scripts/hud/underground_slot.gd")
 const RoundButton := preload("res://scripts/hud/round_button.gd")
-const Facts := preload("res://scripts/hud/underground_facts.gd")
+const HoverCard := preload("res://scripts/hud/hover_card.gd")
 
 ## The dig row's height: with three levels above it, 720 is filled exactly.
 const DIG_HEIGHT := 135.0
@@ -32,7 +30,7 @@ const DIG_HEIGHT := 135.0
 @onready var _dig_row: Control = $Scroll/Content/DigRow
 @onready var _climber: TextureRect = $Scroll/Content/Climber
 @onready var _cards: Panel = $RoomCards
-@onready var _hover: Control = $HoverCard
+@onready var _hover: HoverCard = $HoverCard
 
 ## Kind -> catalogue row.
 var _rooms := {}
@@ -70,14 +68,13 @@ func _notification(what: int) -> void:
 		_name_things()
 		if not _snap.is_empty():
 			_render()
-		if not _hovered.is_empty():
-			_show_hover(_hovered)
 
 ## The catalogue's static room rows, once.
 func setup(catalogue: Dictionary) -> void:
 	var underground: Dictionary = catalogue.get("underground", {})
 	_rooms = underground.get("rooms", {})
 	_slot_count = int(underground.get("slots", 4))
+	_hover.setup(catalogue)
 	var kinds: Array = underground.get("room_kinds", [])
 	for index in kinds.size():
 		var kind := str(kinds[index])
@@ -120,7 +117,7 @@ func open() -> void:
 func close() -> void:
 	disarm()
 	_hovered = ""
-	_hover.visible = false
+	_hover.show_kind("")
 	visible = false
 
 ## Picks the room the next slot click builds. A room that is still too shallow
@@ -131,7 +128,6 @@ func arm(kind: String) -> void:
 	_armed = kind
 	if not _snap.is_empty():
 		_render()
-	room_armed.emit(kind)
 
 func disarm() -> void:
 	arm("")
@@ -174,7 +170,6 @@ func _render() -> void:
 	# A reseeded match can leave the armed room too deep again.
 	if not _armed.is_empty() and not _unlocked(_armed):
 		_armed = ""
-		room_armed.emit("")
 	var levels: Array = _snap.get("levels", [])
 	_sync_rows(levels.size())
 	for index in _rows.size():
@@ -252,16 +247,8 @@ func _name_things() -> void:
 		_room_cards[kind].set_hover_name(HudHelpers.local_name(kind), false)
 
 func _show_hover(kind: String) -> void:
-	var room: Dictionary = _rooms[kind]
-	var output: Dictionary = room.get("output", {})
-	var facts := [
-		[HudStyle.icon("underground", "Excavate"), str(_min_level(kind))],
-		[HudStyle.icon("status", "time"), str(int(room.get("seconds", 0)))],
-	]
-	if not output.is_empty():
-		facts.append([Facts.output_icon(str(output.kind)), Facts.rate_text(output)])
 	_hovered = kind
-	_hover.show_room(HudHelpers.local_name(kind), HudStyle.icon("underground", kind), facts)
+	_hover.show_kind(kind)
 	var card: Control = _room_cards[kind]
 	_hover.position = Vector2(_cards.position.x - _hover.size.x - 10.0,
 		minf(_cards.position.y + card.position.y, size.y - _hover.size.y - 10.0))
@@ -269,7 +256,7 @@ func _show_hover(kind: String) -> void:
 func _hide_hover(kind: String) -> void:
 	if _hovered == kind:
 		_hovered = ""
-		_hover.visible = false
+		_hover.show_kind("")
 
 func _style_scroll_bar(bar: VScrollBar) -> void:
 	var track := StyleBoxFlat.new()

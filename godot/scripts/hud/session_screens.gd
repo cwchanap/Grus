@@ -147,7 +147,8 @@ func _build_controls() -> void:
 	var sheet := ControlsSheet.new()
 	sheet.top = 256.0
 	Kit.fill_layer(_controls, "Sheet", sheet)
-	_close_button = Kit.medallion(76, HudStyle.Family.DANGER, Kit.glyph("cross"), 0.42)
+	_close_button = Kit.medallion(76, HudStyle.Family.DANGER, Kit.action_icon("Cancel"),
+		Kit.ICON_SCALE)
 	Kit.place(_controls, _close_button, "CloseButton", Rect2(602, 500, 76, 76))
 	_close_button.pressed.connect(_close_controls)
 

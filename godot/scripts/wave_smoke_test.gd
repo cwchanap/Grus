@@ -89,8 +89,10 @@ func _wave_medal_error(snapshot: Dictionary, where: String) -> String:
 		return "%s medal is %s amber with zones %s" % [where, "not" if hot else "still", zones]
 	for direction: String in DIRECTIONS:
 		var arrow: Control = _wave.arrows[direction]
-		if bool(arrow.get("lit")) != zones.has(direction) \
-				or arrow.tooltip_text != "Incoming Zone: %s" % direction:
+		# Only a lit arrow has a name and takes the mouse.
+		var named := "Incoming Zone: %s" % direction if zones.has(direction) else ""
+		if bool(arrow.get("lit")) != zones.has(direction) or arrow.tooltip_text != named \
+				or (arrow.mouse_filter == Control.MOUSE_FILTER_IGNORE) == zones.has(direction):
 			return "%s %s arrow lit=%s with zones %s" % [where, direction, arrow.get("lit"), zones]
 		if (_incoming_glow.get_node(direction) as Control).is_visible_in_tree() != zones.has(direction):
 			return "%s %s edge glow does not match zones %s" % [where, direction, zones]

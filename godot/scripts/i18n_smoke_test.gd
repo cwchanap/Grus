@@ -15,7 +15,7 @@ const RoundButton := preload("res://scripts/hud/round_button.gd")
 const WaveMedal := preload("res://scripts/hud/wave_medal.gd")
 const SelectionView := preload("res://scripts/hud/selection_view.gd")
 const ControlsSheet := preload("res://scripts/hud/controls_sheet.gd")
-const UndergroundHoverCard := preload("res://scripts/hud/underground_hover_card.gd")
+const HoverCard := preload("res://scripts/hud/hover_card.gd")
 const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
 const TEST_VIEWPORT_SIZE := Vector2i(1280, 720)
 const SHOT_SIZE := Vector2i(1920, 1080)
@@ -390,9 +390,8 @@ func _shown_text(control: Control) -> Array:
 		var value: Variant = control.get(property)
 		if value is String and not (control is Button and property == "text"):
 			shown.append(value)
-	if control is UndergroundHoverCard:
-		for fact: Array in control.get("facts"):
-			shown.append(fact[1])
+	if control is HoverCard:
+		shown.append_array((control as HoverCard).stats.values())
 	return shown.filter(func(text: String) -> bool: return not text.is_empty())
 
 func _check_english(text: String, where: String) -> void:
@@ -424,7 +423,7 @@ func _check_fit(control: Control, shown: Array, where: String) -> void:
 		var outer := Rect2(Vector2.ZERO, Vector2(TEST_VIEWPORT_SIZE))
 		over = over.max(inner.end - outer.end).max(outer.position - inner.position)
 		if (control is Label or control is Chip) \
-				and (parent is Panel or parent == _hud.get_node("CityHud/HoverCard")):
+				and (parent is Panel or parent is HoverCard):
 			outer = (parent as Control).get_global_rect()
 			over = over.max(inner.end - outer.end).max(outer.position - inner.position)
 	if control is RichTextLabel:
@@ -442,10 +441,6 @@ func _check_fit(control: Control, shown: Array, where: String) -> void:
 			over.y = maxf(over.y, height + plate.y - label.size.y)
 		elif label.clip_text or label.text_overrun_behavior != TextServer.OVERRUN_NO_TRIMMING:
 			over.x = maxf(over.x, _width(label, label.atr(label.text)) + plate.x - label.size.x)
-	elif control is UndergroundHoverCard:
-		# The title shrinks to 18 px at the smallest.
-		over.x = maxf(over.x, HudStyle.text_width(str(control.get("title")), 18)
-			- (control.size.x - UndergroundHoverCard.FACTS_AT.x - 12.0))
 	elif control is RoundButton:
 		var words := str(control.get("center_text"))
 		var font_px := int(control.get("center_font_size"))
