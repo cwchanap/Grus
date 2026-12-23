@@ -28,10 +28,6 @@ const PRIOR_CAMERA_SIZE := 72.0
 const HudHelpers := preload("res://scripts/hud_helpers.gd")
 const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
 const StoryIntro := preload("res://scripts/story_intro.gd")
-## RejectReason discriminant values (declaration order in
-## crates/grus-sim/src/commands.rs); the bridge reports "no rejection" as -1.
-const REJECT_UNREACHABLE := 3
-const REJECT_NOT_COMBATANT := 14
 
 class RetryBuildingView extends "res://scripts/building_view.gd":
 	var failed_once := false
@@ -167,51 +163,6 @@ func _ring_shape_error() -> String:
 			corners += 1
 	if vertical_walls == 0 or corners == 0:
 		return "ring shapes missing: vertical_walls=%d corners=%d" % [vertical_walls, corners]
-	return ""
-
-## The pinned RichTextLabel parser turns each cue's `alt="..."` into the
-## ROLE_IMAGE accessibility name; the shared checker reads the exact BBCode
-## the engine parses. Covers every image tag, not only the four expected cues.
-func _controls_cue_alt_error(controls: RichTextLabel, expected: Dictionary) -> String:
-	return SmokeHelpers.inline_image_alt_error(controls, expected, "ControlsLabel")
-
-## HPA-1350 shortcut badges: scene-authored Q/E/Esc labels on the order
-## tiles. Checks content, pointer pass-through configuration, visibility and
-## geometry against the 60x60 tile and the bottom ActionLabel in whatever
-## HUD state the journey currently shows. Returns "" or an explicit error.
-func _shortcut_badge_error(order_buttons: Dictionary) -> String:
-	var key_hints := HudHelpers.physical_key_hints()
-	for spec in [["AttackMoveButton", str(key_hints["q"])], ["StopButton", str(key_hints["e"])], ["CancelButton", "Esc"]]:
-		var button: Button = order_buttons[spec[0]]
-		var badge := button.get_node_or_null("ShortcutBadge") as Label
-		if badge == null:
-			return "%s is missing its scene-authored ShortcutBadge label" % spec[0]
-		if badge.text != spec[1]:
-			return "%s badge must read '%s': '%s'" % [spec[0], spec[1], badge.text]
-		if badge.mouse_filter != Control.MOUSE_FILTER_IGNORE:
-			return "%s badge must not intercept the pointer" % spec[0]
-		if not badge.is_visible_in_tree():
-			return "%s badge is not visible in the tree" % spec[0]
-		var button_rect := button.get_global_rect()
-		if not button_rect.encloses(badge.get_global_rect()):
-			return "%s badge escapes its tile: badge=%s tile=%s" % [
-				spec[0], badge.get_global_rect(), button_rect]
-		if not button_rect.encloses(badge.get_global_rect().grow(2.0)):
-			return "%s badge sits closer than 2 px to its tile edge: badge+2px=%s tile=%s" % [
-				spec[0], badge.get_global_rect().grow(2.0), button_rect]
-		var badge_rect := badge.get_global_rect()
-		# Board A: the badge hugs the tile's top-right corner (authored insets are
-		# 3 px from the right edge and 3 px from the top edge), so it can never
-		# drift over the centred icon glyph.
-		var right_inset := button_rect.end.x - badge_rect.end.x
-		var top_inset := badge_rect.position.y - button_rect.position.y
-		if right_inset < 0.0 or right_inset > 4.0 or top_inset < 0.0 or top_inset > 4.0:
-			return "%s's shortcut badge left the top-right corner: right_inset=%.1f top_inset=%.1f badge=%s button=%s" % [
-				spec[0], right_inset, top_inset, badge_rect, button_rect]
-		var action := button.get_node_or_null("ActionLabel") as Label
-		if action != null and badge.get_global_rect().intersects(action.get_global_rect()):
-			return "%s badge overlaps its ActionLabel: badge=%s label=%s" % [
-				spec[0], badge.get_global_rect(), action.get_global_rect()]
 	return ""
 
 func _modifier_event(keycode: int, pressed: bool) -> void:
@@ -1392,12 +1343,10 @@ func _wait_sim_drain(from_tick: int, message: String) -> bool:
 		func(): return int(GrusBridge.sim_tick()) >= from_tick + 2,
 		10.0, message)
 
-## The controller mirrors each new feedback revision onto the status label in
-## its next _process. A "<no command issued>" sentinel written before that
-## mirror would be overwritten by the verdict of an EARLIER command whenever
-## several fixed steps land in one frame, so wait until the controller has
-## consumed the bridge's current revision before writing the sentinel.
-func _await_status_mirror(controller: Node, message: String) -> bool:
+## The controller shows each new feedback revision (a refusal chip, or nothing)
+## in its next _process. Wait until it has consumed the bridge's current one, so
+## an EARLIER command's verdict cannot land after the quiet mark that follows.
+func _await_feedback_mirror(controller: Node, message: String) -> bool:
 	return await _wait_until(func():
 		return int(controller.get("_feedback_revision")) == int(GrusBridge.command_feedback_revision()),
 		10.0, message)
@@ -1630,9 +1579,9 @@ func _arm_defense(main: Node3D, button: Button, kind: String) -> bool:
 	await get_tree().process_frame
 	if int(GrusBridge.command_feedback_revision()) != revision \
 			or str(main.get("_placement_kind")) != kind \
-			or not button.button_pressed:
-		_fail("%s build button leaked a command, did not arm placement, or lost its lit tile: placement=%s pressed=%s revision=%d->%d feedback=%s" % [
-			kind, main.get("_placement_kind"), button.button_pressed,
+			or int(button.get("state")) != PictureCard.State.SELECTED:
+		_fail("%s build card leaked a command, did not arm placement, or is not lit: placement=%s state=%s revision=%d->%d feedback=%s" % [
+			kind, main.get("_placement_kind"), button.get("state"),
 			revision, int(GrusBridge.command_feedback_revision()), GrusBridge.command_feedback()])
 		return false
 	return true
@@ -1654,1186 +1603,6 @@ func _place_defense_at(main: Node3D, camera: Camera3D, kind: String, anchor: Vec
 	if str(main.get("_placement_kind")) != kind:
 		_fail("successful %s placement did not leave placement armed" % kind)
 		return false
-	return true
-
-## HPA-1349 §4: one board state at both ticket-required resolutions, shared
-## with the HPA-1108 captures through SmokeHelpers.capture_pair. Only the
-## window size moves between frames; content_scale_size and the one logical
-## 1280x720 layout never change, and every real input stays at the baseline.
-## The bounded waits are on the backing-pixel size, and capture_frame itself
-## proves the saved image's exact dimensions. After each capture returns, the
-## requested backing size, the logical viewport and the board predicate are
-## checked again before the next resize, so a frame saved for a different
-## size/state can never count as this checkpoint. Returns "" on success.
-func _capture_board_pair(file_name: String, state_error: Callable) -> String:
-	return await SmokeHelpers.capture_pair(get_tree(), file_name, state_error)
-
-## HPA-1349 §4 board checkpoints: A is the real post-Start root row with
-## nothing selected; B is the real Defense submenu with GunTurret armed and
-## the settled green ghost at a valid explored cell, captured before any
-## world click or spend. All setup input runs at the 1280x720 baseline, and
-## the journey resumes from root with no selection.
-func _capture_board_states(camera: Camera3D) -> bool:
-	var main := get_node("Main") as Node3D
-	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
-	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Control
-	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
-	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
-	var defense_button := get_node("Main/HUD/CommandPanel/RootRow/DefenseButton") as Button
-	var gun_turret_button := get_node("Main/HUD/CommandPanel/BuildGrid/GunTurretButton") as Button
-	var preview_box := main.get("_preview_box") as MeshInstance3D
-	var board_root_state := func() -> String:
-		if str(main.get("_menu")) != "root" or not (main.get("selected_ids") as Array).is_empty() \
-				or int(main.get("selected_building_id")) != -1 \
-				or str(main.get("_placement_kind")) != "" or preview_box.visible \
-				or heading.text != "BUILD" or not root_row.is_visible_in_tree() \
-				or back_button.is_visible_in_tree() or build_grid.is_visible_in_tree() \
-				or not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
-			return "board A is not the root/no-selection state at size %.1f: menu=%s units=%s building=%s placement=%s heading=%s" % [
-				camera.size, main.get("_menu"), main.get("selected_ids"), main.get("selected_building_id"),
-				main.get("_placement_kind"), heading.text]
-		return ""
-	var board_root_error := str(board_root_state.call())
-	if board_root_error.is_empty():
-		board_root_error = await _capture_board_pair("hpa-1349-board-a-root", board_root_state)
-	if not board_root_error.is_empty():
-		_fail(board_root_error)
-		return false
-	print("HPA1349_BOARD_A menu=root selection=none camera_size=%.1f captures=1280x720,1920x1080" % camera.size)
-
-	var arm_revision := int(GrusBridge.command_feedback_revision())
-	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_menu")) != "defense" or not gun_turret_button.is_visible_in_tree():
-		_fail("board B: the real Defense category click did not open its submenu")
-		return false
-	SmokeHelpers.push_mouse_click(get_tree(), gun_turret_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_placement_kind")) != "GunTurret" or not gun_turret_button.button_pressed \
-			or int(GrusBridge.command_feedback_revision()) != arm_revision:
-		_fail("board B: the real GunTurret click did not arm placement without a command")
-		return false
-	# The armed ghost must actually appear in the captured image, so an
-	# anchor is accepted only when its hover point projects inside the
-	# viewport and clear of every HUD surface — the anchor search rejects
-	# HUD hits but not off-screen ones, and the capture predicate checks
-	# the ghost's flags, not its pixels.
-	var board_hud := get_node("Main/HUD")
-	var board_anchor_ok := func(candidate: Vector2i) -> bool:
-		if candidate.x < 0:
-			return false
-		var board_world := Vector3(candidate.x + 0.25, 0.0, candidate.y + 0.25)
-		return Rect2(Vector2.ZERO, camera.get_viewport().get_visible_rect().size) \
-				.has_point(camera.unproject_position(board_world)) \
-			and SmokeHelpers.default_view_clearance(camera, board_hud, board_world) > 0.0
-	var anchor := _defense_placement_anchor(1, "GunTurret")
-	var board_wide := false
-	var board_size_reason := ""
-	if anchor.x < 0:
-		board_size_reason = "the 27 framing found no explored cell"
-	elif not board_anchor_ok.call(anchor):
-		board_size_reason = "the 27 anchor %s projects off-screen or under the HUD" % anchor
-	if board_size_reason != "":
-		# At the authored 27 opening most explored cells sit off-screen or
-		# under the HUD, so the armed-ghost capture falls back to the
-		# real-wheel 54 wide setup once.
-		if not await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE):
-			_fail("board B: the wide fallback could not reach the %.1f camera size by real wheel input" % SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE)
-			return false
-		board_wide = true
-		anchor = _defense_placement_anchor(1, "GunTurret")
-		if not board_anchor_ok.call(anchor):
-			_fail("board B: no on-screen HUD-clear explored GunTurret cell at the 27 or wide framing (%s)" % board_size_reason)
-			return false
-	var hover := InputEventMouseMotion.new()
-	hover.position = camera.unproject_position(Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25))
-	get_tree().root.push_input(hover)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	var board_armed_size := camera.size
-	var board_armed_state := func() -> String:
-		var material := preview_box.material_override as StandardMaterial3D
-		if str(main.get("_menu")) != "defense" or str(main.get("_placement_kind")) != "GunTurret" \
-				or not gun_turret_button.button_pressed \
-				or not gun_turret_button.is_visible_in_tree() or not back_button.is_visible_in_tree() \
-				or heading.text != "BUILD / DEFENSE" \
-				or not preview_box.visible or material == null \
-				or not is_equal_approx(camera.size, board_armed_size) \
-				or not (material.albedo_color.g > 0.7 and material.albedo_color.r < 0.5):
-			return "board B lost the armed green-ghost state: menu=%s placement=%s tile=%s back=%s heading=%s ghost=%s" % [
-				main.get("_menu"), main.get("_placement_kind"),
-				gun_turret_button.is_visible_in_tree(), back_button.is_visible_in_tree(),
-				heading.text, material.albedo_color if material != null else null]
-		return ""
-	var board_armed_error := str(board_armed_state.call())
-	if board_armed_error.is_empty():
-		board_armed_error = await _capture_board_pair("hpa-1349-board-b-defense-armed", board_armed_state)
-	if not board_armed_error.is_empty():
-		_fail(board_armed_error)
-		return false
-	var ghost_material := preview_box.material_override as StandardMaterial3D
-	print("HPA1349_BOARD_B menu=defense placement=GunTurret camera_size=%.1f size_reason=%s anchor=%s screen=%s ghost=%s captures=1280x720,1920x1080" % [
-		camera.size,
-		("wide %.0f fallback because %s" % [SmokeHelpers.LEGACY_WIDE_CAMERA_SIZE, board_size_reason]) if board_wide \
-			else "authored 27: anchor on-screen and HUD-clear",
-		anchor, hover.position, ghost_material.albedo_color if ghost_material != null else null])
-	# Cancel/return without a world click or spend, so the existing journey
-	# resumes from the same root/no-selection state it expects.
-	SmokeHelpers.push_mouse_click(get_tree(), hover.position, MOUSE_BUTTON_RIGHT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_placement_kind")) != "" or preview_box.visible \
-			or str(main.get("_menu")) != "defense" \
-			or int(GrusBridge.command_feedback_revision()) != arm_revision:
-		_fail("board B right-click did not clear placement while keeping Defense open or leaked a command")
-		return false
-	# The captures are done: return the authored 27 framing before the
-	# return-to-root tail so board A's root predicate holds on its size again.
-	if board_wide:
-		if not await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, INITIAL_CAMERA_SIZE):
-			_fail("board B could not restore the %.1f opening framing after the wide capture" % INITIAL_CAMERA_SIZE)
-			return false
-	# The original revision must survive the whole return to root, checked only
-	# after a sim tick has had the chance to apply any command the real board
-	# clicks accidentally queued.
-	var board_tick := int(GrusBridge.sim_tick())
-	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if not await _wait_until(func(): return int(GrusBridge.sim_tick()) > board_tick,
-			5.0, "board B Back never reached a command-processing sim tick"):
-		return false
-	var root_after_back := str(board_root_state.call())
-	if not root_after_back.is_empty() \
-			or int(GrusBridge.command_feedback_revision()) != arm_revision:
-		_fail("board B Back did not restore the root/no-selection state without a command: %s revision=%d/%d" % [
-			root_after_back, int(GrusBridge.command_feedback_revision()), arm_revision])
-		return false
-	return true
-
-## HPA-1108: the live Gate view nearest an edge of the ring — north is the
-## smallest footprint-anchor y, west the smallest anchor x, derived from the
-## seeded Gate views (never a copied fixture coordinate).
-func _ring_gate_view(edge: String) -> Node3D:
-	var gate: Node3D = null
-	var gate_anchor := Vector2i(-1, -1)
-	for node in get_tree().get_nodes_in_group("building_views"):
-		if str(node.get_meta("building_kind", "")) != "Gate":
-			continue
-		var view := node as Node3D
-		if view == null:
-			continue
-		var anchor := SmokeHelpers.footprint_anchor(view)
-		if gate == null or (edge == "north" and anchor.y < gate_anchor.y) \
-				or (edge == "west" and anchor.x < gate_anchor.x):
-			gate = view
-			gate_anchor = anchor
-	return gate
-
-## The live seeded ring's cell bounds from its Wall/Gate views.
-func _ring_bounds() -> Rect2i:
-	var min_cell := Vector2i(1 << 30, 1 << 30)
-	var max_cell := Vector2i(-(1 << 30), -(1 << 30))
-	for node in get_tree().get_nodes_in_group("building_views"):
-		var kind := str(node.get_meta("building_kind", ""))
-		if kind != "Wall" and kind != "Gate":
-			continue
-		var view := node as Node3D
-		if view == null:
-			continue
-		var anchor := SmokeHelpers.footprint_anchor(view)
-		var cells := Vector2i(maxi(int(roundf(view.scale.x)), 1),
-			maxi(int(roundf(view.scale.z)), 1))
-		var end := anchor + cells - Vector2i.ONE
-		min_cell = Vector2i(mini(min_cell.x, anchor.x), mini(min_cell.y, anchor.y))
-		max_cell = Vector2i(maxi(max_cell.x, end.x), maxi(max_cell.y, end.y))
-	return Rect2i(min_cell, max_cell - min_cell + Vector2i.ONE)
-
-## The live Wall/Gate view anchored at `cell`, or null.
-func _structure_view_at(cell: Vector2i) -> Node3D:
-	for node in get_tree().get_nodes_in_group("building_views"):
-		var kind := str(node.get_meta("building_kind", ""))
-		if kind != "Wall" and kind != "Gate":
-			continue
-		var view := node as Node3D
-		if view != null and SmokeHelpers.footprint_anchor(view) == cell:
-			return view
-	return null
-
-## A real minimap click recentering the camera on `cell`; proves the rendered
-## transform settled and the viewport-center ground focus is that cell.
-func _minimap_center_cell(camera: Camera3D, cell: Vector2i) -> bool:
-	var minimap := get_node("Main/HUD/Minimap") as Control
-	SmokeHelpers.push_mouse_click(get_tree(),
-		_minimap_click_point(minimap, Vector2(cell.x, cell.y)), MOUSE_BUTTON_LEFT)
-	if not await SmokeHelpers.camera_settled(get_tree(), camera):
-		_fail("the minimap recenter to %s never settled the camera" % cell)
-		return false
-	var focus: Vector2 = get_node("Main").call("_camera_focus")
-	var expected := Vector2(float(cell.x) + 0.5, float(cell.y) + 0.5)
-	if focus.distance_to(expected) > 0.01:
-		_fail("the minimap recenter to %s left the camera focus at %s" % [cell, focus])
-		return false
-	return true
-
-## Restores a capture-only camera move exactly and proves the rendered
-## transform settled back to the saved framing.
-func _restore_capture_camera(camera: Camera3D, saved_transform: Transform3D,
-		saved_position: Vector3, saved_size: float) -> bool:
-	camera.size = saved_size
-	camera.position = saved_position
-	camera.reset_physics_interpolation()
-	if not await SmokeHelpers.camera_settled(get_tree(), camera, 60):
-		_fail("a capture-only camera move never settled back to its saved transform")
-		return false
-	if not camera.global_transform.is_equal_approx(saved_transform) \
-			or not is_equal_approx(camera.size, saved_size):
-		_fail("a capture-only camera move did not restore the saved framing: size %.1f vs %.1f" % [
-			camera.size, saved_size])
-		return false
-	return true
-
-## Capture-only presentation state that the HPA-1108 screenshots touch. Every
-## capture block snapshots this on entry, restores it before returning, and
-## asserts the restored state equals it so capture inputs never leak into the
-## journey.
-func _capture_presentation_snapshot(main: Node, camera: Camera3D) -> Dictionary:
-	var command_status := get_node("Main/HUD/CommandStatus") as Label
-	var command_panel := get_node("Main/HUD/CommandPanel") as Control
-	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
-	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Control
-	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
-	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
-	var preview_root := main.get("_preview_root") as Node3D
-	var preview_box := main.get("_preview_box") as MeshInstance3D
-	var saved_refusal: Dictionary = main.get("_last_placement_refusal")
-	var saved_verdict: Dictionary = main.get("_last_placement_verdict")
-	return {
-		"status_text": command_status.text,
-		"status_visible": command_status.visible,
-		"status_offset_right": command_status.offset_right,
-		"focus": get_viewport().gui_get_focus_owner(),
-		"menu": str(main.get("_menu")),
-		"menu_panel_visible": command_panel.visible,
-		"heading_text": heading.text,
-		"root_row_visible": root_row.visible,
-		"build_grid_visible": build_grid.visible,
-		"back_button_visible": back_button.visible,
-		"placement_kind": str(main.get("_placement_kind")),
-		"placement_generation": int(main.get("_placement_generation")),
-		"armed_order": str(main.get("_armed_order")),
-		"preview_root_visible": preview_root.visible,
-		"preview_box_visible": preview_box.visible,
-		"last_placement_refusal": saved_refusal.duplicate(true),
-		"last_placement_verdict": saved_verdict.duplicate(true),
-		"selected_ids": (main.get("selected_ids") as Array).duplicate(),
-		"selected_building_id": int(main.get("selected_building_id")),
-		"revision": int(GrusBridge.command_feedback_revision()),
-		"camera_size": camera.size,
-		"camera_position": camera.position,
-		"camera_transform": camera.global_transform,
-		"time_scale": Engine.time_scale,
-		"sim_tick": int(GrusBridge.sim_tick()),
-		"physics_processing": (get_node("/root/BevyAppSingleton") as Node).is_physics_processing(),
-	}
-
-func _capture_presentation_error(snapshot: Dictionary, main: Node, camera: Camera3D) -> String:
-	var command_status := get_node("Main/HUD/CommandStatus") as Label
-	var command_panel := get_node("Main/HUD/CommandPanel") as Control
-	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
-	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Control
-	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
-	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
-	var preview_root := main.get("_preview_root") as Node3D
-	var preview_box := main.get("_preview_box") as MeshInstance3D
-	if command_status.text != str(snapshot["status_text"]):
-		return "status plate text %s != entry %s" % [command_status.text, snapshot["status_text"]]
-	if command_status.visible != bool(snapshot["status_visible"]):
-		return "status plate visibility changed"
-	if not is_equal_approx(command_status.offset_right, float(snapshot["status_offset_right"])):
-		return "status plate width %.1f != entry %.1f" % [
-			command_status.offset_right, float(snapshot["status_offset_right"])]
-	if get_viewport().gui_get_focus_owner() != snapshot["focus"]:
-		return "focus owner %s != entry %s" % [
-			get_viewport().gui_get_focus_owner(), snapshot["focus"]]
-	if str(main.get("_menu")) != str(snapshot["menu"]) \
-			or command_panel.visible != bool(snapshot["menu_panel_visible"]) \
-			or heading.text != str(snapshot["heading_text"]) \
-			or root_row.visible != bool(snapshot["root_row_visible"]) \
-			or build_grid.visible != bool(snapshot["build_grid_visible"]) \
-			or back_button.visible != bool(snapshot["back_button_visible"]):
-		return "build menu presentation changed: menu=%s heading=%s" % [
-			main.get("_menu"), heading.text]
-	if str(main.get("_placement_kind")) != str(snapshot["placement_kind"]) \
-			or int(main.get("_placement_generation")) != int(snapshot["placement_generation"]) \
-			or str(main.get("_armed_order")) != str(snapshot["armed_order"]) \
-			or preview_root.visible != bool(snapshot["preview_root_visible"]) \
-			or preview_box.visible != bool(snapshot["preview_box_visible"]):
-		return "placement presentation changed: placement=%s generation=%s armed_order=%s" % [
-			main.get("_placement_kind"), main.get("_placement_generation"), main.get("_armed_order")]
-	if str(main.get("_last_placement_refusal")) != str(snapshot["last_placement_refusal"]) \
-			or str(main.get("_last_placement_verdict")) != str(snapshot["last_placement_verdict"]):
-		return "placement refusal/verdict bookkeeping changed: %s / %s" % [
-			main.get("_last_placement_refusal"), main.get("_last_placement_verdict")]
-	if (main.get("selected_ids") as Array) != (snapshot["selected_ids"] as Array) \
-			or int(main.get("selected_building_id")) != int(snapshot["selected_building_id"]):
-		return "selection changed: units=%s building=%s" % [
-			main.get("selected_ids"), main.get("selected_building_id")]
-	if int(GrusBridge.command_feedback_revision()) != int(snapshot["revision"]):
-		return "command revision %d != entry %d" % [
-			int(GrusBridge.command_feedback_revision()), int(snapshot["revision"])]
-	if not camera.global_transform.is_equal_approx(snapshot["camera_transform"]) \
-			or not is_equal_approx(camera.size, float(snapshot["camera_size"])):
-		return "camera framing changed: size=%.1f" % camera.size
-	if not is_equal_approx(Engine.time_scale, float(snapshot["time_scale"])):
-		return "sim time scale %f != entry %f" % [Engine.time_scale, float(snapshot["time_scale"])]
-	if int(GrusBridge.sim_tick()) != int(snapshot["sim_tick"]):
-		return "capture advanced the sim tick %d -> %d" % [
-			int(snapshot["sim_tick"]), int(GrusBridge.sim_tick())]
-	return ""
-
-## Restores every presentation/bookkeeping field a capture block touched and
-## asserts the restored state equals the entry snapshot. The sim tick is only
-## restored by having been frozen (the caller disables the fixed driver for
-## the block), so this proves capture time did not advance gameplay.
-func _restore_capture_presentation(snapshot: Dictionary, main: Node, camera: Camera3D) -> bool:
-	var command_status := get_node("Main/HUD/CommandStatus") as Label
-	command_status.text = str(snapshot["status_text"])
-	main.set("_placement_kind", str(snapshot["placement_kind"]))
-	main.set("_placement_generation", int(snapshot["placement_generation"]))
-	main.set("_last_placement_refusal",
-		(snapshot["last_placement_refusal"] as Dictionary).duplicate(true))
-	main.set("_last_placement_verdict",
-		(snapshot["last_placement_verdict"] as Dictionary).duplicate(true))
-	(main.get("_preview_root") as Node3D).visible = bool(snapshot["preview_root_visible"])
-	(main.get("_preview_box") as MeshInstance3D).visible = bool(snapshot["preview_box_visible"])
-	var focus := snapshot["focus"] as Control
-	if focus == null:
-		get_viewport().gui_release_focus()
-	elif is_instance_valid(focus) and focus.is_visible_in_tree():
-		focus.grab_focus()
-	var saved_transform: Transform3D = snapshot["camera_transform"]
-	var saved_position: Vector3 = snapshot["camera_position"]
-	if not await _restore_capture_camera(camera, saved_transform, saved_position,
-			float(snapshot["camera_size"])):
-		return false
-	await get_tree().process_frame
-	var error := _capture_presentation_error(snapshot, main, camera)
-	if not error.is_empty():
-		_fail("capture-only state leaked into the journey: %s" % error)
-		return false
-	return true
-
-## HPA-1108 world-art capture: the camera is centered on `cell` by a real
-## minimap click at the authored default zoom, then the state predicate and
-## pair capture prove the saved frame. The caller restores the camera once the
-## capture block ends.
-func _capture_world_pair(file_name: String, camera: Camera3D, cell: Vector2i,
-		state_error: Callable) -> String:
-	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
-		return "world capture %s needs the %.1f default zoom, camera is at %.1f" % [
-			file_name, INITIAL_CAMERA_SIZE, camera.size]
-	if not await _minimap_center_cell(camera, cell):
-		return "world capture %s could not center the camera on %s" % [file_name, cell]
-	var error := str(state_error.call())
-	if error.is_empty():
-		error = await SmokeHelpers.capture_pair(get_tree(), file_name, state_error)
-	return error
-
-## HPA-1108 Board A: the City submenu open with the Bunkhouse tooltip shown on
-## real hover and the dark status plate holding the sim's plain-word refusal
-## after a blocked placement click on the Research Center. Capture-only.
-## The visible embedded tooltip popup rect in viewport coordinates, or an
-## empty rect when no tooltip is showing.
-func _hover_tooltip_popup_rect(owner: Control) -> Rect2:
-	if owner == null:
-		return Rect2()
-	for child in owner.get_children():
-		var popup := child as PopupPanel
-		if popup != null and popup.visible:
-			return Rect2(popup.position, popup.size)
-	return Rect2()
-
-## Whether the visible Bunkhouse tooltip sits clear of every City Name strip,
-## above the build row and inside the viewport (HUD placement, not hover
-## position).
-func _board_a_tooltip_error(tooltip_rect: Rect2, build_grid: Control) -> String:
-	if not tooltip_rect.has_area():
-		return "board A has no visible Bunkhouse tooltip popup"
-	var viewport_rect := Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size)
-	if not viewport_rect.encloses(tooltip_rect):
-		return "board A tooltip %s leaves the viewport %s" % [tooltip_rect, viewport_rect]
-	var row_top := build_grid.get_global_rect().position.y
-	if tooltip_rect.end.y > row_top + 0.5:
-		return "board A tooltip bottom %.1f is not above the build row top %.1f" % [
-			tooltip_rect.end.y, row_top]
-	for node in build_grid.get_children():
-		var button := node as Button
-		if button == null or not button.is_visible_in_tree() \
-				or str(button.get_meta("category", "")) != "city":
-			continue
-		var name_label := button.get_node_or_null("Name") as Label
-		if name_label == null:
-			return "board A City tile %s has no Name strip" % button.name
-		if tooltip_rect.intersects(name_label.get_global_rect()):
-			return "board A tooltip %s covers %s Name strip %s" % [
-				tooltip_rect, button.name, name_label.get_global_rect()]
-	return ""
-func _capture_hpa1108_board_a(camera: Camera3D, revision: int,
-		snapshot: Dictionary) -> bool:
-	var main := get_node("Main") as Node3D
-	var hud := get_node("Main/HUD")
-	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
-	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Control
-	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
-	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
-	var bunkhouse_tile := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
-	var command_status := get_node("Main/HUD/CommandStatus") as Label
-	var preview_box := main.get("_preview_box") as MeshInstance3D
-	var rc_world := Vector3(SmokeHelpers.research_center().x, 0.0, SmokeHelpers.research_center().y)
-	var rc_screen := camera.unproject_position(rc_world)
-	if SmokeHelpers.default_view_clearance(camera, hud, rc_world) <= 0.0:
-		_fail("board A: the Research Center click point is covered at the default framing")
-		return false
-	var menu_error := await SmokeHelpers.open_build_menu(get_tree(), bunkhouse_tile)
-	if not menu_error.is_empty():
-		_fail(menu_error)
-		return false
-	if str(main.get("_menu")) != "city" or not bunkhouse_tile.is_visible_in_tree():
-		_fail("board A: the real City category click did not open the City submenu")
-		return false
-	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_placement_kind")) != "Bunkhouse" or not bunkhouse_tile.button_pressed \
-			or int(GrusBridge.command_feedback_revision()) != revision:
-		_fail("board A: the real Bunkhouse click did not arm placement without a command")
-		return false
-	var ground: Variant = main.call("_ground_target", rc_screen)
-	if not (ground is Vector2):
-		_fail("board A: the Research Center screen point has no ground target")
-		return false
-	var clicked := Vector2(ground)
-	var preview: Dictionary = GrusBridge.placement_preview(
-		"Bunkhouse", floori(clicked.x), floori(clicked.y))
-	var expected_plate := str(preview.get("reject_text", ""))
-	if bool(preview.get("valid", true)) or not expected_plate.begins_with("Can't build there: ") \
-			or not expected_plate.contains("Research Center"):
-		_fail("board A: the Research Center blocked-placement preview is not the named refusal: %s" % [preview])
-		return false
-	SmokeHelpers.push_mouse_click(get_tree(), rc_screen, MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if command_status.text != expected_plate:
-		_fail("board A: the blocked click did not print the sim refusal on the plate: %s != %s" % [
-			command_status.text, expected_plate])
-		return false
-	if int(GrusBridge.command_feedback_revision()) != revision:
-		_fail("board A: the blocked click leaked a command revision")
-		return false
-	# A normal center hover is the harshest case for the engine's default
-	# tooltip placement; the HUD itself must move the popup above the row.
-	var tile_hover := InputEventMouseMotion.new()
-	tile_hover.position = bunkhouse_tile.get_global_rect().get_center()
-	get_tree().root.push_input(tile_hover)
-	if not await _wait_until(func():
-			return SmokeHelpers.hover_tooltip_text(bunkhouse_tile) == bunkhouse_tile.tooltip_text,
-			5.0, "board A: the Bunkhouse tooltip never appeared on real hover"):
-		return false
-	if not await _wait_until(func():
-			return _board_a_tooltip_error(
-				_hover_tooltip_popup_rect(bunkhouse_tile), build_grid).is_empty(),
-			2.0, "board A: a center tile hover tooltip did not settle above the City Name row"):
-		return false
-	await get_tree().process_frame
-	var board_a_state := func() -> String:
-		if str(main.get("_menu")) != "city" or not build_grid.is_visible_in_tree() \
-				or root_row.is_visible_in_tree() or not back_button.is_visible_in_tree() \
-				or heading.text != "BUILD / CITY":
-			return "board A is not the City submenu: menu=%s heading=%s" % [
-				main.get("_menu"), heading.text]
-		if str(main.get("_placement_kind")) != "Bunkhouse" \
-				or not bunkhouse_tile.button_pressed or not preview_box.visible:
-			return "board A lost the armed Bunkhouse placement: placement=%s pressed=%s" % [
-				main.get("_placement_kind"), bunkhouse_tile.button_pressed]
-		if command_status.text != expected_plate:
-			return "board A plate %s != refusal %s" % [command_status.text, expected_plate]
-		if SmokeHelpers.hover_tooltip_text(bunkhouse_tile) != bunkhouse_tile.tooltip_text \
-				or not bunkhouse_tile.tooltip_text.begins_with("Bunkhouse\n"):
-			return "board A lost the Bunkhouse hover tooltip: %s" % [
-				SmokeHelpers.hover_tooltip_text(bunkhouse_tile)]
-		var tooltip_error := _board_a_tooltip_error(
-			_hover_tooltip_popup_rect(bunkhouse_tile), build_grid)
-		if not tooltip_error.is_empty():
-			return tooltip_error
-		if not (main.get("selected_ids") as Array).is_empty() \
-				or int(main.get("selected_building_id")) != -1 \
-				or not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
-			return "board A changed selection/camera: units=%s building=%s size=%.1f" % [
-				main.get("selected_ids"), main.get("selected_building_id"), camera.size]
-		if int(GrusBridge.command_feedback_revision()) != revision:
-			return "board A leaked a command revision %d" % int(GrusBridge.command_feedback_revision())
-		return ""
-	var board_a_error := str(board_a_state.call())
-	if board_a_error.is_empty():
-		board_a_error = await _capture_board_pair("hpa-1108-board-a-city-tooltip", board_a_state)
-	if not board_a_error.is_empty():
-		_fail(board_a_error)
-		return false
-	print("HPA1108_BOARD_A menu=city placement=Bunkhouse tooltip=%s plate=[%s] captures=1280x720,1920x1080" % [
-		bunkhouse_tile.tooltip_text.get_slice("\n", 0), command_status.text])
-	# Right-click cancels placement without a command, Back restores root.
-	SmokeHelpers.push_mouse_click(get_tree(), rc_screen, MOUSE_BUTTON_RIGHT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_placement_kind")) != "" or preview_box.visible \
-			or str(main.get("_menu")) != "city" \
-			or int(GrusBridge.command_feedback_revision()) != revision:
-		_fail("board A right-click did not cancel placement cleanly: placement=%s menu=%s revision=%d/%d" % [
-			main.get("_placement_kind"), main.get("_menu"),
-			int(GrusBridge.command_feedback_revision()), revision])
-		return false
-	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_menu")) != "root" or not root_row.is_visible_in_tree() \
-			or build_grid.is_visible_in_tree() or back_button.is_visible_in_tree() \
-			or heading.text != "BUILD" \
-			or int(GrusBridge.command_feedback_revision()) != revision:
-		_fail("board A Back did not restore the root menu without a command: menu=%s heading=%s revision=%d/%d" % [
-			main.get("_menu"), heading.text,
-			int(GrusBridge.command_feedback_revision()), revision])
-		return false
-	if not await _wait_until(func():
-			return SmokeHelpers.hover_tooltip_text(bunkhouse_tile) == "",
-			2.0, "board A: the Bunkhouse tooltip survived leaving the tile"):
-		return false
-	return await _restore_capture_presentation(snapshot, main, camera)
-
-## HPA-1108 Board B: the Defense submenu with Gun Turret armed near the North
-## Gate — green footprint ghost with its painted sprite, the 8-cell range
-## ring and "Range 8" chip, the placement plate and the research rate card.
-## Capture-only.
-func _capture_hpa1108_board_b(camera: Camera3D, revision: int,
-		snapshot: Dictionary) -> bool:
-	var main := get_node("Main") as Node3D
-	var hud := get_node("Main/HUD")
-	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Control
-	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Control
-	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
-	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
-	var defense_button := get_node("Main/HUD/CommandPanel/RootRow/DefenseButton") as Button
-	var gun_turret_tile := get_node("Main/HUD/CommandPanel/BuildGrid/GunTurretButton") as Button
-	var command_status := get_node("Main/HUD/CommandStatus") as Label
-	var preview_box := main.get("_preview_box") as MeshInstance3D
-	var preview_sprite := main.get_node("PlacementPreview/Body/Sprite") as Sprite3D
-	var preview_ring := main.get_node("PlacementPreview/Body/RangeRing") as MeshInstance3D
-	var preview_label := main.get_node("PlacementPreview/Body/RangeLabel") as Label3D
-	var preview_chip := main.get_node("PlacementPreview/Body/RangeChip") as Sprite3D
-	var research_label := main.get_node("HUD/ResearchPanel/ResearchLabel") as Label
-	var north_gate := _ring_gate_view("north")
-	if north_gate == null:
-		_fail("board B: no live North Gate view")
-		return false
-	var gate_anchor := SmokeHelpers.footprint_anchor(north_gate)
-	var turret_entry: Dictionary = (GrusBridge.catalogue_snapshot().get("buildings", {}) as Dictionary) \
-		.get("GunTurret", {})
-	var turret_range := float(turret_entry.get("range", 0.0))
-	var turret_half := Vector2(
-		float(turret_entry.get("width", 0.0)) * 0.5,
-		float(turret_entry.get("height", 0.0)) * 0.5)
-	if turret_range <= 0.0 or turret_half.x <= 0.0 or turret_half.y <= 0.0:
-		_fail("board B: catalogue exposes no Gun Turret range or footprint")
-		return false
-	var anchor := Vector2i(-1, -1)
-	for ring in range(2, 12):
-		for dy in range(-ring, ring + 1):
-			for dx in range(-ring, ring + 1):
-				if maxi(absi(dx), absi(dy)) != ring:
-					continue
-				var candidate := gate_anchor + Vector2i(dx, dy)
-				if bool(GrusBridge.placement_preview("GunTurret", candidate.x, candidate.y) \
-						.get("valid", false)):
-					anchor = candidate
-					break
-			if anchor.x >= 0:
-				break
-		if anchor.x >= 0:
-			break
-	if anchor.x < 0:
-		_fail("board B: no valid Gun Turret anchor near the North Gate %s" % gate_anchor)
-		return false
-	if not await _minimap_center_cell(camera, anchor):
-		return false
-	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_menu")) != "defense" or not gun_turret_tile.is_visible_in_tree():
-		_fail("board B: the real Defense category click did not open its submenu")
-		return false
-	SmokeHelpers.push_mouse_click(get_tree(), gun_turret_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_placement_kind")) != "GunTurret" or not gun_turret_tile.button_pressed \
-			or int(GrusBridge.command_feedback_revision()) != revision:
-		_fail("board B: the real GunTurret click did not arm placement without a command")
-		return false
-	var hover_point := Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25)
-	var hover := InputEventMouseMotion.new()
-	hover.position = camera.unproject_position(hover_point)
-	get_tree().root.push_input(hover)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	var expected_place := "Placing Gun Turret: left-click to place, right-click or Esc to cancel"
-	var expected_label := "Range %s" % String.num(turret_range, 1).trim_suffix(".0")
-	var expected_center := Vector3(anchor.x + 1.0, 0.02, anchor.y + 1.0)
-	var gate_world := north_gate.global_position
-	var viewport_rect := Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size)
-	var ring_centre := Vector3(anchor.x + 1.0, 0.0, anchor.y + 1.0)
-	var board_b_state := func() -> String:
-		var material := preview_box.material_override as StandardMaterial3D
-		if str(main.get("_menu")) != "defense" or str(main.get("_placement_kind")) != "GunTurret" \
-				or not gun_turret_tile.button_pressed or not gun_turret_tile.is_visible_in_tree() \
-				or not back_button.is_visible_in_tree() or heading.text != "BUILD / DEFENSE" \
-				or not preview_box.visible or material == null \
-				or not (material.albedo_color.g > 0.7 and material.albedo_color.r < 0.5):
-			return "board B lost the armed green-ghost state: menu=%s placement=%s tile=%s ghost=%s" % [
-				main.get("_menu"), main.get("_placement_kind"), gun_turret_tile.is_visible_in_tree(),
-				material.albedo_color if material != null else null]
-		if not preview_box.position.is_equal_approx(expected_center):
-			return "board B ghost is not on anchor %s: %s" % [anchor, preview_box.position]
-		var sprite_texture := preview_sprite.texture as Texture2D
-		if not preview_sprite.is_visible_in_tree() or sprite_texture == null \
-				or sprite_texture.resource_path != BuildingView.painted_texture_path("GunTurret", "horizontal") \
-				or not preview_ring.is_visible_in_tree() or preview_ring.material_override == null \
-				or not preview_label.is_visible_in_tree() or preview_label.text != expected_label \
-				or not preview_chip.is_visible_in_tree() or preview_chip.texture == null \
-				or not preview_chip.billboard or not preview_chip.no_depth_test \
-				or preview_chip.render_priority >= preview_label.render_priority \
-				or not preview_label.no_depth_test:
-			return "board B lost the Gun Turret ghost sprite/range ring/%s chip: sprite=%s ring=%s label=%s chip=%s" % [
-				expected_label, sprite_texture.resource_path if sprite_texture != null else "",
-				preview_ring.is_visible_in_tree(), preview_label.text,
-				preview_chip.is_visible_in_tree() and preview_chip.texture != null]
-		var preview_ring_material := preview_ring.material_override as ShaderMaterial
-		var raw_ring_color = preview_ring_material.get_shader_parameter("ring_color")
-		var ring_color := Color.WHITE
-		if raw_ring_color is Color:
-			ring_color = raw_ring_color
-		var ring_dashes = preview_ring_material.get_shader_parameter("dashes")
-		if not raw_ring_color is Color or ring_color.g <= ring_color.r + 0.2 \
-				or ring_color.g <= ring_color.b + 0.2 or ring_color.a < 0.5 \
-				or not (ring_dashes is float or ring_dashes is int) or float(ring_dashes) < 60.0:
-			return "board B range ring is not the fine green dashed ring: color=%s dashes=%s" % [
-				raw_ring_color, ring_dashes]
-		var ghost_rect := _node_projected_rect(camera, preview_sprite)
-		var chip_rect := _billboard_sprite_screen_rect(camera, preview_chip)
-		if not ghost_rect.has_area() or not chip_rect.has_area() \
-				or chip_rect.intersects(ghost_rect):
-			return "board B %s chip %s covers the ghost sprite %s" % [
-				expected_label, chip_rect, ghost_rect]
-		if command_status.text != expected_place:
-			return "board B plate %s != %s" % [command_status.text, expected_place]
-		if not research_label.is_visible_in_tree() \
-				or SmokeHelpers.research_label_rate_points_per_second(research_label.text) <= 0.0 \
-				or not research_label.text.contains("points/s"):
-			return "board B research card does not show the rate line: %s" % research_label.text
-		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
-			return "board B camera size %.1f is not the %.1f default" % [camera.size, INITIAL_CAMERA_SIZE]
-		var focus: Vector2 = main.call("_camera_focus")
-		if focus.distance_to(Vector2(anchor.x + 0.5, anchor.y + 0.5)) > 0.01:
-			return "board B camera focus left the anchor cell: %s" % [focus]
-		if SmokeHelpers.default_view_clearance(camera, hud, hover_point) <= 0.0:
-			return "board B hover point is not clear of the HUD"
-		if camera.is_position_behind(gate_world) \
-				or not viewport_rect.has_point(camera.unproject_position(gate_world)):
-			return "board B North Gate is not in frame at %s" % camera.unproject_position(gate_world)
-		for ring_point in [ring_centre,
-				ring_centre + Vector3(turret_half.x + turret_range, 0.0, 0.0),
-				ring_centre + Vector3(-turret_half.x - turret_range, 0.0, 0.0),
-				ring_centre + Vector3(0.0, 0.0, turret_half.y + turret_range),
-				ring_centre + Vector3(0.0, 0.0, -turret_half.y - turret_range)]:
-			if camera.is_position_behind(ring_point) \
-					or not viewport_rect.has_point(camera.unproject_position(ring_point)):
-				return "board B range ring point %s leaves the frame" % ring_point
-		if int(GrusBridge.command_feedback_revision()) != revision:
-			return "board B leaked a command revision %d" % int(GrusBridge.command_feedback_revision())
-		return ""
-	var board_b_error := str(board_b_state.call())
-	if board_b_error.is_empty():
-		board_b_error = await _capture_board_pair("hpa-1108-board-b-tower-north-gate", board_b_state)
-	if not board_b_error.is_empty():
-		_fail(board_b_error)
-		return false
-	print("HPA1108_BOARD_B menu=defense placement=GunTurret anchor=%s gate=%s label=[%s] plate=[%s] research=[%s] captures=1280x720,1920x1080" % [
-		anchor, gate_anchor, preview_label.text, command_status.text,
-		research_label.text.get_slice("\n", 1)])
-	# Right-click cancels placement while keeping Defense open; Back returns root.
-	SmokeHelpers.push_mouse_click(get_tree(), hover.position, MOUSE_BUTTON_RIGHT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_placement_kind")) != "" or preview_box.visible \
-			or str(main.get("_menu")) != "defense" \
-			or int(GrusBridge.command_feedback_revision()) != revision:
-		_fail("board B right-click did not cancel placement while keeping Defense open or leaked a command")
-		return false
-	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_menu")) != "root" or not root_row.is_visible_in_tree() \
-			or build_grid.is_visible_in_tree() or back_button.is_visible_in_tree() \
-			or int(GrusBridge.command_feedback_revision()) != revision:
-		_fail("board B Back did not restore the root menu without a command: menu=%s root_row=%s build_grid=%s back=%s revision=%d/%d" % [
-			main.get("_menu"), root_row.is_visible_in_tree(), build_grid.is_visible_in_tree(),
-			back_button.is_visible_in_tree(), int(GrusBridge.command_feedback_revision()), revision])
-		return false
-	return await _restore_capture_presentation(snapshot, main, camera)
-
-## HPA-1108 world-art frames at the authored 27 default zoom: the city
-## interior at match start, the North Gate run, a ring corner, the west
-## (vertical) Gate and a ruin cluster. Every frame is proven by live-view
-## state (shapes, painted sprites, gatehouse/range) and the camera is restored
-## exactly afterwards. Capture-only.
-func _capture_hpa1108_world(camera: Camera3D, revision: int,
-		snapshot: Dictionary) -> bool:
-	var main := get_node("Main") as Node3D
-	var hud := get_node("Main/HUD")
-	var command_status := get_node("Main/HUD/CommandStatus") as Label
-	var viewport_rect := Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size)
-	var saved_transform: Transform3D = snapshot["camera_transform"]
-	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
-		_fail("world captures need the %.1f default zoom, camera is at %.1f" % [
-			INITIAL_CAMERA_SIZE, camera.size])
-		return false
-	# The world frames are art checks: show the live bridge mirror on the plate
-	# and release the menu focus ring before capturing; the block's snapshot
-	# restore puts both back at entry.
-	command_status.text = str(GrusBridge.command_feedback())
-	var focus_owner := get_viewport().gui_get_focus_owner()
-	if focus_owner != null:
-		focus_owner.release_focus()
-	await get_tree().process_frame
-	# City interior at match start: the opening framing around the core,
-	# proving every ground cell in frame is explored (no black fog inside).
-	var rc_world := Vector3(SmokeHelpers.research_center().x, 0.0, SmokeHelpers.research_center().y)
-	var city_state := func() -> String:
-		if not camera.global_transform.is_equal_approx(saved_transform):
-			return "city-start capture is not at the opening camera"
-		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
-				or not (main.get("selected_ids") as Array).is_empty() \
-				or int(main.get("selected_building_id")) != -1 \
-				or int(GrusBridge.command_feedback_revision()) != revision \
-				or command_status.text != str(GrusBridge.command_feedback()) \
-				or get_viewport().gui_get_focus_owner() != null:
-			return "city-start capture left the clean Playing presentation: menu=%s placement=%s plate=%s" % [
-				main.get("_menu"), main.get("_placement_kind"), command_status.text]
-		if SmokeHelpers.default_view_clearance(camera, hud, rc_world) <= 0.0:
-			return "city-start capture lost the Research Center framing"
-		var snap: Dictionary = GrusBridge.visibility_snapshot()
-		var half := get_viewport().get_visible_rect().size * 0.5
-		for screen in [Vector2.ZERO, Vector2(half.x * 2.0, 0.0),
-				Vector2(half.x * 2.0, half.y * 2.0), Vector2(0.0, half.y * 2.0), half]:
-			var origin := camera.project_ray_origin(screen)
-			var direction := camera.project_ray_normal(screen)
-			if absf(direction.y) < 0.0001:
-				return "city-start capture ground ray missed at %s" % screen
-			var hit := origin + direction * (-origin.y / direction.y)
-			if _cell_state(snap, Vector2i(floori(hit.x), floori(hit.z))) <= 0:
-				return "city-start capture shows unexplored ground at %s" % hit
-		return ""
-	var error := str(city_state.call())
-	if error.is_empty():
-		error = await SmokeHelpers.capture_pair(get_tree(), "hpa-1108-world-city-start", city_state)
-	if not error.is_empty():
-		_fail(error)
-		return false
-	# North Gate run: horizontal gatehouse between horizontal wall runs.
-	var north_gate := _ring_gate_view("north")
-	if north_gate == null:
-		_fail("world captures: no live North Gate view")
-		return false
-	var north_cell := SmokeHelpers.footprint_anchor(north_gate)
-	var north_world := north_gate.global_position
-	var north_state := func() -> String:
-		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
-				or not (main.get("selected_ids") as Array).is_empty() \
-				or int(main.get("selected_building_id")) != -1 \
-				or int(GrusBridge.command_feedback_revision()) != revision:
-			return "north-gate capture left the clean Playing state"
-		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
-				or not _camera_at_cell(main, north_cell):
-			return "north-gate capture camera left %s at size %.1f focus=%s" % [
-				north_cell, camera.size, main.call("_camera_focus")]
-		var gate := _ring_gate_view("north")
-		if gate == null or not gate.is_visible_in_tree():
-			return "north-gate capture lost its visible North Gate view"
-		if str(gate.get("wall_shape")) != "horizontal":
-			return "north-gate Gate is %s, expected horizontal" % str(gate.get("wall_shape"))
-		var gate_error := SmokeHelpers.building_model_error(gate, "Gate", true)
-		if not gate_error.is_empty():
-			return gate_error
-		for dx in [-1, 1]:
-			var wall := _structure_view_at(north_cell + Vector2i(dx, 0))
-			if wall == null or str(wall.get_meta("building_kind", "")) != "Wall" \
-					or str(wall.get("wall_shape")) != "horizontal" \
-					or not wall.is_visible_in_tree():
-				return "north-gate run wall at %s is not a visible horizontal Wall" % [north_cell + Vector2i(dx, 0)]
-			var wall_error := SmokeHelpers.building_model_error(wall, "Wall", true)
-			if not wall_error.is_empty():
-				return wall_error
-		if camera.is_position_behind(north_world) \
-				or not viewport_rect.has_point(camera.unproject_position(north_world)):
-			return "north-gate capture lost the North Gate in frame"
-		return ""
-	error = await _capture_world_pair("hpa-1108-world-north-gate", camera, north_cell, north_state)
-	if not error.is_empty():
-		_fail(error)
-		return false
-	# Ring corner: the corner tile with its horizontal and vertical neighbours.
-	var ring_bounds := _ring_bounds()
-	var corner_cell := Vector2i(ring_bounds.position.x, ring_bounds.position.y)
-	var corner_state := func() -> String:
-		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
-				or not (main.get("selected_ids") as Array).is_empty() \
-				or int(main.get("selected_building_id")) != -1 \
-				or int(GrusBridge.command_feedback_revision()) != revision:
-			return "ring-corner capture left the clean Playing state"
-		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
-				or not _camera_at_cell(main, corner_cell):
-			return "ring-corner capture camera left %s at size %.1f" % [corner_cell, camera.size]
-		var corner := _structure_view_at(corner_cell)
-		if corner == null or not corner.is_visible_in_tree() \
-				or str(corner.get_meta("building_kind", "")) != "Wall" \
-				or str(corner.get("wall_shape")) != "corner":
-			return "ring corner at %s is not a visible corner Wall" % corner_cell
-		var corner_error := SmokeHelpers.building_model_error(corner, "Wall", true)
-		if not corner_error.is_empty():
-			return corner_error
-		for neighbour in [[Vector2i(1, 0), "horizontal"], [Vector2i(0, 1), "vertical"]]:
-			var delta: Vector2i = neighbour[0]
-			var cell := corner_cell + delta
-			var view := _structure_view_at(cell)
-			if view == null or not view.is_visible_in_tree() \
-					or str(view.get("wall_shape")) != str(neighbour[1]):
-				return "ring corner neighbour %s is not a visible %s Wall" % [cell, neighbour[1]]
-			var neighbour_error := SmokeHelpers.building_model_error(view, "Wall", true)
-			if not neighbour_error.is_empty():
-				return neighbour_error
-		if camera.is_position_behind(corner.global_position) \
-				or not viewport_rect.has_point(camera.unproject_position(corner.global_position)):
-			return "ring-corner capture lost the corner tile in frame"
-		return ""
-	error = await _capture_world_pair("hpa-1108-world-ring-corner", camera, corner_cell, corner_state)
-	if not error.is_empty():
-		_fail(error)
-		return false
-	# West Gate: the vertical gatehouse between vertical wall runs.
-	var west_gate := _ring_gate_view("west")
-	if west_gate == null:
-		_fail("world captures: no live west Gate view")
-		return false
-	var west_cell := SmokeHelpers.footprint_anchor(west_gate)
-	var west_world := west_gate.global_position
-	var west_state := func() -> String:
-		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
-				or not (main.get("selected_ids") as Array).is_empty() \
-				or int(main.get("selected_building_id")) != -1 \
-				or int(GrusBridge.command_feedback_revision()) != revision:
-			return "west-gate capture left the clean Playing state"
-		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
-				or not _camera_at_cell(main, west_cell):
-			return "west-gate capture camera left %s at size %.1f" % [west_cell, camera.size]
-		var gate := _ring_gate_view("west")
-		if gate == null or not gate.is_visible_in_tree():
-			return "west-gate capture lost its visible west Gate view"
-		if str(gate.get("wall_shape")) != "vertical":
-			return "west Gate is %s, expected vertical" % str(gate.get("wall_shape"))
-		var gate_error := SmokeHelpers.building_model_error(gate, "Gate", true)
-		if not gate_error.is_empty():
-			return gate_error
-		for dy in [-1, 1]:
-			var wall := _structure_view_at(west_cell + Vector2i(0, dy))
-			if wall == null or str(wall.get_meta("building_kind", "")) != "Wall" \
-					or str(wall.get("wall_shape")) != "vertical" or not wall.is_visible_in_tree():
-				return "west-gate run wall at %s is not a visible vertical Wall" % [west_cell + Vector2i(0, dy)]
-			var wall_error := SmokeHelpers.building_model_error(wall, "Wall", true)
-			if not wall_error.is_empty():
-				return wall_error
-		if camera.is_position_behind(west_world) \
-				or not viewport_rect.has_point(camera.unproject_position(west_world)):
-			return "west-gate capture lost the west Gate in frame"
-		return ""
-	error = await _capture_world_pair("hpa-1108-world-west-gate", camera, west_cell, west_state)
-	if not error.is_empty():
-		_fail(error)
-		return false
-	# Ruin cluster: the bridge obstacle rect nearest the Research Center — the
-	# authored ruin inside the explored city interior.
-	var ruin_rects: PackedInt32Array = GrusBridge.obstacle_rects()
-	if ruin_rects.is_empty() or ruin_rects.size() % 4 != 0:
-		_fail("world captures: obstacle_rects is not a flat ruin-rectangle list")
-		return false
-	var rc_point := SmokeHelpers.research_center()
-	var ruin_index := -1
-	var ruin_cell := Vector2i(-1, -1)
-	var best_distance := INF
-	for index in range(0, ruin_rects.size(), 4):
-		var min_cell := Vector2i(ruin_rects[index], ruin_rects[index + 1])
-		var max_cell := Vector2i(ruin_rects[index + 2], ruin_rects[index + 3])
-		var cells := max_cell - min_cell + Vector2i.ONE
-		var centre := Vector2(min_cell.x + cells.x * 0.5, min_cell.y + cells.y * 0.5)
-		var distance := centre.distance_to(rc_point)
-		if distance < best_distance:
-			best_distance = distance
-			ruin_index = index / 4
-			ruin_cell = Vector2i(floori(centre.x), floori(centre.y))
-	if ruin_index < 0:
-		_fail("world captures: no ruin cluster found")
-		return false
-	var ruin_path := "Main/Battlefield/Ruins/Ruin%d" % ruin_index
-	var ruin_state := func() -> String:
-		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
-				or not (main.get("selected_ids") as Array).is_empty() \
-				or int(main.get("selected_building_id")) != -1 \
-				or int(GrusBridge.command_feedback_revision()) != revision:
-			return "ruins capture left the clean Playing state"
-		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
-				or not _camera_at_cell(main, ruin_cell):
-			return "ruins capture camera left %s at size %.1f" % [ruin_cell, camera.size]
-		var ruin := get_node_or_null(ruin_path) as Node3D
-		if ruin == null or not ruin.is_visible_in_tree():
-			return "ruins capture lost its explored ruin cluster %d" % ruin_index
-		var sprites := ruin.find_children("*", "Sprite3D", true, false)
-		var ruin_texture: Texture2D = null
-		if sprites.size() == 1:
-			ruin_texture = (sprites[0] as Sprite3D).texture as Texture2D
-		if ruin_texture == null or not ruin_texture.resource_path.contains("/painted/ruin_"):
-			return "ruins capture lost its painted 4x4 ruin sprite"
-		if camera.is_position_behind(ruin.global_position) \
-				or not viewport_rect.has_point(camera.unproject_position(ruin.global_position)):
-			return "ruins capture lost the ruin cluster in frame"
-		return ""
-	error = await _capture_world_pair("hpa-1108-world-ruins", camera, ruin_cell, ruin_state)
-	if not error.is_empty():
-		_fail(error)
-		return false
-	return await _restore_capture_presentation(snapshot, main, camera)
-
-## Whether the controller's camera ground focus is the center of `cell`.
-func _camera_at_cell(main: Node, cell: Vector2i) -> bool:
-	var focus: Vector2 = main.call("_camera_focus")
-	return focus.distance_to(Vector2(float(cell.x) + 0.5, float(cell.y) + 0.5)) <= 0.01
-
-## HPA-1108 acceptance captures: Board A, Board B and the default-zoom world
-## frames. Called only when GRUS_CAPTURE_DIR is set on a windowed run. Each
-## block restores the entry presentation snapshot; the fixed driver is
-## stopped for the whole block so capture wall time cannot advance gameplay.
-func _capture_hpa1108_states(camera: Camera3D) -> bool:
-	var main := get_node("Main") as Node3D
-	var revision := int(GrusBridge.command_feedback_revision())
-	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
-		_fail("HPA-1108 captures start at camera size %.1f, not the %.1f default" % [
-			camera.size, INITIAL_CAMERA_SIZE])
-		return false
-	var snapshot := _capture_presentation_snapshot(main, camera)
-	var app := get_node("/root/BevyAppSingleton") as Node
-	if app == null or not bool(snapshot["physics_processing"]):
-		_fail("HPA-1108 captures require the running fixed driver to freeze")
-		return false
-	# Stop the fixed driver (presentation and GUI keep processing) so no
-	# capture frame can advance the sim; the sim tick is asserted unchanged.
-	app.set_physics_process(false)
-	# Park the real pointer mid-window so a pointer resting on a window edge
-	# cannot edge-pan the camera while the capture block runs.
-	get_viewport().warp_mouse(get_viewport().get_visible_rect().size * 0.5)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if int(GrusBridge.sim_tick()) != int(snapshot["sim_tick"]):
-		_fail("HPA-1108 captures advanced the sim tick during the freeze: %d -> %d" % [
-			int(snapshot["sim_tick"]), int(GrusBridge.sim_tick())])
-		return false
-	if not await _capture_hpa1108_board_a(camera, revision, snapshot):
-		return false
-	if not await _capture_hpa1108_board_b(camera, revision, snapshot):
-		return false
-	if not await _capture_hpa1108_world(camera, revision, snapshot):
-		return false
-	if not await _restore_capture_presentation(snapshot, main, camera):
-		return false
-	if int(GrusBridge.sim_tick()) != int(snapshot["sim_tick"]):
-		_fail("HPA-1108 captures advanced the sim tick: %d -> %d" % [
-			int(snapshot["sim_tick"]), int(GrusBridge.sim_tick())])
-		return false
-	if not is_equal_approx(Engine.time_scale, float(snapshot["time_scale"])):
-		_fail("HPA-1108 captures changed the sim time scale: %f -> %f" % [
-			float(snapshot["time_scale"]), Engine.time_scale])
-		return false
-	app.set_physics_process(true)
-	if not app.is_physics_processing():
-		_fail("HPA-1108 captures did not resume the fixed driver")
-		return false
-	print("HPA1108_CAPTURES boards=city-tooltip-blocked-plate,tower-north-gate world=city-start,north-gate,ring-corner,west-gate,ruins captures=1280x720,1920x1080")
-	return true
-
-## Snapshot of pre-restart progress used as restart evidence by
-## `_capture_ring_after_restart`: taken immediately before the real Restart.
-func _ring_restart_evidence() -> Dictionary:
-	var rc := _building_view(1)
-	var wave: Dictionary = GrusBridge.wave_snapshot()
-	return {
-		"research_points": float(GrusBridge.research_snapshot().get("points", 0.0)),
-		"wave": int(wave.get("wave", 0)),
-		"wave_elapsed_seconds": float(wave.get("elapsed_seconds", 0.0)),
-		"research_center_instance": rc.get_instance_id() if rc != null else 0,
-	}
-
-## Proves the live Playing match was reseeded by a real restart: the pre
-## restart progress was non-trivial, research/wave clocks reset, the fixture
-## census matches 4/397/30, no lost gates survived and the Research Center is
-## a new view instance.
-func _ring_restart_state_error(evidence: Dictionary) -> String:
-	for key in ["research_points", "wave", "wave_elapsed_seconds", "research_center_instance"]:
-		if not evidence.has(key):
-			return "restart evidence is missing %s" % key
-	var pre_research := float(evidence["research_points"])
-	var pre_wave := int(evidence["wave"])
-	var pre_elapsed := float(evidence["wave_elapsed_seconds"])
-	var pre_rc := int(evidence["research_center_instance"])
-	if pre_research <= 0.0 and pre_wave <= 0 and pre_elapsed <= 1.0:
-		return "restart evidence has no pre-restart progress to reset: research=%.1f wave=%d elapsed=%.1f" % [
-			pre_research, pre_wave, pre_elapsed]
-	var phase := str(GrusBridge.session_snapshot().get("phase", ""))
-	if phase != "Playing":
-		return "restart capture is not in the reopened Playing match: %s" % phase
-	var research: Dictionary = GrusBridge.research_snapshot()
-	var post_research := float(research.get("points", -1.0))
-	var research_limit := maxf(5.0, pre_research * 0.05)
-	if post_research < 0.0 or post_research > research_limit:
-		return "restart evidence: research did not reset from pre %.1f to near zero (now %.1f)" % [
-			pre_research, post_research]
-	var wave: Dictionary = GrusBridge.wave_snapshot()
-	if wave.is_empty():
-		return "restart evidence: wave snapshot is missing"
-	if int(wave.get("wave", -1)) != 0 or int(wave.get("next_wave", -1)) != 1:
-		return "restart evidence: wave did not reset to the first-wave prep: %s" % [wave]
-	if not (wave.get("incoming_zones", []) as Array).is_empty() \
-			or int(wave.get("live_aliens", -1)) != 0:
-		return "restart evidence: reset match has incoming zones or live aliens: %s" % [wave]
-	var post_elapsed := float(wave.get("elapsed_seconds", -1.0))
-	if post_elapsed < 0.0 or post_elapsed > 30.0 \
-			or (pre_elapsed > 1.0 and post_elapsed >= pre_elapsed):
-		return "restart evidence: match clock did not reset (pre %.1f, now %.1f)" % [
-			pre_elapsed, post_elapsed]
-	var rc := _building_view(1)
-	if rc == null or not rc.is_visible_in_tree() \
-			or str(rc.get_meta("building_kind", "")) != "ResearchCenter":
-		return "restart evidence: reseeded Research Center view is missing"
-	if pre_rc != 0 and rc.get_instance_id() == pre_rc:
-		return "restart evidence: Research Center view was not reseeded"
-	var building_count := get_tree().get_nodes_in_group("building_views").size()
-	var unit_count := get_tree().get_nodes_in_group("unit_views").size()
-	var resource_count := get_tree().get_nodes_in_group("resource_views").size()
-	if building_count != SmokeHelpers.survival_building_count() \
-			or unit_count != 4 or resource_count != SmokeHelpers.resource_count():
-		return "restart evidence: fixture census is %d units/%d buildings/%d resources" % [
-			unit_count, building_count, resource_count]
-	if not GrusBridge.lost_gate_cells().is_empty():
-		return "restart evidence: lost gates survived the restart"
-	return ""
-
-## HPA-1108 restart acceptance capture: after the real Restart reopens the
-## match, the reseeded ring is captured at the ring corner on the authored 27
-## default zoom (corner plus its horizontal and vertical neighbours in one
-## frame), then the pre-capture camera framing is restored exactly.
-## Capture-only: `restart_evidence` is the pre-restart progress snapshot; the
-## predicate proves the captured state is the reset reseeded fixture.
-func _capture_ring_after_restart(camera: Camera3D, restart_evidence: Dictionary = {}) -> bool:
-	var main := get_node("Main") as Node3D
-	var revision := int(GrusBridge.command_feedback_revision())
-	# Park the real pointer mid-window so a pointer resting on a window edge
-	# cannot edge-pan the camera while the restart capture runs.
-	get_viewport().warp_mouse(get_viewport().get_visible_rect().size * 0.5)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if not await _wait_until(func():
-			return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing" \
-				and not (get_node("Main/HUD/SessionBackdrop") as CanvasItem).visible,
-			5.0, "the restarted match never returned to Playing for the ring capture"):
-		return false
-	var restart_error := _ring_restart_state_error(restart_evidence)
-	if not restart_error.is_empty():
-		_fail(restart_error)
-		return false
-	var snapshot := _capture_presentation_snapshot(main, camera)
-	var app := get_node("/root/BevyAppSingleton") as Node
-	if app == null or not bool(snapshot["physics_processing"]):
-		_fail("restart capture requires the running fixed driver to freeze")
-		return false
-	# Stop the fixed driver so no capture frame can advance the sim.
-	app.set_physics_process(false)
-	if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE):
-		if not await SmokeHelpers.wheel_to_camera_size(get_tree(), camera, INITIAL_CAMERA_SIZE):
-			_fail("ring-after-restart capture could not reach the %.1f default zoom by real wheel input" % INITIAL_CAMERA_SIZE)
-			return false
-	var ring_bounds := _ring_bounds()
-	var corner_cell := Vector2i(ring_bounds.position.x, ring_bounds.position.y)
-	var corner_state := func() -> String:
-		if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
-				or not (main.get("selected_ids") as Array).is_empty() \
-				or int(main.get("selected_building_id")) != -1 \
-				or int(GrusBridge.command_feedback_revision()) != revision:
-			return "ring-after-restart capture left the clean Playing state"
-		if not is_equal_approx(camera.size, INITIAL_CAMERA_SIZE) \
-				or not _camera_at_cell(main, corner_cell):
-			return "ring-after-restart capture camera left %s at size %.1f" % [corner_cell, camera.size]
-		var restart_state_error := _ring_restart_state_error(restart_evidence)
-		if not restart_state_error.is_empty():
-			return restart_state_error
-		var ring_error := _ring_shape_error()
-		if not ring_error.is_empty():
-			return ring_error
-		var corner := _structure_view_at(corner_cell)
-		if corner == null or not corner.is_visible_in_tree() \
-				or str(corner.get_meta("building_kind", "")) != "Wall" \
-				or str(corner.get("wall_shape")) != "corner":
-			return "re-seeded ring corner %s is not a visible corner Wall" % corner_cell
-		var corner_error := SmokeHelpers.building_model_error(corner, "Wall", true)
-		if not corner_error.is_empty():
-			return corner_error
-		for neighbour in [[Vector2i(1, 0), "horizontal"], [Vector2i(0, 1), "vertical"]]:
-			var delta: Vector2i = neighbour[0]
-			var view := _structure_view_at(corner_cell + delta)
-			if view == null or not view.is_visible_in_tree() \
-					or str(view.get("wall_shape")) != str(neighbour[1]):
-				return "re-seeded ring neighbour %s is not a visible %s Wall" % [
-					corner_cell + delta, neighbour[1]]
-			var neighbour_error := SmokeHelpers.building_model_error(view, "Wall", true)
-			if not neighbour_error.is_empty():
-				return neighbour_error
-		return ""
-	var error: String = await _capture_world_pair("hpa-1108-world-ring-after-restart", camera, corner_cell, corner_state)
-	if not error.is_empty():
-		_fail(error)
-		return false
-	if not await _restore_capture_presentation(snapshot, main, camera):
-		return false
-	if int(GrusBridge.sim_tick()) != int(snapshot["sim_tick"]) \
-			or not is_equal_approx(Engine.time_scale, float(snapshot["time_scale"])):
-		_fail("restart capture advanced the sim state during the freeze: tick %d -> %d, time scale %f -> %f" % [
-			int(snapshot["sim_tick"]), int(GrusBridge.sim_tick()),
-			float(snapshot["time_scale"]), Engine.time_scale])
-		return false
-	app.set_physics_process(true)
-	if not app.is_physics_processing():
-		_fail("restart capture did not resume the fixed driver")
-		return false
-	print("HPA1108_RING_AFTER_RESTART corner=%s pre_research=%.1f pre_elapsed=%.1f pre_wave=%d fixture=4/%d/%d captures=1280x720,1920x1080" % [
-		corner_cell, float(restart_evidence.get("research_points", 0.0)),
-		float(restart_evidence.get("wave_elapsed_seconds", 0.0)),
-		int(restart_evidence.get("wave", 0)),
-		SmokeHelpers.survival_building_count(), SmokeHelpers.resource_count()])
 	return true
 
 func _move_scout(unit_id: int, target: Vector2, what: String) -> bool:
@@ -3072,21 +1841,20 @@ func _assert_minimap_rendered_state(where: String, minimap: Control, snap: Dicti
 	if DisplayServer.get_name() == "headless":
 		print("MINIMAP_RENDERED_PIXELS_SKIP %s (headless viewport has no readable pixels)" % where)
 	else:
-		# The paused HUD dims the whole frame (SessionBackdrop/Dim is
-		# visible whenever the session is Paused or Result), which would
-		# halve every sampled channel against the undimmed palette. Take
+		# The Pause screen dims the whole frame, which would halve every
+		# sampled channel against the undimmed palette. Take
 		# the same unobscured Playing presentation the wave capture uses,
 		# prove the dim stayed down, sample, then restore Paused —
 		# presentation only; the sim stays paused throughout.
 		var hud := get_node("Main/HUD")
-		var dim := get_node_or_null("Main/HUD/SessionBackdrop/Dim") as ColorRect
-		var dim_was_visible := dim != null and dim.visible
+		var dim := get_node_or_null("Main/HUD/Session/Pause/Dim") as ColorRect
+		var dim_was_visible := dim != null and dim.is_visible_in_tree()
 		if dim_was_visible:
-			hud.call("refresh_session", "Playing", -1)
+			hud.call("show_phase", "Playing", -1)
 			for _frame in 2:
 				await get_tree().process_frame
 			await RenderingServer.frame_post_draw
-		if dim == null or dim.visible:
+		if dim == null or dim.is_visible_in_tree():
 			_fail("%s: rendered minimap samples would read through the dim overlay" % where)
 			return false
 		var vp_image := get_viewport().get_texture().get_image()
@@ -3115,7 +1883,7 @@ func _assert_minimap_rendered_state(where: String, minimap: Control, snap: Dicti
 					where, state, cell, px, want_px])
 				return false
 		if dim_was_visible:
-			hud.call("refresh_session", "Paused", -1)
+			hud.call("show_phase", "Paused", -1)
 			for _frame in 2:
 				await get_tree().process_frame
 			await RenderingServer.frame_post_draw
@@ -3187,1095 +1955,6 @@ func _assert_minimap_rendered_state(where: String, minimap: Control, snap: Dicti
 			where, str(minimap.get("debug_fog_draw_rect"))])
 		return false
 	return true
-
-func _assert_action_icon_paths(main: Node3D) -> bool:
-	var catalogue: Dictionary = GrusBridge.catalogue_snapshot()
-	for spec in [
-		["HUD/CommandPanel/BuildGrid", "buildings", 9, "Build"],
-		["HUD/CommandPanel/RootRow/TrainGrid", "units", 3, "Train"],
-	]:
-		var grid := main.get_node_or_null(spec[0]) as Container
-		if grid == null:
-			_fail("action icon grid is missing: %s" % spec[0])
-			return false
-		var count := 0
-		for node in grid.get_children():
-			if not node is Button:
-				continue
-			var button := node as Button
-			count += 1
-			var kind := str(button.get_meta("kind", ""))
-			var expected := "res://assets/ui/icons/%s/%s.png" % [spec[1], kind.to_snake_case()]
-			var actual := button.icon.resource_path if button.icon != null else ""
-			if kind.is_empty() or actual != expected:
-				_fail("%s icon path is %s; expected %s" % [button.name, actual if not actual.is_empty() else "missing", expected])
-				return false
-			# Icon-only tiles still name their catalogue action: the tooltip
-			# leads with the real building/unit and the accessible name repeats
-			# the Build/Train verb, so hovering and assistive tech identify it.
-			if not button.tooltip_text.begins_with("%s\n" % kind.capitalize()) \
-					or button.accessibility_name != "%s %s" % [spec[3], kind.capitalize()]:
-				_fail("%s does not name %s %s: tooltip=%s accessibility=%s" % [
-					button.name, spec[3], kind, button.tooltip_text, button.accessibility_name])
-				return false
-			# Every tile carries its name strip and a small icon centred between
-			# the strip and the price band, so the icon no longer fills the tile.
-			var name_label := button.get_node_or_null("Name") as Label
-			var cost_label := button.get_node_or_null("Cost") as RichTextLabel
-			var display := HudHelpers.display_name(kind)
-			if name_label == null or name_label.text != display \
-					or name_label.get_theme_font_size("font_size") != 12 \
-					or not name_label.clip_text \
-					or name_label.text_overrun_behavior != TextServer.OVERRUN_TRIM_ELLIPSIS:
-				_fail("%s Name strip is %s; expected the 12 px ellipsis strip \"%s\"" % [
-					button.name, name_label.text if name_label != null else "<missing>", display])
-				return false
-			# HPA-698 readability: the painted icon keeps its cost band; the
-			# Name strip sits above it and both must stay clear of the icon.
-			if button.get_theme_constant("icon_max_width") < 28 \
-					or button.get_icon_alignment() != HORIZONTAL_ALIGNMENT_CENTER \
-					or button.get_vertical_icon_alignment() != VERTICAL_ALIGNMENT_CENTER \
-					or cost_label == null \
-					or cost_label.get_theme_font_size("normal_font_size") < 13:
-				_fail("%s action tile does not centre its icon/cost slot: icon_width=%d cost_font=%d" % [
-					button.name, button.get_theme_constant("icon_max_width"),
-					cost_label.get_theme_font_size("normal_font_size") if cost_label != null else -1])
-				return false
-			# The tooltip is the catalogue stat surface: price, time, max HP
-			# and any optional combat/counter fields — never a copied table.
-			var entry: Dictionary = catalogue.get(spec[1], {}).get(kind, {})
-			var counter: TextureRect = button.get_node_or_null("CounterIcon") as TextureRect
-			if entry.is_empty() or not button.tooltip_text.contains("Cost:") \
-					or not button.tooltip_text.contains("%s: %ds" % [spec[3], int(entry.get("seconds", 0))]) \
-					or not button.tooltip_text.contains("HP: %d" % int(entry.get("max_health", 0))):
-				_fail("%s tooltip is missing its catalogue cost/time/HP row: %s" % [button.name, button.tooltip_text])
-				return false
-			if entry.has("damage"):
-				if not button.tooltip_text.contains("Damage %d" % int(entry.get("damage", 0))) \
-						or not button.tooltip_text.contains("Range") \
-						or not button.tooltip_text.contains(str(entry.get("counter_target", ""))) \
-						or counter == null or not counter.visible \
-						or counter.texture == null \
-						or not counter.texture.resource_path.ends_with(
-							"units/%s.png" % str(entry.get("counter_target", "")).to_snake_case()):
-					_fail("%s tooltip/counter art does not project its catalogue combat row: %s" % [button.name, button.tooltip_text])
-					return false
-			elif counter != null and counter.visible:
-				_fail("%s shows a counter icon without catalogue combat stats" % button.name)
-				return false
-			if spec[1] == "buildings":
-				var heat := int(entry.get("heat_supply", 0)) + int(entry.get("heat_demand", 0))
-				if heat > 0 and not button.tooltip_text.contains("Heat:"):
-					_fail("%s tooltip omits its catalogue heat contribution" % button.name)
-					return false
-		if count != int(spec[2]):
-			_fail("%s has %d action Buttons; expected %d" % [grid.name, count, int(spec[2])])
-			return false
-	return true
-
-## Projected screen rect of geometry whose local AABB `get_aabb()` exposes;
-## empty when no corner can project (behind the camera).
-func _node_projected_rect(camera: Camera3D, node: Node3D) -> Rect2:
-	var aabb: AABB = node.call("get_aabb")
-	if aabb.size == Vector3.ZERO:
-		return Rect2()
-	var min_point := Vector2(INF, INF)
-	var max_point := Vector2(-INF, -INF)
-	for index in range(8):
-		var corner := aabb.position + Vector3(
-			aabb.size.x if (index & 1) != 0 else 0.0,
-			aabb.size.y if (index & 2) != 0 else 0.0,
-			aabb.size.z if (index & 4) != 0 else 0.0)
-		var world := node.global_transform * corner
-		if camera.is_position_behind(world):
-			return Rect2()
-		var screen := camera.unproject_position(world)
-		min_point = min_point.min(screen)
-		max_point = max_point.max(screen)
-	return Rect2(min_point, max_point - min_point)
-
-## Board-facing screen rect of a billboarded Sprite3D from its pixel size and
-## texture dimensions (its drawn quad faces the camera, not its local XY).
-func _billboard_sprite_screen_rect(camera: Camera3D, sprite: Sprite3D) -> Rect2:
-	if sprite.texture == null or camera.is_position_behind(sprite.global_position):
-		return Rect2()
-	var center := sprite.global_position
-	var half_width := float(sprite.texture.get_width()) * sprite.pixel_size * 0.5
-	var half_height := float(sprite.texture.get_height()) * sprite.pixel_size * 0.5
-	var right := camera.global_transform.basis.x
-	var up := camera.global_transform.basis.y
-	var first := camera.unproject_position(center - right * half_width - up * half_height)
-	var second := camera.unproject_position(center + right * half_width + up * half_height)
-	return Rect2(first.min(second), (second - first).abs())
-
-## The painted icon rect Button draws: the fitted icon centred in the plate's
-## content box (same margins and floor as the engine), in global pixels.
-func _tile_icon_rect(button: Button) -> Rect2:
-	var plate := button.get_theme_stylebox("normal")
-	var margin_left := plate.get_margin(SIDE_LEFT) if plate != null else 0.0
-	var margin_top := plate.get_margin(SIDE_TOP) if plate != null else 0.0
-	var margin_right := plate.get_margin(SIDE_RIGHT) if plate != null else 0.0
-	var margin_bottom := plate.get_margin(SIDE_BOTTOM) if plate != null else 0.0
-	var available := Vector2(button.size.x - margin_left - margin_right,
-		button.size.y - margin_top - margin_bottom)
-	var icon_size := button.icon.get_size() if button.icon != null else Vector2.ZERO
-	var max_width := float(button.get_theme_constant("icon_max_width"))
-	if max_width > 0.0 and icon_size.x > max_width:
-		icon_size.y = icon_size.y * max_width / icon_size.x
-		icon_size.x = max_width
-	icon_size = icon_size.round()
-	var local := Vector2(
-		margin_left + floorf((available.x - icon_size.x) * 0.5),
-		margin_top + floorf((available.y - icon_size.y) * 0.5))
-	return Rect2(button.global_position + local, icon_size)
-
-## One visible command tile's Name strip: the display name fits its strip and
-## the centred icon overlaps neither the Name strip nor the Cost band.
-func _tile_name_icon_error(button: Button, where: String) -> String:
-	var name_label := button.get_node_or_null("Name") as Label
-	var cost := button.get_node_or_null("Cost") as RichTextLabel
-	if name_label == null or cost == null:
-		return "%s lost its Name/Cost labels" % where
-	var tile_rect := button.get_global_rect()
-	var name_rect := name_label.get_global_rect()
-	var cost_rect := cost.get_global_rect()
-	var icon_rect := _tile_icon_rect(button)
-	if not tile_rect.encloses(name_rect):
-		return "%s Name strip leaves its tile: %s" % [where, name_rect]
-	if not tile_rect.encloses(icon_rect):
-		return "%s icon leaves its tile: %s" % [where, icon_rect]
-	var counter := button.get_node_or_null("CounterIcon") as TextureRect
-	if counter != null and counter.visible:
-		var counter_rect := counter.get_global_rect()
-		if not tile_rect.encloses(counter_rect):
-			return "%s CounterIcon leaves its tile: %s" % [where, counter_rect]
-		if counter_rect.intersects(name_rect):
-			return "%s CounterIcon %s overlaps its Name strip %s" % [
-				where, counter_rect, name_rect]
-		if counter_rect.intersects(cost_rect):
-			return "%s CounterIcon %s overlaps its Cost band %s" % [
-				where, counter_rect, cost_rect]
-		if counter_rect.intersects(icon_rect):
-			return "%s CounterIcon %s overlaps its centred icon %s" % [
-				where, counter_rect, icon_rect]
-	if not is_equal_approx(name_rect.size.y, 18.0):
-		return "%s Name strip is %.1f px high; expected the ~18 px strip" % [
-			where, name_rect.size.y]
-	if not is_equal_approx(cost_rect.size.y, 24.0):
-		return "%s Cost band is %.1f px high; expected the 24 px band" % [
-			where, cost_rect.size.y]
-	var shaped := SmokeHelpers.shaped_text_size(name_label)
-	if shaped.x > name_label.size.x + 0.5 or shaped.y > name_label.size.y + 0.5:
-		return "%s Name \"%s\" (%s) does not fit its strip %s" % [
-			where, name_label.text, shaped, name_label.size]
-	if icon_rect.position.y < name_rect.end.y or icon_rect.end.y > cost_rect.position.y:
-		return "%s icon %s is not centred between Name %s and Cost %s" % [
-			where, icon_rect, name_rect, cost_rect]
-	if icon_rect.intersects(name_rect):
-		return "%s icon %s overlaps its Name strip %s" % [where, icon_rect, name_rect]
-	if icon_rect.intersects(cost_rect):
-		return "%s icon %s overlaps its Cost band %s" % [where, icon_rect, cost_rect]
-	if name_rect.intersects(cost_rect):
-		return "%s Name strip overlaps its Cost band" % where
-	return ""
-
-## The painted texture a StyleBox draws, or "" for a flat plate.
-func _plate_texture_path(plate: StyleBox) -> String:
-	if plate is StyleBoxTexture and (plate as StyleBoxTexture).texture != null:
-		return (plate as StyleBoxTexture).texture.resource_path
-	return ""
-
-## Mean sRGB colour of a texture's opaque pixels, sampled every fourth pixel.
-## A deliberately conservative icon-presence readout: it averages a glyph's
-## dark outlines with its bright body instead of sampling its brightest core.
-func _opaque_mean_color(texture: Texture2D) -> Color:
-	if texture == null:
-		return Color.BLACK
-	var image := texture.get_image()
-	var sample := Color(0, 0, 0, 0)
-	var count := 0
-	for y in range(0, image.get_height(), 4):
-		for x in range(0, image.get_width(), 4):
-			var pixel := image.get_pixel(x, y)
-			if pixel.a > 0.5:
-				sample += pixel
-				count += 1
-	if count == 0:
-		return Color.BLACK
-	return Color(sample.r / count, sample.g / count, sample.b / count, 1.0)
-
-## One live command tile's quiet-plate treatment (HPA-698/HPA-1349): the tile
-## opts into a command variation, keeps its catalogue price on a readable band,
-## and the painted icon keeps a real contrast step over the quiet field.
-func _command_tile_treatment_error(button: Button, normal_fill: Color) -> String:
-	if button.theme_type_variation != &"CommandTile" \
-			and button.theme_type_variation != &"UnaffordableTile":
-		return "%s paints the shared %s variation; the command grids must opt into the quiet plates" % [
-			button.name, button.theme_type_variation]
-	var cost := button.get_node_or_null("Cost") as RichTextLabel
-	if cost == null:
-		return "%s lost its catalogue price label" % button.name
-	var price_ratio := SmokeHelpers.contrast_ratio(
-		cost.get_theme_color("default_color"), normal_fill)
-	if price_ratio < 7.0:
-		return "%s price contrast on the quiet plate is %.2f:1" % [button.name, price_ratio]
-	var price_band_error := SmokeHelpers.command_price_error(button, button.name)
-	if not price_band_error.is_empty():
-		return price_band_error
-	# 2.5:1 over the mean glyph colour is a floor for a metric that averages
-	# dark outlines into the icon body; the bright core is far above it.
-	var icon_ratio := SmokeHelpers.contrast_ratio(_opaque_mean_color(button.icon), normal_fill)
-	if icon_ratio < 2.5:
-		return "%s icon art contrast on the quiet plate is %.2f:1" % [button.name, icon_ratio]
-	return ""
-
-## HPA-1349: the authored root/category geometry. Structural memberships,
-## scene categories, the 512 px lower row and every tile's settled price band
-## are measured after presenting each real HBox row. Presentation staging only
-## for geometry; the Playing journey drives real category/Back clicks.
-func _assert_command_menu_layout(main: Node3D) -> bool:
-	# Let the controller's first session refresh settle the Start transition
-	# before staging presentation-only geometry, so its lifecycle reset cannot
-	# race the staged category row.
-	await get_tree().process_frame
-	await get_tree().process_frame
-	var hud := main.get_node("HUD")
-	var panel := hud.get_node_or_null("CommandPanel") as Panel
-	var selection := hud.get_node_or_null("SelectionPanel") as Panel
-	var heading := hud.get_node_or_null("CommandPanel/BuildHeading") as Label
-	var root_row := hud.get_node_or_null("CommandPanel/RootRow") as HBoxContainer
-	var grid := hud.get_node_or_null("CommandPanel/BuildGrid") as HBoxContainer
-	var back := hud.get_node_or_null("CommandPanel/BackButton") as Button
-	var city := hud.get_node_or_null("CommandPanel/RootRow/CityButton") as Button
-	var defense := hud.get_node_or_null("CommandPanel/RootRow/DefenseButton") as Button
-	var train_grid := hud.get_node_or_null("CommandPanel/RootRow/TrainGrid") as GridContainer
-	if panel == null or selection == null or heading == null or root_row == null \
-			or grid == null or back == null or city == null or defense == null \
-			or train_grid == null:
-		_fail("build menu nodes are missing or BuildGrid is not an HBoxContainer")
-		return false
-	var menu_theme := load(str(ProjectSettings.get_setting("gui/theme/custom", ""))) as Theme
-	var menu_plate := menu_theme.get_stylebox("normal", "CommandTile") as StyleBoxFlat if menu_theme != null else null
-	if menu_plate == null:
-		_fail("command menu geometry has no quiet CommandTile plate")
-		return false
-	var normal_fill := menu_plate.bg_color
-	var tooltip_plate := menu_theme.get_stylebox("panel", "TooltipPanel") as StyleBoxFlat
-	if tooltip_plate == null \
-			or tooltip_plate.get_content_margin(SIDE_LEFT) < 12.0 \
-			or tooltip_plate.get_content_margin(SIDE_TOP) < 12.0 \
-			or tooltip_plate.get_content_margin(SIDE_RIGHT) < 12.0 \
-			or tooltip_plate.get_content_margin(SIDE_BOTTOM) < 12.0:
-		_fail("tooltip panel is not a flat plate with 12 px content margins: %s" % tooltip_plate)
-		return false
-	var panel_rect := panel.get_global_rect()
-	if not is_equal_approx(panel_rect.position.y, selection.get_global_rect().position.y) \
-			or not is_equal_approx(panel_rect.size.y, 200.0) \
-			or not is_equal_approx(panel_rect.size.x, 536.0):
-		_fail("command panel is not the 200 px selection-aligned card: %s" % panel_rect)
-		return false
-	var order_grid := hud.get_node_or_null("CommandPanel/OrderGrid") as Control
-	var drawer := hud.get_node_or_null("UndergroundPanel") as Control
-	var minimap_frame := hud.get_node_or_null("MinimapFrame") as Control
-	if order_grid == null or drawer == null or minimap_frame == null:
-		_fail("command panel neighbours are missing for the layout check")
-		return false
-	for lower_row in [grid, root_row, back]:
-		var row_rect: Rect2 = lower_row.get_global_rect()
-		if row_rect.intersects(order_grid.get_global_rect()) \
-				or row_rect.intersects(selection.get_global_rect()) \
-				or row_rect.intersects(drawer.get_global_rect()) \
-				or row_rect.intersects(minimap_frame.get_global_rect()):
-			_fail("%s overlaps the order row, selection card, drawer or minimap" % lower_row.name)
-			return false
-	for button in [city, defense, back]:
-		if button.theme_type_variation != &"CommandTile" \
-				or button.get_node_or_null("Cost") != null:
-			_fail("%s is not a plain CommandTile navigation control" % button.name)
-			return false
-	if city.size.x < 159.5 or defense.size.x < 159.5 \
-			or not is_equal_approx(city.size.y, 72.0) \
-			or not is_equal_approx(defense.size.y, 72.0) \
-			or not is_equal_approx(root_row.size.x, 510.0) \
-			or not is_equal_approx(root_row.size.y, 72.0):
-		_fail("root row is not two 160 px categories in a 510 px row: city=%s defense=%s row=%s" % [
-			city.size, defense.size, root_row.size])
-		return false
-	if city.icon == null or defense.icon == null:
-		_fail("City/Defense lost their existing building icons")
-		return false
-	var back_font := back.get_theme_font("font")
-	var back_text_width := back_font.get_string_size(back.text, HORIZONTAL_ALIGNMENT_LEFT, -1,
-		back.get_theme_font_size("font_size")).x
-	if back_text_width > back.size.x - 8.0:
-		_fail("Back label %.1f px does not fit its 44 px content box" % back_text_width)
-		return false
-	if city.accessibility_name.is_empty() or defense.accessibility_name.is_empty() \
-			or back.accessibility_name.is_empty() or back.text.strip_edges().is_empty():
-		_fail("build navigation controls lost their labels or accessible names")
-		return false
-	if grid.get_child_count() != 9:
-		_fail("BuildGrid no longer holds the nine authored tiles: %d" % grid.get_child_count())
-		return false
-	var city_kinds: Array[String] = ["Bunkhouse", "Depot", "Barracks", "CoalFurnace"]
-	var defense_kinds: Array[String] = ["Wall", "Gate", "GunTurret", "FlameTower", "CrystalLance"]
-	var seen_city: Array[String] = []
-	var seen_defense: Array[String] = []
-	for node in grid.get_children():
-		var button := node as Button
-		if button == null:
-			_fail("BuildGrid contains a non-Button child %s" % node.name)
-			return false
-		var kind := str(button.get_meta("kind", ""))
-		match str(button.get_meta("category", "")):
-			"city":
-				seen_city.append(kind)
-			"defense":
-				seen_defense.append(kind)
-			_:
-				_fail("%s has no scene category" % button.name)
-				return false
-	if seen_city != city_kinds or seen_defense != defense_kinds:
-		_fail("BuildGrid scene categories are not the authored memberships: city=%s defense=%s" % [
-			seen_city, seen_defense])
-		return false
-	# Root: the category row is the only lower row; all nine tiles are hidden.
-	if not root_row.is_visible_in_tree() or grid.is_visible_in_tree() \
-			or back.is_visible_in_tree() or heading.text != "BUILD":
-		_fail("root build row is not the default state: heading=%s root=%s grid=%s back=%s" % [
-			heading.text, root_row.is_visible_in_tree(), grid.is_visible_in_tree(),
-			back.is_visible_in_tree()])
-		return false
-	for node in grid.get_children():
-		if (node as Button).is_visible_in_tree():
-			_fail("%s is visible at root" % node.name)
-			return false
-	# The shared lower region: Back 52 + 6 gap + 454 grid = 512.
-	if not is_equal_approx(back.get_global_rect().size.x, 52.0) \
-			or not is_equal_approx(back.get_global_rect().size.y, 72.0) \
-			or not is_equal_approx(grid.get_global_rect().size.x, 454.0) \
-			or not is_equal_approx(grid.get_global_rect().size.y, 72.0) \
-			or not is_equal_approx(back.get_global_rect().end.x + 6.0,
-				grid.get_global_rect().position.x) \
-			or not is_equal_approx(back.get_global_rect().position.y,
-				grid.get_global_rect().position.y) \
-			or not is_equal_approx(back.get_global_rect().position.x,
-				panel_rect.position.x + 12.0) \
-			or not is_equal_approx(grid.get_global_rect().end.x,
-				panel_rect.end.x - 12.0) \
-			or not is_equal_approx(root_row.get_global_rect().position.y,
-				grid.get_global_rect().position.y):
-		_fail("build lower rows do not share the 512 px region: back=%s grid=%s root=%s panel=%s" % [
-			back.get_global_rect(), grid.get_global_rect(), root_row.get_global_rect(), panel_rect])
-		return false
-	# Present each category' settled HBox row and measure the real tiles.
-	for menu in ["city", "defense"]:
-		hud.call("render_build_menu", menu)
-		await get_tree().process_frame
-		await get_tree().process_frame
-		if not back.is_visible_in_tree() or root_row.is_visible_in_tree() \
-				or not grid.is_visible_in_tree() \
-				or heading.text != "BUILD / %s" % menu.to_upper():
-			_fail("%s submenu did not present Back, the grid and its heading: back=%s root=%s grid=%s heading=%s" % [
-				menu, back.is_visible_in_tree(), root_row.is_visible_in_tree(),
-				grid.is_visible_in_tree(), heading.text])
-			return false
-		var expected: Array[String] = city_kinds if menu == "city" else defense_kinds
-		var visible: Array[Button] = []
-		for node in grid.get_children():
-			var button := node as Button
-			if button != null and button.is_visible_in_tree():
-				visible.append(button)
-		if visible.size() != expected.size():
-			_fail("%s submenu shows %d tiles; expected %d" % [
-				menu, visible.size(), expected.size()])
-			return false
-		var previous_end := -INF
-		for index in visible.size():
-			var button := visible[index]
-			var kind := str(button.get_meta("kind", ""))
-			if kind != expected[index]:
-				_fail("%s submenu order is %s; expected %s" % [menu, kind, expected[index]])
-				return false
-			if not is_equal_approx(button.size.x, 86.0) \
-					or not is_equal_approx(button.size.y, 72.0):
-				_fail("%s %s tile is %s; expected 86x72" % [menu, kind, button.size])
-				return false
-			var rect := button.get_global_rect()
-			if not panel_rect.encloses(rect) or not grid.get_global_rect().encloses(rect):
-				_fail("%s %s tile leaves the lower row: %s" % [menu, kind, rect])
-				return false
-			# The 2 px external focus ring must never touch a neighbour: a 6 px
-			# HBox gap leaves it two clear pixels on each side.
-			if previous_end > -INF and rect.position.x - previous_end < 6.0 - 0.01:
-				_fail("%s %s tile leaves no clear focus gap: %.2f" % [
-					menu, kind, rect.position.x - previous_end])
-				return false
-			previous_end = rect.end.x
-			var tile_treatment := _command_tile_treatment_error(button, normal_fill)
-			if not tile_treatment.is_empty():
-				_fail(tile_treatment)
-				return false
-			var tile_name_icon := _tile_name_icon_error(button, "%s %s" % [menu, kind])
-			if not tile_name_icon.is_empty():
-				_fail(tile_name_icon)
-				return false
-		# Bars of five defensive tiles exactly fill the grid; the four-city row
-		# leaves reserved space but never escapes it.
-		if previous_end > grid.get_global_rect().end.x + 0.5:
-			_fail("%s row escapes the %s grid" % [menu, grid.get_global_rect()])
-			return false
-	# Training tiles are staged in the root row only for geometry; Main's
-	# per-frame refresh is paused so the producer state stays as staged.
-	var process_was := main.is_processing()
-	main.set_process(false)
-	hud.call("render_build_menu", "root")
-	var training_previous_end := -INF
-	for producer in [["ResearchCenter", ["Worker"]], ["Barracks", ["Guard", "Rifleman"]]]:
-		hud.call("_set_train_producer", producer[0])
-		await get_tree().process_frame
-		await get_tree().process_frame
-		var expected: Array = producer[1]
-		var visible: Array[Button] = []
-		for node in train_grid.get_children():
-			var button := node as Button
-			if button != null and button.is_visible_in_tree():
-				visible.append(button)
-		if visible.size() != expected.size():
-			_fail("%s training row shows %d tiles; expected %d" % [
-				producer[0], visible.size(), expected.size()])
-			main.set_process(process_was)
-			return false
-		training_previous_end = -INF
-		for index in visible.size():
-			var button := visible[index]
-			if str(button.get_meta("kind", "")) != str(expected[index]):
-				_fail("%s training order is %s; expected %s" % [
-					producer[0], button.get_meta("kind"), expected[index]])
-				main.set_process(process_was)
-				return false
-			if not is_equal_approx(button.size.x, 86.0) \
-					or not is_equal_approx(button.size.y, 72.0):
-				_fail("%s training tile is %s; expected 86x72" % [button.name, button.size])
-				main.set_process(process_was)
-				return false
-			var rect := button.get_global_rect()
-			if training_previous_end > -INF \
-					and rect.position.x - training_previous_end < 6.0 - 0.01:
-				_fail("%s training tile leaves no clear focus gap" % button.name)
-				main.set_process(process_was)
-				return false
-			training_previous_end = rect.end.x
-			var train_treatment := _command_tile_treatment_error(button, normal_fill)
-			if not train_treatment.is_empty():
-				_fail(train_treatment)
-				main.set_process(process_was)
-				return false
-			var train_name_icon := _tile_name_icon_error(button, "%s training %s" % [producer[0], button.get_meta("kind")])
-			if not train_name_icon.is_empty():
-				_fail(train_name_icon)
-				main.set_process(process_was)
-				return false
-	main.set_process(process_was)
-	hud.call("_set_train_producer", "")
-	hud.call("render_build_menu", "root")
-	await get_tree().process_frame
-	await get_tree().process_frame
-	return true
-
-## HPA-698 command-tile clarity: the nine build and three train plates paint
-## one quiet flat frame, while each exceptional state keeps the shipped painted
-## art — armed the cyan selected frame, true locks the locked frame and
-## unaffordable actions the rust frame (still enabled). Focus is a ring drawn
-## outside the plate, so it stays visible over every state and is not a
-## recolouring of the armed edge. The shared Tile variation must stay painted:
-## the underground drawer still reads it. Prices and icons must clear contrast
-## on the quieter field, with the same content box in every state.
-func _assert_command_tile_treatment() -> bool:
-	await get_tree().process_frame
-	var theme := load(str(ProjectSettings.get_setting("gui/theme/custom", ""))) as Theme
-	if theme == null:
-		_fail("command-tile check has no project theme")
-		return false
-	var normal := theme.get_stylebox("normal", "CommandTile")
-	var hover := theme.get_stylebox("hover", "CommandTile")
-	var pressed := theme.get_stylebox("pressed", "CommandTile")
-	var disabled := theme.get_stylebox("disabled", "CommandTile")
-	var focus := theme.get_stylebox("focus", "CommandTile")
-	# Theme.get_stylebox falls back to the engine default theme for an unknown
-	# type, so only has_stylebox can prove the project defines these plates.
-	for state in ["normal", "hover", "pressed", "disabled", "focus"]:
-		if not theme.has_stylebox(state, "CommandTile"):
-			_fail("command tiles have no quiet CommandTile %s variation" % state)
-			return false
-	# The repeated field: one dark, low-contrast flat plate per tile instead of
-	# the painted ice frame that used to repeat twelve times.
-	if not normal is StyleBoxFlat:
-		_fail("command normal plate still paints %s art" % normal.get_class())
-		return false
-	var normal_fill := (normal as StyleBoxFlat).bg_color
-	var normal_border := (normal as StyleBoxFlat).border_color
-	if SmokeHelpers.linear_luminance(normal_fill) > 0.02 \
-			or SmokeHelpers.linear_luminance(normal_border) > 0.2 \
-			or (normal as StyleBoxFlat).border_width_left != 1:
-		_fail("command normal plate is not quiet: fill=%s border=%s width=%d" % [
-			normal_fill, normal_border, (normal as StyleBoxFlat).border_width_left])
-		return false
-	# Hover must answer the pointer without becoming a second lit frame, and it
-	# must not be the armed plate under another name.
-	if not hover is StyleBoxFlat \
-			or SmokeHelpers.linear_luminance((hover as StyleBoxFlat).bg_color) \
-				<= SmokeHelpers.linear_luminance(normal_fill) \
-			or SmokeHelpers.linear_luminance((hover as StyleBoxFlat).bg_color) > 0.05 \
-			or SmokeHelpers.linear_luminance((hover as StyleBoxFlat).border_color) \
-				<= SmokeHelpers.linear_luminance(normal_border):
-		_fail("command hover plate is not a quiet lift over normal: %s" % hover)
-		return false
-	# Exceptional states keep their shipped art, each a different picture, and
-	# none of them is the ornate frame the quiet plate replaced.
-	var painted := {
-		"pressed": _plate_texture_path(pressed),
-		"disabled": _plate_texture_path(disabled),
-		"unaffordable": _plate_texture_path(theme.get_stylebox("normal", "UnaffordableTile")),
-	}
-	var expected := {
-		"pressed": "res://assets/ui/frostline/ui/tile_selected.png",
-		"disabled": "res://assets/ui/frostline/ui/tile_locked.png",
-		"unaffordable": "res://assets/ui/frostline/ui/tile_unaffordable.png",
-	}
-	for state in expected:
-		if painted[state] != expected[state]:
-			_fail("command %s state paints %s; expected %s" % [
-				state, painted[state] if painted[state] != "" else "a flat plate", expected[state]])
-			return false
-	if painted.values().has("res://assets/ui/frostline/ui/tile_normal.png"):
-		_fail("command tiles still paint the repeated ornate tile frame")
-		return false
-	# An unaffordable tile stays clickable, so it needs its own hover lift and
-	# the same armed plate: an armed unaffordable tile must never look idle.
-	var unaffordable_hover := theme.get_stylebox("hover", "UnaffordableTile") as StyleBoxTexture
-	if unaffordable_hover == null or unaffordable_hover.texture == null \
-			or not unaffordable_hover.texture.resource_path.ends_with("tile_unaffordable.png") \
-			or SmokeHelpers.linear_luminance(unaffordable_hover.modulate_color) \
-				<= SmokeHelpers.linear_luminance(Color.WHITE):
-		_fail("unaffordable hover is not a lifted unaffordable frame: %s" % unaffordable_hover)
-		return false
-	if _plate_texture_path(theme.get_stylebox("pressed", "UnaffordableTile")) \
-			!= "res://assets/ui/frostline/ui/tile_selected.png":
-		_fail("armed unaffordable tile does not paint the armed frame")
-		return false
-	# Keyboard focus is its own ring outside the plate, bright enough to read
-	# over the flat, hover, armed, locked and unaffordable plates alike.
-	if not focus is StyleBoxFlat:
-		_fail("command focus is not a flat ring: %s" % focus.get_class())
-		return false
-	var ring := focus as StyleBoxFlat
-	if ring.draw_center or ring.border_width_left < 2 or ring.border_width_top < 2 \
-			or ring.border_width_right < 2 or ring.border_width_bottom < 2 \
-			or ring.get_expand_margin(SIDE_LEFT) < 2.0 \
-			or SmokeHelpers.linear_luminance(ring.border_color) < 0.8:
-		_fail("command focus ring is not a bright outline outside the plate: %s" % ring)
-		return false
-	# The shared Tile variation still paints the shipped steel frame for the
-	# underground drawer; only the command grids opt into the quiet plates.
-	var shared_tile := theme.get_stylebox("normal", "Tile")
-	if _plate_texture_path(shared_tile) != "res://assets/ui/frostline/ui/tile_normal.png":
-		_fail("shared Tile plate changed; the underground drawer still paints the shipped steel tile")
-		return false
-	# State changes must not move the icon or the price: every command plate
-	# shares the command content box (1 px top / 7 px bottom centres the 28 px
-	# icon between the 18 px Name strip and the 24 px Cost band). The shared
-	# Tile keeps its painted content box for the underground drawer.
-	var command_plate: StyleBox = theme.get_stylebox("normal", "CommandTile")
-	for state in ["normal", "hover", "pressed", "disabled"]:
-		var plate: StyleBox = theme.get_stylebox(state, "CommandTile")
-		for side in [SIDE_LEFT, SIDE_TOP, SIDE_RIGHT, SIDE_BOTTOM]:
-			if plate.get_content_margin(side) != command_plate.get_content_margin(side):
-				_fail("command %s plate content margin %s differs from the normal command plate %s" % [
-					state, plate.get_content_margin(side), command_plate.get_content_margin(side)])
-				return false
-	# Live tiles: the authored submenus opt into the quiet treatment (never the
-	# shared or any other variation), prices stay readable on it, and the icon
-	# art keeps a real contrast step over the quiet field. HBox only lays out
-	# visible children, so each category is presented for its settled row.
-	var margin_plate: StyleBox = theme.get_stylebox("normal", "UnaffordableTile")
-	for side in [SIDE_LEFT, SIDE_TOP, SIDE_RIGHT, SIDE_BOTTOM]:
-		if margin_plate.get_content_margin(side) != command_plate.get_content_margin(side):
-			_fail("unaffordable plate content margin moved the price/icon box")
-			return false
-	var hud_nodes := get_node("Main/HUD")
-	for menu in ["city", "defense"]:
-		hud_nodes.call("render_build_menu", menu)
-		await get_tree().process_frame
-		await get_tree().process_frame
-		var visible_build: Array[Button] = []
-		for node in (hud_nodes.get_node("CommandPanel/BuildGrid") as Container).get_children():
-			var button := node as Button
-			if button != null and button.is_visible_in_tree():
-				visible_build.append(button)
-		if visible_build.is_empty():
-			_fail("%s build submenu presents no tiles" % menu)
-			return false
-		for button in visible_build:
-			var tile_error := _command_tile_treatment_error(button, normal_fill)
-			if not tile_error.is_empty():
-				_fail(tile_error)
-				return false
-	# Live exceptional states at the opening stockpile: FlameTower is a true
-	# lock (affordable, research-locked), CrystalLance is unaffordable and
-	# locked, so both must resolve their painted frames from real metadata.
-	var flame := get_node("Main/HUD/CommandPanel/BuildGrid/FlameTowerButton") as Button
-	var lance := get_node("Main/HUD/CommandPanel/BuildGrid/CrystalLanceButton") as Button
-	if not flame.disabled or float(flame.get_meta("unlock_points", 0)) <= 0.0:
-		_fail("FlameTower is not the live research lock at the opening stockpile")
-		return false
-	if _plate_texture_path(flame.get_theme_stylebox("disabled")) \
-			!= "res://assets/ui/frostline/ui/tile_locked.png":
-		_fail("locked FlameTower does not resolve the painted locked frame")
-		return false
-	if lance.theme_type_variation != &"UnaffordableTile" \
-			or _plate_texture_path(lance.get_theme_stylebox("normal")) \
-				!= "res://assets/ui/frostline/ui/tile_unaffordable.png" \
-			or _plate_texture_path(lance.get_theme_stylebox("disabled")) \
-				!= "res://assets/ui/frostline/ui/tile_locked.png":
-		_fail("CrystalLance does not present both its unaffordable and locked frames: %s" % [
-			lance.theme_type_variation])
-		return false
-	# The price band is state-independent: the true lock and the live
-	# unaffordable action must keep the same readable catalogue price.
-	var flame_price := SmokeHelpers.command_price_error(flame, "locked FlameTower")
-	if not flame_price.is_empty():
-		_fail(flame_price)
-		return false
-	var lance_price := SmokeHelpers.command_price_error(lance, "unaffordable CrystalLance")
-	if not lance_price.is_empty():
-		_fail(lance_price)
-		return false
-	# The tampered price probe runs on this settled visible Defense row: a
-	# hidden tile can fail its rect checks for the wrong reason and still look
-	# like a detected icon mismatch. The clean price checks above prove the
-	# visible geometry, so the tampered verdict must be exactly the
-	# missing-resource diagnostic for the moved resource — an "iconned" prefix
-	# or a wrong-amount verdict cannot satisfy it.
-	if not flame.is_visible_in_tree() or not (flame.get_node("Cost") as RichTextLabel).is_visible_in_tree():
-		_fail("the tampered FlameTower price probe is not on the visible Defense row")
-		return false
-	var probe_cost: Dictionary = flame.get_meta("cost")
-	var probe_label := flame.get_node("Cost") as RichTextLabel
-	var tampered := probe_cost.duplicate()
-	var moved_resource := ""
-	for resource in ["food", "scrap", "coal", "crystals"]:
-		var moved := int(tampered.get(resource, 0))
-		if moved > 0:
-			moved_resource = resource
-			tampered.erase(resource)
-			for other in ["food", "scrap", "coal", "crystals"]:
-				if int(probe_cost.get(other, 0)) <= 0:
-					tampered[other] = moved
-					break
-			break
-	var original_text := probe_label.text
-	probe_label.text = "[center]%s[/center]" % HudHelpers.cost_markup(tampered)
-	var probe_where := "misiconned FlameTower"
-	var tampered_error := SmokeHelpers.command_price_error(flame, probe_where)
-	probe_label.text = original_text
-	var missing_diagnostic := "%s price is missing its %s icon" % [probe_where, moved_resource]
-	if moved_resource.is_empty() or tampered_error != missing_diagnostic:
-		_fail("price validation did not report the exact missing resource after the icon swap: %s (expected %s)" % [
-			tampered_error, missing_diagnostic])
-		return false
-	# Training tiles are staged in the root row for their settled price/state
-	# measurement; Main's per-frame producer refresh is paused for the probe.
-	var main_node := get_node("Main") as Node3D
-	var process_was := main_node.is_processing()
-	main_node.set_process(false)
-	hud_nodes.call("render_build_menu", "root")
-	for producer in ["ResearchCenter", "Barracks"]:
-		hud_nodes.call("_set_train_producer", producer)
-		await get_tree().process_frame
-		await get_tree().process_frame
-		var visible_train: Array[Button] = []
-		for node in (hud_nodes.get_node("CommandPanel/RootRow/TrainGrid") as Container).get_children():
-			var button := node as Button
-			if button != null and button.is_visible_in_tree():
-				visible_train.append(button)
-		if visible_train.is_empty():
-			_fail("%s producer presents no training tiles" % producer)
-			main_node.set_process(process_was)
-			return false
-		for button in visible_train:
-			var train_tile_error := _command_tile_treatment_error(button, normal_fill)
-			if not train_tile_error.is_empty():
-				_fail(train_tile_error)
-				main_node.set_process(process_was)
-				return false
-	main_node.set_process(process_was)
-	hud_nodes.call("_set_train_producer", "")
-	hud_nodes.call("render_build_menu", "root")
-	await get_tree().process_frame
-	await get_tree().process_frame
-	# The price check must tie each amount to its own resource icon, not to
-	# any digit run in the label: these synthetic cases feed the real
-	# cost_markup output through the validator, and the visible tampered probe
-	# above moved one charged amount onto an icon the catalogue does not
-	# charge — the parsed token set never changes, so only pair validation
-	# catches it.
-	var even_cost := {"food": 50, "scrap": 50}
-	if not SmokeHelpers.price_markup_error(
-			HudHelpers.cost_markup(even_cost), even_cost, "synthetic pair").is_empty():
-		_fail("price validation rejects matching icon/amount pairs")
-		return false
-	for wrong_cost in [{"food": 50, "scrap": 150}, {"food": 50}, {"food": 150, "scrap": 50}]:
-		if SmokeHelpers.price_markup_error(
-				HudHelpers.cost_markup(wrong_cost), even_cost, "synthetic pair").is_empty():
-			_fail("price validation misses %s against catalogue %s" % [wrong_cost, even_cost])
-			return false
-	var split_cost := {"food": 50, "scrap": 30}
-	if SmokeHelpers.price_markup_error(
-			HudHelpers.cost_markup({"food": 30, "scrap": 50}), split_cost, "synthetic swap").is_empty():
-		_fail("price validation misses amounts swapped between icons")
-		return false
-	return true
-
-## HPA-698 fix round: one geometry assertion for the live research card and
-## every labelled synthetic boundary state. The shaped label lines and the
-## milestone row's own content must fit their fixed rectangles, and the four
-## card rows must not overlap each other.
-func _research_geometry_error(card: Control, bar: ProgressBar, label: Label,
-		markers: RichTextLabel, analyze: Button, where: String) -> String:
-	if card == null or bar == null or label == null or markers == null or analyze == null:
-		return "%s research controls are missing" % where
-	if label.get_theme_font_size("font_size") < 16 \
-			or markers.get_theme_font_size("normal_font_size") < 13 \
-			or bar.size.y < 28:
-		return "%s research type/progress is too small: label=%d px markers=%d px bar=%.1f px" % [
-			where, label.get_theme_font_size("font_size"),
-			markers.get_theme_font_size("normal_font_size"), bar.size.y]
-	var card_rect := card.get_global_rect()
-	var label_rect := label.get_global_rect()
-	var markers_rect := markers.get_global_rect()
-	var bar_rect := bar.get_global_rect()
-	var analyze_rect := analyze.get_global_rect()
-	if not card_rect.encloses(label_rect) or not card_rect.encloses(markers_rect) \
-			or not card_rect.encloses(bar_rect) or not card_rect.encloses(analyze_rect):
-		return "%s research readout leaves its card: label=%s markers=%s bar=%s analyze=%s card=%s" % [
-			where, label_rect, markers_rect, bar_rect, analyze_rect, card_rect]
-	var lines := label.text.split("\n")
-	var label_width := 0.0
-	for line in lines:
-		label_width = maxf(label_width, label.get_theme_font("font").get_string_size(
-			line, HORIZONTAL_ALIGNMENT_LEFT, -1,
-			label.get_theme_font_size("font_size")).x)
-	var label_height := label.get_theme_font("font").get_height(
-		label.get_theme_font_size("font_size")) * lines.size()
-	if label_width > label_rect.size.x + 0.5 or label_height > label_rect.size.y + 0.5:
-		return "%s research label shaped text does not fit: text=%sx%s rect=%s" % [
-			where, label_width, label_height, label_rect.size]
-	if markers.get_content_width() > markers_rect.size.x - 20.0 \
-			or markers.get_content_height() > markers_rect.size.y + 0.5:
-		return "%s research milestones clip their own content: content=%s rect=%s" % [
-			where, Vector2(markers.get_content_width(), markers.get_content_height()),
-			markers_rect.size]
-	if label_rect.intersects(analyze_rect) or markers_rect.intersects(analyze_rect) \
-			or label_rect.intersects(markers_rect) or bar_rect.intersects(label_rect) \
-			or bar_rect.intersects(analyze_rect) or markers_rect.intersects(bar_rect):
-		return "%s research card rows overlap: bar=%s label=%s markers=%s analyze=%s" % [
-			where, bar_rect, label_rect, markers_rect, analyze_rect]
-	return ""
-
-## Exact milestone readout for a probe: every catalogue short name/value must
-## be present, and exactly the expected set carries the non-colour check mark.
-func _research_reached_error(text: String, points: float, expected_marks: int,
-		flame_points: int, lance_points: int, wave_points: int) -> String:
-	var thresholds := {
-		"Flame": flame_points,
-		"Lance": lance_points,
-		"Wave": wave_points,
-	}
-	var marks := 0
-	for short in thresholds:
-		var threshold := int(thresholds[short])
-		if not text.contains("%s %d" % [short, threshold]):
-			return "milestone %s %d is missing from %s" % [short, threshold, text]
-		var should_reach := points >= float(threshold)
-		var has_mark := text.contains("✓ %s %d" % [short, threshold])
-		if should_reach and not has_mark:
-			return "reached milestone %s has no check mark: %s" % [short, text]
-		if not should_reach and has_mark:
-			return "unreached milestone %s is marked reached: %s" % [short, text]
-		if has_mark:
-			marks += 1
-	if marks != expected_marks:
-		return "expected %d reached milestones, found %d: %s" % [expected_marks, marks, text]
-	return ""
-
-## Test-local display grouping for exact expected label text; independent of
-## the HUD's formatter so a format change cannot silently bless itself.
-func _grouped_int(value: int) -> String:
-	var digits := str(value)
-	var grouped := ""
-	for index in digits.length():
-		if index > 0 and (digits.length() - index) % 3 == 0:
-			grouped += ","
-		grouped += digits[index]
-	return grouped
-
-func _eta_text(seconds: float) -> String:
-	var total := maxi(ceili(seconds), 0)
-	return "%d:%02d" % [total / 60, total % 60]
-
-## The probe's synthetic points temporarily unlock research-gated build tiles
-## through the production refresh. Put the live opening lock state back before
-## the capture so the frame never presents a fabricated unlock as its subject.
-func _restore_build_locks(points: float) -> void:
-	for button in get_node("Main/HUD/CommandPanel/BuildGrid").get_children():
-		if button is Button:
-			var required := float(button.get_meta("unlock_points", 0))
-			button.disabled = required > 0.0 and points < required
-
-## HPA-698 fix round: rendered focus evidence where a real renderer exists.
-## The focus style expands beyond the plate, so its bright border must appear
-## in the 4 px band just outside the focused rect; the unfocused comparison
-## tile's same band is the card's dark field. Headless runs cannot read pixels
-## and print an explicit skip instead of treating the semantic checks as proof.
-func _rendered_focus_error(focused: Control, unfocused: Control, where: String) -> String:
-	if DisplayServer.get_name() == "headless":
-		print("RENDERED_FOCUS_SKIP %s (headless viewport has no readable pixels)" % where)
-		return ""
-	await RenderingServer.frame_post_draw
-	var image := get_viewport().get_texture().get_image()
-	if image == null or image.is_empty():
-		return "%s rendered-focus check could not read the viewport image" % where
-	var focus_count := _outside_band_bright_pixels(image, focused.get_global_rect())
-	var unfocused_count := _outside_band_bright_pixels(image, unfocused.get_global_rect())
-	print("RENDERED_FOCUS %s focused_band=%d unfocused_band=%d" % [
-		where, focus_count, unfocused_count])
-	if focus_count < 80 or focus_count <= unfocused_count * 2:
-		return "%s visible focus ring is missing or not distinct: focused band=%d, unfocused band=%d" % [
-			where, focus_count, unfocused_count]
-	return ""
-
-## Count near-white pixels in the 4 px band just outside a control's rect. The
-## ring is drawn by StyleBoxFlat's 2 px expand margin plus a 2 px border.
-func _outside_band_bright_pixels(image: Image, rect: Rect2) -> int:
-	var count := 0
-	# The control rect is in logical viewport pixels; a HiDPI viewport texture
-	# may be larger. Scale the probe rect to the image's own pixel grid.
-	var viewport_size := get_viewport().get_visible_rect().size
-	var scale := Vector2(image.get_width(), image.get_height()) / viewport_size
-	var image_rect := Rect2(rect.position * scale, rect.size * scale)
-	var left := int(round(image_rect.position.x))
-	var right := int(round(image_rect.end.x))
-	var top := int(round(image_rect.position.y))
-	var bottom := int(round(image_rect.end.y))
-	for x in range(left + 4, right - 4):
-		for offset in [1, 2, 3, 4]:
-			count += _bright_pixel(image, x, top - offset)
-			count += _bright_pixel(image, x, bottom + offset)
-	for y in range(top + 4, bottom - 4):
-		for offset in [1, 2, 3, 4]:
-			count += _bright_pixel(image, left - offset, y)
-			count += _bright_pixel(image, right + offset, y)
-	return count
-
-func _bright_pixel(image: Image, x: int, y: int) -> int:
-	if x < 0 or y < 0 or x >= image.get_width() or y >= image.get_height():
-		return 0
-	var color := image.get_pixel(x, y)
-	return 1 if minf(color.r, minf(color.g, color.b)) > 0.65 else 0
-
-## HPA-698 final review: command feedback (rejected orders, armed targets) is
-## drawn before the bottom selection card, so it must sit wholly above it.
-func _assert_command_status_above_selection() -> bool:
-	var status := get_node_or_null("Main/HUD/CommandStatus") as Label
-	var selection_card := get_node_or_null("Main/HUD/SelectionPanel") as Panel
-	if status == null or selection_card == null:
-		_fail("CommandStatus or SelectionPanel is missing for the layout check")
-		return false
-	var status_rect := status.get_global_rect()
-	var card_rect := selection_card.get_global_rect()
-	if not status.is_visible_in_tree() or status.text.is_empty() \
-			or not Rect2(Vector2.ZERO, Vector2(TEST_VIEWPORT_SIZE)).encloses(status_rect) \
-			or status_rect.intersects(card_rect) or status_rect.end.y > card_rect.position.y:
-		_fail("CommandStatus is not wholly above the selection card: status=%s card=%s" % [
-			status_rect, card_rect])
-		return false
-	# The dark status plate keeps its left/bottom anchoring and 24 px height,
-	# grows with the shaped text up to the authored 504 px row, and carries its
-	# own flat dark plate behind the outlined ink.
-	var shaped_status := SmokeHelpers.shaped_text_size(status)
-	var status_plate := status.get_theme_stylebox("normal") as StyleBoxFlat
-	if not is_equal_approx(status_rect.position.x, 216.0) \
-			or not is_equal_approx(status_rect.end.y, 502.0) \
-			or not is_equal_approx(status_rect.size.y, 24.0) \
-			or status_rect.size.x < shaped_status.x \
-			or status_rect.size.x > 504.0 + 0.5:
-		_fail("CommandStatus geometry changed: rect=%s shaped=%s" % [status_rect, shaped_status])
-		return false
-	if status_plate == null or status_plate.bg_color.a < 0.8 \
-			or SmokeHelpers.linear_luminance(status_plate.bg_color) > 0.02:
-		_fail("CommandStatus has no dark flat plate: %s" % status_plate)
-		return false
-	var readability := _command_status_readability_error(status, "opening hint")
-	if not readability.is_empty():
-		_fail(readability)
-		return false
-	return true
-
-## The feedback label is 12 px light ink drawn straight over the battlefield;
-## the shared Label theme supplies ink only, so bare glyphs reach about 1.1:1
-## where the string crosses snow. Require the engine-drawn Label outline to be
-## that scoped dark edge, and require the glyphs plus the edge to fit the
-## label's own rectangle so the treatment can neither clip nor reach a control.
-func _command_status_readability_error(status: Label, where: String) -> String:
-	if status == null:
-		return "%s: CommandStatus is missing" % where
-	var outline_size := status.get_theme_constant("outline_size")
-	if outline_size < 3:
-		return "%s: CommandStatus dark edge is %d px, not a thick outline" % [
-			where, outline_size]
-	var outline := status.get_theme_color("font_outline_color")
-	if outline.a < 0.85 or outline.get_luminance() > 0.15:
-		return "%s: CommandStatus outline is not a dark, opaque edge: %s" % [where, outline]
-	var ink_contrast := SmokeHelpers.contrast_ratio(
-		status.get_theme_color("font_color"), outline)
-	if ink_contrast < 7.0:
-		return "%s: CommandStatus ink/outline contrast is %.2f:1" % [where, ink_contrast]
-	if status.mouse_filter != Control.MOUSE_FILTER_IGNORE:
-		return "%s: CommandStatus no longer ignores the mouse" % where
-	var shaped := SmokeHelpers.shaped_text_size(status)
-	var edge := float(outline_size) * 2.0
-	if shaped.x + edge > status.size.x or shaped.y + edge > status.size.y:
-		return "%s: CommandStatus text %.1fx%.1f plus a %d px edge does not fit its %.1fx%.1f rect" % [
-			where, shaped.x, shaped.y, outline_size, status.size.x, status.size.y]
-	return ""
-
-## HPA-698 visual follow-up: the empty selection card is a quiet placeholder,
-## not a second title bar. The oversized Header name dominated the lower panel
-## before anything was selected, so the empty state carries one body-size line
-## that must fit its own rectangle. Selecting a unit/building still owns the
-## Header name.
-func _assert_empty_selection_hierarchy() -> bool:
-	var name_label := get_node_or_null("Main/HUD/SelectionPanel/SelectionName") as Label
-	var hint := get_node_or_null("Main/HUD/SelectionPanel/SelectionLabel") as Label
-	if name_label == null or hint == null:
-		_fail("empty selection labels are missing under HUD/SelectionPanel")
-		return false
-	if not name_label.text.is_empty():
-		_fail("empty selection renders the heavy title \"%s\" instead of a quiet body hint" % [
-			name_label.text])
-		return false
-	if hint.text != "Nothing selected":
-		_fail("empty selection hint reads \"%s\"" % [hint.text])
-		return false
-	var font_size := hint.get_theme_font_size("font_size")
-	if font_size > 14:
-		_fail("empty selection hint is %d px; the empty state stays at body size" % [font_size])
-		return false
-	var shaped := SmokeHelpers.shaped_text_size(hint)
-	if shaped.x > hint.size.x + 0.5 or shaped.y > hint.size.y + 0.5:
-		_fail("empty selection hint %.1fx%.1f does not fit its %.1fx%.1f rectangle" % [
-			shaped.x, shaped.y, hint.size.x, hint.size.y])
-		return false
-	return true
-
-## HPA-698 presentation contract: one project-wide Frostline theme using the
-## bundled Barlow faces (never a system-font assumption), the 15 HPA-695 icons
-## imported at 128 px into the existing icon tree, and the UI-kit/screen
-## plates the HUD styles with. Asset presence alone is not a rendering check;
-## the checkpoint's rendered-frame review covers that separately.
-func _assert_frostline_assets() -> bool:
-	var theme_path := str(ProjectSettings.get_setting("gui/theme/custom", ""))
-	var theme := load(theme_path) as Theme if not theme_path.is_empty() else null
-	if theme == null or theme.default_font == null \
-			or str(theme.default_font.resource_path) != "res://assets/fonts/Barlow-Regular.ttf":
-		_fail("project gui/theme/custom is not the bundled Barlow theme: \"%s\"" % theme_path)
-		return false
-	# get_stylebox() returns the engine fallback stylebox when the property is
-	# absent, so only has_stylebox() can detect a missing UnaffordableTile
-	# normal style.
-	if not theme.has_stylebox("normal", "UnaffordableTile"):
-		_fail("project theme is missing the unaffordable-tile Button variation")
-		return false
-	# The round order buttons must scale the complete circular source image.
-	# Nine-slice margins larger than the rendered button collapse the centre
-	# and leave only transparent source corners (the original Task 4 bug).
-	var round_texture := load("res://assets/ui/frostline/ui/round_button.png") as Texture2D
-	for state in ["normal", "hover", "pressed", "disabled"]:
-		if not theme.has_stylebox(state, "OrderButton"):
-			_fail("project theme is missing the OrderButton/%s round style" % state)
-			return false
-		var order_style := theme.get_stylebox(state, "OrderButton") as StyleBoxTexture
-		if order_style == null or order_style.texture != round_texture \
-				or not is_zero_approx(order_style.texture_margin_left) \
-				or not is_zero_approx(order_style.texture_margin_top) \
-				or not is_zero_approx(order_style.texture_margin_right) \
-				or not is_zero_approx(order_style.texture_margin_bottom):
-			_fail("OrderButton/%s does not scale the full round image (margins %s/%s/%s/%s)" % [
-				state, order_style.texture_margin_left if order_style != null else -1,
-				order_style.texture_margin_top if order_style != null else -1,
-				order_style.texture_margin_right if order_style != null else -1,
-				order_style.texture_margin_bottom if order_style != null else -1])
-			return false
-	var license := FileAccess.get_file_as_string("res://assets/fonts/OFL.txt")
-	if not license.contains("SIL Open Font License"):
-		_fail("bundled Barlow OFL license text is missing")
-		return false
-	for icon_path in [
-		"res://assets/ui/icons/actions/attack_move.png",
-		"res://assets/ui/icons/actions/gather.png",
-		"res://assets/ui/icons/actions/move.png",
-		"res://assets/ui/icons/actions/pause.png",
-		"res://assets/ui/icons/actions/rally.png",
-		"res://assets/ui/icons/actions/stop.png",
-		"res://assets/ui/icons/status/health.png",
-		"res://assets/ui/icons/status/idle_workers.png",
-		"res://assets/ui/icons/status/locked.png",
-		"res://assets/ui/icons/status/mouse_left.png",
-		"res://assets/ui/icons/status/mouse_right.png",
-		"res://assets/ui/icons/status/mouse_wheel.png",
-		"res://assets/ui/icons/status/population.png",
-		"res://assets/ui/icons/status/research_rate.png",
-		"res://assets/ui/icons/status/time.png",
-	]:
-		var icon := load(icon_path) as Texture2D
-		if icon == null or icon.get_width() != 128 or icon.get_height() != 128:
-			_fail("HPA-695 icon is missing or not the 128 px import size: %s" % icon_path)
-			return false
-	for plate_path in [
-		"res://assets/ui/frostline/ui/bar_frame.png",
-		"res://assets/ui/frostline/ui/frost_overlay.png",
-		"res://assets/ui/frostline/ui/plate.png",
-		"res://assets/ui/frostline/ui/portrait_bezel.png",
-		"res://assets/ui/frostline/ui/round_button.png",
-		"res://assets/ui/frostline/ui/socket.png",
-		"res://assets/ui/frostline/ui/tile_locked.png",
-		"res://assets/ui/frostline/ui/tile_normal.png",
-		"res://assets/ui/frostline/ui/tile_selected.png",
-		"res://assets/ui/frostline/ui/tile_unaffordable.png",
-		"res://assets/ui/frostline/screens/defeat_banner.png",
-		"res://assets/ui/frostline/screens/emblem.png",
-		"res://assets/ui/frostline/screens/start_key_art.png",
-		"res://assets/ui/frostline/screens/victory_banner.png",
-	]:
-		if load(plate_path) as Texture2D == null:
-			_fail("Frostline UI-kit texture is missing: %s" % plate_path)
-			return false
-	return true
-
-func _has_visible_icon(root: Node, resource_path: String) -> bool:
-	var nodes: Array[Node] = [root]
-	nodes.append_array(root.find_children("*", "", true, false))
-	for node in nodes:
-		if node is CanvasItem and not node.is_visible_in_tree():
-			continue
-		if node is TextureRect:
-			var texture := (node as TextureRect).texture
-			if texture != null and texture.resource_path == resource_path:
-				return true
-		elif node is RichTextLabel and (node as RichTextLabel).text.contains(resource_path):
-			return true
-	return false
 
 ## Painted-texture import check (HPA-697): the runtime texture must load
 ## with generated mipmaps, an alpha channel, and a CPU-readable uncompressed
@@ -4801,6 +2480,11 @@ func _cadence_interpolation_metrics(step_deltas: Array[float], step_elapsed_s: A
 		"worst_snap_step": worst_snap_step,
 	}
 
+## A synthetic unit or building view: the HUD asks a selected one its health.
+class ProbeView extends Node3D:
+	func health_ratio() -> float:
+		return 1.0
+
 ## Labelled white-box presentation test for unit/building depth picking:
 ## the game has no foreign buildings and pre-wave runs have no aliens, so
 ## synthetic views pin the controller's depth-arbitration, occlusion,
@@ -4816,7 +2500,7 @@ func _assert_presentation_overlap_pick(main: Node, camera: Camera3D) -> bool:
 	# projected offsets; the friendly and hidden units sit tighter to the
 	# click so a broken filter would win.
 	for placement in [[9002, 2, 7.0, 0.2], [9003, 2, 4.5, 0.1], [9004, 1, 3.9, 0.05], [9005, 2, 4.0, 0.05]]:
-		var unit := Node3D.new()
+		var unit := ProbeView.new()
 		unit.set_meta("team_id", placement[1])
 		unit.set_meta("unit_id", placement[0])
 		add_child(unit)
@@ -4839,7 +2523,7 @@ func _assert_presentation_overlap_pick(main: Node, camera: Camera3D) -> bool:
 	tall_model.name = "Model"
 	tall_model.add_child(tall_sprite)
 	views[1].add_child(tall_model)
-	var building := Node3D.new()
+	var building := ProbeView.new()
 	building.set_meta("team_id", 2)
 	building.set_meta("building_id", 9101)
 	var model := Node3D.new()
@@ -4973,7 +2657,7 @@ func _assert_presentation_overlap_pick(main: Node, camera: Camera3D) -> bool:
 	behind_enemy_building.global_position = origin + direction * 7.5
 	behind_enemy_building.add_to_group("building_views")
 	views.append(behind_enemy_building)
-	var roof_enemy := Node3D.new()
+	var roof_enemy := ProbeView.new()
 	roof_enemy.set_meta("team_id", 2)
 	roof_enemy.set_meta("unit_id", 9102)
 	var roof_model := Node3D.new()
@@ -5021,7 +2705,7 @@ func _assert_presentation_overlap_pick(main: Node, camera: Camera3D) -> bool:
 ## for buildings. `kind` is only needed when the view must read as a
 ## combatant to `_selected_worker_ids`.
 func _cover_probe_unit(unit_id: int, team: int, kind: String) -> Node3D:
-	var unit := Node3D.new()
+	var unit := ProbeView.new()
 	unit.set_meta("unit_id", unit_id)
 	unit.set_meta("team_id", team)
 	if not kind.is_empty():
@@ -5038,22 +2722,36 @@ func _cover_probe_unit(unit_id: int, team: int, kind: String) -> Node3D:
 	unit.add_to_group("unit_views")
 	return unit
 
+## A right-click with a combatant selected on a covered target is a ground
+## move, never an attack. A real idle worker rides along so the sim can show
+## which of the two was sent: only a move gives it a goal.
+func _assert_covered_click_moves(main: Node, point: Vector2, worker_id: int, what: String) -> bool:
+	main.selected_ids.append(worker_id)
+	SmokeHelpers.push_mouse_click(get_tree(), point, MOUSE_BUTTON_RIGHT)
+	main.selected_ids.erase(worker_id)
+	if not await _wait_until(func():
+			return int(GrusBridge.unit_task_snapshot(worker_id).get("move_goal_x", -1)) >= 0,
+			10.0, "cross-team cover: a combat right-click on the %s did not fall through to a move" % what):
+		return false
+	GrusBridge.stop_units(PackedInt32Array([worker_id]))
+	return await _wait_until(func():
+			return int(GrusBridge.unit_task_snapshot(worker_id).get("move_goal_x", -1)) < 0,
+			10.0, "cross-team cover: the ride-along worker did not stop")
+
 ## The unit pick must compare foreground geometry across teams before the
 ## team rule: a visible body of the other team covers the click, so neither
 ## the occluded unit's mesh nor the 20 px fallback may pick through it. Two
 ## synthetic unit views cover the same HUD-clear pixel in both depth orders;
 ## verdicts run white-box and through real pushed input — a left-click must
 ## never select the covered friendly, and a combat-unit right-click on the
-## covered alien must fall through to a ground move ("Move command queued"),
-## never "Attack command queued". The same cover rule reaches buildings: a
+## covered alien must fall through to a ground move, never an attack. The same cover rule reaches buildings: a
 ## synthetic building sits behind each unit in turn, so `_enemy_pick_at`
 ## must not return the covered enemy building and `_select_at` must not
 ## select the covered friendly one — removing the `covered` suppression on
 ## either path is the regression this leg pins. Runs during Playing so the
-## right-click reaches `_issue_context_command`; the fake Guard id is
-## rejected by the sim a tick later, which is why the verdict is the label,
-## not feedback.
-func _assert_cross_team_unit_cover(main: Node, camera: Camera3D, viewport_size: Vector2) -> bool:
+## right-click reaches `_issue_context_command`.
+func _assert_cross_team_unit_cover(main: Node, camera: Camera3D, viewport_size: Vector2,
+		worker_id: int) -> bool:
 	if str(main.get("_armed_order")) != "" or str(main.get("_placement_kind")) != "":
 		_fail("the cross-team cover probe needs no armed order or placement: order=%s placement=%s" % [
 			str(main.get("_armed_order")), str(main.get("_placement_kind"))])
@@ -5108,16 +2806,12 @@ func _assert_cross_team_unit_cover(main: Node, camera: Camera3D, viewport_size: 
 		_fail("cross-team cover: a real left-click did not select the visible friendly unit (units=%s building=%s)" % [
 			str(main.selected_ids), str(main.selected_building_id)])
 		ok = false
-	var status := get_node("Main/HUD/CommandStatus") as Label
-	status.text = "<no command issued>"
-	SmokeHelpers.push_mouse_click(get_tree(), point, MOUSE_BUTTON_RIGHT)
-	if str(status.text) != "Move command queued":
-		_fail("cross-team cover: a combat-unit right-click on the occluded alien did not fall through to a move: %s" % status.text)
-		ok = false
+	if not await _assert_covered_click_moves(main, point, worker_id, "occluded alien"):
+		return false
 	# Building cover, both click paths: a building behind the covering unit
 	# is covered ground too — `_enemy_pick_at` must suppress the covered
 	# enemy building and `_select_at` the covered friendly one.
-	var building := Node3D.new()
+	var building := ProbeView.new()
 	building.set_meta("building_id", 9104)
 	var building_model := Node3D.new()
 	building_model.name = "Model"
@@ -5155,7 +2849,7 @@ func _assert_cross_team_unit_cover(main: Node, camera: Camera3D, viewport_size: 
 		friendly.visible = true
 	# The covering friendly is itself a real left-click pick; with the Guard
 	# selected, a real right-click on the covered enemy building must fall
-	# through to a move, never "Attack command queued".
+	# through to a move, never an attack.
 	main.selected_ids.clear()
 	main.selected_building_id = -1
 	SmokeHelpers.push_mouse_click(get_tree(), point, MOUSE_BUTTON_LEFT)
@@ -5163,11 +2857,8 @@ func _assert_cross_team_unit_cover(main: Node, camera: Camera3D, viewport_size: 
 		_fail("cross-team building cover: a real left-click did not select the covering friendly unit (units=%s building=%s)" % [
 			str(main.selected_ids), str(main.selected_building_id)])
 		ok = false
-	status.text = "<no command issued>"
-	SmokeHelpers.push_mouse_click(get_tree(), point, MOUSE_BUTTON_RIGHT)
-	if str(status.text) != "Move command queued":
-		_fail("cross-team building cover: a combat-unit right-click on the covered enemy building did not fall through to a move: %s" % status.text)
-		ok = false
+	if not await _assert_covered_click_moves(main, point, worker_id, "covered enemy building"):
+		return false
 	# Enemy body in front of a friendly building: left-click sees covered
 	# ground and selects nothing; with the cover gone the same click
 	# selects the building.
@@ -5207,7 +2898,7 @@ func _assert_cross_team_unit_cover(main: Node, camera: Camera3D, viewport_size: 
 ## art and caption from the intro's own table, the last hint saying "begin"),
 ## and the last click, Esc and SKIP each land back on Start. While it is open no
 ## key or click reaches the HUD or the world: Tab does not open the Underground
-## drawer, Esc does not leave Start and the selection is untouched. The winter
+## screen, Esc does not leave Start and the selection is untouched. The winter
 ## wind loop starts under the intro and stops again on Start. Each panel plays
 ## its own voice line, and the voice and clips fall silent on Start. STORY takes
 ## no keyboard focus, so Space on Start afterwards does not replay the intro.
@@ -5215,10 +2906,11 @@ func _assert_cross_team_unit_cover(main: Node, camera: Camera3D, viewport_size: 
 func _assert_story_intro() -> bool:
 	var main := get_node("Main")
 	var intro := get_node_or_null("Main/HUD/StoryIntro") as StoryIntro
-	var story := get_node_or_null("Main/HUD/SessionPanel/StoryButton") as Button
-	var start_button := get_node("Main/HUD/SessionPanel/StartButton") as Button
-	var controls := get_node("Main/HUD/SessionPanel/ControlsLabel") as Control
-	var drawer := get_node("Main/HUD/UndergroundPanel") as Control
+	var session := get_node("Main/HUD/Session")
+	var story := session.get("story_button") as Button
+	var start_button := session.get("start_button") as Button
+	var controls := session.get("controls_button") as Button
+	var drawer := get_node("Main/HUD/Underground") as Control
 	var fx := get_node("Main/CombatFx")
 	var wind := ((fx.get("_players") as Dictionary).get("winter_wind") as Array)[0] as AudioStreamPlayer
 	if intro == null or story == null:
@@ -5231,9 +2923,8 @@ func _assert_story_intro() -> bool:
 	if not story.is_visible_in_tree() or story.disabled \
 			or not Rect2(Vector2.ZERO, Vector2(TEST_VIEWPORT_SIZE)).encloses(story_rect) \
 			or story_rect.intersects(start_button.get_global_rect()) \
-			or story_rect.intersects(controls.get_global_rect()) \
-			or story_rect.position.y < start_button.get_global_rect().end.y:
-		_fail("STORY is not a visible action under START on the Start screen: %s" % story_rect)
+			or story_rect.intersects(controls.get_global_rect()):
+		_fail("STORY is not its own visible action on the Start screen: %s" % story_rect)
 		return false
 	var selection_before := (main.selected_ids as Array).duplicate()
 	var winds_before := int((fx.get("cue_counts") as Dictionary).get("winter_wind", 0))
@@ -5251,7 +2942,7 @@ func _assert_story_intro() -> bool:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	if drawer.visible or intro.panel_index() != 0:
-		_fail("Tab leaked through the intro to the Underground drawer")
+		_fail("Tab leaked through the intro to the underground screen")
 		return false
 	var caption := intro.get_node("Caption") as Label
 	var hint := intro.get_node("Hint") as RichTextLabel
@@ -5321,12 +3012,11 @@ func _assert_story_intro() -> bool:
 		return false
 	SmokeHelpers.push_mouse_click(get_tree(), story_rect.get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
-	var city_button := get_node("Main/HUD/CommandPanel/RootRow/CityButton") as Button
-	var menu_point := city_button.get_global_rect().get_center()
+	var menu_point := (_tray().get_node("CityTab") as Control).get_global_rect().get_center()
 	SmokeHelpers.push_mouse_click(get_tree(), menu_point, MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
 	if intro.panel_index() != 1:
-		_fail("the first replay click over the build menu did not advance the intro")
+		_fail("the first replay click over the build tray did not advance the intro")
 		return false
 	SmokeHelpers.push_mouse_click(get_tree(), menu_point, MOUSE_BUTTON_LEFT, true)
 	await get_tree().process_frame
@@ -5352,11 +3042,9 @@ func _assert_story_intro() -> bool:
 			or intro.voice().playing:
 		_fail("SKIP did not land on a silent Start")
 		return false
-	_key_tap(KEY_SPACE)
-	await get_tree().process_frame
-	await get_tree().process_frame
+	# Space presses the focused button: it must never be STORY.
 	if intro.visible or story.has_focus():
-		_fail("Space on Start replayed the intro: STORY kept keyboard focus")
+		_fail("STORY kept keyboard focus after the replay")
 		return false
 	if (main.selected_ids as Array) != selection_before:
 		_fail("intro clicks reached world selection: %s" % str(main.selected_ids))
@@ -5378,8 +3066,8 @@ func _assert_story_intro() -> bool:
 func _assert_start_plays_intro() -> bool:
 	var main := get_node("Main")
 	var intro := get_node("Main/HUD/StoryIntro") as StoryIntro
-	var start_button := get_node("Main/HUD/SessionPanel/StartButton") as Button
-	var backdrop := get_node("Main/HUD/SessionBackdrop") as Control
+	var start_button := get_node("Main/HUD/Session").get("start_button") as Button
+	var backdrop := get_node("Main/HUD/Session/StartBackdrop") as Control
 	var fx := get_node("Main/CombatFx")
 	var wind := ((fx.get("_players") as Dictionary).get("winter_wind") as Array)[0] as AudioStreamPlayer
 	var prep_theme := ((fx.get("_players") as Dictionary).get("prep_theme") as Array)[0] as AudioStreamPlayer
@@ -5421,7 +3109,7 @@ func _assert_start_plays_intro() -> bool:
 				and str(fx.get("_music_target")) == "prep_theme",
 			5.0, "the prep theme did not start when the intro handed over to Playing"):
 		return false
-	if backdrop.visible or not wind.playing or wind.stream_paused \
+	if backdrop.is_visible_in_tree() or not wind.playing or wind.stream_paused \
 			or int((fx.get("cue_counts") as Dictionary).get("winter_wind", 0)) != winds_before + 1:
 		_fail("the Start overlay stayed up or the wind loop restarted when the intro handed over to the match")
 		return false
@@ -5483,6 +3171,400 @@ func _restore_outcome_error(rec: Dictionary, verdict: String, restored: Dictiona
 		return verdict_err
 	return _restore_state_error(rec, restored)
 
+const PictureCard := preload("res://scripts/hud/picture_card.gd")
+
+func _tray() -> Control:
+	return get_node("Main/HUD/CityHud/BuildTray")
+
+func _order_button(order_name: String) -> Button:
+	return get_node("Main/HUD/BottomBar/Selection/%sButton" % order_name)
+
+func _portrait(index := 0) -> Control:
+	return get_node("Main/HUD/BottomBar/Selection/Portrait%d" % index)
+
+## The refusal sentence or numbers now showing, "" without one.
+func _toast() -> String:
+	return str(get_node("Main/HUD/RefusalToast").call("message"))
+
+func _phase() -> String:
+	return str(GrusBridge.session_snapshot().get("phase", ""))
+
+func _click_at(position: Vector2, button := MOUSE_BUTTON_LEFT) -> void:
+	SmokeHelpers.push_mouse_click(get_tree(), position, button)
+
+func _click(control: Control) -> void:
+	_click_at(control.get_global_rect().get_center())
+
+func _press_until(keycode: Key, condition: Callable, message: String) -> bool:
+	_key_tap(keycode)
+	return await _wait_until(condition, 10.0, message)
+
+## The spec's Esc order, one layer per press: confirmation, resume, underground,
+## placement, armed order, back from a build tab, pause. Starts with a Gun
+## Turret armed on the Defense tab.
+func _run_escape_chain(main: Node3D) -> bool:
+	var camera := get_node("Main/Camera3D") as Camera3D
+	var tray := _tray()
+	var session := get_node("Main/HUD/Session")
+	var pause_screen := session.get_node("Pause") as Control
+	var confirm := session.get_node("Confirm") as Control
+	var underground := get_node("Main/HUD/Underground") as Control
+	(tray.get("build_cards")["GunTurret"] as Button).grab_focus()
+	await get_tree().process_frame
+	var revision := int(GrusBridge.command_feedback_revision())
+	if not await _press_until(KEY_ESCAPE, func(): return str(main.get("_placement_kind")) == "",
+			"Esc did not cancel GunTurret placement"):
+		return false
+	# A held-key echo must not peel a second layer.
+	var echo := InputEventKey.new()
+	echo.keycode = KEY_ESCAPE
+	echo.pressed = true
+	echo.echo = true
+	Input.parse_input_event(echo)
+	for _frame in 4:
+		await get_tree().physics_frame
+	if tray.call("showing") != "defense" or _phase() != "Playing" or pause_screen.is_visible_in_tree():
+		_fail("Esc or its echo went past the cancelled placement")
+		return false
+	# A selected producer gives a tab to leave and an order to disarm.
+	var rc := _building_view(1)
+	_click_at(_minimap_click_point(get_node("Main/HUD/Minimap"),
+		Vector2(rc.global_position.x, rc.global_position.z)))
+	await get_tree().process_frame
+	if not await SmokeHelpers.camera_settled(get_tree(), camera):
+		_fail("the Esc chain's minimap recenter never settled the camera")
+		return false
+	_click_at(camera.unproject_position(rc.global_position))
+	if not await _wait_until(func():
+			return int(main.selected_building_id) == 1 and tray.call("showing") == "training",
+			5.0, "selecting the Research Center did not show its training cards"):
+		return false
+	_click(tray.get_node("DefenseButton"))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_click(get_node("Main/HUD/BottomBar/Selection/RallyButton"))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(main.get("_armed_order")) != "rally" or tray.call("showing") != "defense":
+		_fail("Rally did not arm beside the open Defense tab")
+		return false
+	if not await _press_until(KEY_ESCAPE, func(): return str(main.get("_armed_order")) == "",
+			"Esc did not disarm the Rally order"):
+		return false
+	for _frame in 3:
+		await get_tree().physics_frame
+	if tray.call("showing") != "defense" or _phase() != "Playing":
+		_fail("disarming the order also left the tab or paused")
+		return false
+	if not await _press_until(KEY_ESCAPE, func(): return tray.call("showing") == "training",
+			"Esc did not go back from the Defense tab to the training cards"):
+		return false
+	for _frame in 3:
+		await get_tree().physics_frame
+	if _phase() != "Playing" or int(main.selected_building_id) != 1:
+		_fail("leaving the tab also paused or dropped the selection")
+		return false
+	if not await _press_until(KEY_ESCAPE, func():
+			return _phase() == "Paused" and pause_screen.is_visible_in_tree(),
+			"Esc did not pause once no layer was left"):
+		return false
+	# Pause asks before restarting, and Esc is the cross.
+	_click(session.get("restart_button"))
+	if not await _wait_until(func(): return confirm.is_visible_in_tree(),
+			5.0, "Pause's Restart did not ask first"):
+		return false
+	var tick := int(GrusBridge.sim_tick())
+	if not await _press_until(KEY_ESCAPE, func(): return not confirm.is_visible_in_tree(),
+			"Esc did not close the confirmation"):
+		return false
+	for _frame in 3:
+		await get_tree().physics_frame
+	if _phase() != "Paused" or not pause_screen.is_visible_in_tree() or int(GrusBridge.sim_tick()) < tick:
+		_fail("Esc on the confirmation restarted or resumed instead of only refusing")
+		return false
+	_key_tap(KEY_TAB)
+	for _frame in 3:
+		await get_tree().process_frame
+	if underground.visible:
+		_fail("Tab opened the underground outside Playing")
+		return false
+	if not await _press_until(KEY_ESCAPE, func(): return _phase() == "Playing",
+			"Paused Esc did not resume"):
+		return false
+	# With the underground open, Esc resumes before it closes the screen.
+	if not await _press_until(KEY_TAB, func(): return underground.visible,
+			"Tab did not open the underground"):
+		return false
+	_click(get_node("Main/HUD/TopBar/PauseButton"))
+	if not await _wait_until(func(): return _phase() == "Paused",
+			5.0, "the Pause button did not pause over the underground"):
+		return false
+	if not await _press_until(KEY_ESCAPE, func(): return _phase() == "Playing",
+			"Esc did not resume over the underground"):
+		return false
+	if not underground.visible:
+		_fail("resuming with Esc also closed the underground")
+		return false
+	if not await _press_until(KEY_ESCAPE, func(): return not underground.visible,
+			"Esc did not close the underground"):
+		return false
+	for _frame in 3:
+		await get_tree().physics_frame
+	if _phase() != "Playing" or int(GrusBridge.command_feedback_revision()) != revision:
+		_fail("the Esc chain paused at its end or issued a command")
+		return false
+	return true
+
+## A mark in the feedback channel: quiet means no command has been judged since.
+var _quiet_revision := -1
+
+func _mark_quiet() -> void:
+	_quiet_revision = int(GrusBridge.command_feedback_revision())
+
+func _is_quiet() -> bool:
+	return int(GrusBridge.command_feedback_revision()) == _quiet_revision
+
+func _last_feedback() -> String:
+	return str(GrusBridge.command_feedback())
+
+## A team-1 unit of one of `kinds` whose own pixel a real click would pick.
+func _pickable_unit(main: Node, camera: Camera3D, kinds: Array) -> Node3D:
+	for node in get_tree().get_nodes_in_group("unit_views"):
+		var view := node as Node3D
+		if view != null and view.is_visible_in_tree() and kinds.has(str(view.get_meta("unit_kind", ""))) \
+				and int(view.get_meta("team_id", -1)) == 1 \
+				and bool(_unit_pick_preflight(camera, main, view).get("pickable", false)):
+			return view
+	return null
+
+func _visible_orders() -> Array:
+	return ["AttackMove", "Gather", "Stop", "Rally"].filter(
+		func(order_name: String) -> bool: return _order_button(order_name).is_visible_in_tree())
+
+func _center_camera_on(camera: Camera3D, view: Node3D) -> bool:
+	_click_at(_minimap_click_point(get_node("Main/HUD/Minimap"),
+		Vector2(view.global_position.x, view.global_position.z)))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	return await SmokeHelpers.camera_settled(get_tree(), camera)
+
+## Soldiers, aliens and a full population come from the benchmark fixture:
+## order buttons per selection, the tray around a producer, the population
+## refusal and enemy selection.
+func _run_squad_leg() -> bool:
+	var main := get_node("Main")
+	var camera := get_node("Main/Camera3D") as Camera3D
+	var tray := _tray()
+	GrusBridge.set_sim_speed(0.1)
+	GrusBridge.reset_benchmark_fixture()
+	if not await _wait_until(func():
+			return get_tree().get_nodes_in_group("unit_views").any(func(view: Node) -> bool:
+				return str(view.get_meta("unit_kind", "")) == "Guard") and main.selected_ids.is_empty(),
+			20.0, "the benchmark fixture never showed its defenders"):
+		return false
+	var rc := _building_view(1)
+	if rc == null or not await _center_camera_on(camera, rc):
+		_fail("the squad leg could not centre on the Research Center")
+		return false
+	await get_tree().process_frame
+	var soldier := _pickable_unit(main, camera, ["Guard", "Rifleman"])
+	if soldier == null:
+		_fail("no defender is pickable around the Research Center")
+		return false
+	var soldier_id := int(soldier.get_meta("unit_id", -1))
+	_click_at(camera.unproject_position(soldier.global_position))
+	if not await _wait_until(func(): return main.selected_ids == ([soldier_id] as Array[int]),
+			5.0, "the defender click did not select it"):
+		return false
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if _visible_orders() != ["AttackMove", "Stop"]:
+		_fail("a soldier selection must offer Attack-move and Stop: %s" % [_visible_orders()])
+		return false
+	# A logical Q at the physical A position (AZERTY) must not arm: the order
+	# keys live on physical positions, like WASD.
+	var logical_q := InputEventKey.new()
+	logical_q.keycode = KEY_Q
+	logical_q.physical_keycode = KEY_A
+	logical_q.pressed = true
+	get_tree().root.push_input(logical_q)
+	logical_q = logical_q.duplicate()
+	logical_q.pressed = false
+	get_tree().root.push_input(logical_q)
+	if str(main.get("_armed_order")) != "":
+		_fail("logical Q at the physical A position armed attack-move")
+		return false
+	# Q leaves placement before arming Attack-move.
+	_click((tray.get("build_cards") as Dictionary)["Bunkhouse"])
+	_key_tap(KEY_Q)
+	if not await _wait_until(func():
+			return str(main.get("_armed_order")) == "attack_move" and str(main.get("_placement_kind")) == "",
+			5.0, "Q did not leave placement and arm attack-move"):
+		return false
+	var attack := _order_button("AttackMove")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if int(attack.get("glow")) == 0:
+		_fail("the armed Attack-move button is not lit")
+		return false
+	_click(attack)
+	await get_tree().process_frame
+	if str(main.get("_armed_order")) != "":
+		_fail("pressing the armed Attack-move button again did not disarm it")
+		return false
+	# The button arms it and the next right-click sends it, once.
+	_click(attack)
+	await get_tree().process_frame
+	var ground := _gesture_ground_point(get_viewport().get_visible_rect().size, main)
+	if ground == Vector2.INF:
+		_fail("no clear ground point for the soldier's attack-move")
+		return false
+	var revision := int(GrusBridge.command_feedback_revision())
+	_click_at(ground, MOUSE_BUTTON_RIGHT)
+	if str(main.get("_armed_order")) != "":
+		_fail("the right-click did not consume the armed Attack-move")
+		return false
+	if not await _wait_until(_accepted_since.bind(revision), 10.0, "the soldier's attack-move was not accepted"):
+		return false
+	# Shift-adding a worker offers all three.
+	var worker := _pickable_unit(main, camera, ["Worker"])
+	if worker == null:
+		_fail("no worker is pickable beside the defenders")
+		return false
+	_mouse_click(camera.unproject_position(worker.global_position), MOUSE_BUTTON_LEFT, true)
+	if not await _wait_until(func(): return main.selected_ids.size() == 2,
+			5.0, "shift-click did not add the worker to the soldier"):
+		return false
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if _visible_orders() != ["AttackMove", "Gather", "Stop"] or not _portrait(1).visible:
+		_fail("a mixed selection must offer all three orders over two portraits: %s" % [_visible_orders()])
+		return false
+	revision = int(GrusBridge.command_feedback_revision())
+	_click(_order_button("Stop"))
+	if not await _wait_until(_accepted_since.bind(revision), 10.0, "the mixed Stop was not accepted"):
+		return false
+	# A producer: Rally only, training cards with City and Defense beside them.
+	_click_at(camera.unproject_position(rc.global_position))
+	if not await _wait_until(func():
+			return int(main.selected_building_id) == 1 and tray.call("showing") == "training",
+			5.0, "selecting the Research Center did not show its training cards"):
+		return false
+	await get_tree().process_frame
+	if _visible_orders() != ["Rally"]:
+		_fail("a producer selection must offer Rally only: %s" % [_visible_orders()])
+		return false
+	# Pressing the open tab again, or Esc, returns to the training cards.
+	_click(tray.get_node("CityButton"))
+	await get_tree().process_frame
+	if tray.call("showing") != "city":
+		_fail("the City button did not open the City cards")
+		return false
+	_click(tray.get_node("CityTab"))
+	await get_tree().process_frame
+	if tray.call("showing") != "training":
+		_fail("pressing the open tab again did not return to the training cards")
+		return false
+	_click(tray.get_node("DefenseButton"))
+	await get_tree().process_frame
+	if tray.call("showing") != "defense":
+		_fail("the Defense button did not open the Defense cards")
+		return false
+	if not await _press_until(KEY_ESCAPE, func(): return tray.call("showing") == "training",
+			"Esc did not go back from the Defense tab to the training cards"):
+		return false
+	if _phase() != "Playing" or int(main.selected_building_id) != 1:
+		_fail("Esc back from the tab paused or deselected")
+		return false
+	# The last tab is remembered once the producer is gone.
+	_click(tray.get_node("DefenseButton"))
+	await get_tree().process_frame
+	_click(tray.get_node("CityTab"))
+	await get_tree().process_frame
+	_click(tray.get_node("DefenseTab"))
+	await get_tree().process_frame
+	worker = _pickable_unit(main, camera, ["Worker"])
+	_click_at(camera.unproject_position(worker.global_position))
+	if not await _wait_until(func(): return main.selected_ids.size() == 1 and int(main.selected_building_id) == -1,
+			5.0, "could not leave the producer for a worker"):
+		return false
+	await get_tree().process_frame
+	if tray.call("showing") != "defense":
+		_fail("the tray forgot the last tab: %s" % tray.call("showing"))
+		return false
+	# The defenders already fill the city: a trained worker waits, and the queue
+	# pictures why.
+	_click_at(camera.unproject_position(rc.global_position))
+	if not await _wait_until(func(): return tray.call("showing") == "training",
+			5.0, "could not reselect the producer to train"):
+		return false
+	var population_full := get_node("Main/HUD/BottomBar/Selection/Queue/BlockedRow/PopulationFull") as Control
+	_click((tray.get("train_cards") as Dictionary)["Worker"])
+	GrusBridge.set_sim_speed(20.0)
+	var full := await _wait_until(func(): return population_full.is_visible_in_tree(),
+		20.0, "the blocked queue never showed the full population")
+	GrusBridge.set_sim_speed(0.1)
+	if not full:
+		return false
+	var economy: Dictionary = GrusBridge.economy_snapshot()
+	var used := int(economy.get("population_used", 0))
+	var cap := int(economy.get("population_cap", 0))
+	if used < cap or str(population_full.get("text")) != "%d/%d" % [used, cap]:
+		_fail("full population refusal shows %s for %d/%d" % [population_full.get("text"), used, cap])
+		return false
+	return await _assert_enemy_selection(main, camera)
+
+## Left-click on a visible alien shows it, and it takes no orders.
+func _assert_enemy_selection(main: Node, camera: Camera3D) -> bool:
+	var alien: Node3D = null
+	var point := Vector2.ZERO
+	for node in get_tree().get_nodes_in_group("unit_views"):
+		var view := node as Node3D
+		if view == null or int(view.get_meta("team_id", -1)) != 2 or not view.is_visible_in_tree():
+			continue
+		if not await _center_camera_on(camera, view) or not view.is_visible_in_tree():
+			continue
+		point = camera.unproject_position(view.global_position)
+		var building_hit: Dictionary = main.call("_building_hit_at", point, 0)
+		if building_hit.get("view") == null \
+				and main.call("_unit_pick_view", point, 1, building_hit).get("view") == null \
+				and main.call("_unit_pick_view", point, 2, building_hit).get("view") == view:
+			alien = view
+			break
+	if alien == null:
+		_fail("no alien can be clicked clear of the city")
+		return false
+	var alien_id := int(alien.get_meta("unit_id", -1))
+	_click_at(point)
+	if not await _wait_until(func():
+			return int(main.selected_enemy_id) == alien_id and main.selected_ids.is_empty() \
+				and int(main.selected_building_id) == -1,
+			5.0, "left-click on a visible alien did not select it alone"):
+		return false
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var stats: Dictionary = GrusBridge.unit_stats_snapshot(alien_id)
+	var card := _portrait()
+	var health := get_node("Main/HUD/BottomBar/Selection/EnemyHealth") as Control
+	if not card.visible or not bool(card.get("enemy")) or not card.tooltip_text.begins_with("Enemy ") \
+			or not health.visible \
+			or str(health.get("text")) != "%d/%d" % [int(stats.get("health", -1)), int(stats.get("max_health", -1))] \
+			or not _visible_orders().is_empty():
+		_fail("the selected alien is not shown as an enemy without orders: %s %s %s" % [
+			card.tooltip_text, health.get("text"), _visible_orders()])
+		return false
+	var revision := int(GrusBridge.command_feedback_revision())
+	_key_tap(KEY_E)
+	_key_tap(KEY_Q)
+	_click_at(point + Vector2(60.0, 0.0), MOUSE_BUTTON_RIGHT)
+	await get_tree().process_frame
+	if not await _wait_sim_drain(int(GrusBridge.sim_tick()), "the enemy orders never drained"):
+		return false
+	if int(GrusBridge.command_feedback_revision()) != revision or str(main.get("_armed_order")) != "":
+		_fail("a selected enemy took an order: %s" % _last_feedback())
+		return false
+	return true
+
 func _run() -> void:
 	var camera := get_node("Main/Camera3D") as Camera3D
 	var default_camera_transform := camera.global_transform
@@ -5508,17 +3590,8 @@ func _run() -> void:
 	if not structure_signature_error.is_empty():
 		_fail(structure_signature_error)
 		return
-	if not _assert_frostline_assets():
-		return
-	if not _assert_action_icon_paths(get_node("Main") as Node3D):
-		return
-	if not await _assert_command_menu_layout(get_node("Main") as Node3D):
-		return
-	if not await _assert_command_tile_treatment():
-		return
-	if not _assert_command_status_above_selection():
-		return
-	if not _assert_empty_selection_hierarchy():
+	if not FileAccess.get_file_as_string("res://assets/fonts/OFL.txt").contains("SIL Open Font License"):
+		_fail("the font license is missing from the packaged assets")
 		return
 	if not _assert_overlapping_building_pick(get_node("Main"), camera, viewport_size):
 		return
@@ -5615,25 +3688,6 @@ func _run() -> void:
 	if str(boot_session.get("phase", "")) != "Start":
 		_fail("skirmish boot session is not Start: %s" % [boot_session])
 		return
-	# First-run controls aid: the Start overlay must surface the controls strip
-	# before gameplay opens. The strip renders the shipped mouse/action cues
-	# inline, so it is a RichTextLabel whose parsed text still carries every
-	# instruction; tokens match case-insensitively against that text and A/S
-	# must appear as standalone words, not substrings.
-	var controls_node := get_node_or_null("Main/HUD/SessionPanel/ControlsLabel") as Control
-	if controls_node == null or not controls_node.is_visible_in_tree():
-		_fail("HUD/SessionPanel/ControlsLabel is missing or not visible before Start")
-		return
-	if not controls_node is RichTextLabel:
-		_fail("ControlsLabel does not carry the existing control cues as a RichTextLabel: %s" % [
-			controls_node.get_class()])
-		return
-	var controls_label := controls_node as RichTextLabel
-	var controls_text := controls_label.get_parsed_text().to_lower()
-	for token in ["right click", "minimap", "esc", "wheel", "edge"]:
-		if not controls_text.contains(token):
-			_fail("ControlsLabel is missing '%s': %s" % [token, controls_label.get_parsed_text()])
-			return
 	# Synthetic labels pin the per-key guard: one multi-character or empty
 	# key name anywhere in Q/E/WASD must fall the whole strip back to QWERTY.
 	var azerty_hints: Dictionary = HudHelpers.physical_key_hints_from_labels(
@@ -5655,223 +3709,83 @@ func _run() -> void:
 				_fail("invalid key label '%s' at index %d did not fall back to QWERTY: %s" % [
 					invalid_label, index, fallback_hints])
 				return
-	var key_hints := HudHelpers.physical_key_hints()
-	var q_hint := str(key_hints["q"]).to_lower()
-	var e_hint := str(key_hints["e"]).to_lower()
-	var wasd_hint := str(key_hints["wasd"]).to_lower()
-	var control_words := controls_text.replace("\n", " ").split(" ", false)
-	for token in [q_hint, e_hint, wasd_hint, "arrows"]:
-		if not token in control_words:
-			_fail("ControlsLabel is missing standalone token '%s': %s" % [
-				token, controls_label.get_parsed_text()])
+	# The Start screen: pictures and numbers from the catalogue, names on hover.
+	var session := get_node("Main/HUD/Session")
+	var start_screen := session.get_node("Start") as Control
+	var start_art := session.get_node("StartBackdrop/ArtBox/Art") as Control
+	var start_weather := session.get_node("StartBackdrop/Weather") as Control
+	if not start_screen.is_visible_in_tree() or not start_weather.is_visible_in_tree():
+		_fail("the Start screen or its weather is not showing before Start")
+		return
+	var viewport_rect := Rect2(Vector2.ZERO, Vector2(TEST_VIEWPORT_SIZE))
+	for button_name in ["start_button", "story_button", "controls_button", "language_button", "start_quit_button"]:
+		var button := session.get(button_name) as Button
+		if not button.is_visible_in_tree() or button.disabled or button.tooltip_text.is_empty() \
+				or not viewport_rect.encloses(button.get_global_rect()):
+			_fail("Start %s is not a visible, named, on-screen button" % button_name)
 			return
-	# Every documented action/key mapping must survive, not just a few tokens:
-	# a same-length wrong key (Underground: Tab -> Underground: Halt) would
-	# otherwise pass. The parsed text is whitespace-normalised so the painted
-	# separators and inline-image placeholders cannot hide a changed mapping.
-	# The camera mapping is asserted as one complete phrase so wheel/edge
-	# cannot drift under another action.
-	var control_mappings := controls_text.replace("\n", " ").replace("·", " ")
-	while control_mappings.contains("  "):
-		control_mappings = control_mappings.replace("  ", " ")
-	control_mappings = control_mappings.strip_edges()
-	for mapping in [
-			"select: left click / drag / shift",
-			"command: right click (on release)",
-			"attack-move: %s then right click" % q_hint,
-			"stop: %s" % e_hint,
-			"pause: esc",
-			"underground: tab",
-			"camera: %s / arrows wheel right or middle drag edge" % wasd_hint,
-			"minimap: click to recenter"]:
-		if not control_mappings.contains(mapping):
-			_fail("ControlsLabel lost the documented mapping '%s': %s" % [
-				mapping, controls_label.get_parsed_text()])
-			return
-	if not controls_label.bbcode_enabled:
-		_fail("ControlsLabel does not render its inline control cues")
-		return
-	var cue_alts := {
-		"res://assets/ui/icons/status/mouse_left.png": "Left mouse button",
-		"res://assets/ui/icons/status/mouse_right.png": "Right mouse button",
-		"res://assets/ui/icons/status/mouse_wheel.png": "Mouse wheel",
-		"res://assets/ui/icons/actions/pause.png": "Pause action",
-	}
-	var cue_alt_error := _controls_cue_alt_error(controls_label, cue_alts)
-	if not cue_alt_error.is_empty():
-		_fail(cue_alt_error)
-		return
-	for cue_path in cue_alts:
-		if not controls_label.text.contains(cue_path):
-			_fail("ControlsLabel lost the existing control cue %s" % cue_path)
-			return
-	# HPA-698 Start key art, emblem and noninteractive atmosphere: the
-	# backdrop is visible outside Playing, every decorative overlay uses
-	# mouse IGNORE, the frost overlay is warm-hidden at 15/10, and the
-	# always-on vignette carries a real generated gradient.
-	var session_backdrop := get_node_or_null("Main/HUD/SessionBackdrop") as Control
-	var start_art := get_node_or_null("Main/HUD/SessionBackdrop/StartArt") as TextureRect
-	var result_banner := get_node_or_null("Main/HUD/SessionBackdrop/ResultBanner") as TextureRect
-	var session_emblem := get_node_or_null("Main/HUD/SessionPanel/SessionEmblem") as TextureRect
-	var session_title := get_node_or_null("Main/HUD/SessionPanel/SessionTitle") as Label
-	var vignette := get_node_or_null("Main/HUD/Vignette") as TextureRect
-	var frost_overlay := get_node_or_null("Main/HUD/Atmosphere/FrostOverlay") as TextureRect
-	if session_backdrop == null or start_art == null or result_banner == null \
-			or session_emblem == null or session_title == null \
-			or vignette == null or frost_overlay == null:
-		_fail("Start/Result atmosphere nodes are missing")
-		return
-	if not session_backdrop.visible or not start_art.visible \
-			or start_art.texture == null \
-			or not start_art.texture.resource_path.ends_with("screens/start_key_art.png") \
-			or not session_emblem.visible or session_emblem.texture == null \
-			or not session_emblem.texture.resource_path.ends_with("screens/emblem.png"):
-		_fail("Start key art or emblem is missing before Start")
-		return
-	# The Start key art drifts (zoomed past the screen so no edge shows) under
-	# visible snow and fog.
-	var start_weather := get_node_or_null("Main/HUD/SessionBackdrop/StartWeather") as Control
-	# Sample across a second, not two endpoints: the drift reverses direction
-	# every 20 s, and two samples straddling the turn can read the same scale.
+	# Sample across a second, not two endpoints: the drift reverses direction,
+	# and two samples straddling the turn can read the same scale.
 	var drift_min := start_art.scale.x
 	var drift_max := drift_min
 	for _sample in 10:
 		await get_tree().create_timer(0.1, true, false, true).timeout
 		drift_min = minf(drift_min, start_art.scale.x)
 		drift_max = maxf(drift_max, start_art.scale.x)
-	if drift_min < 1.0 or is_equal_approx(drift_min, drift_max) \
-			or start_weather == null or not start_weather.is_visible_in_tree():
-		_fail("Start key art is not drifting under the weather: scale %.4f .. %.4f" % [
-			drift_min, drift_max])
+	if drift_min < 1.0 or is_equal_approx(drift_min, drift_max):
+		_fail("Start key art is not drifting: scale %.4f .. %.4f" % [drift_min, drift_max])
 		return
-	# The mockup Start lockup is emblem-and-wordmark led: both must be larger
-	# than the former 96 px emblem / 60 px title while staying on screen.
-	if session_emblem.get_global_rect().size.x < 128.0 \
-			or session_emblem.get_global_rect().size.y < 128.0 \
-			or not session_title.visible \
-			or session_title.get_theme_font_size("font_size") < 72 \
-			or not Rect2(Vector2.ZERO, Vector2(TEST_VIEWPORT_SIZE)).encloses(
-				session_title.get_global_rect()):
-		_fail("Start title/emblem are not large and visible: emblem=%s title_size=%d" % [
-			session_emblem.get_global_rect().size, session_title.get_theme_font_size("font_size")])
-		return
-	# HPA-698 visual fidelity Start layout: three painted-icon objectives, a
-	# compact horizontal controls strip and the bright shared primary action,
-	# all fully on screen and non-overlapping.
-	var session_panel := get_node_or_null("Main/HUD/SessionPanel") as Panel
-	var objectives := get_node_or_null("Main/HUD/SessionPanel/Objectives") as VBoxContainer
-	var start_button := get_node_or_null("Main/HUD/SessionPanel/StartButton") as Button
-	var resume_button := get_node_or_null("Main/HUD/SessionPanel/ResumeButton") as Button
-	var restart_button := get_node_or_null("Main/HUD/SessionPanel/RestartButton") as Button
-	if session_panel == null or objectives == null or start_button == null \
-			or resume_button == null or restart_button == null:
-		_fail("Start objectives or session action controls are missing")
-		return
-	if not objectives.is_visible_in_tree() or objectives.get_child_count() != 3:
-		_fail("Start does not show exactly three objectives")
-		return
-	var viewport_rect := Rect2(Vector2.ZERO, Vector2(TEST_VIEWPORT_SIZE))
-	for row in objectives.get_children():
-		var objective_icon := row.get_node_or_null("Icon") as TextureRect
-		var objective_title := row.get_node_or_null("Text/Title") as Label
-		var objective_detail := row.get_node_or_null("Text/Detail") as Label
-		if objective_icon == null or objective_icon.texture == null \
-				or not objective_icon.is_visible_in_tree() \
-				or objective_title == null or objective_title.text.strip_edges().is_empty() \
-				or objective_detail == null or objective_detail.text.strip_edges().is_empty():
-			_fail("Start objective row is not icon-led with title/detail: %s" % row.name)
-			return
 	var catalogue_target := int((GrusBridge.catalogue_snapshot().get("research", {}) as Dictionary).get("target_points", 0))
 	var opening_prep := int(roundf(float(GrusBridge.wave_snapshot().get("timer_total_seconds", 0.0))))
-	var research_detail := objectives.get_child(2).get_node("Text/Detail") as Label
-	var survive_detail := objectives.get_child(0).get_node("Text/Detail") as Label
-	if catalogue_target <= 0 or not research_detail.text.replace(",", "").contains(str(catalogue_target)):
-		_fail("Research objective does not derive its target from the catalogue: %s" % research_detail.text)
+	var research_goal := str(start_screen.get_node("ResearchGoalValue").get("text"))
+	var wave_goal := str(start_screen.get_node("WaveGoalValue").get("text"))
+	if catalogue_target <= 0 or research_goal.replace(",", "") != str(catalogue_target):
+		_fail("the research goal does not show the catalogue target: %s" % research_goal)
 		return
-	if opening_prep <= 0 or not survive_detail.text.contains("%d:%02d" % [opening_prep / 60, opening_prep % 60]):
-		_fail("Survive objective does not derive the initial preparation from the wave snapshot: %s" % survive_detail.text)
+	if opening_prep <= 0 or wave_goal != "%d:%02d" % [opening_prep / 60, opening_prep % 60]:
+		_fail("the first-wave goal does not show the preparation time: %s" % wave_goal)
 		return
-	if controls_label.get_global_rect().size.y > 56.0 \
-			or controls_label.get_global_rect().size.x < 800.0:
-		_fail("ControlsLabel is not a horizontal strip: %s" % controls_label.get_global_rect())
+	# The controls sheet names every control with the real keys; its cross and
+	# Esc both close it.
+	var key_hints := HudHelpers.physical_key_hints()
+	var controls_sheet := session.get_node("Controls") as Control
+	_click(session.get("controls_button"))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if not controls_sheet.is_visible_in_tree():
+		_fail("the Controls button did not open the controls sheet")
 		return
-	# The documented instructions must stay legible and fully inside their
-	# painted strip: a 13 px floor plus the RichTextLabel's own two-line
-	# layout (inline cue images included, no wrapping) against the strip's
-	# content area. An empty or hidden strip cannot measure as content.
-	if controls_label.get_theme_font_size("normal_font_size") < 13:
-		_fail("ControlsLabel font is below the 13 px legibility floor: %d" % [
-			controls_label.get_theme_font_size("normal_font_size")])
-		return
-	var controls_style := controls_label.get_theme_stylebox("normal") as StyleBox
-	if controls_style == null:
-		_fail("ControlsLabel has no painted strip stylebox")
-		return
-	var controls_text_size := Vector2(
-		controls_label.get_content_width(), controls_label.get_content_height())
-	if controls_text_size.x < 600.0 or controls_text_size.y < 24.0:
-		_fail("ControlsLabel did not measure its two instruction lines: %s" % controls_text_size)
-		return
-	var controls_region := controls_label.get_global_rect().size - Vector2(
-		controls_style.get_content_margin(SIDE_LEFT) + controls_style.get_content_margin(SIDE_RIGHT),
-		controls_style.get_content_margin(SIDE_TOP) + controls_style.get_content_margin(SIDE_BOTTOM))
-	if controls_text_size.x > controls_region.x + 0.5 or controls_text_size.y > controls_region.y + 0.5:
-		_fail("ControlsLabel text does not fit its allocated region: text=%s region=%s" % [
-			controls_text_size, controls_region])
-		return
-	# The non-wrapping strip must also fit inside its own control box, not
-	# only inside the stylebox margins (HPA-1350: longer camera wording).
-	if controls_label.get_content_width() > controls_label.size.x \
-			or controls_label.get_content_height() > controls_label.size.y:
-		_fail("ControlsLabel content overflows its own size: content=%d x %d size=%.0f x %.0f" % [
-			controls_label.get_content_width(), controls_label.get_content_height(),
-			controls_label.size.x, controls_label.size.y])
-		return
-	for control in [objectives, start_button, controls_label]:
-		if not viewport_rect.encloses(control.get_global_rect()):
-			_fail("Start control %s is offscreen: %s" % [control.name, control.get_global_rect()])
+	var control_names := controls_sheet.find_children("Tile*", "Control", true, false).map(
+		func(tile: Node) -> String: return (tile as Control).tooltip_text)
+	for expected in ["Select (click or drag)", "Move, gather or attack",
+			"Attack-move (%s)" % str(key_hints["q"]), "Stop (%s)" % str(key_hints["e"]),
+			"Control groups", "Underground", "Pause", "Zoom",
+			"Move the camera (or right-drag)", "Minimap: click to recenter"]:
+		if not expected in control_names:
+			_fail("the controls sheet lost '%s': %s" % [expected, control_names])
 			return
-	if objectives.get_global_rect().intersects(start_button.get_global_rect()) \
-			or objectives.get_global_rect().intersects(controls_label.get_global_rect()) \
-			or start_button.get_global_rect().intersects(controls_label.get_global_rect()):
-		_fail("Start objectives/action/controls strip overlap")
+	_click(controls_sheet.get_node("CloseButton"))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if controls_sheet.visible or not start_screen.is_visible_in_tree():
+		_fail("the controls sheet cross did not return to Start")
 		return
-	var start_button_rect := start_button.get_global_rect()
-	if start_button_rect.size.x < 280.0 or start_button_rect.size.y < 56.0 \
-			or not start_button.is_visible_in_tree() or start_button.disabled:
-		_fail("Start action is not a visible, reachable call to action: %s" % start_button_rect)
-		return
-	var start_style := start_button.get_theme_stylebox("normal") as StyleBoxFlat
-	var restart_style := restart_button.get_theme_stylebox("normal") as StyleBoxFlat
-	if start_style == null or start_style.bg_color.v < 0.5 \
-			or restart_style == null or restart_style.bg_color != start_style.bg_color:
-		_fail("Start does not carry the shared bright Frostline action style")
-		return
-	var resume_style := resume_button.get_theme_stylebox("normal") as StyleBoxFlat
-	if resume_style == null or resume_style.bg_color != start_style.bg_color \
-			or resume_style.border_color != start_style.border_color \
-			or resume_button.get_theme_font_size("font_size") < 22:
-		_fail("Resume does not carry the shared bright primary action style")
-		return
-	# The shared plate is loud, so every primary action must carry the readable
-	# dark ink and a distinct outside focus ring — the real Start screen is
-	# where the boot-time label has to hold up.
-	var primary_error := SmokeHelpers.primary_ink_focus_error(
-		[start_button, resume_button, restart_button], "Start")
-	if not primary_error.is_empty():
-		_fail(primary_error)
+	_click(session.get("controls_button"))
+	await get_tree().process_frame
+	_key_tap(KEY_ESCAPE)
+	if not await _wait_until(func(): return not controls_sheet.visible and start_screen.is_visible_in_tree(),
+			5.0, "Esc did not close the controls sheet"):
 		return
 	var start_capture := await SmokeHelpers.capture_frame(get_tree(), "smoke-start")
 	if not start_capture.is_empty():
 		_fail(start_capture)
 		return
-	if result_banner.visible or frost_overlay.visible or vignette.texture == null or not vignette.visible:
-		_fail("Result banner/frost/vignette visibility is wrong at the warm Start screen")
+	var frost_overlay := get_node("Main/HUD/Atmosphere/FrostOverlay") as CanvasItem
+	var vignette := get_node("Main/HUD/Vignette") as TextureRect
+	if frost_overlay.visible or vignette.texture == null or not vignette.visible:
+		_fail("frost/vignette visibility is wrong at the warm Start screen")
 		return
-	for path in ["Main/HUD/SessionBackdrop", "Main/HUD/SessionBackdrop/StartArt",
-			"Main/HUD/SessionBackdrop/StartWeather", "Main/HUD/SessionBackdrop/StartWeather/Fog",
-			"Main/HUD/SessionBackdrop/StartWeather/Snow", "Main/HUD/SessionBackdrop/Dim", "Main/HUD/SessionBackdrop/ResultBanner",
-			"Main/HUD/Vignette", "Main/HUD/Atmosphere", "Main/HUD/Atmosphere/FrostOverlay",
+	for path in ["Main/HUD/Vignette", "Main/HUD/Atmosphere", "Main/HUD/Atmosphere/FrostOverlay",
 			"Main/HUD/IncomingGlow", "Main/HUD/IncomingGlow/North"]:
 		var overlay := get_node_or_null(path) as Control
 		if overlay == null or overlay.mouse_filter != Control.MOUSE_FILTER_IGNORE:
@@ -5879,16 +3793,15 @@ func _run() -> void:
 			return
 	if not await _assert_story_intro():
 		return
-	# The Start overlay keeps the first wave timer frozen until the player
-	# starts the one-base survival match: START plays the intro, and closing it
-	# begins the match.
+	# The Start screen keeps the first wave timer frozen until the player starts
+	# the match: START plays the intro, and closing it begins the match.
 	if not await _assert_start_plays_intro():
 		return
 	if str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
 		_fail("START and the intro did not reach Playing")
 		return
-	if not await _wait_until(func(): return not session_backdrop.visible and vignette.visible,
-			5.0, "Playing did not hide the Start backdrop or lost the always-on vignette"):
+	if not await _wait_until(func(): return not (session as CanvasItem).visible and vignette.visible,
+			5.0, "Playing did not hide the Start screen or lost the always-on vignette"):
 		return
 	# Wave timer geometry from the Rust constants: wave 1 opens on the
 	# authored preparation interval and the live remaining can never exceed
@@ -5902,22 +3815,28 @@ func _run() -> void:
 		_fail("Playing wave timer total/remaining geometry is wrong: %s" % [opening_wave])
 		return
 	await get_tree().process_frame
-	if controls_label.is_visible_in_tree():
-		_fail("ControlsLabel stayed visible after the match reached Playing")
+	# Names only on hover: every visible button in the city carries one.
+	var hud := get_node("Main/HUD")
+	for node in hud.find_children("*", "Button", true, false):
+		var named := node as Button
+		if named.is_visible_in_tree() and named.tooltip_text.is_empty():
+			_fail("HUD button %s has no hover name" % hud.get_path_to(named))
+			return
+	# The next wave's faces are the snapshot's roster.
+	var roster: Array = opening_wave.get("next_roster", []).map(
+		func(entry: Dictionary) -> String: return "%s x%d" % [entry["kind"], entry["count"]])
+	var faces := func() -> Array:
+		var shown := []
+		for i in 4:
+			var box := get_node("Main/HUD/TopBar/Wave/Roster%d" % i) as CanvasItem
+			if box.is_visible_in_tree():
+				shown.append("%s x%d" % [box.get("kind"), box.get("count")])
+		return shown
+	if roster.is_empty() or not await _wait_until(func(): return faces.call() == roster,
+			5.0, "next-wave faces do not match wave_snapshot().next_roster %s" % [roster],
+			func(): return str(faces.call())):
 		return
-	# HPA-1349 §4 visual gate: the real post-Start root row and the real
-	# Defense/GunTurret armed green ghost, each at 1280x720 and 1920x1080 on
-	# the one logical layout. Opt-in, capture-only: without GRUS_CAPTURE_DIR
-	# neither the window resize nor the extra input runs.
-	if SmokeHelpers.capture_enabled():
-		if not await _capture_board_states(camera):
-			return
-		# HPA-1108 acceptance frames: Boards A and B plus the default-zoom
-		# world-art captures. Same opt-in/capture-only contract.
-		if not await _capture_hpa1108_states(camera):
-			return
 
-	var command_status := get_node("Main/HUD/CommandStatus") as Label
 	# Empty ground outside every re-laid-out HUD zone: the old viewport-bottom
 	# point now sits under the bottom selection card.
 	var clear_screen := Vector2(viewport_size.x * 0.5 + 260.0, viewport_size.y * 0.5 - 60.0)
@@ -6225,338 +4144,52 @@ func _run() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 
-	# HPA-188 research HUD: geometry, catalogue binding, live lock state and
-	# the Analyze button's real input dispatch — all during real Playing.
-	var research_panel := get_node_or_null("Main/HUD/ResearchPanel") as Panel
-	var research_bar := get_node_or_null("Main/HUD/ResearchPanel/ResearchBar") as ProgressBar
-	var research_label := get_node_or_null("Main/HUD/ResearchPanel/ResearchLabel") as Label
-	var research_icon := get_node_or_null("Main/HUD/ResearchPanel/ResearchIcon") as TextureRect
-	var analyze_button := get_node_or_null("Main/HUD/ResearchPanel/AnalyzeButton") as Button
-	var research_markers := get_node_or_null("Main/HUD/ResearchPanel/ResearchMarkers") as RichTextLabel
-	var wave_hud := get_node("Main/HUD/WaveLabel") as Control
-	if research_panel == null or research_bar == null or research_label == null or research_icon == null \
-			or analyze_button == null or research_markers == null or wave_hud == null:
-		_fail("research HUD nodes are missing under HUD/ResearchPanel")
-		return
-	# HPA-698 research markers are catalogue-derived: both tower unlock
-	# thresholds and the wave-growth milestone, with their planted icons.
+	# HPA-188 research track: catalogue milestones, live lock state and the
+	# Analyze button, all during real Playing.
+	var research_track: Node = get_node("Main/HUD/TopBar").get("research")
+	var research_bar := research_track.get("bar") as ProgressBar
+	var analyze_button := research_track.get("analyze_button") as Button
 	var marker_catalogue: Dictionary = GrusBridge.catalogue_snapshot()
 	var marker_buildings: Dictionary = marker_catalogue.get("buildings", {})
-	var flame_points := int(marker_buildings.get("FlameTower", {}).get("unlock_points", 0))
-	var lance_points := int(marker_buildings.get("CrystalLance", {}).get("unlock_points", 0))
-	var wave_points := int(marker_catalogue.get("research", {}).get("wave_growth_points", 0))
-	var marker_text := research_markers.get_parsed_text()
-	if flame_points <= 0 or lance_points <= 0 or wave_points <= 0 \
-			or not marker_text.contains(str(flame_points)) \
-			or not marker_text.contains(str(lance_points)) \
-			or not marker_text.contains(str(wave_points)) \
-			or not research_markers.text.contains("res://assets/ui/icons/buildings/flame_tower.png") \
-			or not research_markers.text.contains("res://assets/ui/icons/buildings/crystal_lance.png") \
-			or not research_markers.text.contains("res://assets/ui/icons/status/incoming_zone.png"):
-		_fail("research markers do not project the catalogue tower/wave thresholds: %s" % [research_markers.text])
+	var expected_markers := {
+		"FlameTower": [int(marker_buildings.get("FlameTower", {}).get("unlock_points", 0)), "Flame Tower"],
+		"CrystalLance": [int(marker_buildings.get("CrystalLance", {}).get("unlock_points", 0)), "Crystal Lance"],
+		"Brute": [int(marker_catalogue.get("research", {}).get("wave_growth_points", 0)), "Wave growth"],
+	}
+	var markers: Array = research_track.get("markers")
+	if markers.size() != expected_markers.size():
+		_fail("the research track does not show the three milestones: %s" % [markers])
 		return
-	# HPA-698 finding 1: every milestone marker is a named image, not a bare
-	# glyph — the existing label is its catalogue-worded alternative.
-	var marker_alt_error := SmokeHelpers.inline_image_alt_error(research_markers, {
-		"res://assets/ui/icons/buildings/flame_tower.png": "Flame Tower",
-		"res://assets/ui/icons/buildings/crystal_lance.png": "Crystal Lance",
-		"res://assets/ui/icons/status/incoming_zone.png": "Wave growth",
-	}, "ResearchMarkers")
-	if not marker_alt_error.is_empty():
-		_fail(marker_alt_error)
-		return
-	# The milestone row's hover explanation must be reachable from the real
-	# pointer, not hidden behind a mouse-ignoring child of the research card.
-	var expected_marker_tooltip := "Flame Tower at %d research · Crystal Lance at %d research · Wave growth at %d research" % [
-		flame_points, lance_points, wave_points]
-	var marker_tooltip := research_markers.get_tooltip(
-		research_markers.get_global_rect().get_center() - research_markers.global_position)
-	if research_markers.mouse_filter == Control.MOUSE_FILTER_IGNORE \
-			or marker_tooltip != expected_marker_tooltip:
-		_fail("research milestone row tooltip is unreachable or incomplete: %s" % marker_tooltip)
-		return
-	var marker_hover := InputEventMouseMotion.new()
-	marker_hover.position = research_markers.get_global_rect().get_center()
-	get_tree().root.push_input(marker_hover)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if get_viewport().gui_get_hovered_control() != research_markers:
-		_fail("research milestone row is not the real hover target")
-		return
-	if not _has_visible_icon(get_node("Main/HUD"), "res://assets/ui/icons/status/research_progress.png"):
-		_fail("research HUD is missing status/research_progress.png")
-		return
-	# The compact top-centre research card sits fully inside the viewport and
-	# contains its Analyze button — never over the northwest corridor's or
-	# expansion salvage's projected cells, which must stay clickable under
-	# the wide 54 framing. The salvage point derives from its live view so the
-	# probe tracks the authored layout.
-	var research_rect := research_panel.get_global_rect()
-	if not Rect2(Vector2.ZERO, viewport_size).encloses(research_rect):
-		_fail("research panel escapes the viewport: %s" % research_rect)
-		return
-	# HPA-698 fix round: one geometry assertion covers the live card and the
-	# labelled presentation-only boundary probes below. It measures the shaped
-	# label lines and milestone content against the fixed column, not only the
-	# opening value.
-	var research_geometry := _research_geometry_error(research_panel, research_bar,
-		research_label, research_markers, analyze_button, "live opening research card")
-	if not research_geometry.is_empty():
-		_fail(research_geometry)
-		return
-	# Explicitly labelled presentation-only boundary probes across the bounded
-	# research domain: 4-digit near-target/target values, the longest legitimate
-	# cold-base ETA (the whole target / 0.5 points per second), and 0/1/2/3 reached milestones. No
-	# command, spend, sim or Rust value changes. Main._process pauses so the
-	# real-render capture sees the probe; the live refresh restores it below.
-	var research_hud := get_node("Main/HUD")
-	if not research_hud.has_method("refresh_research_controls"):
-		_fail("HUD does not expose the research refresh used by the boundary probes")
-		return
-	var research_target := int(round(research_bar.max_value))
-	if research_target <= 0 or flame_points <= 0 or lance_points <= 0 or wave_points <= 0:
-		_fail("catalogue research target/thresholds are missing for the boundary probes")
-		return
-	var research_probes := [
-		{"name": "near-target", "points": float(research_target - 1),
-			"eta": 2.0, "rate": 2.0, "reached": 3},
-		{"name": "target", "points": float(research_target), "eta": 0.0, "rate": 2.0, "reached": 3},
-		{"name": "just below the rate threshold", "points": float(research_target) * 0.4,
-			"eta": 5399.0, "rate": 2.0, "reached": 1},
-		{"name": "at the rate threshold", "points": float(research_target) * 0.4,
-			"eta": 5400.0, "rate": 2.0, "reached": 1},
-		{"name": "longest cold-base ETA", "points": 0.0, "eta": float(research_target) / 0.5,
-			"rate": 0.5, "reached": 0},
-		{"name": "Flame reached", "points": float(flame_points),
-			"eta": float(research_target - flame_points) / 0.5, "rate": 0.5, "reached": 1},
-		{"name": "Flame+Lance reached", "points": float(lance_points),
-			"eta": float(research_target - lance_points) / 0.5, "rate": 0.5, "reached": 2},
-		{"name": "all reached", "points": float(wave_points),
-			"eta": float(research_target - wave_points) / 0.5, "rate": 0.5, "reached": 3, "capture": true},
-	]
-	var research_main := get_node("Main") as Node3D
-	var live_research: Dictionary = GrusBridge.research_snapshot()
-	research_main.set_process(false)
-	var probe_error := ""
-	for probe in research_probes:
-		var points := float(probe["points"])
-		var eta := float(probe["eta"])
-		var rate := float(probe["rate"])
-		var percent := floori(clampf(points, 0.0, float(research_target)) / float(research_target) * 100.0)
-		var second_line := "%d%% · %.1f points/s" % [percent, rate] if eta >= 5400.0 \
-				else "%d%% · ETA %s" % [percent, _eta_text(eta)]
-		var expected_label := "Research %s/%s\n%s" % [
-			_grouped_int(floori(points)), _grouped_int(research_target), second_line]
-		research_hud.refresh_research_controls(
-			{"points": points, "eta_seconds": eta, "rate_per_second": rate}, true, true)
-		if research_label.text != expected_label:
-			probe_error = "synthetic %s research label is %s; expected %s" % [
-				probe["name"], research_label.text, expected_label]
-			break
-		var reached_error := _research_reached_error(research_markers.get_parsed_text(),
-			points, int(probe["reached"]), flame_points, lance_points, wave_points)
-		if not reached_error.is_empty():
-			probe_error = "synthetic %s %s" % [probe["name"], reached_error]
-			break
-		var probe_geometry := _research_geometry_error(research_panel, research_bar,
-			research_label, research_markers, analyze_button,
-			"synthetic %s research card" % probe["name"])
-		if not probe_geometry.is_empty():
-			probe_error = probe_geometry
-			break
-		if bool(probe.get("capture", false)):
-			# HPA-1349: the existing research staging has just unlocked the
-			# advanced towers in the HUD, so real category/tile clicks must
-			# reach them through Defense. The staged points are presentation
-			# only; the click route is the real GUI signal path.
-			var probe_defense := get_node("Main/HUD/CommandPanel/RootRow/DefenseButton") as Button
-			var probe_back := get_node("Main/HUD/CommandPanel/BackButton") as Button
-			var probe_flame := get_node("Main/HUD/CommandPanel/BuildGrid/FlameTowerButton") as Button
-			var probe_lance := get_node("Main/HUD/CommandPanel/BuildGrid/CrystalLanceButton") as Button
-			var probe_cancel := get_node("Main/HUD/CommandPanel/OrderGrid/CancelButton") as Button
-			var unlocked_menu_error = await SmokeHelpers.open_build_menu(get_tree(), probe_lance)
-			if not unlocked_menu_error.is_empty():
-				probe_error = unlocked_menu_error
-				break
-			if probe_flame.disabled or probe_lance.disabled:
-				probe_error = "the staged research points did not unlock the advanced tower tiles"
-				break
-			var unlocked_revision := int(GrusBridge.command_feedback_revision())
-			SmokeHelpers.push_mouse_click(get_tree(),
-				probe_lance.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-			await get_tree().process_frame
-			await get_tree().process_frame
-			if str(research_main.get("_placement_kind")) != "CrystalLance" \
-					or int(GrusBridge.command_feedback_revision()) != unlocked_revision:
-				probe_error = "the unlocked CrystalLance tile did not arm placement"
-				break
-			SmokeHelpers.push_mouse_click(get_tree(),
-				probe_flame.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-			await get_tree().process_frame
-			await get_tree().process_frame
-			if str(research_main.get("_placement_kind")) != "FlameTower" \
-					or int(GrusBridge.command_feedback_revision()) != unlocked_revision:
-				probe_error = "the unlocked FlameTower tile did not replace placement"
-				break
-			SmokeHelpers.push_mouse_click(get_tree(),
-				probe_cancel.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-			await get_tree().process_frame
-			await get_tree().process_frame
-			if str(research_main.get("_placement_kind")) != "" \
-					or str(research_main.get("_menu")) != "defense" \
-					or not probe_back.is_visible_in_tree():
-				probe_error = "Cancel did not clear placement while keeping Defense open"
-				break
-			SmokeHelpers.push_mouse_click(get_tree(),
-				probe_back.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-			await get_tree().process_frame
-			await get_tree().process_frame
-			if str(research_main.get("_menu")) != "root":
-				probe_error = "Back did not return to the root build row after the unlocked-tower probe"
-				break
-			# Keep the capture's build-grid research locks on the live opening
-			# state while only the research card carries the probe points; no
-			# gameplay command or resource changes, and Main restores the whole
-			# HUD on the next live frame.
-			_restore_build_locks(float(live_research.get("points", 0.0)))
-			var probe_capture := await SmokeHelpers.capture_frame(get_tree(),
-				"research-all-reached-probe")
-			if not probe_capture.is_empty():
-				probe_error = probe_capture
-				break
-	# Focused threshold-crossing probe: the synthetic card crosses rate -> ETA
-	# -> rate, both parsers swap cleanly, and the per-sample validator accepts
-	# one display-lag frame on either side of the 5,400 s threshold while
-	# rejecting a stale opposite state.
-	var crossing_points := float(research_target) * 0.4
-	var crossing_rate_snapshot := {
-		"points": crossing_points, "eta_seconds": 5400.0, "rate_per_second": 2.0}
-	research_hud.refresh_research_controls(crossing_rate_snapshot, true, true)
-	var cross_rate_text := research_label.text
-	research_hud.refresh_research_controls({
-		"points": crossing_points, "eta_seconds": 5399.0, "rate_per_second": 2.0}, true, true)
-	var cross_eta_text := research_label.text
-	research_hud.refresh_research_controls(crossing_rate_snapshot, true, true)
-	var cross_rate_back := research_label.text
-	var crossing_error := ""
-	if SmokeHelpers.research_label_snapshot_error(cross_rate_text, crossing_rate_snapshot,
-			"threshold-crossing rate sample") != "" \
-			or SmokeHelpers.research_label_eta_seconds(cross_rate_text) != -1 \
-			or not is_equal_approx(
-				SmokeHelpers.research_label_rate_points_per_second(cross_rate_text), 2.0):
-		crossing_error = "rate sample card is wrong: %s" % cross_rate_text
-	elif SmokeHelpers.research_label_snapshot_error(cross_eta_text, {
-				"points": crossing_points, "eta_seconds": 5399.0, "rate_per_second": 2.0},
-			"threshold-crossing ETA sample") != "" \
-			or SmokeHelpers.research_label_eta_seconds(cross_eta_text) != 5399 \
-			or SmokeHelpers.research_label_rate_points_per_second(cross_eta_text) >= 0.0:
-		crossing_error = "ETA sample card is wrong: %s" % cross_eta_text
-	elif SmokeHelpers.research_label_snapshot_error(cross_rate_back, crossing_rate_snapshot,
-			"threshold-crossing rate sample") != "" \
-			or SmokeHelpers.research_label_rate_points_per_second(cross_rate_back) < 0.0:
-		crossing_error = "returned rate sample card is wrong: %s" % cross_rate_back
-	elif not SmokeHelpers.research_label_snapshot_error(cross_rate_text, {
-				"points": crossing_points, "eta_seconds": 5399.0, "rate_per_second": 2.0},
-			"display-lag rate sample").is_empty() \
-			or not SmokeHelpers.research_label_snapshot_error(cross_eta_text, {
-				"points": crossing_points, "eta_seconds": 5404.0, "rate_per_second": 2.0},
-			"display-lag ETA sample").is_empty():
-		crossing_error = "display-lag frame across the threshold was rejected"
-	elif SmokeHelpers.research_label_snapshot_error(cross_rate_text, {
-				"points": crossing_points, "eta_seconds": 5300.0, "rate_per_second": 2.0},
-			"stale rate sample").is_empty() \
-			or SmokeHelpers.research_label_snapshot_error(cross_eta_text, {
-				"points": crossing_points, "eta_seconds": 5500.0, "rate_per_second": 2.0},
-			"stale ETA sample").is_empty():
-		crossing_error = "stale opposite state was accepted"
-	if crossing_error != "":
-		_fail("research threshold-crossing probe: %s" % crossing_error)
-		return
-	# Focused paired-sample probe: a lagging rate label (parsed -1) followed
-	# by a countdown sample skips the comparison, while two real countdown
-	# labels still catch a tick up and accept a hold/tick down.
-	var lagging_rate_label := "Research 14,000/35,000\n40% · 2.0 points/s"
-	var following_countdown_label := "Research 14,000/35,000\n40% · ETA 90:00"
-	var lagging_rate_eta := SmokeHelpers.research_label_eta_seconds(lagging_rate_label)
-	var following_countdown_eta := SmokeHelpers.research_label_eta_seconds(following_countdown_label)
-	var countdown_pair_error := ""
-	if lagging_rate_eta != -1 or following_countdown_eta != 5400 \
-			or not SmokeHelpers.research_countdown_ticked_up_error(
-				lagging_rate_eta, following_countdown_eta,
-				"lagging rate -> countdown").is_empty() \
-			or not SmokeHelpers.research_countdown_ticked_up_error(
-				following_countdown_eta, lagging_rate_eta,
-				"countdown -> rate").is_empty():
-		countdown_pair_error = "lagging rate label was compared as a countdown: %d -> %d" % [
-			lagging_rate_eta, following_countdown_eta]
-	elif SmokeHelpers.research_countdown_ticked_up_error(
-			5398, 5399, "ticking countdown").is_empty() \
-			or not SmokeHelpers.research_countdown_ticked_up_error(
-				5399, 5399, "held countdown").is_empty() \
-			or not SmokeHelpers.research_countdown_ticked_up_error(
-				5399, 5398, "decreasing countdown").is_empty():
-		countdown_pair_error = "real countdown pair check did not catch a tick up"
-	if countdown_pair_error != "":
-		_fail("research paired-sample countdown probe: %s" % countdown_pair_error)
-		return
-	research_main.set_process(true)
-	if not probe_error.is_empty():
-		_fail(probe_error)
-		return
-	# Restore and verify the live read before the journey continues. The probe
-	# values must be gone and the displayed point total must track the live
-	# snapshot on the restored frame (one point of tick-boundary tolerance).
-	await get_tree().process_frame
-	await get_tree().process_frame
-	var restored_points := -1
-	var restored_first_line := research_label.text.split("\n")[0]
-	if restored_first_line.begins_with("Research "):
-		var restored_digits := restored_first_line.trim_prefix(
-			"Research ").split("/")[0].replace(",", "")
-		if restored_digits.is_valid_int():
-			restored_points = int(restored_digits)
-	var live_after_points := floori(float(
-		GrusBridge.research_snapshot().get("points", -1.0)))
-	var live_after_rate := float(
-		GrusBridge.research_snapshot().get("rate_per_second", -1.0))
-	var shown_restored_rate := SmokeHelpers.research_label_rate_points_per_second(research_label.text)
-	# At Start the target is far above 5,400 s away, so the restored card shows
-	# the live rate line rather than a countdown.
-	if research_markers.get_parsed_text().count("✓") != 0 \
-			or research_label.text.split("\n").size() != 2 \
-			or not research_label.text.contains(_grouped_int(research_target)) \
-			or research_label.text.contains("ETA ") \
-			or shown_restored_rate < 0.0 \
-			or absf(shown_restored_rate - live_after_rate) > 0.1 \
-			or restored_points < 0 or live_after_points < 0 \
-			or absi(restored_points - live_after_points) > 1:
-		_fail("live research read was not restored after the boundary probes: label=%s live=%d rate=%f shown_rate=%f markers=%s" % [
-			research_label.text, live_after_points, live_after_rate,
-			shown_restored_rate, research_markers.get_parsed_text()])
-		return
-	var restored_geometry := _research_geometry_error(research_panel, research_bar,
-		research_label, research_markers, analyze_button, "restored live research card")
-	if not restored_geometry.is_empty():
-		_fail(restored_geometry)
-		return
-	var research_icon_rect := research_icon.get_global_rect()
-	var research_icon_minimum := research_icon.get_combined_minimum_size()
-	if not research_rect.encloses(research_icon_rect) \
-			or not research_icon_rect.size.is_equal_approx(Vector2(18.0, 18.0)) \
-			or research_icon_minimum.x > 18.0 or research_icon_minimum.y > 18.0 \
-			or research_icon_rect.intersects(research_label.get_global_rect()) \
-			or research_icon_rect.intersects(analyze_button.get_global_rect()):
-		_fail("research icon exceeds its 18x18 slot or overlaps HUD controls: rect=%s minimum=%s" % [
-			research_icon_rect, research_icon_minimum])
-		return
+	for marker: Dictionary in markers:
+		var expected: Array = expected_markers.get(marker["kind"], [-1, ""])
+		var medal := marker["medal"] as Control
+		if int(expected[0]) <= 0 or int(marker["points"]) != int(expected[0]) \
+				or medal.tooltip_text != expected[1]:
+			_fail("research milestone %s does not follow the catalogue: %s" % [marker["kind"], marker])
+			return
+		if marker.has("lock") and not (marker["lock"] as Control).is_visible_in_tree():
+			_fail("an unreached milestone %s shows no lock" % marker["kind"])
+			return
+		# The medal's name is reachable from the real pointer.
+		var medal_hover := InputEventMouseMotion.new()
+		medal_hover.position = medal.get_global_rect().get_center()
+		get_tree().root.push_input(medal_hover)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if get_viewport().gui_get_hovered_control() != medal:
+			_fail("research milestone %s is not the real hover target" % marker["kind"])
+			return
+	# The research track never covers the northwest corridor's or expansion
+	# salvage's projected cells, which must stay clickable at the wide framing.
 	if not camera.global_transform.is_equal_approx(default_camera_transform) \
 			or not is_equal_approx(camera.size, wide_camera_size):
-		_fail("research panel overlap probes are not using the %.1f wide legacy camera framing" % wide_camera_size)
+		_fail("research overlap probes are not using the %.1f wide legacy camera framing" % wide_camera_size)
 		return
+	var research_hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD/TopBar").get("research"))
 	var salvage_screen := camera.unproject_position(salvage_view.global_position)
-	if research_rect.has_point(salvage_screen):
-		_fail("research panel covers the expansion salvage at %s: %s (camera logical=%s interpolated=%s default=%s)" % [
-			salvage_screen, research_rect, camera.global_transform,
+	if research_hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(salvage_screen)):
+		_fail("the research track covers the expansion salvage at %s (camera logical=%s interpolated=%s default=%s)" % [
+			salvage_screen, camera.global_transform,
 			camera.get_global_transform_interpolated(), default_camera_transform])
 		return
 	# Northwest scout corridor: the two approach cells west of the core,
@@ -6566,14 +4199,9 @@ func _run() -> void:
 			Vector2(corridor_rc.x - 23.5, corridor_rc.y - 27.5)]:
 		var corridor_screen := camera.unproject_position(
 			Vector3(corridor_point.x, 0.0, corridor_point.y))
-		if research_rect.has_point(corridor_screen):
-			_fail("research panel covers northwest corridor point %s at %s: %s" % [
-				corridor_point, corridor_screen, research_rect])
+		if research_hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(corridor_screen)):
+			_fail("the research track covers northwest corridor point %s at %s" % [corridor_point, corridor_screen])
 			return
-	if not research_rect.encloses(analyze_button.get_global_rect()):
-		_fail("Analyze button escapes the research panel")
-		return
-
 	# HPA-1350 wide access: every live starting safe source stays on screen,
 	# clear of the HUD, and commandable through the real right-click path at
 	# the wide legacy framing (at the authored 27 most sources sit
@@ -6581,7 +4209,7 @@ func _run() -> void:
 	# (the fixture's six authored safe sources plus the exterior deposits
 	# inside the starting ring's vision band), never an id or coordinate
 	# table; worker 1 is re-selected through the real click path first, so
-	# the command panel is at its real in-match size.
+	# the bottom bar is at its real in-match size.
 	# (Exterior deposits inside the ring band are explored too, but they
 	# are not starting safe sources — _visible_safe_sources bounds to the
 	# ring interior.)
@@ -6691,13 +4319,12 @@ func _run() -> void:
 		_fail("no free park cell west of the Research Center projects on-screen clear of the HUD for the safe-source crew")
 		return
 	var crew_park_revision := int(GrusBridge.command_feedback_revision())
-	if not await _await_status_mirror(framing_main, "the safe-source crew park probe's status mirror never settled"):
+	if not await _await_feedback_mirror(framing_main, "the safe-source crew park probe's feedback mirror never settled"):
 		return
-	command_status.text = "<no command issued>"
+	_mark_quiet()
 	SmokeHelpers.push_mouse_click(get_tree(), safe_park_screen, MOUSE_BUTTON_RIGHT)
-	if command_status.text != "Move command queued":
-		_fail("the safe-source crew park right-click at %s queued no move: %s" % [
-			safe_park_screen, command_status.text])
+	if not await _wait_until(func(): return _accepted_since(_quiet_revision),
+			10.0, "the safe-source park move was not queued"):
 		return
 	if not await _wait_until(_accepted_since.bind(crew_park_revision), 10.0,
 			"the safe-source crew park move was not accepted by the sim"):
@@ -7715,9 +5342,6 @@ func _run() -> void:
 		_fail("the gesture probe could not select worker 1: %s" % [drag_ids])
 		return
 	var drag_stop_revision := int(GrusBridge.command_feedback_revision())
-	# push_input dispatches synchronously: a buffered tap plus frame waits
-	# can let a fixed tick accept the Stop and the feedback mirror overwrite
-	# the label before the read.
 	var drag_stop_press := InputEventKey.new()
 	drag_stop_press.keycode = KEY_E
 	drag_stop_press.physical_keycode = KEY_E
@@ -7728,32 +5352,29 @@ func _run() -> void:
 	drag_stop_release.physical_keycode = KEY_E
 	drag_stop_release.pressed = false
 	get_tree().root.push_input(drag_stop_release)
-	if command_status.text != "Stop command queued":
-		_fail("the gesture drag probe could not stop worker 1: %s" % command_status.text)
-		return
 	if not await _wait_until(func():
 				return int(GrusBridge.command_feedback_revision()) > drag_stop_revision \
 					and str(GrusBridge.command_feedback()).begins_with("Command accepted") \
 					and str(GrusBridge.unit_task_snapshot(drag_unit_id).get("task", "")) == "Idle",
 				10.0, "the gesture drag probe's stop never settled worker 1 idle"):
 		return
-	# Scan the drag point only now: the selection just raised the
-	# SelectionPanel, so a pixel chosen before it appeared can sit under a
+	# Scan the drag point only now: the selection just raised the bottom
+	# bar, so a pixel chosen before it appeared can sit under a
 	# HUD rect at press time and never reach the world.
 	var gesture_ground := _gesture_ground_point(viewport_size, gesture_controller)
 	if gesture_ground == Vector2.INF:
 		_fail("no clear ground point for the right-gesture probes")
 		return
 	# A 6 px right drag pans once and issues nothing: the selected worker's
-	# task, selection, the feedback revision and the status sentinel must
+	# task, selection, the feedback revision and the quiet mark must
 	# all come through unchanged — asserted only after a drained tick, so a
 	# queued leak cannot land its batch after the read.
 	var drag_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
 	var gesture_revision := int(GrusBridge.command_feedback_revision())
 	var gesture_camera := Vector2(camera.position.x, camera.position.z)
-	if not await _await_status_mirror(gesture_controller, "the 6 px right drag probe's status mirror never settled"):
+	if not await _await_feedback_mirror(gesture_controller, "the 6 px right drag probe's feedback mirror never settled"):
 		return
-	command_status.text = "<no command issued>"
+	_mark_quiet()
 	# The exact-threshold drag must route press→motion→release in order, so
 	# it uses the synchronous push primitives: parse_input_event defers
 	# motion events past the release (accumulated-input ordering), which a
@@ -7773,11 +5394,11 @@ func _run() -> void:
 		return
 	if not await _wait_sim_drain(drag_tick0, "the 6 px right drag probe's sim never drained past the release"):
 		return
-	if command_status.text != "<no command issued>" \
+	if not _is_quiet() \
 			or int(GrusBridge.command_feedback_revision()) != gesture_revision \
 			or GrusBridge.unit_task_snapshot(drag_unit_id).hash() != drag_task.hash() \
 			or (gesture_controller.get("selected_ids") as Array) != drag_ids:
-		_fail("a 6 px right drag leaked a command, a task change or a selection change: %s" % command_status.text)
+		_fail("a 6 px right drag leaked a command, a task change or a selection change: %s" % _last_feedback())
 		return
 
 	# The short-click dispatch: the worker above is still selected, and the
@@ -7791,34 +5412,34 @@ func _run() -> void:
 		_fail("no clear ground pair across a cell boundary for the right short-click probe")
 		return
 	var short_revision := int(GrusBridge.command_feedback_revision())
-	if not await _await_status_mirror(gesture_controller, "the 5 px short-click probe's status mirror never settled"):
+	if not await _await_feedback_mirror(gesture_controller, "the 5 px short-click probe's feedback mirror never settled"):
 		return
-	command_status.text = "<no command issued>"
+	_mark_quiet()
 	# Same no-await baseline as the 6 px probe above: the mirror wait must
 	# not skew the drain window ahead of the press it guards.
 	var short_tick0 := int(GrusBridge.sim_tick())
 	_push_right_press(short_click)
-	if command_status.text != "<no command issued>" \
+	if not _is_quiet() \
 			or int(GrusBridge.command_feedback_revision()) != short_revision \
 			or gesture_controller.get("_right_pressed") != true:
-		_fail("the world right press dispatched a command or failed to arm the gesture: %s" % command_status.text)
+		_fail("the world right press dispatched a command or failed to arm the gesture: %s" % _last_feedback())
 		return
 	# The press must not queue anything either: only a drained tick makes
 	# that provable, because a queued leak publishes its feedback batch at
 	# the start of the next fixed step.
 	if not await _wait_sim_drain(short_tick0, "the 5 px short-click probe's sim never drained past the press"):
 		return
-	if command_status.text != "<no command issued>" \
+	if not _is_quiet() \
 			or int(GrusBridge.command_feedback_revision()) != short_revision:
-		_fail("the world right press dispatched a command that survived a drained tick: %s" % command_status.text)
+		_fail("the world right press dispatched a command that survived a drained tick: %s" % _last_feedback())
 		return
 	_push_right_motion(short_click, short_click + Vector2(5.0, 0.0))
 	if gesture_controller.get("_right_drag_latched") == true:
 		_fail("a 5 px travel latched the right gesture below the 6 px threshold")
 		return
 	_push_right_release(short_click + Vector2(5.0, 0.0))
-	if command_status.text != "Move command queued":
-		_fail("the 5 px right short-click did not dispatch one move on release: %s" % command_status.text)
+	if not await _wait_until(func(): return _accepted_since(_quiet_revision),
+			10.0, "the 5 px right short-click did not dispatch one move on release"):
 		return
 	if not await _wait_until(_accepted_since.bind(short_revision), 10.0,
 			"the 5 px short-click move was not accepted by the sim"):
@@ -7849,9 +5470,9 @@ func _run() -> void:
 		_fail("the panned right-click probe's press point has no ground target")
 		return
 	var pan_revision := int(GrusBridge.command_feedback_revision())
-	if not await _await_status_mirror(gesture_controller, "the panned right-click probe's status mirror never settled"):
+	if not await _await_feedback_mirror(gesture_controller, "the panned right-click probe's feedback mirror never settled"):
 		return
-	command_status.text = "<no command issued>"
+	_mark_quiet()
 	var pan_home := camera.position
 	_push_right_press(pan_click)
 	if gesture_controller.get("_right_pressed") != true:
@@ -7871,8 +5492,8 @@ func _run() -> void:
 		_fail("the panned right-click probe never separated its press and release cells: %s" % [pan_press_cell])
 		return
 	_push_right_release(pan_click)
-	if command_status.text != "Move command queued":
-		_fail("the panned right-click did not dispatch one move on release: %s" % command_status.text)
+	if not await _wait_until(func(): return _accepted_since(_quiet_revision),
+			10.0, "the panned right-click did not dispatch one move on release"):
 		return
 	if not await _wait_until(_accepted_since.bind(pan_revision), 10.0,
 			"the panned right-click move was not accepted by the sim"):
@@ -7963,14 +5584,14 @@ func _run() -> void:
 			return
 		# The two settles let the interpolated unit-view transforms and the
 		# camera settle after the preceding pan before the next real click
-		# is projected; the sentinel is guarded separately by the mirror
+		# is projected; the quiet mark is guarded separately by the mirror
 		# wait below.
 		await get_tree().process_frame
 		await get_tree().process_frame
 		var wasd_revision := int(GrusBridge.command_feedback_revision())
-		if not await _await_status_mirror(gesture_controller, "the A/S no-order probes' status mirror never settled"):
+		if not await _await_feedback_mirror(gesture_controller, "the A/S no-order probes' feedback mirror never settled"):
 			return
-		command_status.text = "<no command issued>"
+		_mark_quiet()
 		var wasd_moved: Vector2 = await _held_pan_displacement([leg[0]], 4)
 		var wasd_axis: float = wasd_moved.x if leg[1] == "x" else wasd_moved.y
 		if wasd_axis * float(leg[2]) <= 0.0:
@@ -7989,7 +5610,7 @@ func _run() -> void:
 		var wasd_now_plain: Dictionary = wasd_now.duplicate()
 		wasd_now_plain.erase("pos_x")
 		wasd_now_plain.erase("pos_y")
-		if command_status.text != "<no command issued>" \
+		if not _is_quiet() \
 				or int(GrusBridge.command_feedback_revision()) != wasd_revision \
 				or str(gesture_controller.get("_armed_order")) != "" \
 				or int(wasd_now.get("move_goal_x", -1)) < 0 \
@@ -7997,7 +5618,7 @@ func _run() -> void:
 				or int(wasd_now.get("move_goal_y", -1)) != int(wasd_task.get("move_goal_y", -1)) \
 				or wasd_now_plain != wasd_task_plain:
 			wasd_fail.call("a held A/S key panned but also dispatched or disturbed worker 1: status=%s armed=%s task=%s -> %s" % [
-				command_status.text, str(gesture_controller.get("_armed_order")),
+				_last_feedback(), str(gesture_controller.get("_armed_order")),
 				str(wasd_task), str(wasd_now)])
 			return
 		camera.position = wasd_camera
@@ -8012,9 +5633,9 @@ func _run() -> void:
 	# A drag that crosses the STOP HUD control and returns to its origin
 	# stays latched: only the _input motion observation sees an excursion
 	# the all-unhandled path misses, so the release dispatches nothing.
-	var stop_button := get_node("Main/HUD/CommandPanel/OrderGrid/StopButton") as Button
+	var stop_button := _order_button("Stop")
 	if stop_button == null or not stop_button.is_visible_in_tree():
-		_fail("the STOP tile is missing for the right-gesture excursion probe")
+		_fail("the STOP button is missing for the right-gesture excursion probe")
 		return
 	var excursion_press := _gesture_ground_point(viewport_size, gesture_controller)
 	if excursion_press == Vector2.INF:
@@ -8022,13 +5643,13 @@ func _run() -> void:
 		return
 	var excursion_apex := stop_button.get_global_rect().get_center()
 	if excursion_press.distance_to(excursion_apex) < 20.0:
-		_fail("the excursion press point sits inside the STOP tile's drag reach: %s" % str(excursion_press))
+		_fail("the excursion press point sits inside the STOP button's drag reach: %s" % str(excursion_press))
 		return
 	var excursion_revision := int(GrusBridge.command_feedback_revision())
 	var excursion_camera := camera.position
-	if not await _await_status_mirror(gesture_controller, "the right-gesture excursion probe's status mirror never settled"):
+	if not await _await_feedback_mirror(gesture_controller, "the right-gesture excursion probe's feedback mirror never settled"):
 		return
-	command_status.text = "<no command issued>"
+	_mark_quiet()
 	_push_right_press(excursion_press)
 	_push_right_motion(excursion_press, excursion_apex)
 	_push_right_motion(excursion_apex, excursion_press)
@@ -8036,9 +5657,9 @@ func _run() -> void:
 	var excursion_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_sim_drain(excursion_tick0, "the excursion probe's sim never drained past the drag"):
 		return
-	if command_status.text != "<no command issued>" \
+	if not _is_quiet() \
 			or int(GrusBridge.command_feedback_revision()) != excursion_revision:
-		_fail("a right drag crossing the STOP tile and back lost its latch and dispatched: %s" % command_status.text)
+		_fail("a right drag crossing the STOP button and back lost its latch and dispatched: %s" % _last_feedback())
 		return
 	if not camera.position.is_equal_approx(excursion_camera):
 		_fail("the out-and-back right drag left the camera displaced: %s vs %s" % [
@@ -8098,7 +5719,7 @@ func _run() -> void:
 	# The two settles let the interpolated unit-view transforms and the
 	# camera settle after the preceding pan before the re-selection click
 	# is projected — the pick hits the rendered view, which can lag the
-	# authoritative position the projection reads. The sentinel is guarded
+	# authoritative position the projection reads. The quiet mark is guarded
 	# separately by the mirror wait below.
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -8110,26 +5731,26 @@ func _run() -> void:
 		_fail("the HUD-release probe could not select worker 1: %s" % [hud_ids])
 		return
 	var hud_revision := int(GrusBridge.command_feedback_revision())
-	if not await _await_status_mirror(gesture_controller, "the HUD-release probe's status mirror never settled"):
+	if not await _await_feedback_mirror(gesture_controller, "the HUD-release probe's feedback mirror never settled"):
 		return
-	command_status.text = "<no command issued>"
+	_mark_quiet()
 	var hud_tick0 := int(GrusBridge.sim_tick())
 	_push_right_press(hud_press)
 	if gesture_controller.get("_right_pressed") != true \
-			or command_status.text != "<no command issued>":
-		_fail("the HUD-release probe's world press dispatched a command or did not acquire the gesture: %s" % command_status.text)
+			or not _is_quiet():
+		_fail("the HUD-release probe's world press dispatched a command or did not acquire the gesture: %s" % _last_feedback())
 		return
 	# The press must not dispatch either: assert only after a drained tick
 	# so a queued leak cannot slip between the pushes and the read.
 	if not await _wait_sim_drain(hud_tick0, "the HUD-release probe's sim never drained past the press"):
 		return
-	if command_status.text != "<no command issued>" \
+	if not _is_quiet() \
 			or int(GrusBridge.command_feedback_revision()) != hud_revision:
-		_fail("the HUD-release probe's world press dispatched a command that survived a drained tick: %s" % command_status.text)
+		_fail("the HUD-release probe's world press dispatched a command that survived a drained tick: %s" % _last_feedback())
 		return
 	_push_right_release(hud_release)
-	if command_status.text != "Move command queued":
-		_fail("the world-press release over the STOP control did not dispatch at the origin: %s" % command_status.text)
+	if not await _wait_until(func(): return _accepted_since(_quiet_revision),
+			10.0, "the world-press release over the STOP control did not dispatch at the origin"):
 		return
 	if not await _wait_until(_accepted_since.bind(hud_revision), 10.0,
 			"the HUD-release move was not accepted by the sim"):
@@ -8176,63 +5797,22 @@ func _run() -> void:
 	camera.reset_physics_interpolation()
 	await get_tree().process_frame
 
-	# An armed attack-move survives a right drag and is consumed only by
-	# the next short click. The worker is pinned idle first so the
-	# settled verdict can prove no second dispatch leaked a move order: a
-	# same-batch plain move after the armed dispatch would leave the task
-	# Idle with move_goal -1 only when nothing leaked.
+	# An armed order survives a right drag and is consumed only by the next
+	# short click. The worker is pinned idle first so a leaked move order would
+	# show. (Attack-move and its Q key are probed with soldiers in the squad leg.)
 	var armed_stop_revision := int(GrusBridge.command_feedback_revision())
-	# Synchronous push like the script's other E probe: buffered taps plus
-	# frame waits can let a fixed tick accept the Stop and the feedback
-	# mirror overwrite the label before the read.
-	var armed_stop_press := InputEventKey.new()
-	armed_stop_press.keycode = KEY_E
-	armed_stop_press.physical_keycode = KEY_E
-	armed_stop_press.pressed = true
-	get_tree().root.push_input(armed_stop_press)
-	var armed_stop_release := InputEventKey.new()
-	armed_stop_release.keycode = KEY_E
-	armed_stop_release.physical_keycode = KEY_E
-	armed_stop_release.pressed = false
-	get_tree().root.push_input(armed_stop_release)
-	if command_status.text != "Stop command queued":
-		_fail("the armed-order probe could not stop worker 1: %s" % command_status.text)
-		return
+	_key_tap(KEY_E)
 	if not await _wait_until(func():
-			return int(GrusBridge.command_feedback_revision()) > armed_stop_revision \
-				and str(GrusBridge.command_feedback()).begins_with("Command accepted") \
+			return _accepted_since(armed_stop_revision) \
 				and str(GrusBridge.unit_task_snapshot(drag_unit_id).get("task", "")) == "Idle" \
 				and int(GrusBridge.unit_task_snapshot(drag_unit_id).get("move_goal_x", -1)) == -1 \
 				and int(GrusBridge.unit_task_snapshot(drag_unit_id).get("move_goal_y", -1)) == -1,
 			10.0, "the armed-order probe's stop never settled worker 1 idle"):
 		return
-	# Let _process consume the stop's feedback label before Q rewrites it:
-	# a pending status-label refresh must never land after the armed hint.
+	_click(_order_button("Gather"))
 	await get_tree().process_frame
-	# Non-QWERTY proof: a logical Q produced at the physical A position (the
-	# AZERTY conflict from the review) must not arm attack-move; the order key
-	# is the physical Q position, the same key space WASD panning uses.
-	var logical_q_press := InputEventKey.new()
-	logical_q_press.keycode = KEY_Q
-	logical_q_press.physical_keycode = KEY_A
-	logical_q_press.pressed = true
-	get_tree().root.push_input(logical_q_press)
-	var logical_q_release := InputEventKey.new()
-	logical_q_release.keycode = KEY_Q
-	logical_q_release.physical_keycode = KEY_A
-	logical_q_release.pressed = false
-	get_tree().root.push_input(logical_q_release)
-	if str(gesture_controller.get("_armed_order")) != "":
-		_fail("logical Q at the physical A position armed attack-move: %s" % [
-			str(gesture_controller.get("_armed_order"))])
-		return
-	_key_tap(KEY_Q)
-	# Two process frames again: the buffered Q flushes at the start of the
-	# next iteration before the arm is readable.
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(gesture_controller.get("_armed_order")) != "attack_move":
-		_fail("the gesture probe could not arm attack-move with Q: %s" % [
+	if str(gesture_controller.get("_armed_order")) != "gather":
+		_fail("the gesture probe could not arm Gather: %s" % [
 			str(gesture_controller.get("_armed_order"))])
 		return
 	var armed_press := _gesture_ground_point(viewport_size, gesture_controller)
@@ -8244,10 +5824,9 @@ func _run() -> void:
 	_push_right_motion(armed_press, armed_press + Vector2(10.0, 0.0))
 	_push_right_release(armed_press + Vector2(10.0, 0.0))
 	await get_tree().process_frame
-	if str(gesture_controller.get("_armed_order")) != "attack_move" \
-			or command_status.text != "Attack-move: right-click a ground target":
-		_fail("an armed attack-move did not survive a latched right drag: order=%s status=%s" % [
-			str(gesture_controller.get("_armed_order")), command_status.text])
+	if str(gesture_controller.get("_armed_order")) != "gather" or _toast() != "":
+		_fail("an armed order did not survive a latched right drag: order=%s toast=%s" % [
+			str(gesture_controller.get("_armed_order")), _toast()])
 		return
 	# The drag panned the view, so the consuming short click re-derives its
 	# ground target from the live frame before dispatching.
@@ -8256,28 +5835,18 @@ func _run() -> void:
 		_fail("no clear ground point for the post-drag armed short click")
 		return
 	SmokeHelpers.push_mouse_click(get_tree(), armed_click, MOUSE_BUTTON_RIGHT)
-	if str(gesture_controller.get("_armed_order")) != "" \
-			or command_status.text != "Attack-move queued":
-		_fail("the short click after the drag did not consume the armed order: order=%s status=%s" % [
-			str(gesture_controller.get("_armed_order")), command_status.text])
+	if str(gesture_controller.get("_armed_order")) != "" or _toast() != "Gather command rejected":
+		_fail("the short click after the drag did not consume the armed order: order=%s toast=%s" % [
+			str(gesture_controller.get("_armed_order")), _toast()])
 		return
-	# The queue is the controller contract; an all-Worker attack-move
-	# settles as the sim's authoritative non-combatant rejection, and that
-	# verdict must land as exactly one feedback batch before the next probe
-	# baselines its own revision.
-	if not await _wait_until(func():
-			return int(GrusBridge.command_feedback_revision()) == armed_revision + 1,
-			10.0, "the post-drag armed attack-move never settled a sim verdict",
-			func(): return str(GrusBridge.command_feedback())):
-		return
-	if not str(GrusBridge.command_feedback()).contains("that unit can't fight"):
-		_fail("the post-drag armed attack-move settled an unexpected verdict: %s" % GrusBridge.command_feedback())
+	if not await _wait_sim_drain(int(GrusBridge.sim_tick()), "the consuming click never drained"):
 		return
 	var armed_task: Dictionary = GrusBridge.unit_task_snapshot(drag_unit_id)
-	if str(armed_task.get("task", "")) != "Idle" \
+	if int(GrusBridge.command_feedback_revision()) != armed_revision \
+			or str(armed_task.get("task", "")) != "Idle" \
 			or int(armed_task.get("move_goal_x", -1)) != -1 \
 			or int(armed_task.get("move_goal_y", -1)) != -1:
-		_fail("the armed short click leaked a second dispatch's move order: task=%s" % str(armed_task))
+		_fail("the armed short click leaked a move order: task=%s" % str(armed_task))
 		return
 
 	# One motion without the right mask cancels the active gesture: a lost
@@ -8288,9 +5857,9 @@ func _run() -> void:
 		return
 	var lost_revision := int(GrusBridge.command_feedback_revision())
 	var lost_camera := camera.position
-	if not await _await_status_mirror(gesture_controller, "the lost-mask probe's status mirror never settled"):
+	if not await _await_feedback_mirror(gesture_controller, "the lost-mask probe's feedback mirror never settled"):
 		return
-	command_status.text = "<no command issued>"
+	_mark_quiet()
 	_push_right_press(lost_press)
 	if gesture_controller.get("_right_pressed") != true:
 		_fail("the lost-mask probe's press never acquired the right gesture")
@@ -8306,19 +5875,16 @@ func _run() -> void:
 	var lost_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_sim_drain(lost_tick0, "the lost-mask probe's sim never drained past the release"):
 		return
-	if command_status.text != "<no command issued>" \
+	if not _is_quiet() \
 			or int(GrusBridge.command_feedback_revision()) != lost_revision:
-		_fail("a release after a missing-mask motion dispatched a command: %s" % command_status.text)
+		_fail("a release after a missing-mask motion dispatched a command: %s" % _last_feedback())
 		return
 
 	# An active build placement survives a right drag (ghost follows the
 	# panned view, no spend, no generation bump) and a short right click
-	# still cancels it without closing the Defense submenu.
-	var gesture_turret_tile := get_node("Main/HUD/CommandPanel/BuildGrid/GunTurretButton") as Button
-	if gesture_turret_tile == null:
-		_fail("the GunTurret build tile is missing for the placement right-drag probe")
-		return
-	if not await _arm_defense(gesture_controller, gesture_turret_tile, "GunTurret"):
+	# still cancels it without leaving the Defense tab.
+	var gesture_turret_card := _tray().get("build_cards")["GunTurret"] as Button
+	if not await _arm_defense(gesture_controller, gesture_turret_card, "GunTurret"):
 		return
 	var placement_generation := int(gesture_controller.get("_placement_generation"))
 	var placement_revision := int(GrusBridge.command_feedback_revision())
@@ -8412,20 +5978,20 @@ func _run() -> void:
 			or ghost_box == null or not ghost_box.visible:
 		_fail("the placement drag or its release spent resources or leaked feedback: %s" % [placement_economy])
 		return
-	# `_cancel_placement()` writes no status text, so the sentinel is the
-	# discriminator: a second dispatch in the same batch would fall through
-	# to a plain move and overwrite it with "Move command queued".
-	if not await _await_status_mirror(gesture_controller, "the placement cancel probe's status mirror never settled"):
+	# Cancelling placement is silent, so the quiet mark is the discriminator:
+	# a second dispatch in the same batch would fall through to a plain move
+	# and publish its verdict.
+	if not await _await_feedback_mirror(gesture_controller, "the placement cancel probe's feedback mirror never settled"):
 		return
-	command_status.text = "<no command issued>"
+	_mark_quiet()
 	var placement_cancel_tick0 := int(GrusBridge.sim_tick())
 	SmokeHelpers.push_mouse_click(get_tree(), placement_press, MOUSE_BUTTON_RIGHT)
 	if str(gesture_controller.get("_placement_kind")) != "" \
-			or str(gesture_controller.get("_menu")) != "defense" \
+			or _tray().call("showing") != "defense" \
 			or ghost_box.visible \
-			or command_status.text != "<no command issued>":
-		_fail("the short right click did not cancel the placement exactly once inside the Defense submenu: kind=%s menu=%s status=%s" % [
-			str(gesture_controller.get("_placement_kind")), str(gesture_controller.get("_menu")), command_status.text])
+			or not _is_quiet():
+		_fail("the short right click did not cancel the placement exactly once on the Defense tab: kind=%s tray=%s status=%s" % [
+			str(gesture_controller.get("_placement_kind")), _tray().call("showing"), _last_feedback()])
 		return
 	if not await _wait_sim_drain(placement_cancel_tick0, "the placement cancel probe's sim never drained past the click"):
 		return
@@ -8435,19 +6001,16 @@ func _run() -> void:
 			or int(cancel_economy.get("coal", -1)) != placement_coal \
 			or int(cancel_economy.get("crystals", -1)) != placement_crystals \
 			or int(GrusBridge.command_feedback_revision()) != placement_revision \
-			or str(gesture_controller.get("_menu")) != "defense":
-		_fail("the placement cancel click leaked a dispatch after a drained tick: menu=%s economy=%s revision=%d" % [
-			str(gesture_controller.get("_menu")), str(cancel_economy),
+			or _tray().call("showing") != "defense":
+		_fail("the placement cancel click leaked a dispatch after a drained tick: tray=%s economy=%s revision=%d" % [
+			_tray().call("showing"), str(cancel_economy),
 			int(GrusBridge.command_feedback_revision())])
 		return
-	SmokeHelpers.push_mouse_click(get_tree(),
-		(get_node("Main/HUD/CommandPanel/BackButton") as Button).get_global_rect().get_center(),
-		MOUSE_BUTTON_LEFT)
+	_click(_tray().get_node("CityTab"))
 	await get_tree().process_frame
 	await get_tree().process_frame
-	if str(gesture_controller.get("_menu")) != "root":
-		_fail("Back did not restore the root row after the placement cancel: %s" % [
-			str(gesture_controller.get("_menu"))])
+	if _tray().call("showing") != "city":
+		_fail("the City tab did not come back after the placement cancel: %s" % _tray().call("showing"))
 		return
 
 	# Phase edges kill the gesture: a Playing press dies at the pause edge
@@ -8469,67 +6032,30 @@ func _run() -> void:
 	gesture_stop_release.physical_keycode = KEY_E
 	gesture_stop_release.pressed = false
 	get_tree().root.push_input(gesture_stop_release)
-	if command_status.text != "Stop command queued":
-		_fail("the gesture phase probe could not stop worker 1: %s" % command_status.text)
-		return
 	if not await _wait_until(func():
 			return int(GrusBridge.command_feedback_revision()) > gesture_stop_revision \
 				and str(GrusBridge.command_feedback()).begins_with("Command accepted") \
 				and str(GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1))).get("task", "")) == "Idle",
 			10.0, "the gesture phase probe's stop never settled worker 1 idle"):
 		return
-	# Scan the shared phase-press point under the PAUSED HUD: the centered
-	# Pause card exists only while paused, and this point is pressed again
-	# in Paused below — a Playing-time scan can land under that card and be
-	# eaten by the GUI before _unhandled_input. Paused rects are the
-	# superset (the card is the only additive surface), so a Paused-clean
-	# point is Playing-clean too. The bridge phase can read Paused a physics
-	# step before the controller's _process refreshes the HUD, so wait until
-	# the HUD itself shows the Pause card (session_label visible in tree)
-	# plus one layout frame before scanning — otherwise the scan can still
-	# pick a point under the not-yet-visible card.
-	_key_tap(KEY_ESCAPE)
-	if not await _wait_until(func():
-			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
-			10.0, "Esc did not pause for the phase-press scan"):
-		return
-	var phase_hud := get_node("Main/HUD")
-	if not await _wait_until(func():
-			var paused_label := phase_hud.get("session_label") as Label
-			return paused_label != null and paused_label.is_visible_in_tree(),
-			10.0, "the HUD never showed the Pause card for the phase-press scan"):
-		return
-	await get_tree().process_frame
 	var phase_press := _gesture_ground_point(viewport_size, gesture_controller)
 	if phase_press == Vector2.INF:
 		_fail("no clear ground point for the phase-edge gesture probes")
 		return
-	_key_tap(KEY_ESCAPE)
-	if not await _wait_until(func():
-			return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
-			10.0, "Esc did not resume after the phase-press scan"):
-		return
-	# Same edge race as below: consume the phase transition first.
-	await get_tree().process_frame
-	await get_tree().process_frame
 	var phase_camera := camera.position
 	var phase_revision := int(GrusBridge.command_feedback_revision())
 	var phase_task: Dictionary = GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1)))
-	if not await _await_status_mirror(gesture_controller, "the phase-edge gesture probes' status mirror never settled"):
+	if not await _await_feedback_mirror(gesture_controller, "the phase-edge gesture probes' feedback mirror never settled"):
 		return
-	command_status.text = "<no command issued>"
+	_mark_quiet()
 	_push_right_press(phase_press)
 	if gesture_controller.get("_right_pressed") != true:
 		_fail("the Playing world press did not acquire the phase-edge gesture")
 		return
 	_key_tap(KEY_ESCAPE)
 	if not await _wait_until(func():
-			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
-			10.0, "Esc did not pause for the gesture phase probe"):
-		return
-	if not await _wait_until(func():
 			return str(gesture_controller.get("_session_phase")) == "Paused",
-			10.0, "the controller never observed Paused before the right press"):
+			10.0, "Esc did not pause for the gesture phase probe"):
 		return
 	# The bridge snapshot can read the new phase a physics step before
 	# _refresh_session consumes the edge (and process_frame fires before
@@ -8547,90 +6073,37 @@ func _run() -> void:
 	var pause_edge_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_sim_drain(pause_edge_tick0, "the pause-edge release probe's sim never drained past the release"):
 		return
-	if command_status.text != "<no command issued>" \
+	if not _is_quiet() \
 			or int(GrusBridge.command_feedback_revision()) != phase_revision:
-		_fail("the release after the pause edge dispatched a command: %s" % command_status.text)
+		_fail("the release after the pause edge dispatched a command: %s" % _last_feedback())
 		return
-	var paused_camera := camera.position
+	# Pause owns the whole screen: a press on the world never reaches the
+	# battlefield, and nothing it did survives the resume.
 	_push_right_press(phase_press)
-	if gesture_controller.get("_right_pressed") != true:
-		_fail("the Paused press did not acquire the gesture")
-		return
-	var paused_scan: Dictionary = gesture_controller.get("_right_press_scan")
-	if not paused_scan.is_empty():
-		_fail("a Paused right press paid for gameplay picking it cannot use: %s" % [paused_scan])
-		return
 	_push_right_motion(phase_press, phase_press + Vector2(40.0, 0.0))
-	if camera.position.is_equal_approx(paused_camera):
-		_fail("a right drag in Paused did not pan the camera")
+	if gesture_controller.get("_right_pressed") == true \
+			or not camera.position.is_equal_approx(phase_camera):
+		_fail("a right press reached the battlefield through the Pause screen")
 		return
 	_key_tap(KEY_ESCAPE)
 	if not await _wait_until(func():
-			return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
+			return str(gesture_controller.get("_session_phase")) == "Playing",
 			10.0, "Esc did not resume for the gesture phase probe"):
 		return
-	# Same edge race as above: consume the phase transition first.
 	await get_tree().process_frame
 	await get_tree().process_frame
-	if gesture_controller.get("_right_pressed") == true:
-		_fail("the Paused->Playing resume edge did not clear the Paused-acquired gesture")
-		return
 	_push_right_release(phase_press + Vector2(40.0, 0.0))
 	var resume_edge_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_sim_drain(resume_edge_tick0, "the resume-edge release probe's sim never drained past the release"):
 		return
 	var resumed_task: Dictionary = GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1)))
-	if command_status.text != "<no command issued>" \
+	if not _is_quiet() \
 			or int(GrusBridge.command_feedback_revision()) != phase_revision \
 			or int(resumed_task.get("move_goal_x", -1)) != int(phase_task.get("move_goal_x", -1)) \
 			or int(resumed_task.get("move_goal_y", -1)) != int(phase_task.get("move_goal_y", -1)):
 		_fail("the Paused press became a Playing order across resume: status=%s revision=%d->%d task=%s->%s" % [
-			command_status.text, phase_revision, int(GrusBridge.command_feedback_revision()),
+			_last_feedback(), phase_revision, int(GrusBridge.command_feedback_revision()),
 			str(phase_task), str(resumed_task)])
-		return
-	# A click-eligible Paused press across the same real resume: no motion
-	# ever latches or strays it, so the release at the original clear point
-	# would dispatch an order unless the resume edge (or the release gate)
-	# stops it — the 40 px probe above cannot prove that on its own.
-	_key_tap(KEY_ESCAPE)
-	if not await _wait_until(func():
-			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
-			10.0, "Esc did not pause for the motion-free Paused gesture probe"):
-		return
-	if not await _wait_until(func():
-			return str(gesture_controller.get("_session_phase")) == "Paused",
-			10.0, "the controller never observed Paused before the right press"):
-		return
-	if not await _await_status_mirror(gesture_controller, "the motion-free Paused press probe's status mirror never settled"):
-		return
-	command_status.text = "<no command issued>"
-	_push_right_press(phase_press)
-	if gesture_controller.get("_right_pressed") != true:
-		_fail("the motion-free Paused press did not acquire the gesture")
-		return
-	_key_tap(KEY_ESCAPE)
-	if not await _wait_until(func():
-			return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
-			10.0, "Esc did not resume for the motion-free Paused gesture probe"):
-		return
-	# Same edge race as above: consume the phase transition first.
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if gesture_controller.get("_right_pressed") == true:
-		_fail("the resume edge did not clear the motion-free Paused gesture")
-		return
-	_push_right_release(phase_press)
-	var resume_free_tick0 := int(GrusBridge.sim_tick())
-	if not await _wait_sim_drain(resume_free_tick0, "the motion-free resume release probe's sim never drained past the release"):
-		return
-	var resumed_free_task: Dictionary = GrusBridge.unit_task_snapshot(int(unit_one.get_meta("unit_id", -1)))
-	if command_status.text != "<no command issued>" \
-			or int(GrusBridge.command_feedback_revision()) != phase_revision \
-			or int(resumed_free_task.get("move_goal_x", -1)) != int(phase_task.get("move_goal_x", -1)) \
-			or int(resumed_free_task.get("move_goal_y", -1)) != int(phase_task.get("move_goal_y", -1)):
-		_fail("the motion-free Paused press became a Playing order across resume: status=%s revision=%d->%d task=%s->%s" % [
-			command_status.text, phase_revision, int(GrusBridge.command_feedback_revision()),
-			str(phase_task), str(resumed_free_task)])
 		return
 	camera.position = gesture_camera_position
 	camera.reset_physics_interpolation()
@@ -8744,40 +6217,15 @@ func _run() -> void:
 			select_last_selected_ids, select_last_building_id])
 		return
 
-	# HPA-698 selection detail: one live worker shows exact current/max HP
-	# derived from its live view ratio and the Rust catalogue max_health, a
-	# worker task line and the Rust carry limit. A mixed selection must hide
-	# every per-unit number rather than invent an aggregate.
-	var selection_panel := get_node_or_null("Main/HUD/SelectionPanel") as Panel
-	var selection_name := get_node_or_null("Main/HUD/SelectionPanel/SelectionName") as Label
-	var selection_health := get_node_or_null("Main/HUD/SelectionPanel/HealthBar") as ProgressBar
-	var selection_health_label := get_node_or_null("Main/HUD/SelectionPanel/HealthLabel") as Label
-	var selection_task := get_node_or_null("Main/HUD/SelectionPanel/SelectionLabel") as Label
-	var carry_bar := get_node_or_null("Main/HUD/SelectionPanel/CarryBar") as ProgressBar
-	var carry_label := get_node_or_null("Main/HUD/SelectionPanel/CarryLabel") as RichTextLabel
-	if selection_panel == null or selection_name == null or selection_health == null \
-			or selection_health_label == null or selection_task == null \
-			or carry_bar == null or carry_label == null:
-		_fail("selection detail nodes are missing under HUD/SelectionPanel")
-		return
-	var worker_entry: Dictionary = GrusBridge.catalogue_snapshot().get("units", {}).get("Worker", {})
-	var worker_max_health := int(worker_entry.get("max_health", 0))
-	var worker_health := clampi(roundi(float(unit_one.call("health_ratio")) * worker_max_health), 0, worker_max_health)
-	if worker_max_health <= 0:
-		_fail("catalogue exposes no Worker max_health for the selection detail")
-		return
+	# One selected worker shows its portrait, health and task in pictures.
+	var task_from := get_node("Main/HUD/BottomBar/Selection/TaskFrom") as Control
+	var carry_pips := get_node("Main/HUD/BottomBar/Selection/CarryPips") as Control
 	if not await _wait_until(func():
-			return selection_health.visible \
-				and is_equal_approx(selection_health.max_value, float(worker_max_health)) \
-				and is_equal_approx(selection_health.value, float(worker_health)) \
-				and selection_name.text.to_lower().contains("worker") \
-				and selection_health_label.text.contains("%d / %d" % [worker_health, worker_max_health]) \
-				and carry_bar.max_value == float(GrusBridge.catalogue_snapshot().get("carry_limit", -1)),
-			5.0, "single Worker selection does not render catalogue-backed HP/carry detail"):
-		return
-	if not selection_panel.tooltip_text.contains("HP: %d" % worker_max_health) \
-			or not selection_panel.tooltip_text.contains("Train: %ds" % int(worker_entry.get("seconds", 0))):
-		_fail("Worker selection tooltip is missing its catalogue HP/train stats: %s" % [selection_panel.tooltip_text])
+			var card := _portrait()
+			return card.visible and card.tooltip_text == "Worker" and str(card.get("count_text")) == "" \
+				and absf(float(card.get("health")) - float(unit_one.call("health_ratio"))) <= 0.005 \
+				and task_from.visible and not _portrait(1).visible,
+			5.0, "single Worker selection does not show its portrait, health and task"):
 		return
 
 	# Resource gathering through real input only: at maximum zoom, a
@@ -8809,7 +6257,7 @@ func _run() -> void:
 		return
 	# Every Food/Scrap/Coal model kind needs at least one targeted pick —
 	# their imported bounds differ, so a silhouette that picks nothing or
-	# the wrong neighbour can no longer pass on a stale status label.
+	# the wrong neighbour can no longer pass on a stale verdict.
 	var gathered := {}
 	var gathered_ids := {}
 	var alien_gather_probe_done := false
@@ -8853,18 +6301,10 @@ func _run() -> void:
 			continue
 		var resource_id := int(resource.get_meta("resource_id", -1))
 		var click_at := center_px + (farthest - center_px) * 0.95
-		# Sentinel reset: only a fresh _issue_context_command write replaces
-		# it, so input swallowed before _unhandled_input fails here instead
-		# of passing on the previous click's stale "Gather command queued".
-		if not await _await_status_mirror(controller, "the min-zoom gather pick's status mirror never settled"):
+		if not await _await_feedback_mirror(controller, "the min-zoom gather pick's feedback never settled"):
 			return
-		command_status.text = "<no command issued>"
 		var feedback_before := int(GrusBridge.command_feedback_revision())
-		# push_input dispatches through the same window->viewport routing a
-		# real click takes, synchronously: "Gather command queued" is set by
-		# _issue_context_command and read before the bridge feedback text
-		# overwrites the label. A pick miss would read "Move command queued"
-		# instead, so the assertion discriminates gather from ground move.
+		# A pick miss would be a ground move: the task source below tells them apart.
 		var gather_press := InputEventMouseButton.new()
 		gather_press.button_index = MOUSE_BUTTON_RIGHT
 		gather_press.position = click_at
@@ -8875,10 +6315,6 @@ func _run() -> void:
 		gather_release.position = click_at
 		gather_release.pressed = false
 		get_tree().root.push_input(gather_release)
-		if command_status.text != "Gather command queued":
-			_fail("right-click on resource %s art queued no gather: %s" % [
-				resource.get_meta("resource_kind", "?"), command_status.text])
-			return
 		# Queued is not accepted, and a gather accepted for any resource is
 		# not this one: the feedback revision must advance past the click's
 		# baseline with an accept, then every commanded worker's task must
@@ -8902,10 +6338,10 @@ func _run() -> void:
 		# 20 px fallback radius but carrying no Model the pick ray could
 		# hit — so only the radius fallback can ever nominate it. A
 		# regression that lets a fallback pick consume the click queues a
-		# rejected attack and reads "Attack command queued" here instead.
+		# rejected attack instead of an accepted gather.
 		if not alien_gather_probe_done:
 			alien_gather_probe_done = true
-			var alien := Node3D.new()
+			var alien := ProbeView.new()
 			alien.set_meta("team_id", 2)
 			alien.set_meta("unit_id", 9301)
 			alien.add_to_group("unit_views")
@@ -8934,9 +6370,8 @@ func _run() -> void:
 				controller.selected_ids = workers_only
 				_fail("the staged alien did not read as a fallback-only enemy pick beside the resource click: %s" % staged_pick)
 				return
-			if not await _await_status_mirror(controller, "the alien-adjacent gather probe's status mirror never settled"):
+			if not await _await_feedback_mirror(controller, "the alien-adjacent gather probe's feedback mirror never settled"):
 				return
-			command_status.text = "<no command issued>"
 			var alien_feedback := int(GrusBridge.command_feedback_revision())
 			var alien_press := InputEventMouseButton.new()
 			alien_press.button_index = MOUSE_BUTTON_RIGHT
@@ -8951,9 +6386,6 @@ func _run() -> void:
 			alien.free()
 			probe_guard.free()
 			controller.selected_ids = workers_only
-			if command_status.text != "Gather command queued":
-				_fail("a fallback-only alien within 20 px swallowed a worker gather right-click: %s" % command_status.text)
-				return
 			if not await _wait_until(_accepted_since.bind(alien_feedback), 10.0,
 					"the alien-adjacent gather click was not accepted by the sim"):
 				return
@@ -9001,35 +6433,43 @@ func _run() -> void:
 				controller.selected_ids = depth_workers_only
 				_fail("behind-resource alien was not a direct enemy pick: %s" % behind_pick)
 				return
-			if not await _await_status_mirror(controller, "the behind-resource depth probe's status mirror never settled"):
+			if not await _await_feedback_mirror(controller, "the behind-resource depth probe's feedback mirror never settled"):
 				return
-			command_status.text = "<no command issued>"
 			var behind_feedback := int(GrusBridge.command_feedback_revision())
 			SmokeHelpers.push_mouse_click(get_tree(), res_mesh_click, MOUSE_BUTTON_RIGHT)
-			if command_status.text != "Gather command queued":
-				depth_alien.free()
-				depth_guard.free()
-				controller.selected_ids = depth_workers_only
-				_fail("an enemy behind a visible resource stole a mixed-selection gather click: %s" % command_status.text)
-				return
 			if not await _wait_until(_accepted_since.bind(behind_feedback), 10.0,
 					"the resource-ahead-of-enemy gather click was not accepted by the sim"):
 				depth_alien.free()
 				depth_guard.free()
 				controller.selected_ids = depth_workers_only
 				return
+			# A gather verdict counts only the workers; an attack also sends the
+			# Guard and could not have been accepted.
+			if str(GrusBridge.command_feedback()) != "Command accepted for %d unit(s)" % depth_workers_only.size():
+				depth_alien.free()
+				depth_guard.free()
+				controller.selected_ids = depth_workers_only
+				_fail("an enemy behind a visible resource stole a mixed-selection gather click: %s" % GrusBridge.command_feedback())
+				return
 			# In front of resource: enemy_depth < resource_depth -> Attack wins.
 			depth_alien.global_position = res_origin + res_dir * maxf(1.0, res_depth - 1.5)
-			if not await _await_status_mirror(controller, "the in-front-of-resource depth probe's status mirror never settled"):
+			if not await _await_feedback_mirror(controller, "the in-front-of-resource depth probe's feedback never settled"):
 				return
-			command_status.text = "<no command issued>"
+			var front_revision := int(GrusBridge.command_feedback_revision())
 			SmokeHelpers.push_mouse_click(get_tree(), res_mesh_click, MOUSE_BUTTON_RIGHT)
-			var front_status := command_status.text
+			var front_judged := await _wait_until(func():
+					return int(GrusBridge.command_feedback_revision()) > front_revision,
+					10.0, "the in-front-of-resource click produced no verdict")
 			depth_alien.free()
 			depth_guard.free()
 			controller.selected_ids = depth_workers_only
-			if front_status != "Attack command queued":
-				_fail("an enemy in front of a resource did not take Attack over Gather: %s" % front_status)
+			if not front_judged:
+				return
+			# The staged alien and Guard are unknown to the sim and workers cannot
+			# fight, so an Attack is refused outright where a Gather would not be.
+			if str(GrusBridge.command_feedback()).begins_with("Command accepted") \
+					or int(GrusBridge.last_reject_code()) < 0:
+				_fail("an enemy in front of a resource did not take Attack over Gather: %s" % GrusBridge.command_feedback())
 				return
 	for kind in resource_models:
 		if not gathered.has(kind):
@@ -9102,10 +6542,10 @@ func _run() -> void:
 		_fail("Shift-click did not add a second friendly unit after camera pan/zoom")
 		return
 	await get_tree().process_frame
-	if selection_health.visible or carry_bar.visible \
-			or not selection_name.text.contains("×2"):
-		_fail("mixed selection invented aggregate HP/carry numbers: name=%s hp=%s carry=%s" % [
-			selection_name.text, selection_health.visible, carry_bar.visible])
+	if str(_portrait().get("count_text")) != "2" or _portrait(1).visible \
+			or task_from.visible or carry_pips.visible:
+		_fail("a two-worker selection is not one counted portrait without a task: %s %s %s" % [
+			_portrait().get("count_text"), task_from.visible, carry_pips.visible])
 		return
 
 	_modifier_event(KEY_CTRL, true)
@@ -9248,12 +6688,8 @@ func _run() -> void:
 	# once the Move's own verdict has settled: the pre-press baseline must
 	# sit past every earlier command's feedback.
 	var stop_feedback := int(GrusBridge.command_feedback_revision())
-	# A live march only proves E had something to interrupt; the label
-	# verdict is the one signal a dead key cannot fake — a no-op press
-	# leaves the right-click's "Move command queued" standing, and neither
-	# arrival nor a mid-march replan ever writes "Stop command queued".
-	# push_input dispatches synchronously so the verdict is read before the
-	# sim's own accept overwrites the label through the feedback mirror.
+	# A live march only proves E had something to interrupt; the sim's
+	# accepted verdict is the one signal a dead key cannot fake.
 	var stop_press := InputEventKey.new()
 	stop_press.keycode = KEY_E
 	stop_press.physical_keycode = KEY_E
@@ -9264,12 +6700,9 @@ func _run() -> void:
 	stop_release.physical_keycode = KEY_E
 	stop_release.pressed = false
 	get_tree().root.push_input(stop_release)
-	if str(command_status.text) != "Stop command queued":
-		_fail("the stop probe's E press did not dispatch through _issue_stop: %s" % command_status.text)
-		return
-	# Dispatch is not application either: a queued-but-rejected Stop would
-	# still clear the label check while the march ran on and arrival cleared
-	# the order. The Move's accept already settled above and nothing else
+	# Dispatch is not application: a queued-but-rejected Stop would let the
+	# march run on until arrival cleared the order. The Move's accept already
+	# settled above and nothing else
 	# was dispatched since, so the first accepted revision past the baseline
 	# is this Stop's own sim verdict.
 	if not await _wait_until(_accepted_since.bind(stop_feedback), 10.0,
@@ -9300,52 +6733,23 @@ func _run() -> void:
 		_fail("the stopped worker entered its goal cell — E interrupted no live march")
 		return
 
-	if not await _await_status_mirror(gesture_controller, "the cross-team cover probe's status mirror never settled"):
+	if not await _await_feedback_mirror(gesture_controller, "the cross-team cover probe's feedback mirror never settled"):
 		return
-	if not _assert_cross_team_unit_cover(controller, camera, viewport_size):
+	if not await _assert_cross_team_unit_cover(controller, camera, viewport_size, stop_worker_id):
 		return
 
-	# HPA-698 modal orders: one controller-owned _armed_order string, armed by
-	# a real order-tile click, dispatched by the next real right-click and
-	# consumed exactly once. An armed Move must outrank the contextual Gather
-	# pick, and Cancel/Esc clear without dispatching or pausing.
-	var order_grid := get_node_or_null("Main/HUD/CommandPanel/OrderGrid") as Container
-	if order_grid == null:
-		_fail("HUD/CommandPanel/OrderGrid is missing")
+	# HPA-698 modal orders: one controller-owned _armed_order string, armed by a
+	# real order button, dispatched by the next real right-click and consumed
+	# exactly once. Workers offer Gather and Stop; the soldier buttons are
+	# covered by the squad leg.
+	var attack_button := _order_button("AttackMove")
+	var gather_button := _order_button("Gather")
+	var rally_button := _order_button("Rally")
+	if str(stop_button.get("key_text")) != str(key_hints["e"]) \
+			or str(attack_button.get("key_text")) != str(key_hints["q"]):
+		_fail("the Stop and Attack-move buttons do not show their keys: %s %s" % [
+			stop_button.get("key_text"), attack_button.get("key_text")])
 		return
-	var order_buttons := {}
-	for order_name in ["MoveButton", "StopButton", "AttackMoveButton", "GatherButton", "RallyButton", "CancelButton"]:
-		var order_button := order_grid.get_node_or_null(order_name) as Button
-		if order_button == null:
-			_fail("order tile %s is missing from OrderGrid" % order_name)
-			return
-		order_buttons[order_name] = order_button
-	for spec in [["MoveButton", "move"], ["StopButton", "stop"], ["AttackMoveButton", "attack_move"],
-			["GatherButton", "gather"], ["RallyButton", "rally"], ["CancelButton", "cancel"]]:
-		var button: Button = order_buttons[spec[0]]
-		var icon_name: String = "cancel" if str(spec[1]) == "cancel" else str(spec[1])
-		if spec[1] != "cancel" \
-				and (button.icon == null or not button.icon.resource_path.ends_with("actions/%s.png" % icon_name)):
-			_fail("%s does not use the painted actions/%s icon" % [spec[0], icon_name])
-			return
-		if button.tooltip_text.is_empty():
-			_fail("%s has no action tooltip" % spec[0])
-			return
-		if button.size.x < 56.0 or absf(button.size.x - button.size.y) > 0.5:
-			_fail("%s does not render the round order plate square: %s" % [spec[0], button.size])
-			return
-	# HPA-1350: the tiles must advertise the real keys — A/S are camera
-	# keys now, so tooltip and accessibility name carry Q/E/Esc verbatim.
-	var order_key_hints := HudHelpers.physical_key_hints()
-	for key_spec in [["AttackMoveButton", "Attack-move: arm, then right-click a ground target (%s)" % str(order_key_hints["q"]), "Attack-move (%s)" % str(order_key_hints["q"])],
-			["StopButton", "Stop immediately (%s)" % str(order_key_hints["e"]), "Stop (%s)" % str(order_key_hints["e"])],
-			["CancelButton", "Cancel placement or armed order (Esc)", "Cancel (Esc)"]]:
-		var key_button: Button = order_buttons[key_spec[0]]
-		if key_button.tooltip_text != key_spec[1] or key_button.accessibility_name != key_spec[2]:
-			_fail("%s must advertise '%s' / '%s': tooltip='%s' accessibility='%s'" % [
-				key_spec[0], key_spec[1], key_spec[2],
-				key_button.tooltip_text, key_button.accessibility_name])
-			return
 	var fallback_resource := Vector2.INF
 	var fallback_resource_id := -1
 	var hud_surfaces := SmokeHelpers.hud_rects(get_node("Main/HUD"))
@@ -9360,211 +6764,143 @@ func _run() -> void:
 		fallback_resource_id = int(resource.get_meta("resource_id", -1))
 		break
 	if fallback_resource == Vector2.INF:
-		_fail("no HUD-clear visible resource for the armed-order fallback probe")
+		_fail("no HUD-clear visible resource for the armed-order probes")
 		return
-	var move_button: Button = order_buttons["MoveButton"]
-	# push_input dispatches the select synchronously — a queued press can lag
-	# the frame boundary and leave the order tile reading "Select units first".
-	SmokeHelpers.push_mouse_click(get_tree(), camera.unproject_position(unit_two.global_position), MOUSE_BUTTON_LEFT)
+	# push_input dispatches the select synchronously.
+	_click_at(camera.unproject_position(unit_two.global_position))
 	await get_tree().process_frame
-	SmokeHelpers.push_mouse_click(get_tree(), move_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	await get_tree().process_frame
-	if str(get_node("Main").get("_armed_order")) != "move" or not move_button.button_pressed:
-		_fail("Move tile did not arm the one controller order state or render pressed")
+	if not gather_button.visible or not stop_button.visible \
+			or attack_button.visible or rally_button.visible:
+		_fail("a worker selection must offer Gather and Stop only")
 		return
-	var move_revision := int(GrusBridge.command_feedback_revision())
-	SmokeHelpers.push_mouse_click(get_tree(), camera.unproject_position(stop_target), MOUSE_BUTTON_RIGHT)
-	if str(command_status.text) != "Move command queued" \
-			or str(get_node("Main").get("_armed_order")) != "":
-		_fail("armed Move was not consumed by the ground right-click: %s" % command_status.text)
-		return
-	if not await _wait_until(_accepted_since.bind(move_revision), 10.0,
-			"armed Move on open ground was not accepted by the sim"):
-		return
-	# With Move armed against a resource art target the modal order still
-	# wins: the status must be Move, never the contextual Gather fallback.
-	SmokeHelpers.push_mouse_click(get_tree(), move_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	_click(gather_button)
 	await get_tree().process_frame
-	SmokeHelpers.push_mouse_click(get_tree(), fallback_resource, MOUSE_BUTTON_RIGHT)
-	if str(command_status.text) != "Move command queued" \
-			or str(get_node("Main").get("_armed_order")) != "":
-		_fail("armed Move fell back to Gather or was not consumed by the resource right-click: %s" % command_status.text)
+	if str(get_node("Main").get("_armed_order")) != "gather" \
+			or int(gather_button.get("glow")) == 0 or int(stop_button.get("glow")) != 0:
+		_fail("Gather did not arm the one controller order state or light only its own button")
 		return
-	# Attack-move tile: same modal dispatch through the existing bridge path.
-	var attack_button: Button = order_buttons["AttackMoveButton"]
-	SmokeHelpers.push_mouse_click(get_tree(), attack_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	if str(get_node("Main").get("_armed_order")) != "attack_move" or not attack_button.button_pressed \
-			or move_button.button_pressed:
-		_fail("Attack-move tile did not replace the armed order or light only its own tile")
+	var gather_revision_armed := int(GrusBridge.command_feedback_revision())
+	_click_at(fallback_resource, MOUSE_BUTTON_RIGHT)
+	if str(get_node("Main").get("_armed_order")) != "":
+		_fail("armed Gather was not consumed by the resource right-click")
 		return
-	SmokeHelpers.push_mouse_click(get_tree(), camera.unproject_position(stop_target), MOUSE_BUTTON_RIGHT)
-	if str(command_status.text) != "Attack-move queued" \
-			or str(get_node("Main").get("_armed_order")) != "":
-		_fail("armed Attack-move did not consume into the attack-move command: %s" % command_status.text)
+	if not await _wait_until(func():
+			return _accepted_since(gather_revision_armed) \
+				and int(GrusBridge.unit_task_snapshot(int(unit_two.get_meta("unit_id"))).get("source", -1)) == fallback_resource_id,
+			10.0, "armed Gather did not send the worker to the clicked resource"):
 		return
-	# Gather tile: requires selected workers and a real resource target.
-	_mouse_click(camera.unproject_position(unit_one.global_position), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	if not _ring(unit_one).visible:
-		_fail("could not reselect Worker 1 for the armed Gather tile")
+	# The gatherer shows its load against the catalogue carry limit.
+	var load_pips := get_node("Main/HUD/BottomBar/Selection/CarryPips") as Control
+	var carry_limit := int(GrusBridge.catalogue_snapshot().get("carry_limit", 0))
+	if carry_limit <= 0 or not await _wait_until(func():
+			return load_pips.visible and load_pips.tooltip_text.ends_with("/%d" % carry_limit),
+			5.0, "a gathering worker does not show its carry pips"):
 		return
-	var gather_button: Button = order_buttons["GatherButton"]
-	SmokeHelpers.push_mouse_click(get_tree(), gather_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	if str(get_node("Main").get("_armed_order")) != "gather" or not gather_button.button_pressed:
-		_fail("Gather tile did not arm gather")
-		return
-	SmokeHelpers.push_mouse_click(get_tree(), fallback_resource, MOUSE_BUTTON_RIGHT)
-	if str(command_status.text) != "Gather command queued" \
-			or str(get_node("Main").get("_armed_order")) != "":
-		_fail("armed Gather did not consume into a gather command: %s" % command_status.text)
+	# E parks the gatherer again so later legs find it idle.
+	_key_tap(KEY_E)
+	if not await _wait_until(_unit_idle.bind(unit_two), 10.0, "unit 2 never settled after the Gather probe"):
 		return
 	# Armed Gather against empty ground rejects: the click still consumes the
 	# arming, dispatches no bridge command, and never falls back to Move.
-	SmokeHelpers.push_mouse_click(get_tree(), gather_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	_click(gather_button)
 	await get_tree().process_frame
 	if str(get_node("Main").get("_armed_order")) != "gather":
-		_fail("Gather tile did not re-arm for the invalid-target regression")
+		_fail("Gather did not re-arm for the invalid-target regression")
 		return
 	var invalid_gather_revision := int(GrusBridge.command_feedback_revision())
-	SmokeHelpers.push_mouse_click(get_tree(), camera.unproject_position(stop_target), MOUSE_BUTTON_RIGHT)
-	if str(command_status.text) != "Gather command rejected" \
-			or str(get_node("Main").get("_armed_order")) != "" \
-			or int(GrusBridge.command_feedback_revision()) != invalid_gather_revision:
-		_fail("armed Gather on empty ground did not reject without a command or Move fallback: %s" % command_status.text)
+	_click_at(camera.unproject_position(stop_target), MOUSE_BUTTON_RIGHT)
+	if _toast() != "Gather command rejected" or str(get_node("Main").get("_armed_order")) != "":
+		_fail("armed Gather on empty ground did not reject: toast=%s" % _toast())
 		return
-	await get_tree().process_frame
-	if gather_button.button_pressed:
-		_fail("rejected armed Gather left its tile lit")
+	if not await _wait_sim_drain(int(GrusBridge.sim_tick()), "the rejected Gather never drained"):
 		return
-	# Cancel clears the armed order without a bridge command or a pause.
-	if not await _wait_until(_unit_idle.bind(unit_two), 30.0,
-			"unit 2 never settled after the armed-order probes"):
+	if int(GrusBridge.command_feedback_revision()) != invalid_gather_revision \
+			or int(gather_button.get("glow")) != 0:
+		_fail("rejected armed Gather dispatched a command or stayed lit")
 		return
-	# Select a physically pickable idle worker for the Stop tile probe; an
-	# occluding worker can front unit_two's feet under slow pacing.
+	# Pick a physically clickable worker for the Stop probe; another worker can
+	# front its feet under slow pacing.
 	var tile_unit: Node3D = null
 	var tile_click := Vector2.ZERO
 	for candidate in [unit_two, unit_three, _unit_view(4)]:
-		if candidate == null or not _unit_idle(candidate):
-			continue
 		var preflight := _unit_pick_preflight(camera, controller, candidate)
 		if bool(preflight.get("pickable", false)):
 			tile_unit = candidate
 			tile_click = preflight.get("point")
 			break
 	if tile_unit == null:
-		_fail("no HUD-clear physically pickable idle worker is available for the Stop tile probe")
+		_fail("no HUD-clear physically pickable worker is available for the Stop probe")
 		return
 	var tile_worker_id := int(tile_unit.get_meta("unit_id", -1))
 	_push_sync_mouse_click(tile_click, MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func():
 			return (controller.selected_ids as Array) == [tile_worker_id],
-			5.0, "the Stop tile probe's worker click did not select worker %d" % tile_worker_id,
+			5.0, "the Stop probe's worker click did not select worker %d" % tile_worker_id,
 			func():
 				return "selection=%s click=%s" % [
 					str(controller.selected_ids), str(tile_click)]):
 		return
-	SmokeHelpers.push_mouse_click(get_tree(), move_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	var cancel_revision := int(GrusBridge.command_feedback_revision())
-	SmokeHelpers.push_mouse_click(get_tree(), order_buttons["CancelButton"].get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	if str(get_node("Main").get("_armed_order")) != "" \
-			or str(command_status.text) != "Order canceled" \
-			or int(GrusBridge.command_feedback_revision()) != cancel_revision:
-		_fail("Cancel did not clear the armed order without dispatching a command")
-		return
-	await get_tree().process_frame
-	if move_button.button_pressed or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("Cancel left its armed tile lit or paused the session")
-		return
 	# Esc clears the armed order before it can pause the Playing session.
-	SmokeHelpers.push_mouse_click(get_tree(), attack_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	_click(gather_button)
 	await get_tree().process_frame
 	_key_tap(KEY_ESCAPE)
+	await get_tree().process_frame
 	await get_tree().process_frame
 	if str(get_node("Main").get("_armed_order")) != "" \
 			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
 		_fail("Esc did not clear the armed order before pausing")
 		return
-	# Stop tile executes immediately through the existing stop path — but
-	# only a live order proves the tile can interrupt one: the worker settled
-	# idle above, so a dead tile could queue Stop, be accepted, and still
-	# pass the settle check on a no-op. Issue a fresh Move through real
-	# input, confirm its acceptance and goal, then require the tile to
-	# clear that order before the worker reaches its assigned goal.
+	# The Stop button interrupts a live march: issue a fresh Move by right-click,
+	# confirm its goal, then require the button to clear that order before the
+	# worker reaches it.
 	var tile_move_revision := int(GrusBridge.command_feedback_revision())
 	# Same RC-relative open-ground goal family as the stop probe above.
 	var tile_move_target := Vector3(
 		SmokeHelpers.research_center().x - 27.5, 0.0,
 		SmokeHelpers.research_center().y - 3.5)
 	var tile_move_cell := Vector2i(floori(tile_move_target.x), floori(tile_move_target.z))
-	SmokeHelpers.push_mouse_click(get_tree(), camera.unproject_position(tile_move_target), MOUSE_BUTTON_RIGHT)
-	if str(command_status.text) != "Move command queued":
-		_fail("the Stop tile probe's setup move did not queue: %s" % command_status.text)
-		return
+	_click_at(camera.unproject_position(tile_move_target), MOUSE_BUTTON_RIGHT)
 	if not await _wait_until(_accepted_since.bind(tile_move_revision), 10.0,
-			"the Stop tile probe's setup move was never accepted by the sim"):
+			"the Stop probe's setup move was never accepted by the sim"):
 		return
 	var tile_task: Dictionary = GrusBridge.unit_task_snapshot(tile_worker_id)
-	# Still ≥2.0 short of the goal pins the march mid-flight: the dispatch
-	# window below carries the worker well under a cell further, so a real
-	# interrupt cannot reach the assigned cell — any in-cell finish is an
-	# arrival, never this Stop. The distance is authoritative, not the view:
-	# a lagging render can overstate the march remaining and pass a worker
-	# already near arrival.
+	# Still at least 2.0 short of the goal pins the march mid-flight, by the
+	# authoritative position rather than the lagging view. The sim may put the
+	# goal one cell over when another unit already holds the clicked one.
+	var tile_goal := Vector2i(int(tile_task.get("move_goal_x", -1)),
+		int(tile_task.get("move_goal_y", -1)))
 	var tile_task_pos := Vector2(
 		float(tile_task.get("pos_x", 0.0)), float(tile_task.get("pos_y", 0.0)))
-	if int(tile_task.get("move_goal_x", -1)) != tile_move_cell.x \
-			or int(tile_task.get("move_goal_y", -1)) != tile_move_cell.y \
+	if tile_goal.x < 0 \
+			or maxi(absi(tile_goal.x - tile_move_cell.x), absi(tile_goal.y - tile_move_cell.y)) > 1 \
 			or _unit_idle(tile_unit) \
 			or tile_task_pos.distance_to(Vector2(tile_move_target.x, tile_move_target.z)) < 2.0:
-		_fail("the Stop tile probe has no live march to interrupt: %s" % str(tile_task))
+		_fail("the Stop probe has no live march to interrupt: cell=%s %s" % [
+			tile_move_cell, tile_task])
 		return
-	# The verdict is pinned to the stop dispatch itself: the settled feedback
-	# must be an acceptance (not just any later revision bump) and the tile
-	# worker must settle idle — ordinary arrival at an old goal must never
-	# read as this probe's pass.
 	var stop_revision := int(GrusBridge.command_feedback_revision())
-	# HPA-1350: this dispatch lands on the E badge's own rect — the badge
-	# must pass the press through to the tile, which queues the Stop.
-	var stop_badge := order_buttons["StopButton"].get_node_or_null("ShortcutBadge") as Label
-	if stop_badge == null:
-		_fail("StopButton is missing its ShortcutBadge for the pass-through click probe")
+	_click(stop_button)
+	if str(get_node("Main").get("_armed_order")) != "":
+		_fail("Stop did not execute immediately")
 		return
-	SmokeHelpers.push_mouse_click(get_tree(), stop_badge.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	if str(command_status.text) != "Stop command queued" \
-			or str(get_node("Main").get("_armed_order")) != "":
-		_fail("Stop tile did not execute immediately: %s" % command_status.text)
-		return
-	if not await _wait_until(func():
-			return int(GrusBridge.command_feedback_revision()) > stop_revision \
-				and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
-			5.0, "Stop command never settled an accepted authoritative verdict"):
+	if not await _wait_until(_accepted_since.bind(stop_revision), 5.0,
+			"Stop command never settled an accepted authoritative verdict"):
 		return
 	if not await _wait_until(_unit_idle.bind(tile_unit), 5.0,
-			"the Stop tile worker never settled after the Stop dispatch"):
+			"the Stop worker never settled after the Stop dispatch"):
 		return
-	# Cleared means cleared: no leftover goal, and no arrival either. Every
-	# arrival path ends inside the assigned goal cell — normal pathing
-	# consumes the cell-centre waypoint, and a map-revision replan drops a
-	# plain move order only when the unit already stands in that cell — so
-	# the stopped worker must stand outside it or the verdict is a finished
-	# march the tile never interrupted. The cell read is authoritative, not
-	# the view: _unit_idle settles on the sim snapshot while the hand-rolled
-	# interpolation can lag it, and a stationary render only proves the view
-	# stopped moving — never that the position it renders is current.
+	# Cleared means cleared: no leftover goal, and no arrival either.
 	var tile_stop_snapshot: Dictionary = GrusBridge.unit_task_snapshot(tile_worker_id)
 	if int(tile_stop_snapshot.get("move_goal_x", -1)) != -1:
-		_fail("the Stop tile left a move goal on the worker")
+		_fail("the Stop button left a move goal on the worker")
 		return
 	if Vector2i(floori(float(tile_stop_snapshot.get("pos_x", 0.0))),
-			floori(float(tile_stop_snapshot.get("pos_y", 0.0)))) == tile_move_cell:
-		_fail("the Stop tile worker entered its goal cell — the tile interrupted no live march")
+			floori(float(tile_stop_snapshot.get("pos_y", 0.0)))) == tile_goal:
+		_fail("the Stop worker entered its goal cell, the button interrupted no live march")
 		return
 	# Losing the selection clears a modal order instead of leaving it armed.
-	SmokeHelpers.push_mouse_click(get_tree(), move_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	_click(gather_button)
 	await get_tree().process_frame
 	_mouse_click(clear_screen, MOUSE_BUTTON_LEFT)
 	if not await _wait_until(func(): return int(get_node("Main").get("selected_building_id")) == -1 \
@@ -9572,503 +6908,161 @@ func _run() -> void:
 			and str(get_node("Main").get("_armed_order")) == "",
 			5.0, "selection loss left a modal order armed"):
 		return
-	SmokeHelpers.push_mouse_click(get_tree(), camera.unproject_position(unit_two.global_position), MOUSE_BUTTON_LEFT)
+	_click_at(camera.unproject_position(unit_two.global_position))
 	if not await _wait_until(func(): return _ring(unit_two).visible,
 			5.0, "Worker 2 did not reselect before the placement/order crossover probes"):
 		return
-
-	# HPA-1349 build menu: root shows City/Defense only, a real category click
-	# opens that authored submenu with Back focused, and a hidden tile can
-	# neither take the click nor take keyboard focus. Navigation issues no
-	# command and changes no selection.
+	# Build tray: City first, a tab press only navigates (no command, no
+	# selection change), locked towers do nothing, and placement and an armed
+	# order exclude each other in either order.
 	var crossover_main := get_node("Main") as Node3D
-	var bunkhouse_tile := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
-	var wall_tile := get_node("Main/HUD/CommandPanel/BuildGrid/WallButton") as Button
-	var coal_furnace_tile := get_node("Main/HUD/CommandPanel/BuildGrid/CoalFurnaceButton") as Button
-	var depot_tile := get_node("Main/HUD/CommandPanel/BuildGrid/DepotButton") as Button
-	var flame_tile := get_node("Main/HUD/CommandPanel/BuildGrid/FlameTowerButton") as Button
-	var lance_tile := get_node("Main/HUD/CommandPanel/BuildGrid/CrystalLanceButton") as Button
-	var build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as Container
-	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Container
-	var heading := get_node("Main/HUD/CommandPanel/BuildHeading") as Label
-	var city_button := get_node("Main/HUD/CommandPanel/RootRow/CityButton") as Button
-	var defense_button := get_node("Main/HUD/CommandPanel/RootRow/DefenseButton") as Button
-	var back_button := get_node("Main/HUD/CommandPanel/BackButton") as Button
-	if str(crossover_main.get("_menu")) != "root" \
-			or not city_button.is_visible_in_tree() or not defense_button.is_visible_in_tree() \
-			or not root_row.is_visible_in_tree() or build_grid.is_visible_in_tree() \
-			or back_button.is_visible_in_tree() or heading.text != "BUILD":
-		_fail("build menu does not open on the root City/Defense row")
+	var tray := _tray()
+	var cards: Dictionary = tray.get("build_cards")
+	var city_tab := tray.get_node("CityTab") as Button
+	var defense_tab := tray.get_node("DefenseTab") as Button
+	var bunkhouse_tile: Button = cards["Bunkhouse"]
+	var visible_cards := func() -> Array:
+		return cards.keys().filter(func(kind: String) -> bool: return (cards[kind] as Control).visible)
+	if tray.call("showing") != "city" \
+			or visible_cards.call() != ["Bunkhouse", "Depot", "Barracks", "CoalFurnace"]:
+		_fail("the build tray does not open on the City tab: %s %s" % [tray.call("showing"), visible_cards.call()])
 		return
-	for node in build_grid.get_children():
-		if (node as Button).is_visible_in_tree():
-			_fail("root build menu still shows the %s tile" % node.name)
-			return
-	# HPA-1350: the Q/E/Esc badges must read and sit right with the root
-	# row visible, and a badge's surface must never intercept the pointer —
-	# real motion onto the badge centre leaves the tile itself hovered.
-	var badge_error := _shortcut_badge_error(order_buttons)
-	if not badge_error.is_empty():
-		_fail(badge_error)
-		return
-	var attack_badge := order_buttons["AttackMoveButton"].get_node("ShortcutBadge") as Label
-	var badge_hover := InputEventMouseMotion.new()
-	badge_hover.position = attack_badge.get_global_rect().get_center()
-	get_tree().root.push_input(badge_hover)
-	await get_tree().process_frame
-	if not (order_buttons["AttackMoveButton"] as Button).is_hovered():
-		_fail("motion onto the AttackMove badge centre did not leave its tile hovered")
-		return
-	var badge_clear := InputEventMouseMotion.new()
-	badge_clear.position = Vector2(TEST_VIEWPORT_SIZE) * 0.5
-	get_tree().root.push_input(badge_clear)
-	await get_tree().process_frame
+	var menu_selection: Array = (crossover_main.get("selected_ids") as Array).duplicate()
 	var menu_revision := int(GrusBridge.command_feedback_revision())
-	var menu_selection := (crossover_main.get("selected_ids") as Array).duplicate()
-	# A click at a hidden tile's last laid-out rect must reach no build control:
-	# the point sits over the root row's blank lower region.
-	SmokeHelpers.push_mouse_click(get_tree(), coal_furnace_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	# A double-click's second press must not fall through to a card that moved
+	# under the pointer: the Defense dock is wider than the City one.
+	var defense_tab_at := defense_tab.get_global_rect().get_center()
+	_click_at(defense_tab_at)
+	await get_tree().process_frame
+	SmokeHelpers.push_mouse_click(get_tree(), defense_tab_at, MOUSE_BUTTON_LEFT, true)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	if str(crossover_main.get("_placement_kind")) != "" \
-			or str(crossover_main.get("_menu")) != "root" \
-			or int(GrusBridge.command_feedback_revision()) != menu_revision \
-			or not _ring(unit_two).visible:
-		_fail("a hidden build tile intercepted the root-row click")
+	if str(crossover_main.get("_placement_kind")) != "" or tray.call("showing") != "defense" \
+			or visible_cards.call() != ["Wall", "Gate", "GunTurret", "FlameTower", "CrystalLance"]:
+		_fail("a Defense double-click did not stay on the Defense cards: placement=%s showing=%s cards=%s" % [
+			crossover_main.get("_placement_kind"), tray.call("showing"), visible_cards.call()])
 		return
-	# Mouse-only menu navigation must not leave GUI focus behind for arrow keys
-	# or Space/Enter. The focus contract is only for a player who already had
-	# panel focus before the transition.
-	get_viewport().gui_release_focus()
-	SmokeHelpers.push_mouse_click(get_tree(), city_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_menu")) != "city" \
-			or get_viewport().gui_get_focus_owner() != null:
-		_fail("mouse-only City navigation left GUI focus active: menu=%s focus=%s" % [
-			crossover_main.get("_menu"), get_viewport().gui_get_focus_owner()])
-		return
-	_key_tap(KEY_ESCAPE)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_menu")) != "root" \
-			or get_viewport().gui_get_focus_owner() != null:
-		_fail("Esc after mouse-only navigation restored unwanted GUI focus: menu=%s focus=%s" % [
-			crossover_main.get("_menu"), get_viewport().gui_get_focus_owner()])
-		return
-
-	# A real double-click's second press must not fall through the overlapping
-	# rows: City onto Bunkhouse, Defense onto Gun Turret, or Back onto City.
-	SmokeHelpers.push_mouse_click(get_tree(), city_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	SmokeHelpers.push_mouse_click(get_tree(), city_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT, true)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_placement_kind")) != "" or str(crossover_main.get("_menu")) != "city":
-		_fail("a City double-click fell through to the City build row: placement=%s menu=%s" % [
-			crossover_main.get("_placement_kind"), crossover_main.get("_menu")])
-		return
-	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT, true)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_placement_kind")) != "" or str(crossover_main.get("_menu")) != "defense":
-		_fail("a Defense double-click fell through to the Defense build row: placement=%s menu=%s" % [
-			crossover_main.get("_placement_kind"), crossover_main.get("_menu")])
-		return
-	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT, true)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_menu")) != "root":
-		_fail("a Back double-click fell through and reopened a submenu: menu=%s" % crossover_main.get("_menu"))
-		return
-
-	# The visible root row is the only row keyboard focus can walk into.
-	city_button.grab_focus()
-	await get_tree().process_frame
-	_key_tap(KEY_RIGHT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if get_viewport().gui_get_focus_owner() != defense_button:
-		_fail("root keyboard focus did not move from City to Defense")
-		return
-	_key_tap(KEY_RIGHT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	var root_focus: Control = get_viewport().gui_get_focus_owner()
-	for node in build_grid.get_children():
-		if root_focus == node:
-			_fail("a hidden %s build tile took keyboard focus at root" % node.name)
+	# Locked towers are visible, and a real click on each does nothing.
+	for tower_kind in ["FlameTower", "CrystalLance"]:
+		var tower: Button = cards[tower_kind]
+		if not tower.disabled or int(tower.get("state")) != PictureCard.State.LOCKED:
+			_fail("%s is not locked at the opening research total" % tower_kind)
 			return
-	# City opens through a real click: Back first, only the four city tiles.
-	SmokeHelpers.push_mouse_click(get_tree(), city_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_menu")) != "city" or back_button.is_visible_in_tree() == false \
-			or root_row.is_visible_in_tree() or not build_grid.is_visible_in_tree() \
-			or heading.text != "BUILD / CITY" \
-			or get_viewport().gui_get_focus_owner() != back_button:
-		_fail("City did not open its submenu with Back focused: menu=%s heading=%s focus=%s" % [
-			crossover_main.get("_menu"), heading.text, get_viewport().gui_get_focus_owner()])
-		return
-	var visible_city: Array[String] = []
-	for node in build_grid.get_children():
-		if (node as Button).is_visible_in_tree():
-			visible_city.append(str(node.get_meta("kind", "")))
-	if visible_city != ["Bunkhouse", "Depot", "Barracks", "CoalFurnace"]:
-		_fail("City submenu shows %s" % [visible_city])
-		return
-	if int(GrusBridge.command_feedback_revision()) != menu_revision \
-			or (crossover_main.get("selected_ids") as Array) != menu_selection:
-		_fail("opening City dispatched a command or changed the selection")
-		return
-	# Back returns to root and restores the originating category's focus.
-	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_menu")) != "root" or back_button.is_visible_in_tree() \
-			or not root_row.is_visible_in_tree() or build_grid.is_visible_in_tree() \
-			or heading.text != "BUILD" \
-			or get_viewport().gui_get_focus_owner() != city_button \
-			or int(GrusBridge.command_feedback_revision()) != menu_revision \
-			or (crossover_main.get("selected_ids") as Array) != menu_selection:
-		_fail("Back did not restore root and the originating City focus")
-		return
-	# Defense opens with Back first and its five authored tiles in order.
-	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_menu")) != "defense" or not back_button.is_visible_in_tree() \
-			or root_row.is_visible_in_tree() or not build_grid.is_visible_in_tree() \
-			or heading.text != "BUILD / DEFENSE" \
-			or get_viewport().gui_get_focus_owner() != back_button:
-		_fail("Defense did not open its submenu with Back focused")
-		return
-	var visible_defense: Array[String] = []
-	for node in build_grid.get_children():
-		if (node as Button).is_visible_in_tree():
-			visible_defense.append(str(node.get_meta("kind", "")))
-	if visible_defense != ["Wall", "Gate", "GunTurret", "FlameTower", "CrystalLance"]:
-		_fail("Defense submenu shows %s" % [visible_defense])
-		return
-	# Locked towers are visible and painted locked, but a real click on each
-	# must dispatch nothing and leave the selection and feedback revision alone.
-	if not flame_tile.disabled or not lance_tile.disabled:
-		_fail("advanced towers are not the live locks at the opening stockpile")
-		return
-	var locked_revision := int(GrusBridge.command_feedback_revision())
-	SmokeHelpers.push_mouse_click(get_tree(), flame_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	SmokeHelpers.push_mouse_click(get_tree(), lance_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
+		_click(tower)
+		await get_tree().process_frame
+		await get_tree().process_frame
 	if str(crossover_main.get("_placement_kind")) != "" \
-			or int(GrusBridge.command_feedback_revision()) != locked_revision \
+			or int(GrusBridge.command_feedback_revision()) != menu_revision \
 			or (crossover_main.get("selected_ids") as Array) != menu_selection \
-			or not _ring(unit_two).visible or str(crossover_main.get("_menu")) != "defense":
-		_fail("locked build tile dispatched a command, armed placement, changed selection or closed its submenu")
+			or tray.call("showing") != "defense":
+		_fail("a locked tower card dispatched a command, armed placement, changed selection or left its tab")
 		return
-	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	_click(city_tab)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	if str(crossover_main.get("_menu")) != "root" \
-			or get_viewport().gui_get_focus_owner() != defense_button:
-		_fail("Back from Defense did not restore root and the Defense focus")
+	if tray.call("showing") != "city" or int(GrusBridge.command_feedback_revision()) != menu_revision:
+		_fail("the City tab did not return to the City cards without a command")
 		return
-	# Return to City as needed before the armed-tile probes.
-	var city_menu_error = await SmokeHelpers.open_build_menu(get_tree(), bunkhouse_tile)
-	if not city_menu_error.is_empty():
-		_fail(city_menu_error)
+
+	if not _ring(shift_target).visible:
+		_fail("the selected second worker is not selected before the placement/order crossover probes")
 		return
-	# HPA-1350: the same badge contract with the City submenu open.
-	var city_badge_error := _shortcut_badge_error(order_buttons)
-	if not city_badge_error.is_empty():
-		_fail(city_badge_error)
+	_click(bunkhouse_tile)
+	await get_tree().process_frame
+	if str(crossover_main.get("_placement_kind")) != "Bunkhouse" or str(crossover_main.get("_armed_order")) != "":
+		_fail("build card did not enter placement exclusively: placement=%s order=%s" % [
+			crossover_main.get("_placement_kind"), crossover_main.get("_armed_order")])
 		return
-	# HPA-698 command-tile states through the real control tree: the idle
-	# field is the quiet plate, a true lock keeps the painted locked frame,
-	# and a real click on that lock must not arm or dispatch anything.
-	var locked_card := flame_tile.get_theme_stylebox("disabled") as StyleBoxTexture
-	if bunkhouse_tile.disabled or bunkhouse_tile.theme_type_variation != &"CommandTile" \
-			or not flame_tile.disabled or locked_card == null or locked_card.texture == null \
-			or not locked_card.texture.resource_path.ends_with("tile_locked.png"):
-		_fail("command tiles do not present the quiet idle plate and painted lock: bunkhouse=%s disabled=%s flame_disabled=%s lock_plate=%s" % [
-			bunkhouse_tile.theme_type_variation, bunkhouse_tile.disabled,
-			flame_tile.disabled, locked_card])
-		return
-	# The normal-state frame keeps its one test-set focus removed: a ring on an
-	# unrelated control would misread as a command-tile focus state.
-	if SmokeHelpers.capture_enabled():
-		get_viewport().gui_release_focus()
-	var normal_tile_capture := await SmokeHelpers.capture_frame(get_tree(), "command-tiles-normal")
-	if not normal_tile_capture.is_empty():
-		_fail(normal_tile_capture)
-		return
-	# Pointer-hover evidence on the quiet plate: real motion over the still
-	# affordable Depot tile, captured after the frame settles.
-	if SmokeHelpers.capture_enabled():
-		var hover_motion := InputEventMouseMotion.new()
-		hover_motion.position = depot_tile.get_global_rect().get_center()
-		get_tree().root.push_input(hover_motion)
-		await get_tree().process_frame
-		await get_tree().process_frame
-	var hover_tile_capture := await SmokeHelpers.capture_frame(get_tree(), "command-tiles-hover")
-	if not hover_tile_capture.is_empty():
-		_fail(hover_tile_capture)
-		return
-	if not await _arm_defense(crossover_main, bunkhouse_tile, "Bunkhouse"):
-		return
-	# A navigation request for another already-visible City tile must be a
-	# no-op: no Back round trip, no canceled targeting and no focus change.
-	var armed_generation := int(crossover_main.get("_placement_generation"))
-	var armed_focus := get_viewport().gui_get_focus_owner()
-	var same_menu_error = await SmokeHelpers.open_build_menu(get_tree(), depot_tile)
-	if not same_menu_error.is_empty():
-		_fail(same_menu_error)
-		return
-	if str(crossover_main.get("_placement_kind")) != "Bunkhouse" \
-			or int(crossover_main.get("_placement_generation")) != armed_generation \
-			or str(crossover_main.get("_menu")) != "city" \
-			or get_viewport().gui_get_focus_owner() != armed_focus:
-		_fail("a visible same-category navigation request cancelled armed City targeting, changed generation or moved focus")
-		return
-	move_button.grab_focus()
+	# Q arms Attack-move only with soldiers: with a worker it leaves placement alone.
+	_key_tap(KEY_Q)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	if not bunkhouse_tile.button_pressed or wall_tile.button_pressed:
-		_fail("armed Bunkhouse tile lost or shared its placement state after focus moved")
+	if str(crossover_main.get("_placement_kind")) != "Bunkhouse" or str(crossover_main.get("_armed_order")) != "":
+		_fail("Q armed an order a worker cannot take: placement=%s order=%s" % [
+			crossover_main.get("_placement_kind"), crossover_main.get("_armed_order")])
 		return
-	# Focus must read as its own bright ring outside the plate — never as the
-	# armed cyan frame or the quiet hover edge — while the Bunkhouse stays the
-	# one armed tile. HPA-698 fix round: the focused tile is reached with real
-	# keyboard navigation within City, not grab_focus. Nonadjacent Depot is
-	# the unfocused comparison so the four-pixel outside band cannot sample a
-	# neighbouring focus ring (Barracks sits between Depot and CoalFurnace).
-	bunkhouse_tile.grab_focus()
-	await get_tree().process_frame
-	var focus_owner: Control = get_viewport().gui_get_focus_owner()
-	for _step in 4:
-		if focus_owner == coal_furnace_tile:
-			break
-		_key_tap(KEY_RIGHT)
-		await get_tree().process_frame
-		focus_owner = get_viewport().gui_get_focus_owner()
-	var focus_ring := coal_furnace_tile.get_theme_stylebox("focus") as StyleBoxFlat
-	if focus_owner != coal_furnace_tile \
-			or focus_ring == null or focus_ring.draw_center \
-			or focus_ring.border_width_left < 2 \
-			or focus_ring.get_expand_margin(SIDE_LEFT) < 2.0 \
-			or SmokeHelpers.linear_luminance(focus_ring.border_color) < 0.8 \
-			or not bunkhouse_tile.button_pressed or coal_furnace_tile.button_pressed \
-			or str(crossover_main.get("_placement_kind")) != "Bunkhouse":
-		_fail("real keyboard navigation did not reach CoalFurnace with a bright ring while Bunkhouse stayed armed: owner=%s ring=%s placement=%s" % [
-			focus_owner, focus_ring, str(crossover_main.get("_placement_kind"))])
-		return
-	# HPA-698 readability follow-up: the price band stays legible in the armed
-	# and keyboard-focused tile states, not only the normal field.
-	var armed_price := SmokeHelpers.command_price_error(bunkhouse_tile, "armed Bunkhouse")
-	if not armed_price.is_empty():
-		_fail(armed_price)
-		return
-	var focused_price := SmokeHelpers.command_price_error(coal_furnace_tile, "focused CoalFurnace")
-	if not focused_price.is_empty():
-		_fail(focused_price)
-		return
-	# HPA-698 fix round: where a real renderer exists, prove the configured
-	# focus ring is actually painted outside the focused plate while an
-	# unfocused, nonadjacent tile's same outside band stays dark. Headless has
-	# no viewport pixels; the windowed run prints the counts.
-	var rendered_focus := await _rendered_focus_error(coal_furnace_tile, depot_tile,
-		"keyboard-focused CoalFurnace")
-	if not rendered_focus.is_empty():
-		_fail(rendered_focus)
-		return
-	# Opt-in labelled evidence of the real keyboard-navigation focus state.
-	var keyboard_focus_capture := await SmokeHelpers.capture_frame(get_tree(),
-		"command-tiles-keyboard-focus")
-	if not keyboard_focus_capture.is_empty():
-		_fail(keyboard_focus_capture)
-		return
-	# Rendered evidence case: the controller's real long armed hint must keep
-	# its scoped dark edge and fit while it crosses snowy ground above the card.
-	var armed_status := crossover_main.get("command_status") as Label
-	if armed_status == null \
-			or armed_status.text != "Placing Bunkhouse: left-click to place, right-click or Esc to cancel":
-		_fail("armed hint is not the controller's real placement text: %s" % [
-			armed_status.text if armed_status != null else "<missing>"])
-		return
-	var armed_readability := _command_status_readability_error(armed_status, "armed hint")
-	if not armed_readability.is_empty():
-		_fail(armed_readability)
-		return
-	var armed_tile_capture := await SmokeHelpers.capture_frame(get_tree(), "command-tiles-armed")
-	if not armed_tile_capture.is_empty():
-		_fail(armed_tile_capture)
-		return
+	# Recalling a control group keeps the armed card and its placement.
 	_key_tap(KEY_1)
 	await get_tree().process_frame
 	await get_tree().process_frame
 	if str(crossover_main.get("_placement_kind")) != "Bunkhouse" \
-			or not bunkhouse_tile.button_pressed or not _ring(unit_one).visible \
-			or str(crossover_main.get("_menu")) != "city":
-		_fail("real selection transition cleared the armed build tile or its placement")
+			or int(bunkhouse_tile.get("state")) != PictureCard.State.SELECTED \
+			or not _ring(unit_one).visible:
+		_fail("a selection change cleared the armed build card or its placement")
 		return
-	# Back while placement is armed cancels it (ghost and generation bump),
-	# restores the City focus and issues no command; the Wall tile is then
-	# reached through a real Defense click.
-	var tile_transition_revision := int(GrusBridge.command_feedback_revision())
-	var generation_before_back := int(crossover_main.get("_placement_generation"))
-	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	_click(gather_button)
 	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_placement_kind")) != "" \
-			or int(crossover_main.get("_placement_generation")) <= generation_before_back \
-			or (crossover_main.get("_preview_box") as Node3D).visible \
-			or str(crossover_main.get("_menu")) != "root" \
-			or get_viewport().gui_get_focus_owner() != city_button \
-			or int(GrusBridge.command_feedback_revision()) != tile_transition_revision \
-			or command_status.text != "Placement mode cleared":
-		_fail("Back while armed did not clear placement, replace its hint, restore root focus or leave feedback alone: %s" % command_status.text)
-		return
-	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	SmokeHelpers.push_mouse_click(get_tree(), wall_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_placement_kind")) != "Wall" \
-			or not wall_tile.button_pressed or bunkhouse_tile.button_pressed \
-			or int(GrusBridge.command_feedback_revision()) != tile_transition_revision:
-		_fail("build-tile transition left the previous tile lit or dispatched a command")
-		return
-	SmokeHelpers.push_mouse_click(get_tree(), order_buttons["CancelButton"].get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(crossover_main.get("_placement_kind")) != "" or wall_tile.button_pressed \
-			or bunkhouse_tile.button_pressed or command_status.text != "Placement canceled" \
-			or int(GrusBridge.command_feedback_revision()) != tile_transition_revision \
-			or str(crossover_main.get("_menu")) != "defense" \
-			or not back_button.is_visible_in_tree():
-		_fail("Cancel left an armed build tile lit, dispatched a command or closed the submenu")
-		return
-
-	# HPA-698 targeting modes are mutually exclusive. A build tile and an
-	# armed order may not coexist, in either entry order, and keyboard Q must
-	# leave placement before arming Attack-move. The next right-click must
-	# execute the modal order rather than merely canceling placement.
-	if not _ring(shift_target).visible:
-		_fail("the selected second worker is not selected before the placement/order crossover probes")
-		return
-	var crossover_menu_error = await SmokeHelpers.open_build_menu(get_tree(), bunkhouse_tile)
-	if not crossover_menu_error.is_empty():
-		_fail(crossover_menu_error)
-		return
-	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	if str(crossover_main.get("_placement_kind")) != "Bunkhouse" or str(crossover_main.get("_armed_order")) != "":
-		_fail("build tile did not enter placement exclusively: placement=%s order=%s" % [
-			crossover_main.get("_placement_kind"), crossover_main.get("_armed_order")])
-		return
-	SmokeHelpers.push_mouse_click(get_tree(), move_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	if str(crossover_main.get("_placement_kind")) != "" or str(crossover_main.get("_armed_order")) != "move":
-		_fail("Move after Build left both targeting modes active: placement=%s order=%s" % [
+	if str(crossover_main.get("_placement_kind")) != "" or str(crossover_main.get("_armed_order")) != "gather":
+		_fail("Gather after Build left both targeting modes active: placement=%s order=%s" % [
 			crossover_main.get("_placement_kind"), crossover_main.get("_armed_order")])
 		return
 	var crossover_revision := int(GrusBridge.command_feedback_revision())
-	SmokeHelpers.push_mouse_click(get_tree(), camera.unproject_position(stop_target), MOUSE_BUTTON_RIGHT)
-	if str(command_status.text) != "Move command queued" \
-			or str(crossover_main.get("_placement_kind")) != "" \
-			or str(crossover_main.get("_armed_order")) != "":
-		_fail("Build→Move right-click canceled placement instead of executing Move: %s" % command_status.text)
+	_click_at(fallback_resource, MOUSE_BUTTON_RIGHT)
+	if str(crossover_main.get("_placement_kind")) != "" or str(crossover_main.get("_armed_order")) != "":
+		_fail("Build then Gather right-click did not consume the order")
 		return
 	if not await _wait_until(_accepted_since.bind(crossover_revision), 10.0,
-			"Build→Move crossover was not accepted by the sim"):
+			"Build then Gather crossover was not accepted by the sim"):
 		return
-	# Reverse: arming Move first, then entering placement must clear the order.
-	SmokeHelpers.push_mouse_click(get_tree(), move_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	# Reverse: arming Gather first, then entering placement must clear the order,
+	# and a right-click then only cancels the placement.
+	_click(gather_button)
 	await get_tree().process_frame
-	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	_click(bunkhouse_tile)
 	await get_tree().process_frame
 	if str(crossover_main.get("_placement_kind")) != "Bunkhouse" or str(crossover_main.get("_armed_order")) != "":
-		_fail("Build after Move left a latent armed order: placement=%s order=%s" % [
+		_fail("Build after Gather left a latent armed order: placement=%s order=%s" % [
 			crossover_main.get("_placement_kind"), crossover_main.get("_armed_order")])
 		return
 	var placement_cancel_revision := int(GrusBridge.command_feedback_revision())
-	command_status.text = "<placement right-click>"
-	SmokeHelpers.push_mouse_click(get_tree(), camera.unproject_position(stop_target), MOUSE_BUTTON_RIGHT)
-	if str(command_status.text) != "<placement right-click>" \
-			or str(crossover_main.get("_placement_kind")) != "" \
+	_click_at(camera.unproject_position(stop_target), MOUSE_BUTTON_RIGHT)
+	if not await _wait_sim_drain(int(GrusBridge.sim_tick()), "the cancelling right-click never drained"):
+		return
+	if str(crossover_main.get("_placement_kind")) != "" \
 			or str(crossover_main.get("_armed_order")) != "" \
 			or int(GrusBridge.command_feedback_revision()) != placement_cancel_revision:
 		_fail("placement right-click dispatched a latent order or changed feedback")
 		return
-	# Keyboard Q while placement is active must cancel placement first.
-	SmokeHelpers.push_mouse_click(get_tree(), bunkhouse_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	_key_tap(KEY_Q)
-	await get_tree().process_frame
-	if str(crossover_main.get("_placement_kind")) != "" or str(crossover_main.get("_armed_order")) != "attack_move":
-		_fail("keyboard Q did not leave placement before arming attack-move: placement=%s order=%s" % [
-			crossover_main.get("_placement_kind"), crossover_main.get("_armed_order")])
-		return
-	var crossover_attack_revision := int(GrusBridge.command_feedback_revision())
-	SmokeHelpers.push_mouse_click(get_tree(), camera.unproject_position(target), MOUSE_BUTTON_RIGHT)
-	if str(command_status.text) != "Attack-move queued" \
-			or str(crossover_main.get("_armed_order")) != "":
-		_fail("Q armed attack-move did not win the placement crossover: %s" % command_status.text)
-		return
-	# The worker is a non-combatant, so the authoritative outcome of this
-	# intentional Attack-move is the typed NotCombatant reject — still a
-	# legitimate command that advances the feedback revision. Settle that
-	# verdict before the panel-leak probes capture their own baseline,
-	# otherwise a fixed tick during either panel check looks exactly like UI
-	# leakage. (An accepted unit attack-move is covered by the Guard journey in
-	# combat_lifecycle_smoke_test.)
-	if not await _wait_until(func():
-			return int(GrusBridge.command_feedback_revision()) > crossover_attack_revision \
-				and int(GrusBridge.last_reject_code()) == REJECT_NOT_COMBATANT \
-				and str(GrusBridge.command_feedback()).contains("that unit can't fight"),
-			10.0, "Q armed attack-move crossover feedback did not settle"):
+	_key_tap(KEY_E)
+	if not await _wait_until(_unit_idle.bind(shift_target), 10.0, "the crossover worker never settled"):
 		return
 
-	# The obsolete InputShield rectangle is gone: the full-width top bar's own
-	# STOP panel is the shield, and clicking its empty face must never select a
-	# world object or queue a command.
-	if get_node_or_null("Main/HUD/InputShield") != null:
-		_fail("obsolete HUD InputShield still exists beside the full-width top bar")
-		return
-	var top_bar := get_node_or_null("Main/HUD/EconomyPanel") as Control
-	if top_bar == null or not top_bar.is_visible_in_tree() \
-			or not is_equal_approx(top_bar.get_global_rect().size.x, viewport_size.x):
-		_fail("HUD top bar is missing or not the full-width STOP surface")
-		return
+	# Clicks on the HUD's pictures never reach the world.
 	var feedback_before_ui := int(GrusBridge.command_feedback_revision())
-	_mouse_click(top_bar.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	if not _ring(shift_target).visible or int(GrusBridge.command_feedback_revision()) != feedback_before_ui:
-		_fail("top-bar click leaked into world controls")
+	for surface_path in ["TopBar/Food", "TopBar/Research/ResearchGauge", "BottomBar/Selection/Portrait0"]:
+		var surface := get_node("Main/HUD/%s" % surface_path) as Control
+		for button in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT]:
+			_click_at(surface.get_global_rect().get_center(), button)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if not surface.is_visible_in_tree() or not _ring(shift_target).visible:
+			_fail("a click on %s leaked into world selection" % surface_path)
+			return
+	if not await _wait_sim_drain(int(GrusBridge.sim_tick()), "the HUD clicks never drained"):
+		return
+	if int(GrusBridge.command_feedback_revision()) != feedback_before_ui:
+		_fail("a HUD picture click leaked a command into the world")
 		return
 
-	# ResearchPanel shares the upper band with the full-width top bar; its
-	# STOP filter must likewise keep panel clicks from clearing selection or
-	# queuing orders.
-	var research_panel_leak := get_node_or_null("Main/HUD/ResearchPanel") as Panel
-	if research_panel_leak == null:
-		_fail("research HUD panel is missing")
+	# Opening the underground cancels placement and an armed order.
+	var drawer := get_node("Main/HUD/Underground") as Control
+	for targeting: Button in [bunkhouse_tile, gather_button]:
+		_click(targeting)
+		await get_tree().process_frame
+		if str(crossover_main.get("_placement_kind")) == "" and str(crossover_main.get("_armed_order")) == "":
+			_fail("%s did not start targeting before the underground probe" % targeting.name)
+			return
+		if not await _press_until(KEY_TAB, func(): return drawer.visible, "Tab did not open the underground"):
+			return
+		if str(crossover_main.get("_placement_kind")) != "" or str(crossover_main.get("_armed_order")) != "" \
+				or (crossover_main.get("_preview_box") as Node3D).visible:
+			_fail("opening the underground kept placement or an armed order")
+			return
+		if not await _press_until(KEY_TAB, func(): return not drawer.visible, "Tab did not return to the city"):
+			return
+	if int(GrusBridge.command_feedback_revision()) != feedback_before_ui:
+		_fail("the underground round trip issued a command")
 		return
-	_mouse_click(research_panel_leak.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	if not _ring(shift_target).visible or int(GrusBridge.command_feedback_revision()) != feedback_before_ui:
-		_fail("research panel click leaked into world controls")
-		return
-
 	# A genuinely blocked destination: a bridge-reported ruin cell whose
 	# center projects to open, HUD-free, entity-free world — real impassable
 	# terrain, never the friendly Research Center. The helper picks and
@@ -10086,7 +7080,7 @@ func _run() -> void:
 	# on the settled status rather than a fixed frame count that slow
 	# windowed rendering can burn inside one rendered frame.
 	if not await _wait_until(func():
-			return command_status.text.to_lower().contains("unreachable"),
+			return _toast().to_lower().contains("unreachable"),
 			10.0, "blocked destination did not surface unreachable feedback"):
 		return
 
@@ -10202,12 +7196,10 @@ func _run() -> void:
 		return
 	var main := get_node("Main") as Node3D
 	var minimap := get_node("Main/HUD/Minimap") as Control
-	# Mockup framing: the interactive map fills a readable 4:3 frame at the
-	# bottom left; its normalized click mapping keeps one cell per pixel
-	# semantic (see _minimap_click_point and minimap.gd).
-	if minimap.size.x < 180.0 or minimap.size.y < 135.0 \
-			or absf(minimap.size.x / minimap.size.y - 4.0 / 3.0) > 0.01:
-		_fail("minimap is not the readable 4:3 framed map: %s" % minimap.size)
+	# The map stays readable; clicks go through its normalized mapping (see
+	# _minimap_click_point and minimap.gd).
+	if minimap.size.x < 180.0 or minimap.size.y < 135.0:
+		_fail("minimap is too small to read: %s" % minimap.size)
 		return
 	# The framed control says nothing about the fog bitmap underneath it:
 	# the image must be exactly the live layout's W×H pixels.
@@ -10958,23 +7950,43 @@ func _run() -> void:
 		_fail("defense placement smoke could not select Worker 1")
 		return
 	var building_catalogue: Dictionary = GrusBridge.catalogue_snapshot().get("buildings", {})
+	var build_cards: Dictionary = _tray().get("build_cards")
+	var wall_tile: Button = build_cards["Wall"]
+	var turret_card: Button = build_cards["GunTurret"]
+	var menu_error := await SmokeHelpers.open_build_menu(get_tree(), turret_card)
+	if not menu_error.is_empty():
+		_fail(menu_error)
+		return
 	for listed_kind in ["Wall", "Gate", "GunTurret"]:
 		var entry: Dictionary = building_catalogue.get(listed_kind, {})
-		var catalogue_button := get_node("Main/HUD/CommandPanel/BuildGrid/%sButton" % listed_kind) as Button
-		if entry.is_empty() or catalogue_button == null:
-			_fail("%s build button/catalogue entry is missing" % listed_kind)
+		var amounts: PackedInt32Array = (build_cards[listed_kind] as Button).get("_amounts")
+		if entry.is_empty() or amounts[HudHelpers.CURRENCIES.find("scrap")] != int(entry.get("scrap", 0)):
+			_fail("%s card does not carry its catalogue price: %s %s" % [listed_kind, amounts, entry])
 			return
-		if not catalogue_button.tooltip_text.contains("Build:") \
-				or not catalogue_button.tooltip_text.contains(str(int(entry.get("scrap", 0)))):
-			_fail("%s build button does not display its catalogue cost/time: %s" % [listed_kind, catalogue_button.tooltip_text])
-			return
+	# Hovering the turret names it and shows its numbers.
+	var card_hover := InputEventMouseMotion.new()
+	card_hover.position = turret_card.get_global_rect().get_center()
+	get_tree().root.push_input(card_hover)
+	var hover_card := get_node("Main/HUD/CityHud/HoverCard") as Control
+	if not await _wait_until(func():
+			return hover_card.is_visible_in_tree() and str(hover_card.get("kind")) == "GunTurret",
+			5.0, "hovering the Gun Turret card showed no hover card"):
+		return
+	var turret: Dictionary = building_catalogue.get("GunTurret", {})
+	var turret_stats: Dictionary = hover_card.get("stats")
+	if str(hover_card.get_node("Title").get("text")) != "Gun Turret" \
+			or turret_card.tooltip_text != "Gun Turret" \
+			or str(turret_stats.get("range", "")) != str(int(turret.get("range", -1))) \
+			or str(turret_stats.get("health", "")) != str(int(turret.get("max_health", -1))):
+		_fail("turret hover card does not show its name and numbers: %s %s" % [turret_card.tooltip_text, turret_stats])
+		return
 
 	# Queue an ordinary building, then choose another City build mode before
 	# the authoritative result arrives. The older acceptance must not replace
-	# the player's newer mode or its status text. Both tiles are in City, so no
-	# hidden cross-category click and no frame yield between the world click
-	# and the replacement tile click.
-	var bunkhouse_button := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
+	# the player's newer mode. Both cards are on the City tab, so no hidden
+	# cross-tab click and no frame yield between the world click and the
+	# replacement card click.
+	var bunkhouse_button: Button = build_cards["Bunkhouse"]
 	if not await _arm_defense(main, bunkhouse_button, "Bunkhouse"):
 		return
 	var stale_anchor := _defense_placement_anchor(1, "Bunkhouse")
@@ -10988,10 +8000,8 @@ func _run() -> void:
 	if str(main.get("_placement_kind")) != "Bunkhouse":
 		_fail("ordinary placement cancelled before its authoritative response")
 		return
-	var depot_button := get_node("Main/HUD/CommandPanel/BuildGrid/DepotButton") as Button
-	SmokeHelpers.push_mouse_click(get_tree(), depot_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	var depot_selection_status := command_status.text
-	if str(main.get("_placement_kind")) != "Depot" or not depot_selection_status.begins_with("Placing Depot"):
+	_click(build_cards["Depot"])
+	if str(main.get("_placement_kind")) != "Depot":
 		_fail("the newer Depot selection did not replace the pending Bunkhouse placement")
 		return
 	if not await _wait_until(
@@ -10999,7 +8009,7 @@ func _run() -> void:
 				and main.get("_pending_placement_requests").is_empty(),
 			10.0, "queued Bunkhouse was not authoritatively accepted"):
 		return
-	if str(main.get("_placement_kind")) != "Depot" or command_status.text != depot_selection_status:
+	if str(main.get("_placement_kind")) != "Depot" or _toast() != "":
 		_fail("the old Bunkhouse acceptance overrode the newer Depot selection")
 		return
 
@@ -11025,12 +8035,11 @@ func _run() -> void:
 			10.0, "ordinary Bunkhouse placement did not cancel after authoritative acceptance"):
 		return
 
-	# Back while an authoritative placement result is still pending: Back must
-	# bump the request generation and clear the ghost at once, the old
-	# acceptance must not rearm or overwrite the newer Wall mode reached
-	# through real category/tile clicks, and the accepted site must persist.
-	# A Wall keeps the pending site cheap so the later one-turret stock probe
-	# still starts with the stock it expects.
+	# Esc while an authoritative placement result is still pending: it must bump
+	# the request generation and clear the ghost at once, the old acceptance
+	# must not rearm or overwrite the newer Wall mode picked from the cards, and
+	# the accepted site must persist. A Wall keeps the pending site cheap so the
+	# later one-turret stock probe still starts with the stock it expects.
 	if not await _arm_defense(main, wall_tile, "Wall"):
 		return
 	var pending_anchor := _defense_placement_anchor(1, "Wall")
@@ -11057,45 +8066,39 @@ func _run() -> void:
 	var back_revision := int(GrusBridge.command_feedback_revision())
 	# No frame yield between the queued world click and the newer Wall mode:
 	# the authoritative result is still pending when Wall arms.
-	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
+	var cancel_key := InputEventKey.new()
+	cancel_key.keycode = KEY_ESCAPE
+	cancel_key.pressed = true
+	get_tree().root.push_input(cancel_key)
 	if str(main.get("_placement_kind")) != "" \
 			or int(main.get("_placement_generation")) <= pending_generation \
 			or (main.get("_preview_box") as Node3D).visible:
-		_fail("Back did not immediately bump the generation and clear the ghost")
+		_fail("Esc did not immediately bump the generation and clear the ghost")
 		return
-	if str(main.get("_menu")) != "root" or get_viewport().gui_get_focus_owner() != defense_button:
-		_fail("Back from the pending placement did not restore root and Defense focus")
-		return
-	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	SmokeHelpers.push_mouse_click(get_tree(), wall_tile.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
 	if str(main.get("_placement_kind")) != "Wall" \
 			or (main.get("_pending_placement_requests") as Array).is_empty() \
 			or int(GrusBridge.command_feedback_revision()) != back_revision:
-		_fail("the newer Wall mode did not take over while the old placement result was pending: menu=%s placement=%s pending=%d revision=%d->%d" % [
-			main.get("_menu"), main.get("_placement_kind"),
+		_fail("the newer Wall mode did not take over while the old placement result was pending: placement=%s pending=%d revision=%d->%d" % [
+			main.get("_placement_kind"),
 			(main.get("_pending_placement_requests") as Array).size(),
 			back_revision, int(GrusBridge.command_feedback_revision())])
-		return
-	var wall_status := command_status.text
-	if not wall_status.begins_with("Placing Wall") \
-			or str(main.get("_menu")) != "defense" or not back_button.is_visible_in_tree():
-		_fail("Back-pending navigation did not land on Defense with Wall armed: %s" % wall_status)
 		return
 	if not await _wait_until(
 			func(): return get_tree().get_nodes_in_group("building_views").size() == buildings_before_pending + 1 \
 				and main.get("_pending_placement_requests").is_empty(),
 			10.0, "the old Wall placement was not authoritatively accepted"):
 		return
-	if str(main.get("_placement_kind")) != "Wall" or not wall_tile.button_pressed \
-			or command_status.text != wall_status or str(main.get("_menu")) != "defense" \
+	if str(main.get("_placement_kind")) != "Wall" or int(wall_tile.get("state")) != PictureCard.State.SELECTED \
+			or _toast() != "" or _tray().call("showing") != "defense" \
 			or get_tree().get_nodes_in_group("building_views").size() != buildings_before_pending + 1:
-		_fail("the old Wall acceptance rearmed, overwrote Wall or dropped the accepted site: placement=%s status=%s" % [
-			main.get("_placement_kind"), command_status.text])
+		_fail("the old Wall acceptance rearmed, overwrote Wall or dropped the accepted site: placement=%s toast=%s" % [
+			main.get("_placement_kind"), _toast()])
 		return
 
 	var ids_before_defense_placements := SmokeHelpers.building_ids(get_tree())
 	for defense_kind in ["Wall", "Gate"]:
-		var build_button := get_node("Main/HUD/CommandPanel/BuildGrid/%sButton" % defense_kind) as Button
+		var build_button: Button = build_cards[defense_kind]
 		if not await _arm_defense(main, build_button, defense_kind):
 			return
 		for _placement in range(2):
@@ -11110,7 +8113,6 @@ func _run() -> void:
 			if cancel_anchor.x < 0:
 				_fail("could not find open ground for the right-click cancellation probe")
 				return
-			var status_before_right_click := command_status.text
 			var revision_before_right_click := int(GrusBridge.command_feedback_revision())
 			SmokeHelpers.push_mouse_click(get_tree(),
 				camera.unproject_position(Vector3(cancel_anchor.x + 0.25, 0.0, cancel_anchor.y + 0.25)),
@@ -11119,10 +8121,8 @@ func _run() -> void:
 				await get_tree().physics_frame
 			if str(main.get("_placement_kind")) != "" \
 					or int(GrusBridge.command_feedback_revision()) != revision_before_right_click \
-					or command_status.text != status_before_right_click \
-					or str(main.get("_menu")) != "defense" \
-					or not back_button.is_visible_in_tree():
-				_fail("right-click while placing did not cancel without a contextual command or closed the submenu")
+					or _toast() != "" or _tray().call("showing") != "defense":
+				_fail("right-click while placing did not cancel without a contextual command or left the Defense tab")
 				return
 
 	# HPA-291/HPA-697: an unfinished building renders the shared painted
@@ -11158,16 +8158,13 @@ func _run() -> void:
 
 	# Ghost clarity: arming a Gun Turret shows its painted sprite and the
 	# catalogue range ring immediately; the footprint tint answers validity
-	# (green valid, red blocked) and Esc hides the whole ghost.
-	var gun_turret_button := get_node("Main/HUD/CommandPanel/BuildGrid/GunTurretButton") as Button
-	if not await _arm_defense(main, gun_turret_button, "GunTurret"):
+	# (cyan valid, red blocked) and Esc hides the whole ghost.
+	if not await _arm_defense(main, turret_card, "GunTurret"):
 		return
 	var ghost_root := get_node("Main/PlacementPreview") as Node3D
 	var ghost_footprint := get_node("Main/PlacementPreview/Footprint") as MeshInstance3D
 	var ghost_sprite := get_node("Main/PlacementPreview/Body/Sprite") as Sprite3D
 	var ghost_ring := get_node("Main/PlacementPreview/Body/RangeRing") as MeshInstance3D
-	var ghost_range_label := get_node("Main/PlacementPreview/Body/RangeLabel") as Label3D
-	var ghost_range_chip := get_node("Main/PlacementPreview/Body/RangeChip") as Sprite3D
 	if not ghost_root.visible or not ghost_footprint.visible:
 		_fail("arming Gun Turret did not show the placement ghost immediately")
 		return
@@ -11199,7 +8196,7 @@ func _run() -> void:
 	if not bool(valid_ghost_preview.get("valid", false)) \
 			or not ghost_footprint.visible or ghost_material == null \
 			or not (ghost_material.albedo_color.g > 0.7 and ghost_material.albedo_color.r < 0.5):
-		_fail("valid GunTurret ghost is not the green footprint: %s" % [
+		_fail("valid GunTurret ghost is not the cyan footprint: %s" % [
 			ghost_material.albedo_color if ghost_material != null else null])
 		return
 	if not is_equal_approx(ghost_footprint.position.y, 0.02):
@@ -11277,31 +8274,17 @@ func _run() -> void:
 			or absf(axial_distance - expected_range) > 0.001 \
 			or absf(diagonal_distance - expected_range) > 0.001 \
 			or ring_thickness <= 0.0 or ring_thickness > 0.06 or ring_dashes < 60.0 \
-			or ring_color.g <= ring_color.r + 0.2 or ring_color.g <= ring_color.b + 0.2 \
 			or ring_color.a < 0.5 \
-			or not ghost_ring.visible \
-			or not ghost_range_label.visible or ghost_range_label.text != "Range 8" \
-			or not ghost_range_chip.is_visible_in_tree() or ghost_range_chip.texture == null \
-			or not ghost_range_chip.billboard or not ghost_range_chip.no_depth_test \
-			or not ghost_range_label.billboard or not ghost_range_label.no_depth_test \
-			or ghost_range_chip.render_priority >= ghost_range_label.render_priority \
-			or ghost_range_label.position.distance_to(ghost_range_chip.position) > 0.01:
-		_fail("ghost range ring is not the fine green footprint-distance ring with a Range 8 chip: half=%s/%s quad=%s/%s range=%f axial=%f diagonal=%f thickness=%f dashes=%f color=%s label=%s chip=%s priority=%d/%d" % [
+			or not ghost_ring.visible:
+		_fail("ghost range ring is not the fine footprint-distance ring: half=%s/%s quad=%s/%s range=%f axial=%f diagonal=%f thickness=%f dashes=%f color=%s" % [
 			ring_footprint_half, expected_footprint_half, ring_quad_half, ring_mesh_quad_half,
 			ring_shader_range, axial_distance, diagonal_distance, ring_thickness, ring_dashes,
-			ring_color, ghost_range_label.text, ghost_range_chip.texture != null,
-			ghost_range_chip.render_priority, ghost_range_label.render_priority])
+			ring_color])
 		return
 	if ghost_material.render_priority <= 0 or ghost_sprite.render_priority <= 0 \
 			or ring_material.render_priority <= 0:
 		_fail("placement ghost does not sort above fog: footprint=%d sprite=%d ring=%d" % [
 			ghost_material.render_priority, ghost_sprite.render_priority, ring_material.render_priority])
-		return
-	var ghost_sprite_rect := _node_projected_rect(camera, ghost_sprite)
-	var ghost_chip_rect := _billboard_sprite_screen_rect(camera, ghost_range_chip)
-	if not ghost_sprite_rect.has_area() or not ghost_chip_rect.has_area() \
-			or ghost_chip_rect.intersects(ghost_sprite_rect):
-		_fail("Range chip %s covers the ghost sprite %s" % [ghost_chip_rect, ghost_sprite_rect])
 		return
 	var ghost_blocked_cell := Vector2i(-1, -1)
 	var ghost_blocked_screen := Vector2.ZERO
@@ -11360,7 +8343,7 @@ func _run() -> void:
 	# turret for another worker, then submit the visible-button placement before
 	# the next fixed tick. The first spend makes the second command fail with
 	# InsufficientResources, and the rejected ordinary mode must stay armed.
-	if not await _arm_defense(main, gun_turret_button, "GunTurret"):
+	if not await _arm_defense(main, turret_card, "GunTurret"):
 		return
 	var turret_cost := int(building_catalogue.get("GunTurret", {}).get("scrap", 0))
 	var current_scrap := int(GrusBridge.economy_snapshot().get("scrap", 0))
@@ -11397,120 +8380,33 @@ func _run() -> void:
 		return
 	if not await _wait_until(
 			func(): return get_tree().get_nodes_in_group("building_views").size() == buildings_before_delayed_reject + 1 \
-				and main.get("_pending_placement_requests").is_empty() \
-				and command_status.text == "Can't build there: not enough resources",
+				and main.get("_pending_placement_requests").is_empty() and _toast() != "",
 			10.0, "preview-valid GunTurret placement was not retained after authoritative resource rejection"):
 		return
 	if str(main.get("_placement_kind")) != "GunTurret":
 		_fail("authoritative placement rejection cancelled the ordinary GunTurret mode")
 		return
+	# The refusal pictures what is missing: scrap icon and the amount.
+	var missing := "−%d" % (turret_cost - int(GrusBridge.economy_snapshot().get("scrap", 0)))
+	var refusal := get_node("Main/HUD/RefusalToast/Chips")
+	if int(GrusBridge.last_reject_code()) != 8 or _toast() != missing \
+			or refusal.get_child_count() != 1 or refusal.get_child(0).get("icon") == null:
+		_fail("unaffordable build did not show the missing scrap as a picture chip: toast=%s want=%s" % [_toast(), missing])
+		return
+	# The ghost over the same spot says the same beside its cross.
+	var short_motion := InputEventMouseMotion.new()
+	short_motion.position = camera.unproject_position(
+		Vector3(rejected_anchor.x + 0.25, 0.0, rejected_anchor.y + 0.25))
+	get_tree().root.push_input(short_motion)
+	var ghost_reason := get_node("Main/HUD/CityHud/PlacementHint/GhostReason")
+	if not await _wait_until(func():
+			return (get_node("Main/HUD/CityHud/PlacementHint/GhostCross") as Control).is_visible_in_tree() \
+				and ghost_reason.get_child_count() == 1 \
+				and str(ghost_reason.get_child(0).get("text")) == missing,
+			5.0, "the unaffordable ghost did not picture the missing amount"):
+		return
 
-	var phase_before_escape := str(GrusBridge.session_snapshot().get("phase", ""))
-	var status_before_escape := command_status.text
-	var revision_before_escape := int(GrusBridge.command_feedback_revision())
-	if str(main.get("_placement_kind")) != "GunTurret" \
-			or str(main.get("_menu")) != "defense" or not back_button.is_visible_in_tree():
-		_fail("Esc chain does not start in Defense with GunTurret armed")
-		return
-	gun_turret_button.grab_focus()
-	await get_tree().process_frame
-	_key_tap(KEY_ESCAPE)
-	# The Esc key flushes with the next process frame, so wait on the
-	# placement mode clearing rather than a fixed physics-frame count that
-	# slow windowed rendering can burn before the flush.
-	if not await _wait_until(func():
-			return str(main.get("_placement_kind")) == "",
-			10.0, "Esc did not cancel GunTurret placement"):
-		return
-	for _frame in range(3):
-		await get_tree().physics_frame
-	if str(main.get("_placement_kind")) != "" \
-			or phase_before_escape != "Playing" \
-			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing" \
-			or str(main.get("_menu")) != "defense" or not back_button.is_visible_in_tree() \
-			or not (get_node("Main/HUD/PauseButton") as Button).visible \
-			or (get_node("Main/HUD/SessionPanel") as Control).visible \
-			or int(GrusBridge.command_feedback_revision()) != revision_before_escape \
-			or command_status.text != status_before_escape:
-		_fail("Esc did not clear placement while keeping the Defense submenu and Playing phase")
-		return
-	# A held-key echo must not peel a second layer.
-	var echo := InputEventKey.new()
-	echo.keycode = KEY_ESCAPE
-	echo.pressed = true
-	echo.echo = true
-	Input.parse_input_event(echo)
-	for _frame in range(4):
-		await get_tree().physics_frame
-	if str(main.get("_menu")) != "defense" \
-			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing" \
-			or str(main.get("_placement_kind")) != "" or str(main.get("_armed_order")) != "":
-		_fail("Esc echo peeled an extra layer of the cancel/submenu/pause chain")
-		return
-	# The next press independently clears an armed order and keeps the menu.
-	SmokeHelpers.push_mouse_click(get_tree(), move_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	if str(main.get("_armed_order")) != "move" or str(main.get("_menu")) != "defense":
-		_fail("Move order did not arm inside the open Defense submenu")
-		return
-	# Back is UI-only: it returns to root and leaves the visible armed order
-	# alone; re-entering Defense preserves it until Esc consumes it.
-	SmokeHelpers.push_mouse_click(get_tree(), back_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_menu")) != "root" or str(main.get("_armed_order")) != "move" \
-			or str(main.get("_placement_kind")) != "" \
-			or get_viewport().gui_get_focus_owner() != defense_button \
-			or command_status.text != "Move: right-click a ground target":
-		_fail("Back cleared the armed order, changed its hint, or only left the submenu: %s" % command_status.text)
-		return
-	SmokeHelpers.push_mouse_click(get_tree(), defense_button.get_global_rect().get_center(), MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	await get_tree().process_frame
-	if str(main.get("_menu")) != "defense" or str(main.get("_armed_order")) != "move" \
-			or get_viewport().gui_get_focus_owner() != back_button:
-		_fail("re-entering Defense lost the still-armed order or Back focus")
-		return
-	_key_tap(KEY_ESCAPE)
-	if not await _wait_until(func(): return str(main.get("_armed_order")) == "",
-			10.0, "Esc did not clear the armed order"):
-		return
-	for _frame in range(3):
-		await get_tree().physics_frame
-	if str(main.get("_placement_kind")) != "" or str(main.get("_menu")) != "defense" \
-			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("disarming the order also closed the submenu or paused")
-		return
-	# The next press closes the submenu back to root; one more pauses; the
-	# Paused Esc resumes through the existing cancel/resume branch.
-	_key_tap(KEY_ESCAPE)
-	if not await _wait_until(func(): return str(main.get("_menu")) == "root",
-			10.0, "Esc did not close the Defense submenu"):
-		return
-	for _frame in range(3):
-		await get_tree().physics_frame
-	if str(GrusBridge.session_snapshot().get("phase", "")) != "Playing" \
-			or not root_row.is_visible_in_tree() or build_grid.is_visible_in_tree() \
-			or back_button.is_visible_in_tree() \
-			or get_viewport().gui_get_focus_owner() != defense_button:
-		_fail("closing the submenu did not restore root, Playing and the Defense focus")
-		return
-	_key_tap(KEY_ESCAPE)
-	if not await _wait_until(func():
-			return str(GrusBridge.session_snapshot().get("phase", "")) == "Paused",
-			10.0, "Esc did not pause after the submenu closed"):
-		return
-	if str(main.get("_menu")) != "root" or not root_row.is_visible_in_tree():
-		_fail("Paused did not preserve the root build menu")
-		return
-	_key_tap(KEY_ESCAPE)
-	if not await _wait_until(func():
-			return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
-			10.0, "Paused Esc did not resume"):
-		return
-	if str(main.get("_menu")) != "root" or str(main.get("_placement_kind")) != "" \
-			or str(main.get("_armed_order")) != "":
-		_fail("resume did not preserve the root menu and clear targeting")
+	if not await _run_escape_chain(main):
 		return
 
 	# Static research catalogue: the panel's own target, the serialized
@@ -11529,64 +8425,18 @@ func _run() -> void:
 	if wave_growth_points != 26250:
 		_fail("catalogue wave_growth_points is not the Rust wave-boost milestone: %s" % [research_catalogue])
 		return
-	if not analyze_button.text.contains(str(int(analyze_cost.get("crystals", -1)))) \
-			or not analyze_button.text.contains(str(analyze_gain)):
-		_fail("Analyze button does not render the catalogue cost/gain: %s" % [analyze_button.text])
+	if str(research_track.get("price").get("text")) != str(int(analyze_cost.get("crystals", -1))):
+		_fail("Analyze price chip does not show the catalogue cost: %s" % research_track.get("price").get("text"))
 		return
-
-	# BuildGrid is one HBox; scene metadata owns the exact City/Defense
-	# memberships and order, and root hides the whole grid. The two advanced
-	# towers keep their catalogue unlock thresholds; every other kind binds
-	# zero.
-	var hbox_build_grid := get_node("Main/HUD/CommandPanel/BuildGrid") as HBoxContainer
-	if hbox_build_grid == null or hbox_build_grid.get_child_count() != 9:
-		_fail("BuildGrid is not the nine-tile HBox")
-		return
-	var city_members: Array[String] = []
-	var defense_members: Array[String] = []
-	for node in hbox_build_grid.get_children():
-		var member_button := node as Button
-		if member_button == null:
-			_fail("BuildGrid contains a non-Button child %s" % node.name)
-			return
-		var member := str(member_button.get_meta("kind", ""))
-		match str(member_button.get_meta("category", "")):
-			"city":
-				city_members.append(member)
-			"defense":
-				defense_members.append(member)
-			_:
-				_fail("%s has no city/defense scene category" % member_button.name)
-				return
-	if city_members != ["Bunkhouse", "Depot", "Barracks", "CoalFurnace"] \
-			or defense_members != ["Wall", "Gate", "GunTurret", "FlameTower", "CrystalLance"]:
-		_fail("BuildGrid categories are not the authored memberships: city=%s defense=%s" % [
-			city_members, defense_members])
-		return
-	var menu_root := get_node("Main/HUD/CommandPanel/RootRow") as Container
-	var menu_back := get_node("Main/HUD/CommandPanel/BackButton") as Button
-	if str(main.get("_menu")) != "root" or not menu_root.is_visible_in_tree() \
-			or hbox_build_grid.is_visible_in_tree() or menu_back.is_visible_in_tree() \
-			or not hbox_build_grid.get_global_rect().size.is_equal_approx(Vector2(454.0, 72.0)) \
-			or not is_equal_approx(hbox_build_grid.get_global_rect().position.y,
-				menu_back.get_global_rect().position.y):
-		_fail("root build menu is not the hidden 454 px grid beside Back")
-		return
-	for node in hbox_build_grid.get_children():
-		if (node as Button).is_visible_in_tree():
-			_fail("%s is visible on the root build row" % node.name)
-			return
+	# The two advanced towers keep their catalogue unlock thresholds and show
+	# them as a percent of the victory target.
 	for tower_kind in ["FlameTower", "CrystalLance"]:
-		var tower_button := get_node("Main/HUD/CommandPanel/BuildGrid/%sButton" % tower_kind) as Button
 		var tower_entry: Dictionary = building_catalogue.get(tower_kind, {})
 		var unlock := int(tower_entry.get("unlock_points", 0))
-		if tower_button == null or tower_entry.is_empty() \
-				or unlock <= 0 or unlock >= target_points:
-			_fail("%s button/catalogue unlock metadata is missing or malformed: %s" % [tower_kind, tower_entry])
-			return
-		if int(tower_button.get_meta("unlock_points", -1)) != unlock \
-				or not tower_button.tooltip_text.contains(str(unlock)):
-			_fail("%s button does not present its catalogue unlock threshold: meta=%s tooltip=%s" % [tower_kind, tower_button.get_meta("unlock_points", "?"), tower_button.tooltip_text])
+		var badge := str((build_cards[tower_kind] as Button).get("badge_text"))
+		if tower_entry.is_empty() or unlock <= 0 or unlock >= target_points \
+				or badge != "%d%%" % roundi(unlock * 100.0 / target_points):
+			_fail("%s card does not present its catalogue unlock threshold: badge=%s entry=%s" % [tower_kind, badge, tower_entry])
 			return
 	if int(building_catalogue.get("Wall", {}).get("unlock_points", -1)) != 0 \
 			or int(building_catalogue.get("CrystalLance", {}).get("unlock_points", 0)) \
@@ -11619,67 +8469,30 @@ func _run() -> void:
 	if live_points < 0.0 or live_rate <= 0.0 or live_eta < 0.0:
 		_fail("Playing research snapshot is not numeric/positive: %s" % [research])
 		return
-	# Lock presentation is a per-frame rule: every build button is disabled
+	# Lock presentation is a per-frame rule: every build card is disabled
 	# exactly while the live points fall short of its catalogue threshold.
-	for grid_button in hbox_build_grid.get_children():
-		var required := float(grid_button.get_meta("unlock_points", 0))
-		var want_disabled := required > 0.0 and live_points < required
-		if grid_button.disabled != want_disabled:
-			_fail("build button %s lock %s mismatches live points %f vs threshold %f" % [grid_button.get_meta("kind"), grid_button.disabled, live_points, required])
+	for kind: String in build_cards:
+		var required := float(building_catalogue.get(kind, {}).get("unlock_points", 0))
+		var card: Button = build_cards[kind]
+		if card.disabled != (required > 0.0 and live_points < required):
+			_fail("build card %s lock %s mismatches live points %f vs threshold %f" % [kind, card.disabled, live_points, required])
 			return
-	# The bar and label track the live snapshot — points, floor-truncated
-	# percent (never an early 100%) and a rendered ETA.
+	# The bar and percent chip track the live snapshot (floored, never an early
+	# 100%), and the live ETA shrinks as sim time passes.
 	if absf(research_bar.value - live_points) > 5.0 \
 			or not is_equal_approx(research_bar.max_value, float(target_points)):
 		_fail("research bar does not track the live snapshot: value=%f points=%f max=%f target=%d" % [research_bar.value, live_points, research_bar.max_value, target_points])
 		return
+	var percent_chip: Node = research_track.get("percent")
 	var pct := floori(live_points / float(target_points) * 100.0)
-	if pct >= 100 or not research_label.text.contains("%d%%" % pct) \
-			or research_label.text.contains("100%") \
-			or research_label.text.ends_with("—"):
-		_fail("research label mis-renders live progress: %s (points=%f)" % [research_label.text, live_points])
+	if pct >= 100 or str(percent_chip.get("text")) != "%d%%" % pct:
+		_fail("research percent mis-renders live progress: %s (points=%f)" % [percent_chip.get("text"), live_points])
 		return
-	# The ETA is a live estimate: the bridge value must shrink as sim time
-	# passes, and each rendered second line must agree with the snapshot it was
-	# drawn from — the ETA countdown below 5,400 s, the rate line at or above
-	# it. Sampling is per-snapshot so a threshold crossing between the two
-	# samples (rate -> ETA or ETA -> rate) never compares one state's -1
-	# sentinel with the other state's value. At 1x ten physics frames move
-	# only ~0.17 sim-seconds, below the label's whole-second ceil()
-	# granularity, so a displayed countdown may legitimately hold — it must
-	# never tick up or drift beyond one rendered frame plus rounding (±5 s).
-	var before_label_text := research_label.text
-	var before_label_error := SmokeHelpers.research_label_snapshot_error(
-		before_label_text, research, "live research label before sample")
-	if not before_label_error.is_empty():
-		_fail(before_label_error)
-		return
-	var label_eta_before := SmokeHelpers.research_label_eta_seconds(before_label_text)
 	for _frame in 10:
 		await get_tree().physics_frame
-	var snapshot_after: Dictionary = GrusBridge.research_snapshot()
-	var eta_after := float(snapshot_after.get("eta_seconds", -1.0))
+	var eta_after := float(GrusBridge.research_snapshot().get("eta_seconds", -1.0))
 	if eta_after < 0.0 or eta_after >= live_eta:
 		_fail("research ETA did not decrease over ten sim ticks: %f -> %f" % [live_eta, eta_after])
-		return
-	var after_label_error := SmokeHelpers.research_label_snapshot_error(
-		research_label.text, snapshot_after, "live research label after sample")
-	if not after_label_error.is_empty():
-		_fail("%s (eta %f -> %f, label before=%s)" % [
-			after_label_error, live_eta, eta_after,
-			before_label_text.replace("\n", "\\n")])
-		return
-	var label_eta_after := SmokeHelpers.research_label_eta_seconds(research_label.text)
-	# Only two displayed countdown labels are directly comparable; a lagging
-	# rate label parses as -1 and skips the paired comparison even when both
-	# snapshots sit below 5,400 s.
-	var countdown_error := SmokeHelpers.research_countdown_ticked_up_error(
-		label_eta_before, label_eta_after, "live research label")
-	if not countdown_error.is_empty():
-		_fail("%s (snapshot %f -> %f, label before=%s after=%s)" % [
-			countdown_error, live_eta, eta_after,
-			before_label_text.replace("\n", "\\n"),
-			research_label.text.replace("\n", "\\n")])
 		return
 
 	# Real input dispatch: recenter the camera on the live Research Center
@@ -11943,20 +8756,12 @@ func _run() -> void:
 				and main.selected_ids.is_empty(),
 			5.0, "left-click on the Research Center view did not select building 1"):
 		return
-	# The same single-selection HP contract applies to a live building: the
-	# view ratio times the catalogue max_health, never a stored duplicate.
-	var rc_entry: Dictionary = GrusBridge.catalogue_snapshot().get("buildings", {}).get("ResearchCenter", {})
-	var rc_max_health := int(rc_entry.get("max_health", 0))
-	var rc_health := clampi(roundi(float(rc_view.call("health_ratio")) * rc_max_health), 0, rc_max_health)
+	# A live building shows its name on hover and its health on the portrait.
 	if not await _wait_until(func():
-			return selection_health.visible \
-				and is_equal_approx(selection_health.max_value, float(rc_max_health)) \
-				and is_equal_approx(selection_health.value, float(rc_health)) \
-				and selection_name.text.to_lower().contains("research") \
-				and selection_health_label.text.contains("%d / %d" % [rc_health, rc_max_health]) \
-				and selection_panel.tooltip_text.contains("HP: %d" % rc_max_health) \
-				and selection_panel.tooltip_text.contains("Heat:"),
-			5.0, "single Research Center selection does not render catalogue-backed HP/heat detail"):
+			var card := _portrait()
+			return card.visible and card.tooltip_text == "Research Center" \
+				and absf(float(card.get("health")) - float(rc_view.call("health_ratio"))) <= 0.005,
+			5.0, "single Research Center selection does not show its portrait with health"):
 		return
 	# Opt-in real-render evidence: the selected painted Research Center with
 	# its HUD HP/heat detail over the recentred world art.
@@ -12287,14 +9092,8 @@ func _run() -> void:
 		_fail("the unrelated accepted gather satisfied the batch-resume verdict")
 		return
 	var resume_revision := int(GrusBridge.command_feedback_revision())
-	if not await _await_status_mirror(gesture_controller, "the batch-resume negative control's status mirror never settled"):
-		return
-	command_status.text = "<no command issued>"
 	SmokeHelpers.push_mouse_click(get_tree(),
 		camera.unproject_position(batch_target.global_position), MOUSE_BUTTON_RIGHT)
-	if command_status.text != "Construction resume queued":
-		_fail("multi-worker right-click did not queue the construction resume: %s" % command_status.text)
-		return
 	if not await _wait_until(
 			_batch_resume_verdict_matches.bind(resume_revision, batch_crew, batch_target_id),
 			10.0, "right-click resume did not assign both staged workers at its accepted verdict",
@@ -12593,19 +9392,15 @@ func _run() -> void:
 	if forbidden_press == Vector2.INF:
 		_fail("no clear ground point for the forbidden-phase gesture probe")
 		return
-	if not await _await_status_mirror(gesture_controller, "the forbidden-phase gesture probe's status mirror never settled"):
-		return
-	command_status.text = "<no command issued>"
 	_push_right_press(forbidden_press)
 	if gesture_controller.get("_right_pressed") != true:
 		_fail("the Playing press before the restart did not acquire the gesture")
 		return
-	var restart_action := gesture_controller.get_node_or_null("HUD/SessionPanel/RestartButton") as Button
-	if restart_action == null:
-		_fail("main HUD has no Restart button for the restart shape check")
-		return
-	var restart_pre_evidence := _ring_restart_evidence()
-	restart_action.pressed.emit()
+	# Pause's Restart asks first; pressing both without pausing keeps the gesture
+	# alive until the real Playing->Start edge.
+	session = gesture_controller.get_node("HUD/Session")
+	(session.get("restart_button") as Button).pressed.emit()
+	(session.get("confirm_yes") as Button).pressed.emit()
 	if not await SmokeHelpers.fixture_views_settled(get_tree(), 600, 10.0, _smoke_deadline_msec):
 		_fail("restart did not restore the settled survival fixture after defense placement")
 		return
@@ -12632,9 +9427,6 @@ func _run() -> void:
 		return
 	var forbidden_revision := int(GrusBridge.command_feedback_revision())
 	var forbidden_camera := camera.position
-	if not await _await_status_mirror(gesture_controller, "the forbidden Start-phase press probe's status mirror never settled"):
-		return
-	command_status.text = "<no command issued>"
 	_push_right_press(forbidden_press)
 	if gesture_controller.get("_right_pressed") == true:
 		_fail("a press inside the forbidden Start phase acquired a gesture")
@@ -12647,9 +9439,8 @@ func _run() -> void:
 	var forbidden_tick0 := int(GrusBridge.sim_tick())
 	if not await _wait_sim_drain(forbidden_tick0, "the forbidden Start-phase release probe's sim never drained past the release"):
 		return
-	if command_status.text != "<no command issued>" \
-			or int(GrusBridge.command_feedback_revision()) != forbidden_revision:
-		_fail("a release inside the forbidden Start phase dispatched a command: %s" % command_status.text)
+	if int(GrusBridge.command_feedback_revision()) != forbidden_revision:
+		_fail("a release inside the forbidden Start phase dispatched a command: %s" % str(GrusBridge.command_feedback()))
 		return
 	if not await _wait_until(func():
 			var restarted_view := _building_view(1)
@@ -12675,8 +9466,6 @@ func _run() -> void:
 
 	if not GrusBridge.start_match():
 		_fail("radius-steal leg could not reopen the match")
-		return
-	if SmokeHelpers.capture_enabled() and not await _capture_ring_after_restart(camera, restart_pre_evidence):
 		return
 	var steal_rc := _building_view(1)
 	if steal_rc == null or (steal_rc.get_node_or_null("Model") as Node3D) == null:
@@ -13397,6 +10186,8 @@ func _run() -> void:
 				"the corridor worker never idled after the beam-overlap stop"):
 			return
 
+	if not await _run_squad_leg():
+		return
 	print("GRUS_GODOT_SMOKE_OK units=4 controls=input-derived camera=pan-zoomed framing=27_wide54_zoomout72 unreachable=feedback cadence=20hz interpolation=worst_excess_%.3f fog=scout_reveal_hide explored_persist=true markers=fog_gated recenter=command_free pre_wave=true winter_art=gltf_exact_cover_input_gather structures=painted_catalogue_hookup wall_shape=neighbour_rule ruins=painted_sprites push_contract=cached_once silhouette_pick=opaque_sprite_rc radius_steal=rect_scoped unstyled_fallback=center_radius overlap_pick=depth_scoped_right_click presentation_overlap=labelled_probe" % worst_excess)
 	var quit_controller = get_node("Main")
 	await quit_controller.request_quit()
