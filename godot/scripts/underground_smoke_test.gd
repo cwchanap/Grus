@@ -375,7 +375,11 @@ func _screen_isolation_leg(workers: Array[Node3D]) -> bool:
 	# A minimap click goes back to the city, there.
 	var minimap: Control = _main.get_node("HUD/Minimap")
 	var cell := SmokeHelpers.research_center() + Vector2(30.5, -20.5)
-	await _click_at(minimap.cell_to_global(cell), MOUSE_BUTTON_LEFT)
+	# A double click goes there once: the map grows under its second press.
+	var compact_at: Vector2 = minimap.cell_to_global(cell)
+	await _click_at(compact_at, MOUSE_BUTTON_LEFT)
+	SmokeHelpers.push_mouse_click(get_tree(), compact_at, MOUSE_BUTTON_LEFT, true)
+	await _settle()
 	if not _check(not _ug.visible and str(GrusBridge.session_snapshot().phase) == "Playing" \
 			and _camera_focus().distance_to(cell) < 2.0,
 			"minimap click did not return to the city at %s: focus %s" % [cell, _camera_focus()]):

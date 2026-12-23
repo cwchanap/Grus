@@ -3313,6 +3313,17 @@ func _run_escape_chain(main: Node3D) -> bool:
 	if underground.visible:
 		_fail("Tab opened the underground outside Playing")
 		return false
+	# Pause covers the city: group keys change neither the selection nor a group.
+	var groups: Dictionary = (main.get("_control_groups") as Dictionary).duplicate(true)
+	_key_tap(KEY_1, true)
+	_key_tap(KEY_1)
+	for _frame in 3:
+		await get_tree().process_frame
+	if groups.is_empty() or main.get("_control_groups") != groups \
+			or int(main.selected_building_id) != 1:
+		_fail("group keys worked behind Pause: groups=%s selected=%s" % [
+			main.get("_control_groups"), main.selected_building_id])
+		return false
 	if not await _press_until(KEY_ESCAPE, func(): return _phase() == "Playing",
 			"Paused Esc did not resume"):
 		return false
@@ -7042,6 +7053,18 @@ func _run() -> void:
 			or not _ring(unit_one).visible:
 		_fail("a selection change cleared the armed build card or its placement")
 		return
+	# The hover card belongs to the card under the pointer, not to placement.
+	var build_info := get_node("Main/HUD/CityHud/HoverCard") as Control
+	for spot: Array in [[bunkhouse_tile.get_global_rect().get_center(), true], [Vector2(640, 330), false]]:
+		var over := InputEventMouseMotion.new()
+		over.position = spot[0]
+		get_tree().root.push_input(over)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if build_info.visible != spot[1] or str(crossover_main.get("_placement_kind")) != "Bunkhouse":
+			_fail("hover card at %s while placing: shown=%s placement=%s" % [
+				spot[0], build_info.visible, crossover_main.get("_placement_kind")])
+			return
 	_click(gather_button)
 	await get_tree().process_frame
 	if str(crossover_main.get("_placement_kind")) != "" or str(crossover_main.get("_armed_order")) != "gather":
