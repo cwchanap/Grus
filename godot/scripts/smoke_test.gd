@@ -3590,6 +3590,12 @@ func _assert_enemy_selection(main: Node, camera: Camera3D) -> bool:
 		_fail("the selected alien is not shown as an enemy without orders: %s %s %s" % [
 			card.tooltip_text, health.get("text"), _visible_orders()])
 		return false
+	# A click on its health number stays on the HUD: the alien stays selected.
+	_click(health)
+	await get_tree().process_frame
+	if int(main.selected_enemy_id) != alien_id:
+		_fail("a click on the enemy's health chip reached the world")
+		return false
 	var revision := int(GrusBridge.command_feedback_revision())
 	_key_tap(KEY_E)
 	_key_tap(KEY_Q)
@@ -7009,6 +7015,16 @@ func _run() -> void:
 		_fail("build card did not enter placement exclusively: placement=%s order=%s" % [
 			crossover_main.get("_placement_kind"), crossover_main.get("_armed_order")])
 		return
+	# Leaving the card's tab puts the building down.
+	_click(defense_tab)
+	await get_tree().process_frame
+	if str(crossover_main.get("_placement_kind")) != "":
+		_fail("leaving the City tab kept %s armed" % crossover_main.get("_placement_kind"))
+		return
+	_click(city_tab)
+	await get_tree().process_frame
+	_click(bunkhouse_tile)
+	await get_tree().process_frame
 	# Q arms Attack-move only with soldiers: with a worker it leaves placement alone.
 	_key_tap(KEY_Q)
 	await get_tree().process_frame
@@ -8403,6 +8419,10 @@ func _run() -> void:
 		_fail("both turret previews must be valid before the queued spend executes")
 		return
 	var buildings_before_delayed_reject := get_tree().get_nodes_in_group("building_views").size()
+	var still_motion := InputEventMouseMotion.new()
+	still_motion.position = camera.unproject_position(
+		Vector3(rejected_anchor.x + 0.25, 0.0, rejected_anchor.y + 0.25))
+	get_tree().root.push_input(still_motion)
 	if not GrusBridge.place_building("GunTurret", spending_anchor.x, spending_anchor.y):
 		_fail("pre-spend GunTurret command was not queued")
 		return
@@ -8429,11 +8449,7 @@ func _run() -> void:
 			or refusal.get_child_count() != 1 or refusal.get_child(0).get("icon") == null:
 		_fail("unaffordable build did not show the missing scrap as a picture chip: toast=%s want=%s" % [_toast(), missing])
 		return
-	# The ghost over the same spot says the same beside its cross.
-	var short_motion := InputEventMouseMotion.new()
-	short_motion.position = camera.unproject_position(
-		Vector3(rejected_anchor.x + 0.25, 0.0, rejected_anchor.y + 0.25))
-	get_tree().root.push_input(short_motion)
+	# The ghost was good before the spend; it turns bad under a still pointer.
 	var ghost_reason := get_node("Main/HUD/CityHud/PlacementHint/GhostReason")
 	if not await _wait_until(func():
 			return (get_node("Main/HUD/CityHud/PlacementHint/GhostCross") as Control).is_visible_in_tree() \

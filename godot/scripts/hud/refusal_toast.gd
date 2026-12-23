@@ -63,6 +63,8 @@ static func fill(container: Container, parts: Array[Dictionary], height: float) 
 			chip.icon = part["icon"]
 		chip.text = part["text"]
 		chip.set_hover_name(part.get("name", ""))
+		# It pops up over the battlefield: clicks go through to the world.
+		chip.mouse_filter = Control.MOUSE_FILTER_PASS
 		chip.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		container.add_child(chip)
 

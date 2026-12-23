@@ -52,7 +52,6 @@ func setup(catalogue: Dictionary) -> void:
 	alien_chip.font_size = 21
 	alien_chip.icon_size = 25.0
 	alien_chip.icon = HudHelpers.icon_for_kind("status", "IncomingZone")
-	alien_chip.mouse_filter = Control.MOUSE_FILTER_STOP
 	alien_chip.visible = false
 	_pin(alien_chip, Rect2(14, 510, 0, 30))
 	_retranslate()

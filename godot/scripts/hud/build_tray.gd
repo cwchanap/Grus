@@ -5,6 +5,7 @@ extends Control
 
 signal build_pressed(kind: String)
 signal train_pressed(kind: String)
+signal tab_pressed
 ## The card under the pointer, "" once it leaves.
 signal hovered(kind: String)
 
@@ -101,6 +102,7 @@ func open_tab(tab_name: String) -> void:
 		tab = tab_name
 		_browsing = producer != ""
 	_layout()
+	tab_pressed.emit()
 
 ## Esc: back from a tab to the training cards. False when there was no tab to
 ## leave.
