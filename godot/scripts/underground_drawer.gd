@@ -465,7 +465,8 @@ func _refresh_slots(snap: Dictionary, phase: String) -> void:
 				benefit.visible = not benefit.text.is_empty()
 				benefit_backing.visible = benefit.visible
 				percent.visible = false
-				button.tooltip_text = tr("%s — complete: %s") % [HudHelpers.local_name(kind), shown_benefit]
+				button.tooltip_text = tr("%s — complete: %s") % [
+					HudHelpers.local_name(kind), _tooltip_benefit(slot)]
 			else:
 				button.text = display
 				percent.text = "%d%%" % roundi(float(slot.get("progress", 0.0)) * 100.0)
@@ -527,6 +528,14 @@ func _effect_text(entry: Dictionary) -> String:
 
 func _benefit_text(slot: Dictionary) -> String:
 	return I18n.render(slot.get("benefit_message", []))
+
+## The slot's short line may drop the resource beside its icon ("slot"
+## context); the tooltip has room to name it.
+func _tooltip_benefit(slot: Dictionary) -> String:
+	var message: Array = slot.get("benefit_message", []).duplicate(true)
+	for phrase in message:
+		phrase.erase("context")
+	return I18n.render(message)
 
 ## The full kind tooltip: catalogue name, cost, build time and the
 ## Rust-computed effect line — straight off the static catalogue row,
