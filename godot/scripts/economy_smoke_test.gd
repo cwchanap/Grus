@@ -704,6 +704,9 @@ func _queue_view_error(where: String) -> String:
 		var named := "Empty slot"
 		if kind != "" and i > 0:
 			named = "Queued %s" % kind
+		elif kind != "" and int(snap.get("blocked_reason", 0)) == REJECT_POPULATION_FULL:
+			named = "Training %s — stalled\n%s" % [kind,
+				"population is full — build a Bunkhouse or Shelter"]
 		elif kind != "" and remaining < 0.0:
 			named = "Training %s — stalled" % kind
 		elif kind != "":
@@ -1631,6 +1634,7 @@ func _construction_view_error(building_id: int, cap: int, seconds: int, where: S
 		var socket := site.get_node("Builder%d" % i) as Button
 		var filled := i < assigned
 		if (socket.get("art") != null) != filled \
+				or socket.accessibility_name != ("Worker" if filled else "Empty slot") \
 				or bool(socket.get("greyed")) != (filled and i >= working):
 			return "%s: builder socket %d does not show %d assigned, %d working" % [
 				where, i, assigned, working]
@@ -1646,7 +1650,9 @@ func _construction_view_error(building_id: int, cap: int, seconds: int, where: S
 	var waiting := site.get_node("SiteWaiting") as Control
 	var waiting_count := site.get_node("SiteWaitingCount") as Label
 	if waiting.visible != (assigned == 0) or waiting_count.visible != (assigned == 0) \
-			or (assigned == 0 and waiting_count.text != "0/%d" % cap):
+			or (assigned == 0 and (waiting_count.text != "0/%d" % cap
+				or waiting_count.tooltip_text != "Waiting for workers"
+				or waiting_count.mouse_filter != Control.MOUSE_FILTER_STOP)):
 		return "%s: waiting picture visible=%s count=\"%s\" with %d assigned" % [
 			where, waiting.visible, waiting_count.text, assigned]
 	return ""
@@ -2587,7 +2593,8 @@ func _run_population_blocked_leg(catalogue: Dictionary) -> bool:
 			return int(head.get("family")) == HudStyle.Family.DANGER \
 					and head.get("ring_color") == HudStyle.RED and bool(head.get("greyed")) \
 					and is_equal_approx(float(head.get("ring_ratio")), 1.0) \
-					and head.accessibility_name.contains("Worker") \
+					and head.accessibility_name == "Training Worker — stalled\n" \
+						+ "population is full — build a Bunkhouse or Shelter" \
 					and (queue.get_node("QueueBlocked") as Control).is_visible_in_tree() \
 					and _queue_head_time().is_empty() \
 					and population.is_visible_in_tree() and str(population.get("text")) == "10/10" \
@@ -2930,6 +2937,9 @@ func _run() -> void:
 	if str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
 		_fail("start_match did not reach Playing")
 		return
+	# The camera answers only once the controller has seen Playing.
+	await get_tree().process_frame
+	await get_tree().process_frame
 	# HPA-1350: the match opens at camera size 27; this journey's projections
 	# were authored at the former 54 default, so wheel out once, through the
 	# real wheel path, before the first projected pick.
@@ -3002,6 +3012,14 @@ func _run() -> void:
 		return
 	if not GrusBridge.set_sim_speed(_march_speed()):
 		_fail("could not resume the economy march after the carry detail")
+		return
+	# Loaded, it walks back to the only drop-off yet: the Research Center.
+	if not await _wait_until(func():
+			return str(GrusBridge.unit_task_snapshot(1).get("task", "")) == "ToDropoff" \
+					and _task_view_is(HudHelpers.icon_for_kind("resources", "Scrap"), "Scrap",
+						HudStyle.kind_art("ResearchCenter"), "Research Center"),
+			60.0, "a loaded Worker does not picture Scrap -> Research Center",
+			func(): return _task_view_details(1)):
 		return
 
 	# Steps 2-3: solvent gather targets (deposit-driven) before any spending.

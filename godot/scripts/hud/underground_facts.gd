@@ -27,11 +27,6 @@ static func rate_text(output: Dictionary) -> String:
 		return amount
 	return I18n.t("+%s/s") % amount.trim_prefix("+")
 
-static func clock(seconds: float) -> String:
-	var whole := maxi(ceili(seconds), 0)
-	@warning_ignore("integer_division")
-	return "%d:%02d" % [whole / 60, whole % 60]
-
 ## Whether `economy` cannot pay the `resource` part of `cost`.
 static func is_short(cost: Dictionary, economy: Dictionary, resource: String) -> bool:
 	return not economy.is_empty() and int(cost.get(resource, 0)) > int(economy.get(resource, 0))

@@ -75,7 +75,7 @@ func _apply_facts() -> void:
 		target = HudHelpers.format_int(int(_facts.research_target))
 		_research_chip.text = target
 	if _facts.has("prep_seconds"):
-		_wave_chip.text = Kit.clock(float(_facts.prep_seconds))
+		_wave_chip.text = HudHelpers.clock(float(_facts.prep_seconds))
 	_wave_goal.set_hover_name(tr("First wave"))
 	_wave_chip.set_hover_name(tr("First wave"))
 	_center_goal.set_hover_name(tr("Protect the Research Center"))
@@ -171,18 +171,18 @@ func _build_buttons() -> void:
 	ring.set_expand_margin_all(3)
 	start_button.add_theme_stylebox_override("focus", ring)
 	Kit.place(self, start_button, "StartButton", Rect2(74, 438, 370, 92), Kit.LEFT)
-	_play_icon = Kit.picture(Kit.glyph("go"))
-	_play_icon.size = Vector2(30, 32)
+	_play_icon = Kit.picture(HudStyle.icon("actions", "Play"))
+	_play_icon.size = Vector2(36, 36)
 	start_button.add_child(_play_icon)
 
-	story_button = _round("StoryButton", 74, Kit.glyph("story"), 0.46)
+	story_button = _round("StoryButton", 74, Kit.action_icon("Story"), Kit.ICON_SCALE)
 	# Space on Start must never replay the story by accident.
 	story_button.focus_mode = FOCUS_NONE
 	controls_button = _round("ControlsButton", 162, HudStyle.icon("status", "mouse_left"), 0.56)
 	language_button = _round("LanguageButton", 250, null, 0.56)
 	language_button.center_font_size = 25
 	language_button.pressed.connect(_toggle_language_list)
-	quit_button = _round("QuitButton", 338, Kit.glyph("power"), 0.4)
+	quit_button = _round("QuitButton", 338, Kit.action_icon("Quit"), Kit.ICON_SCALE)
 	quit_button.family = HudStyle.Family.DANGER
 
 func _round(node_name: String, x: float, art: Texture2D, art_scale: float) -> RoundButton:
@@ -209,7 +209,7 @@ func _build_language_list() -> void:
 
 func _place_play_icon() -> void:
 	var word := HudStyle.text_width(start_button.atr(start_button.text), PLAY_FONT_SIZE)
-	_play_icon.position = Vector2(roundf((370.0 - PLAY_ICON_ROOM - word) * 0.5), 30.0)
+	_play_icon.position = Vector2(roundf((370.0 - PLAY_ICON_ROOM - word) * 0.5), 28.0)
 
 class Emblem extends Control:
 	func _draw() -> void:

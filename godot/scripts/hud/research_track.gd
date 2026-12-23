@@ -27,6 +27,8 @@ var markers: Array[Dictionary] = []
 var _gauge := Gauge.new()
 var _target := 0.0
 var _cost := 0
+## The points one Analyze banks.
+var _gain := 0
 var _points := 0.0
 var _rate := 0.0
 var _eta := -1.0
@@ -37,6 +39,7 @@ func setup(catalogue: Dictionary) -> void:
 	var buildings: Dictionary = catalogue.get("buildings", {})
 	_target = maxf(float(research.get("target_points", 0)), 1.0)
 	_cost = int((research.get("analyze_cost", {}) as Dictionary).get("crystals", 0))
+	_gain = int(research.get("analyze_gain_points", 0))
 	_build_gauge()
 	for kind in ["FlameTower", "CrystalLance"]:
 		var points := int((buildings.get(kind, {}) as Dictionary).get("unlock_points", 0))
@@ -48,6 +51,7 @@ func setup(catalogue: Dictionary) -> void:
 	analyze_button.diameter = 72.0
 	analyze_button.art = HudHelpers.icon_for_kind("status", "ResearchRate")
 	analyze_button.art_scale = 0.66
+	analyze_button.make_tip = _make_analyze_tip
 
 	price.name = "AnalyzeCost"
 	price.icon = HudHelpers.icon_for_kind("resources", "crystals")
@@ -173,6 +177,24 @@ func _add_marker(kind: String, points: int, grows: bool, art: Texture2D) -> void
 		_add(lock, kind + "Lock", Rect2(center_x + 8.0, 62, 22, 24))
 		marker["lock"] = lock
 	markers.append(marker)
+
+## Analyze's popup: its name and the points it gives.
+func _make_analyze_tip() -> Control:
+	var column := VBoxContainer.new()
+	var title := Gauge.line(18, Color("a9c3d5"))
+	title.text = tr("Analyze")
+	column.add_child(title)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 6)
+	column.add_child(row)
+	var flask := IconView.new(HudHelpers.icon_for_kind("status", "ResearchProgress"))
+	flask.custom_minimum_size = Vector2(34, 34)
+	row.add_child(flask)
+	var gain := Gauge.line(30)
+	gain.name = "Gain"
+	gain.text = "+%d" % _gain
+	row.add_child(gain)
+	return column
 
 ## The hover popup: exact points, the rate and the time left.
 func _make_tip() -> Control:

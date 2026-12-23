@@ -10,8 +10,13 @@ const RoundButton := preload("res://scripts/hud/round_button.gd")
 const Chip := preload("res://scripts/hud/chip.gd")
 
 const SOCKETS := 5
-## RejectReason declaration order.
+## RejectReason declaration order: the two that block a queue.
 const POPULATION_FULL := 12
+const NO_SPAWN_SPACE := 13
+const BLOCKED_SENTENCES := {
+	POPULATION_FULL: "population is full — build a Bunkhouse or Shelter",
+	NO_SPAWN_SPACE: "there's no room to spawn there",
+}
 
 var sockets: Array[RoundButton] = []
 var time := Chip.new()
@@ -78,6 +83,9 @@ func show_queue(building: Dictionary, economy: Dictionary) -> void:
 		var named := tr("Empty slot")
 		if kind != "" and i > 0:
 			named = tr("Queued %s") % HudHelpers.local_name(kind)
+		elif kind != "" and blocked != 0:
+			named = "%s\n%s" % [tr("Training %s — stalled") % HudHelpers.local_name(kind),
+				tr(BLOCKED_SENTENCES.get(blocked, ""))]
 		elif kind != "" and remaining < 0.0:
 			named = tr("Training %s — stalled") % HudHelpers.local_name(kind)
 		elif kind != "":

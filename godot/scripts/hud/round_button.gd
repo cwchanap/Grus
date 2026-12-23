@@ -127,6 +127,9 @@ enum Glow { NONE, CYAN, EMBER }
 			button_mask = 0 if value else MOUSE_BUTTON_MASK_LEFT
 			queue_redraw()
 
+## Returns a richer hover popup than the plain name, when set.
+var make_tip := Callable()
+
 var _art: Texture2D
 var _key: Control
 
@@ -145,6 +148,9 @@ func set_hover_name(hover_name: String) -> void:
 	if tooltip_text != hover_name:
 		tooltip_text = hover_name
 		accessibility_name = hover_name
+
+func _make_custom_tooltip(_for_text: String) -> Object:
+	return make_tip.call() if make_tip.is_valid() else null
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_RESIZED:

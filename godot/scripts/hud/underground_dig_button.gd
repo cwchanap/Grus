@@ -61,7 +61,7 @@ func show_dig(snap: Dictionary, economy: Dictionary, playing: bool) -> void:
 	var affordable := true
 	if digging:
 		_bar.value = float(snap.get("progress", 0.0))
-		_time.text = Facts.clock(float(snap.get("remaining", 0.0)))
+		_time.text = HudHelpers.clock(float(snap.get("remaining", 0.0)))
 	else:
 		var cost: Dictionary = snap.get("next_cost", {})
 		for resource: String in HudHelpers.CURRENCIES:
@@ -72,7 +72,7 @@ func show_dig(snap: Dictionary, economy: Dictionary, playing: bool) -> void:
 			affordable = affordable and not short
 			prices.append([HudStyle.icon("resources", resource), str(amount), short])
 		prices.append([HudStyle.icon("status", "time"),
-			Facts.clock(float(snap.get("next_seconds", 0))), false])
+			HudHelpers.clock(float(snap.get("next_seconds", 0))), false])
 	_bar.visible = digging
 	_time.visible = digging
 	var off := digging or not playing

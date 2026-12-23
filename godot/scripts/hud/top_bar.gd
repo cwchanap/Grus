@@ -67,7 +67,13 @@ func setup(catalogue: Dictionary) -> void:
 
 func refresh_economy(economy: Dictionary) -> void:
 	for resource: String in pills:
-		(pills[resource] as ResourcePill).set_amount(str(int(economy.get(resource, 0))))
+		var pill := pills[resource] as ResourcePill
+		var stock := int(economy.get(resource, 0))
+		pill.set_amount(HudHelpers.compact(stock))
+		# A compact figure keeps its exact number on hover.
+		var named := HudHelpers.local_name(resource)
+		pill.set_hover_name(named if stock < 10000
+				else "%s %s" % [named, HudHelpers.format_int(stock)])
 	_place_pills()
 	_crystals = int(economy.get("crystals", 0))
 	var used := int(economy.get("population_used", 0))

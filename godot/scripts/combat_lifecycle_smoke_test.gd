@@ -1360,6 +1360,17 @@ func _research_boundary_leg() -> bool:
 	if not tip_ok:
 		_fail("research hover popup does not show the live points, rate and ETA")
 		return false
+	# Analyze says what it gives: the catalogue's points.
+	var analyze_tip: Control = (_main.get_node("HUD/TopBar/Research/AnalyzeButton")
+			.get("make_tip") as Callable).call()
+	var gain := analyze_tip.find_child("Gain", true, false) as Label
+	var gain_points := int((GrusBridge.catalogue_snapshot().get("research", {}) as Dictionary)
+			.get("analyze_gain_points", 0))
+	var gain_ok := gain_points > 0 and gain != null and gain.text == "+%d" % gain_points
+	analyze_tip.free()
+	if not gain_ok:
+		_fail("Analyze's hover popup does not show its research points")
+		return false
 
 	# Leave the building deselected for the production legs: a real click on
 	# open ground clears the pick. Analyze stays enabled while Playing with a
@@ -2133,6 +2144,9 @@ func _run() -> void:
 	if str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
 		_fail("start_match did not reach Playing")
 		return
+	# The camera answers only once the controller has seen Playing.
+	await get_tree().process_frame
+	await get_tree().process_frame
 	# HPA-1350: the match opens at camera size 27; this journey's projections
 	# were authored at the former 54 default, so wheel out once, through the
 	# real wheel path, before the first projected pick.
@@ -2995,34 +3009,22 @@ func _run() -> void:
 		return
 	if not await _assert_input_gated("Paused"):
 		return
-	# HPA-1350: Paused inspection keeps the pan — a held D must move the
-	# camera without dispatching anything or touching the armed order.
+	# Pause owns the screen: held pan keys and the wheel leave the camera be.
+	var paused_drift: float = await _pan_drift()
+	if paused_drift > 0.001:
+		_fail("pan key drifted the camera while Paused (moved %.3f)" % paused_drift)
+		return
 	var paused_home: Vector3 = _main.camera.position
-	var paused_revision := int(GrusBridge.command_feedback_revision())
-	var paused_armed: String = str(_main.get("_armed_order"))
+	var paused_size: float = _main.camera.size
 	var paused_hold: Dictionary = await _held_pan([KEY_D], 4)
-	if (paused_hold["moved"] as Vector2).x <= 0.0:
-		_main.camera.position = paused_home
-		_main.camera.reset_physics_interpolation()
-		_fail("holding D while Paused did not pan the camera for inspection: %s" % [paused_hold])
+	SmokeHelpers.push_mouse_click(get_tree(), Vector2(TEST_VIEWPORT_SIZE) / 2.0, MOUSE_BUTTON_WHEEL_DOWN)
+	await get_tree().process_frame
+	if (paused_hold["moved"] as Vector2).length() > 0.001 \
+			or not _main.camera.position.is_equal_approx(paused_home) \
+			or not is_equal_approx(_main.camera.size, paused_size):
+		_fail("the camera moved or zoomed while Paused: %s size=%.1f" % [
+			paused_hold, _main.camera.size])
 		return
-	# Same drain rule as the Start/Result gestures: two sim ticks past the
-	# hold's release before the nothing-dispatched read is sound. Its timeout
-	# restores the panned inspection camera before _fail reports (R17: the
-	# restore precedes the report; _fail owns the exit speed).
-	var paused_tick0 := int(GrusBridge.sim_tick())
-	if not await _wait_sim_ticks(paused_tick0, 2, 10.0):
-		_main.camera.position = paused_home
-		_main.camera.reset_physics_interpolation()
-		_fail("the Paused pan probe's sim never drained past the release (waited 10s)")
-		return
-	if int(GrusBridge.command_feedback_revision()) != paused_revision \
-				or str(_main.get("_armed_order")) != paused_armed:
-		_main.camera.position = paused_home
-		_main.camera.reset_physics_interpolation()
-		_fail("the Paused pan dispatched a command or changed the armed order")
-		return
-	await _restore_camera(_main.camera, paused_home)
 	# Tab does nothing outside Playing.
 	var underground := _underground()
 	await _key_tap(KEY_TAB)

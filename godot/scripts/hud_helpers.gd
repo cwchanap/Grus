@@ -66,10 +66,21 @@ static func producer_kinds(units: Dictionary) -> Array[String]:
 			kinds.append(producer)
 	return kinds
 
-## A countdown as minutes and seconds.
+## `m:ss`; a running second counts as whole, as a countdown reads.
 static func clock(seconds: float) -> String:
 	var total := maxi(ceili(seconds), 0)
 	return "%d:%02d" % [total / 60, total % 60]
+
+## A stock as the HUD shows it: exact under 10,000, then "12.3k" or "1.2M",
+## rounded down so it never claims more than there is.
+static func compact(value: int) -> String:
+	if value < 10000:
+		return str(value)
+	var unit := 1000000 if value >= 1000000 else 1000
+	@warning_ignore("integer_division")
+	var tenths := value / (unit / 10)
+	@warning_ignore("integer_division")
+	return "%d.%d%s" % [tenths / 10, tenths % 10, "M" if unit == 1000000 else "k"]
 
 static func format_int(value: int) -> String:
 	var raw := str(value)

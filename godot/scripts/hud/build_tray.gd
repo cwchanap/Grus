@@ -149,6 +149,10 @@ func is_menu_click_target(at: Vector2) -> bool:
 	return targets.any(func(control: Control) -> bool:
 		return control.is_visible_in_tree() and control.get_global_rect().has_point(at))
 
+## Anywhere on the tray: its dock, tabs, buttons or cards.
+func covers(at: Vector2) -> bool:
+	return _dock.get_global_rect().has_point(at) or is_menu_click_target(at)
+
 func _trainable() -> Array:
 	return train_cards.keys().filter(func(kind: String) -> bool:
 		return str(_units[kind].get("producer", "")) == producer)
@@ -164,10 +168,20 @@ func _layout() -> void:
 	var dock := _dock_rect()
 	HudLayout.pin(_dock, HudLayout.BOTTOM_RIGHT, dock)
 	var tabbed := shown != "training"
+	# A button about to hide hands keyboard focus to its counterpart.
+	var heir: Button = null
+	var ring_hidden := false
+	for pair: Array in [[city_tab, city_button], [defense_tab, defense_button]]:
+		var leaving: Button = pair[1] if tabbed else pair[0]
+		if leaving.has_focus():
+			heir = pair[0] if tabbed else pair[1]
+			ring_hidden = not leaving.has_focus(true)
 	for button: Button in [city_tab, defense_tab]:
 		button.visible = tabbed
 	city_button.visible = not tabbed
 	defense_button.visible = not tabbed
+	if heir != null:
+		heir.grab_focus(ring_hidden)
 	if tabbed:
 		_place_tab(city_tab, tab == "city", dock.position.x, 596.0)
 		_place_tab(defense_tab, tab == "defense", dock.position.x, 652.0)
