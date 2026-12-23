@@ -1,0 +1,118 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://scripts/hud/session_screens.gd" id="1_screens"]
+[ext_resource type="Texture2D" path="res://assets/ui/frostline/screens/start_key_art.png" id="2_art"]
+[ext_resource type="Script" path="res://scripts/backdrop_drift.gd" id="3_drift"]
+[ext_resource type="PackedScene" path="res://scenes/weather.tscn" id="4_weather"]
+[ext_resource type="Script" path="res://scripts/hud/session_start.gd" id="5_start"]
+[ext_resource type="Script" path="res://scripts/hud/session_pause.gd" id="6_pause"]
+[ext_resource type="Script" path="res://scripts/hud/session_result.gd" id="7_result"]
+[ext_resource type="Script" path="res://scripts/hud/session_confirm.gd" id="8_confirm"]
+
+[sub_resource type="Gradient" id="Gradient_shade"]
+offsets = PackedFloat32Array(0, 0.48)
+colors = PackedColorArray(0.0196078, 0.0431373, 0.0784314, 0.85098, 0.0196078, 0.0431373, 0.0784314, 0)
+
+[sub_resource type="GradientTexture2D" id="GradientTexture2D_shade"]
+gradient = SubResource("Gradient_shade")
+width = 256
+height = 8
+
+[node name="SessionScreens" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_screens")
+
+[node name="StartBackdrop" type="Control" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+
+[node name="ArtBox" type="Control" parent="StartBackdrop"]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+offset_bottom = 26.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+
+[node name="Art" type="TextureRect" parent="StartBackdrop/ArtBox"]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+texture = ExtResource("2_art")
+expand_mode = 1
+stretch_mode = 6
+script = ExtResource("3_drift")
+period_seconds = 20.0
+zoom_from = 1.02
+zoom_to = 1.1
+pan = Vector2(0.025, 0.012)
+
+[node name="Weather" parent="StartBackdrop" instance=ExtResource("4_weather")]
+layout_mode = 1
+
+[node name="Shade" type="TextureRect" parent="StartBackdrop"]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+texture = SubResource("GradientTexture2D_shade")
+expand_mode = 1
+
+[node name="Start" type="Control" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+script = ExtResource("5_start")
+
+[node name="Pause" type="Control" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+script = ExtResource("6_pause")
+
+[node name="Result" type="Control" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+script = ExtResource("7_result")
+
+[node name="Confirm" type="Control" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+script = ExtResource("8_confirm")
