@@ -1,0 +1,5 @@
+outs:
+- md5: a053d48339d792309273047a17deafb7
+  size: 27612
+  hash: md5
+  path: restart.png
