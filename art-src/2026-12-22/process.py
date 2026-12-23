@@ -96,7 +96,8 @@ SHAFT_BANDS = {"shaft_1.png": [(182, 330, 2 * 512), (330, 694, 8 * 164), (694, 8
 
 def shaft(path: Path) -> np.ndarray:
     """A 128x256 ladder-and-rails tile that repeats top to bottom."""
-    src = art.load(path)
+    rgb = np.asarray(Image.open(path).convert("RGB"), np.float32) / 255.0
+    src = np.dstack([rgb, np.ones(rgb.shape[:2], np.float32)])  # opaque: no magenta key as for sprites
     art.OVERLAP = 96
     bands = SHAFT_BANDS[path.name]
     left, width = bands[0][0], bands[-1][1] - bands[0][0]
@@ -114,6 +115,7 @@ def shaft(path: Path) -> np.ndarray:
 def surface_strip(paths: list[Path]) -> np.ndarray:
     """Join the snow lines end to end into one 2560x160 tile, soil on the bottom row, sky transparent."""
     width, height, fade = 2560, 160, 160
+    assert width % len(paths) == 0, "the pieces must share the strip's width evenly"
     seg = width // len(paths)
     pieces = []
     for path in paths:
@@ -132,7 +134,7 @@ def surface_strip(paths: list[Path]) -> np.ndarray:
         weight[:, :fade] = ramp
         weight[:, seg:] = 1 - ramp
         cols = (np.arange(seg + fade) + i * seg) % width
-        out[:, cols] += piece * weight
+        np.add.at(out, (slice(None), cols), piece * weight)  # one pick wraps onto its own columns
     return np.clip(out, 0, 1)
 
 
@@ -207,14 +209,14 @@ def icons_and_rooms() -> Image.Image:
 
 def tiles() -> Image.Image:
     """rock_wall 3x2, shaft stacked 4 high and two surface strips, at reduced size, to show the joins."""
-    img = Image.new("RGB", (1280 + 3 * 16 + 96, 640 + 16 * 3 + 80), (26, 39, 52))
+    img = Image.new("RGB", (1280 + 3 * 16 + 96, 4 * 192 + 2 * 16), (26, 39, 52))
     wall = rgba("rock_wall").resize((320, 320), Image.LANCZOS)
     for x in range(3):
         for y in range(2):
             paste(img, wall, (16 + x * 320, 16 + y * 320))
     s = rgba("shaft").resize((96, 192), Image.LANCZOS)
     for y in range(4):
-        paste(img, s, (1280 - 16, 16 + y * 192))
+        paste(img, s, (1280 + 2 * 16, 16 + y * 192))
     strip = rgba("surface_strip").resize((640, 40), Image.LANCZOS)
     for x in range(2):
         paste(img, strip, (16 + x * 640, 640 + 32))
@@ -269,6 +271,8 @@ def verify() -> int:
             ok = ok and img.mode == "RGBA" and alpha.min() == 0 and alpha.max() == 255
             corners = alpha[[0, 0] if name == "surface_strip" else [0, 0, -1, -1], [0, -1] if name == "surface_strip" else [0, -1, 0, -1]]
             ok = ok and not corners.any()
+        else:
+            ok = ok and img.mode == "RGB"  # no alpha channel, so nothing can be see-through
         print(f"{'ok  ' if ok else 'BAD '} {name} {img.size} {img.mode}")
         bad += not ok
     for name, axes in (("rock_wall", (0, 1)), ("shaft", (0,)), ("surface_strip", (1,))):
