@@ -502,12 +502,13 @@ func _run() -> void:
 		return
 	var dig_bar := _ug.dig_button.get("_bar") as ProgressBar
 	var early_bar := dig_bar.value
-	if not await _wait(func(): return dig_bar.value > early_bar, 3.0, "L1 dig bar did not advance"):
+	# Both: the bar can trail the snapshot, so its first rise may only catch up.
+	var advanced := func() -> bool:
+		return dig_bar.value > early_bar \
+				and float(GrusBridge.underground_snapshot().remaining) < float(early_dig.remaining)
+	if not await _wait(advanced, 3.0, "L1 dig bar and remaining time did not advance"):
 		return
 	await _settle()
-	if not _check(float(GrusBridge.underground_snapshot().remaining) < float(early_dig.remaining),
-			"L1 dig remaining time did not fall"):
-		return
 	dig_error = _dig_error("L1 partial dig", 0.01, 1)
 	if not _check(dig_error.is_empty(), dig_error):
 		return
