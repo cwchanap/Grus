@@ -69,6 +69,8 @@ var _map_width := 0.0
 var _map_height := 0.0
 var _left_press_position := Vector2.ZERO
 var _left_pressed := false
+## The last single left press was on a button that hides or replaces another.
+var _menu_pressed := false
 ## Controller-local right-button gesture: acquired on a world press,
 ## motion-observed in _input, dispatched or discarded on release. Injected
 ## (pushed) input never updates the Input singleton, so recognition polls
@@ -606,7 +608,8 @@ func _refresh_hud(delta: float) -> void:
 	_selected_building_snap_id = selected_building_id
 	var producer := _selected_producer_kind()
 	_hud.refresh_selection(_selection_data(building, building_health),
-		producer if _producer_kinds.has(producer) else "", selected_building_id)
+		producer if _producer_kinds.has(producer) else "", selected_building_id,
+		_placement_kind != "")
 	_clear_invalid_armed_order()
 	_hud.refresh_orders(_armed_order, _playing())
 	var core_id := _research_center_id()
@@ -644,18 +647,16 @@ func _resource_kind(resource_id: int) -> String:
 				return str(node.get_meta("resource_kind", ""))
 	return ""
 
-## A double-click's second press can land on whichever button replaced the
-## first under the pointer, or on the world once it hid. Swallow it before GUI
-## routing; training cards are not included: repeated clicks there queue more
-## units.
-func _menu_double_click_target(position: Vector2) -> bool:
+## Buttons that hide or replace each other when pressed. A double-click's second
+## press can land on whichever took the first one's place, or on the world, so
+## `_input` swallows it before GUI routing. Training cards are not included:
+## repeated clicks there queue more units.
+func _is_menu_target(position: Vector2) -> bool:
 	if _shutting_down or _intro.is_visible_in_tree() \
 			or (_session_phase != "Playing" and _session_phase != "Paused"):
 		return false
-	# The underground's two doors hide each other, so their places count even
-	# while the button is gone.
 	for door: Control in [underground_button, _underground.city_button]:
-		if door.get_global_rect().has_point(position):
+		if door.is_visible_in_tree() and door.get_global_rect().has_point(position):
 			return true
 	return _build_tray.is_menu_click_target(position)
 
@@ -676,9 +677,12 @@ func _input(event: InputEvent) -> void:
 		return
 	if event is InputEventMouseButton:
 		var mouse := event as InputEventMouseButton
-		if mouse.button_index == MOUSE_BUTTON_LEFT and mouse.pressed \
-				and mouse.double_click and _menu_double_click_target(mouse.position):
-			get_viewport().set_input_as_handled()
+		if mouse.button_index == MOUSE_BUTTON_LEFT and mouse.pressed:
+			var on_menu := _is_menu_target(mouse.position)
+			if not mouse.double_click:
+				_menu_pressed = on_menu
+			elif _menu_pressed or on_menu:
+				get_viewport().set_input_as_handled()
 		return
 	if event is InputEventMouseMotion:
 		var motion := event as InputEventMouseMotion

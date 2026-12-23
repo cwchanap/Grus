@@ -1222,6 +1222,14 @@ func _research_boundary_leg() -> bool:
 			_fail("%s is not presented locked at its catalogue threshold: disabled=%s badge=%s name=%s" % [
 				tower, tower_card.disabled, tower_card.get("badge_text"), tower_card.accessibility_name])
 			return false
+		# The bar's fill reaches a marker exactly at its threshold.
+		var marker := _main.get_node("HUD/TopBar/Research/%sMarker" % tower) as Control
+		var filled := research_bar.get_global_rect().position.x \
+				+ research_bar.get_global_rect().size.x * unlock / target_points
+		if absf(marker.get_global_rect().get_center().x - filled) > 1.0:
+			_fail("the research fill misses the %s marker: %.1f vs %.1f" % [
+				tower, filled, marker.get_global_rect().get_center().x])
+			return false
 
 	# The fixture's own stockpile is exactly zero Crystals — below every
 	# catalogue Analyze price — so this leg's press is deterministically

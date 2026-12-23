@@ -90,9 +90,10 @@ func refresh_underground_view(underground: Dictionary, playing: bool) -> void:
 	_underground_view.refresh(underground, _economy, playing)
 
 ## `selection` as SelectionView.show_selection takes it; `producer` is the
-## selected, finished producer's kind or "".
-func refresh_selection(selection: Dictionary, producer: String, producer_id: int) -> void:
-	build_tray.set_producer(producer, producer_id if producer != "" else -1)
+## selected, finished producer's kind or ""; `placing` is a building in hand.
+func refresh_selection(selection: Dictionary, producer: String, producer_id: int,
+		placing := false) -> void:
+	build_tray.set_producer(producer, producer_id if producer != "" else -1, placing)
 	bottom_bar.selection.set_tray(build_tray.left_edge(),
 		producer != "" and build_tray.showing() != "training")
 	bottom_bar.selection.show_selection(selection, _economy)
@@ -109,12 +110,15 @@ func refresh_placement(placement_kind: String) -> void:
 			placement_hint.name_pill(placement_kind)
 		_refresh_hover_card()
 	build_tray.refresh(_economy, _research_points, placement_kind)
-	# Right after a card press the pill would sit on the neighbours' prices.
-	placement_hint.pill.visible = not build_tray.covers(build_tray.get_global_mouse_position())
+	if _pointer_on_tray():
+		placement_hint.clear()
 
 ## The ghost's screen rect, and why it cannot go there (empty when it can).
 func show_placement_hint(footprint: Rect2, message: Array, reject_code: int,
 		cost: Dictionary) -> void:
+	# Right after a card press the hint would sit on the cards.
+	if _pointer_on_tray():
+		return
 	var parts: Array[Dictionary] = []
 	if reject_code >= 0:
 		parts = RefusalToast.describe(message, reject_code, cost, _economy)
@@ -122,6 +126,9 @@ func show_placement_hint(footprint: Rect2, message: Array, reject_code: int,
 
 func hide_placement_hint() -> void:
 	placement_hint.clear()
+
+func _pointer_on_tray() -> bool:
+	return build_tray.covers(build_tray.get_global_mouse_position())
 
 ## An order was refused: what is missing as pictures, else the sentence.
 func refuse(message: Array, reject_code: int, cost: Dictionary = {}) -> void:

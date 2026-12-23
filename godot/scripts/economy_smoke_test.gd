@@ -3682,6 +3682,28 @@ func _run() -> void:
 	if _shown_train_kinds() != ["Guard", "Rifleman"] or not _selection_node("Queue").is_visible_in_tree():
 		_fail("the live Barracks view did not return after the producer probes: %s" % _tray_details())
 		return
+	# A selected site that finishes while a building is in hand keeps the armed
+	# card's tab open. Synchronous, like the probes above.
+	hud.call("refresh_selection", {"units": [], "building": {}}, "", -1)
+	_tray().call("open_tab", "defense")
+	hud.call("refresh_selection",
+		{"units": [], "building": live_barracks, "building_health": 1.0}, "Barracks", barracks_id, true)
+	if str(_tray().call("showing")) != "defense":
+		_fail("a finished site closed the armed card's tab: %s" % _tray_details())
+		return
+	# Pressing the open tab goes back to the training cards; a double-click's
+	# second press must not reach what the tab uncovered.
+	var open_tab_at := (_tray().get_node("DefenseTab") as Control).get_global_rect().get_center()
+	SmokeHelpers.push_mouse_click(get_tree(), open_tab_at, MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	SmokeHelpers.push_mouse_click(get_tree(), open_tab_at, MOUSE_BUTTON_LEFT, true)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if str(_tray().call("showing")) != "training" \
+			or int(barracks_main.get("selected_building_id")) != barracks_id \
+			or str(barracks_main.get("_armed_order")) != "":
+		_fail("a double-click on the open tab reached past it: %s" % _tray_details())
+		return
 	# HPA-698 modal Rally: the tile arms rally, the next real right-click
 	# dispatches set_rally and consumes the order once. The rally apron is
 	# off the authored framing like the staging apron, so the click takes

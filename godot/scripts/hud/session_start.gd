@@ -42,7 +42,10 @@ func _ready() -> void:
 	_build_language_list()
 	_apply_facts()
 
+## Called every frame on Start, so unchanged facts cost nothing.
 func setup(facts: Dictionary) -> void:
+	if facts == _facts:
+		return
 	_facts = facts.duplicate()
 	if is_node_ready():
 		_apply_facts()
