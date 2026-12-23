@@ -149,6 +149,14 @@ func set_hover_name(hover_name: String) -> void:
 		tooltip_text = hover_name
 		accessibility_name = hover_name
 
+## Only the round frame takes the pointer; its corners belong to what is behind.
+func _has_point(point: Vector2) -> bool:
+	return point.distance_to(size * 0.5) <= minf(size.x, size.y) * 0.5
+
+## Whether the button is on screen under this window position.
+func covers(at: Vector2) -> bool:
+	return is_visible_in_tree() and _has_point(get_global_transform().affine_inverse() * at)
+
 func _make_custom_tooltip(_for_text: String) -> Object:
 	return make_tip.call() if make_tip.is_valid() else null
 
