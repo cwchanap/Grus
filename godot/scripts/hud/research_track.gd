@@ -5,6 +5,7 @@ extends Control
 
 const HudStyle := preload("res://scripts/hud/hud_style.gd")
 const HudHelpers := preload("res://scripts/hud_helpers.gd")
+const I18n := preload("res://scripts/i18n.gd")
 const RoundButton := preload("res://scripts/hud/round_button.gd")
 const Chip := preload("res://scripts/hud/chip.gd")
 const Gauge := preload("res://scripts/hud/gauge.gd")
@@ -219,7 +220,7 @@ func _make_tip() -> Control:
 	column.add_child(details)
 	var rate := Gauge.line(22, Color("a8e6ff"))
 	rate.name = "Rate"
-	rate.text = "+" + String.num(_rate, 1).pad_decimals(1) + "/s"
+	rate.text = I18n.t("+%s/s") % String.num(_rate, 1).pad_decimals(1)
 	details.add_child(rate)
 	if _eta >= 0.0:
 		var glass := IconView.new(HudHelpers.icon_for_kind("status", "Time"))

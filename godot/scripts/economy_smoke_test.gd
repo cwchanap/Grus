@@ -4027,6 +4027,12 @@ func _run() -> void:
 	if not await _wait_until(_single_ringed_idle_worker, 10.0,
 			"idle navigation did not select an idle_worker_ids member"):
 		return
+	# The camera is pitched, so the worker must be what it looks at.
+	var idle_view := main._unit_view(int(main.selected_ids[0])) as Node3D
+	var shown_at := get_viewport().get_camera_3d().unproject_position(idle_view.global_position)
+	if shown_at.distance_to(get_viewport().get_visible_rect().size * 0.5) > 60.0:
+		_fail("the idle button did not centre its worker: it is drawn at %s" % shown_at)
+		return
 
 	wave_error = SmokeHelpers.no_launched_wave_error("economy smoke")
 	if not wave_error.is_empty():

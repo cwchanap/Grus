@@ -3465,6 +3465,18 @@ func _run_squad_leg() -> bool:
 	if _visible_orders() != ["AttackMove", "Gather", "Stop"] or not _portrait(1).visible:
 		_fail("a mixed selection must offer all three orders over two portraits: %s" % [_visible_orders()])
 		return false
+	# Workers sit out an attack order, so nothing is refused.
+	revision = int(GrusBridge.command_feedback_revision())
+	_click(_order_button("AttackMove"))
+	await get_tree().process_frame
+	_click_at(ground, MOUSE_BUTTON_RIGHT)
+	if not await _wait_until(_accepted_since.bind(revision), 10.0, "the mixed attack-move was not accepted"):
+		return false
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if (main.get_node("HUD/RefusalToast") as Control).visible:
+		_fail("an accepted mixed attack-move showed a refusal: %s" % GrusBridge.command_feedback())
+		return false
 	revision = int(GrusBridge.command_feedback_revision())
 	_click(_order_button("Stop"))
 	if not await _wait_until(_accepted_since.bind(revision), 10.0, "the mixed Stop was not accepted"):

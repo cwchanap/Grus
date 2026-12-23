@@ -25,7 +25,7 @@ func _init() -> void:
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	row.add_theme_constant_override("separation", 10)
 	add_child(row)
-	HudLayout.pin(row, HudLayout.BOTTOM, Rect2(140, 474, 1000, 58))
+	HudLayout.pin(row, HudLayout.BOTTOM, Rect2(140, 410, 1000, 58))
 
 ## What to show for a refusal: chips as {icon, text, name}. `cost` is the
 ## price of what was pressed.
