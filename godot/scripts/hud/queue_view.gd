@@ -43,9 +43,11 @@ func setup(catalogue: Dictionary) -> void:
 	cross.name = "QueueBlocked"
 	cross.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	cross.draw.connect(func() -> void:
-		for line in [[Vector2(3, 3), Vector2(27, 27)], [Vector2(27, 3), Vector2(3, 27)]]:
-			cross.draw_line(line[0], line[1], Color("ff5a40"), 7.0, true))
-	_pin(cross, Rect2(504, 592, 30, 30))
+		# The dark edge keeps it apart from the red ring behind it.
+		for stroke: Array in [[HudStyle.INK, 12.0], [Color("ff5a40"), 6.0]]:
+			for line in [[Vector2(4, 4), Vector2(26, 26)], [Vector2(26, 4), Vector2(4, 26)]]:
+				cross.draw_line(line[0], line[1], stroke[0], stroke[1], true))
+	_pin(cross, Rect2(508, 588, 30, 30))
 
 	blocked_row.name = "BlockedRow"
 	blocked_row.mouse_filter = Control.MOUSE_FILTER_IGNORE

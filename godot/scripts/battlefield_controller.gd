@@ -1105,7 +1105,7 @@ func _issue_context_command_from_scan(scan: Dictionary) -> void:
 			elif resource_id <= 0 and resumable_id <= 0:
 				enemy_wins = true
 		if enemy_wins:
-			GrusBridge.attack_units(PackedInt32Array(selected_ids), str(scan.get("enemy_kind", "")), enemy_id)
+			GrusBridge.attack_units(_selected_soldier_ids(), str(scan.get("enemy_kind", "")), enemy_id)
 			return
 	if resource_id > 0:
 		_issue_gather(workers, resource_id)
@@ -1126,8 +1126,9 @@ func _dispatch_armed_order(order: String, scan: Dictionary) -> void:
 	match order:
 		"attack_move":
 			var target = scan.get("ground")
-			if target != null and not selected_ids.is_empty():
-				GrusBridge.attack_move_units(PackedInt32Array(selected_ids), target)
+			var soldiers := _selected_soldier_ids()
+			if target != null and not soldiers.is_empty():
+				GrusBridge.attack_move_units(soldiers, target)
 		"gather":
 			var workers := _selected_worker_ids()
 			var resource_id := int(scan.get("resource_id", -1))
@@ -1611,6 +1612,14 @@ func _selected_worker_ids() -> Array[int]:
 	workers.sort()
 	return workers
 
+## Everyone who can fight: workers sit out an attack order.
+func _selected_soldier_ids() -> PackedInt32Array:
+	var soldiers := PackedInt32Array()
+	for id in selected_ids:
+		if _unit_kind(id) != "Worker":
+			soldiers.append(id)
+	return soldiers
+
 ## A resource is gathered by clicking anywhere on its projected art bounds
 ## — the silhouette itself, including height, at any window size or zoom —
 ## or inside the projected-cell radius floor that keeps zoomed-out picking
@@ -1931,8 +1940,12 @@ func _on_idle_pressed() -> void:
 	_apply_selection()
 	var view := _unit_view(worker_id)
 	if view != null:
-		camera.position.x = view.global_position.x
-		camera.position.z = view.global_position.z
+		# The pitched camera looks north of where it stands: move its focus.
+		_clamp_camera_to_map()
+		var focus := _camera_focus()
+		camera.position.x += view.global_position.x - focus.x
+		camera.position.z += view.global_position.z - focus.y
+		camera.reset_physics_interpolation()
 
 ## Tab goes down and back up, only during a match.
 func _toggle_underground() -> void:
