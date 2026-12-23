@@ -1,24 +1,11 @@
 "keys","?context","ja","zh_TW"
-"START","","ゲーム開始","開始遊戲"
-"STORY","","ストーリー","故事"
 "Resume","","再開","繼續"
-"RESTART","","リスタート","重新開始"
-"QUIT","","終了","離開"
-"THE LAST CITY","","最後の都市","最後的城市"
-"SURVIVE","","生き残れ","求生"
-"PROTECT","","守れ","守護"
-"RESEARCH","","研究せよ","研究"
-"First wave in %d:%02d","","第1波まで %d:%02d","第 1 波倒數 %d:%02d"
 "Protect the Research Center","","研究センターを守る","守住研究中心"
 "%s to win","","%s で勝利","達到 %s 即可獲勝"
 "Paused","","一時停止","已暫停"
 "Victory","","勝利","勝利"
 "Defeat","","敗北","戰敗"
 "Replay the story intro","","ストーリーをもう一度見る","重看開場故事"
-"[center][img=18x18 alt=""Left mouse button""]res://assets/ui/icons/status/mouse_left.png[/img] Select: left click / drag / Shift   ·   [img=18x18 alt=""Right mouse button""]res://assets/ui/icons/status/mouse_right.png[/img] Command: right click (on release)   ·   Attack-move: {attack} then right click   ·   Stop: {stop}
-[img=18x18 alt=""Pause action""]res://assets/ui/icons/actions/pause.png[/img] Pause: Esc when no menu/targeting is open   ·   Underground: Tab   ·   [img=18x18 alt=""Mouse wheel""]res://assets/ui/icons/status/mouse_wheel.png[/img] Camera: {camera} / arrows · wheel · right or middle drag · edge   ·   Minimap: click to recenter[/center]","","[center][img=18x18 alt=""マウス左ボタン""]res://assets/ui/icons/status/mouse_left.png[/img] 選択：左クリック / ドラッグ / Shift   ·   [img=18x18 alt=""マウス右ボタン""]res://assets/ui/icons/status/mouse_right.png[/img] 指示：右クリック（離した時）   ·   攻撃移動：{attack} → 右クリック   ·   停止：{stop}   ·   地下：Tab
-[img=18x18 alt=""一時停止""]res://assets/ui/icons/actions/pause.png[/img] 一時停止：Esc（メニュー・対象選択中以外）   ·   [img=18x18 alt=""マウスホイール""]res://assets/ui/icons/status/mouse_wheel.png[/img] カメラ：{camera} / 矢印 · ホイール · 右/中ドラッグ · 画面端   ·   ミニマップ：クリックで視点移動[/center]","[center][img=18x18 alt=""滑鼠左鍵""]res://assets/ui/icons/status/mouse_left.png[/img] 選取：左鍵 / 拖曳 / Shift   ·   [img=18x18 alt=""滑鼠右鍵""]res://assets/ui/icons/status/mouse_right.png[/img] 指令：右鍵（放開時）   ·   攻擊移動：{attack} 後按右鍵   ·   停止：{stop}
-[img=18x18 alt=""暫停""]res://assets/ui/icons/actions/pause.png[/img] 暫停：Esc（選單開啟或選取目標時除外）   ·   地下：Tab   ·   [img=18x18 alt=""滑鼠滾輪""]res://assets/ui/icons/status/mouse_wheel.png[/img] 鏡頭：{camera} / 方向鍵 · 滾輪 · 右/中鍵拖曳 · 畫面邊緣   ·   小地圖：點擊移動鏡頭[/center]"
 "SKIP","","スキップ","跳過"
 "Skip the story (Esc)","","ストーリーをスキップ（Esc）","跳過故事（Esc）"
 "The sky went grey, and the winter never ended.","","空は……灰色に閉ざされ、冬は、終わらなくなった。","天空轉為灰暗，寒冬從此沒有盡頭。"
@@ -35,9 +22,6 @@
 "Scrap","","スクラップ","廢鐵"
 "Coal","","石炭","煤炭"
 "Crystals","","結晶","結晶"
-"free","","無料","免費"
-"{amount} {resource}","","{resource} {amount}","{resource} {amount}"
-", ","","、","、"
 "Research Center","","研究センター","研究中心"
 "Bunkhouse","","居住棟","宿舍"
 "Depot","","倉庫","倉庫"
@@ -61,9 +45,6 @@
 "Geothermal Tap","","地熱井","地熱井"
 "Lab","","研究室","實驗室"
 "Deep Mine","","深部鉱山","深層礦坑"
-"Green","","温室","溫室"
-"Tap","","地熱井","地熱井"
-"Mine","","鉱山","礦坑"
 "North","","北","北"
 "South","","南","南"
 "East","","東","東"
@@ -75,49 +56,19 @@
 "Cancel","","キャンセル","取消"
 "Build %s","","%sを建設","建造%s"
 "Wave growth","","敵の波が強化","敵方波次增強"
-"Flame","","火炎","火焰"
 "Wave","","敵強化","敵方增強"
 "Wave %d","","第%d波","第 %d 波"
 "Aliens %d","","エイリアン %d","外星人 %d"
-"%sWave %d","","%s第%d波","%s第 %d 波"
-"Time %d:%02d","","時間 %d:%02d","時間 %d:%02d"
-"%sResearch %s/%s","","%s研究 %s/%s","%s研究 %s/%s"
-"%sCrystals %d","","%s結晶 %d","%s結晶 %d"
-"%sPop %d","","%s人口 %d","%s人口 %d"
 "Unit","","ユニット","單位"
 "Enemy %s","","敵の%s","敵方%s"
 "Ready","","準備完了","就緒"
 "Idle","","待機中","閒置中"
-"%ds","","%d秒","%d秒"
 "Training %s — stalled","","訓練中：%s — 停滞","訓練中：%s — 停滯"
 "Training %s — %ds remaining","","訓練中：%s — 残り%d秒","訓練中：%s — 剩 %d 秒"
 "Queued %s","","順番待ち：%s","排隊中：%s"
-"UNDERGROUND · depth %d · %s
-%s","","地下 · 深度 %d · %s
-%s","地下 · 深度 %d · %s
-%s"
-"Esc closes","","Escで閉じる","按 Esc 關閉"
-"inspection only","","閲覧のみ","僅供檢視"
-"L%d dig · %s · %ds","","L%d 掘削 · %s · %d秒","L%d 挖掘 · %s · %d 秒"
-"L%d dig · %d%% · %ds left","","L%d 掘削 · %d%% · 残り%d秒","L%d 挖掘 · %d%% · 剩 %d 秒"
 "Excavate L%d","","L%d を掘削","挖掘 L%d"
-"Digging L%d · %d%%","","L%d 掘削中 · %d%%","L%d 挖掘中 · %d%%"
-"%ds left","","残り%d秒","剩 %d 秒"
-"Empty","","空き","空"
 "Empty slot","","空きスロット","空欄位"
-"Arm a room kind above","","上の部屋タイルを先に選択","請先在上方選擇房間"
 "%s requires L%d","","%sにはL%dが必要","%s需要 L%d"
-"%s — complete: %s","","%s — 完成：%s","%s — 已完工：%s"
-"%s — building, %ds left","","%s — 建設中、残り%d秒","%s — 建造中，剩 %d 秒"
-"%s — Requires L%d
-Cost: %s · Build: %ds
-%s","","%s — L%dが必要
-コスト：%s · 建設：%d秒
-%s","%s — 需要 L%d
-花費：%s · 建造：%d 秒
-%s"
-"Arm a room kind — hover a tile for cost and effect","","部屋を選択 — タイルに重ねるとコストと効果を表示","選擇房間 — 滑鼠移到圖示上可查看花費與效果"
-"[color=#8fd18f]%s[/color] · %s · %ds","","[color=#8fd18f]%s[/color] · %s · %d秒","[color=#8fd18f]%s[/color] · %s · %d 秒"
 "Bridge unavailable","","ブリッジ利用不可","橋接層無法使用"
 "Command accepted","","指示を受け付けました","指令已接受"
 "Command accepted for {count} unit(s)","","{count}体に指示しました","已對 {count} 個單位下達指令"
@@ -150,13 +101,6 @@ Cost: %s · Build: %ds
 "that isn't a valid target","","目標にできない対象","無法作為目標"
 "the match isn't playing","","ゲーム進行中ではない","遊戲並未進行中"
 "a dig is already under way","","すでに掘削中","已在挖掘中"
-"Survive the alien waves
-Protect the Research Center
-Reach %s research","","エイリアンの波を生き延びろ
-研究センターを守れ
-研究 %s を達成せよ","撐過外星人的波次攻勢
-守住研究中心
-研究達到 %s"
 "Can't build there","","建設不可","無法在此建造"
 "Population","","人口","人口"
 "Heat","","熱","熱能"
@@ -195,3 +139,5 @@ Reach %s research","","エイリアンの波を生き延びろ
 "Move the camera (or right-drag)","","カメラ移動（右ドラッグでも可）","移動鏡頭（也可右鍵拖曳）"
 "Minimap: click to recenter","","ミニマップ：クリックで視点移動","小地圖：點擊移動鏡頭"
 "+%s/s","","+%s/秒","+%s/秒"
+"Attack-move (%s)","","攻撃移動（%s）","攻擊移動（%s）"
+"Stop (%s)","","停止（%s）","停止（%s）"

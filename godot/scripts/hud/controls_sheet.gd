@@ -47,7 +47,7 @@ func _ready() -> void:
 	for i in tiles.size():
 		var tile := Tile.new()
 		tile.items = tiles[i]
-		Kit.place(self, tile, "Tile%d" % i, Rect2(
+		Kit.place(self, tile, "Tile" + str(i), Rect2(
 			Vector2(COLUMN_X + (i % 5) * COLUMN_STEP, top + (i / 5) * ROW_STEP), TILE_SIZE))
 		_tiles.append(tile)
 	_apply_names()

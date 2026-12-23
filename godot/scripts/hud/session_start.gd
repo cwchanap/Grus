@@ -116,7 +116,7 @@ func _build_title() -> void:
 			title.add_theme_color_override("font_shadow_color", Color("0a1a26"))
 			title.add_theme_constant_override("shadow_offset_x", 0)
 			title.add_theme_constant_override("shadow_offset_y", 4)
-		Kit.place(self, title, "Title" if glow[0] == 0 else "TitleGlow%d" % glow[0],
+		Kit.place(self, title, "Title" if glow[0] == 0 else "TitleGlow" + str(glow[0]),
 			Rect2(286, 54, 260, 160), Kit.LEFT)
 	var subtitle := Kit.label("The last city", 25, Color("a9dcea"))
 	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
@@ -132,7 +132,7 @@ func _build_goals() -> void:
 	_wave_chip = _goal_chip("WaveGoalValue", 84)
 	_research_chip = _goal_chip("ResearchGoalValue", 356)
 	for x: float in [182.0, 318.0]:
-		Kit.place(self, Kit.picture(Kit.glyph("arrow")), "Arrow%d" % int(x),
+		Kit.place(self, Kit.picture(Kit.glyph("arrow")), "Arrow" + str(int(x)),
 			Rect2(x, 316, 22, 20), Kit.LEFT)
 
 func _goal(node_name: String, x: float, family: HudStyle.Family, art: Texture2D) -> RoundButton:

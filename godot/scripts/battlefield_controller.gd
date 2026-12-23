@@ -48,20 +48,11 @@ const PAINTED_MUZZLE_UV := {
 @onready var _preview_sprite: Sprite3D = $PlacementPreview/Body/Sprite
 @onready var _preview_ring: MeshInstance3D = $PlacementPreview/Body/RangeRing
 @onready var _fx: Node3D = $CombatFx
-@onready var start_button: Button = $HUD/SessionPanel/StartButton
-@onready var story_button: Button = $HUD/SessionPanel/StoryButton
-@onready var resume_button: Button = $HUD/SessionPanel/ResumeButton
-@onready var restart_button: Button = $HUD/SessionPanel/RestartButton
-@onready var quit_button: Button = $HUD/SessionPanel/QuitButton
 @onready var pause_button: Button = _hud.top_bar.pause_button
 @onready var underground_button: Button = _hud.bottom_bar.underground_button
-## The drawer script on the existing panel owns its visual arming state and
-## emits `room_requested`; Tab/Esc, the Playing gate and dispatch stay here.
-@onready var _ug_drawer = $HUD/UndergroundPanel
-## The Excavate button is static scene content, so the controller connects its
-## pressed signal straight to `_on_excavate_requested` like every other static
-## Button.
-@onready var _underground_excavate: Button = $HUD/UndergroundPanel/ExcavateButton
+## The full-screen underground keeps the armed room itself; Tab/Esc, the
+## Playing gate and the commands stay here.
+@onready var _underground = $HUD/Underground
 ## The HPA-1208 story intro overlay; this controller decides when it plays
 ## and keeps the wind loop under it.
 @onready var _intro: StoryIntro = $HUD/StoryIntro
@@ -208,21 +199,24 @@ func _ready() -> void:
 	var launched_game := tree.current_scene == self and not OS.has_environment("BEVY_E2E")
 	I18n.apply_startup_locale(launched_game)
 	_feedback_revision = int(GrusBridge.command_feedback_revision())
-	_ug_drawer.room_requested.connect(_on_room_requested)
-	_underground_excavate.pressed.connect(_on_excavate_requested)
+	_underground.setup(catalogue)
+	_underground.room_requested.connect(_on_room_requested)
+	_underground.excavate_requested.connect(_on_excavate_requested)
+	_underground.city_requested.connect(_close_underground)
 	_build_tray.build_pressed.connect(_on_build_pressed)
 	_build_tray.train_pressed.connect(_on_train_pressed)
 	_hud.bottom_bar.selection.order_pressed.connect(_on_order_pressed)
 	$HUD/Minimap.recentred.connect(_close_underground)
 	analyze_button.pressed.connect(_on_analyze_pressed)
 	idle_button.pressed.connect(_on_idle_pressed)
-	start_button.pressed.connect(_on_start_pressed)
-	resume_button.pressed.connect(_on_resume_pressed)
+	var session = _hud.session
+	session.start_requested.connect(_on_start_pressed)
+	session.story_requested.connect(_on_story_pressed)
+	session.resume_requested.connect(_on_resume_pressed)
+	session.restart_requested.connect(_on_restart_pressed)
+	session.quit_requested.connect(_on_quit_pressed)
 	pause_button.pressed.connect(_on_pause_pressed)
 	underground_button.pressed.connect(_toggle_underground)
-	restart_button.pressed.connect(_on_restart_pressed)
-	quit_button.pressed.connect(_on_quit_pressed)
-	story_button.pressed.connect(_on_story_pressed)
 	_intro.closed.connect(_on_intro_closed)
 	intro_on_start = launched_game
 
@@ -410,7 +404,7 @@ func _refresh_session() -> void:
 		_fx.set_wind_phase(_wind_phase())
 	if _session_phase != previous_phase or winner_team != _session_winner:
 		_session_winner = winner_team
-		_show_session(_session_phase, winner_team)
+		_hud.show_phase(_session_phase, winner_team)
 	var result_frame := _session_phase == "Result" and previous_phase != "Result"
 	if _session_phase != "Playing" and not result_frame:
 		return
@@ -1587,7 +1581,6 @@ func _clear_reset_state() -> void:
 	_idle_cursor = 0
 	_armed_order = ""
 	_clear_right_gesture()
-	_ug_drawer.reset()
 	_close_underground()
 	_ug_last_tick = -1
 	_pending_placement_requests.clear()
@@ -1946,24 +1939,20 @@ func _open_underground() -> void:
 	_left_pressed = false
 	_hud.clear_refusal()
 	_hud.set_underground_open(true)
-	_ug_drawer.visible = true
+	_underground.open()
 	_ug_last_tick = -1
 	_refresh_underground()
 
 func _underground_open() -> bool:
-	return _ug_drawer.visible
-
-## The one place session screens are shown.
-func _show_session(phase: String, winner: int) -> void:
-	_hud.show_phase(phase, winner)
+	return _underground.visible
 
 func _close_underground() -> void:
 	if _underground_open():
-		_ug_drawer.visible = false
+		_underground.close()
 		_hud.set_underground_open(false)
 
-## The underground snapshot only changes inside a fixed tick (and the drawer's
-## lock line with the phase); only the depth badge and the open drawer read it.
+## The underground snapshot only changes inside a fixed tick, and its buttons
+## with the phase; only the depth badge and the open screen read it.
 func _refresh_underground() -> void:
 	var tick := int(GrusBridge.sim_tick())
 	if tick == _ug_last_tick and _session_phase == _ug_last_phase:
@@ -1973,7 +1962,7 @@ func _refresh_underground() -> void:
 	var snap: Dictionary = GrusBridge.underground_snapshot()
 	_hud.refresh_underground(int(snap.get("depth", 0)))
 	if _underground_open():
-		_ug_drawer.refresh(snap, _session_phase)
+		_hud.refresh_underground_view(snap, _playing())
 
 ## One paid excavation intent; the sim owns the single-dig rule and
 ## affordability.

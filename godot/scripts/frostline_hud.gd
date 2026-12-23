@@ -14,7 +14,8 @@ const COMPACT_MINIMAP := 0.75
 @onready var hover_card = $CityHud/HoverCard
 @onready var placement_hint = $CityHud/PlacementHint
 @onready var toast = $RefusalToast
-@onready var session = $SessionPanel
+@onready var session = $Session
+@onready var _underground_view = $Underground
 @onready var _city_hud: Control = $CityHud
 @onready var _incoming_glow: Control = $IncomingGlow
 @onready var _frost: TextureRect = $Atmosphere/FrostOverlay
@@ -24,11 +25,15 @@ const COMPACT_MINIMAP := 0.75
 
 var _economy: Dictionary = {}
 var _research_points := 0.0
+var _research_target := 0.0
 ## This frame's figures for the Result screen.
 var _stats: Dictionary = {}
 var _hovered_card := ""
 var _placement_kind := ""
-var _result := false
+var _phase := ""
+var _victory := false
+## The match just ended: Result opens once this frame's last figures are in.
+var _result_due := false
 var _underground := false
 
 func _ready() -> void:
@@ -37,7 +42,7 @@ func _ready() -> void:
 	bottom_bar.setup(catalogue)
 	build_tray.setup(catalogue)
 	hover_card.setup(catalogue)
-	session.setup(int((catalogue.get("research", {}) as Dictionary).get("target_points", 0)))
+	_research_target = float((catalogue.get("research", {}) as Dictionary).get("target_points", 0))
 	build_tray.hovered.connect(_on_card_hovered)
 	_style_minimap_frame()
 	_build_glow_textures()
@@ -47,7 +52,7 @@ func refresh_economy(economy: Dictionary) -> void:
 	_economy = economy
 	top_bar.refresh_economy(economy)
 	bottom_bar.refresh_economy(economy)
-	_frost.visible = float(economy.get("surface_efficiency", 1.0)) < 1.0 and not _result
+	_frost.visible = float(economy.get("surface_efficiency", 1.0)) < 1.0 and _phase != "Result"
 	_stats["population"] = int(economy.get("population_used", 0))
 	_stats["population_cap"] = int(economy.get("population_cap", 0))
 	_stats["crystals"] = int(economy.get("crystals", 0))
@@ -60,17 +65,19 @@ func refresh_wave(wave: Dictionary) -> void:
 	for edge: Control in _incoming_glow.get_children():
 		edge.visible = zones.has(str(edge.name))
 	_minimap.set_wave_snapshot(wave)
-	session.refresh_wave(wave)
+	if _phase == "Start":
+		session.setup({"prep_seconds": float(wave.get("timer_total_seconds", 0.0)),
+			"research_target": _research_target})
 	_stats["wave"] = int(wave.get("wave", 0))
 	_stats["elapsed_seconds"] = float(wave.get("elapsed_seconds", 0.0))
 
 func refresh_research(research: Dictionary, playing: bool, core_available: bool) -> void:
 	_research_points = float(research.get("points", 0.0))
 	top_bar.refresh_research(research, playing, core_available)
-	_stats["research_points"] = _research_points
-	_stats["research_ratio"] = _research_points \
-			/ maxf(float(top_bar.research.bar.max_value), 1.0)
-	session.set_stats(_stats)
+	_stats["research_ratio"] = _research_points / maxf(_research_target, 1.0)
+	if _result_due:
+		_result_due = false
+		session.show_result(_victory, _stats)
 
 ## `health_ratio` is below 0 when no Research Center is in view.
 func refresh_core(health_ratio: float, under_attack: bool) -> void:
@@ -78,6 +85,9 @@ func refresh_core(health_ratio: float, under_attack: bool) -> void:
 
 func refresh_underground(depth: int) -> void:
 	bottom_bar.refresh_underground(depth)
+
+func refresh_underground_view(underground: Dictionary, playing: bool) -> void:
+	_underground_view.refresh(underground, _economy, playing)
 
 ## `selection` as SelectionView.show_selection takes it; `producer` is the
 ## selected, finished producer's kind or "".
@@ -133,14 +143,22 @@ func reset() -> void:
 	toast.clear()
 	placement_hint.clear()
 
-## Result owns the screen, so the match HUD goes.
+## Result owns the screen, so the match HUD goes; Start and Pause cover it.
 func show_phase(phase: String, winner_team: int) -> void:
-	_result = phase == "Result"
-	session.show_phase(phase, winner_team)
+	_phase = phase
+	_result_due = phase == "Result"
+	_victory = winner_team == 1
+	match phase:
+		"Start":
+			session.show_start()
+		"Paused":
+			session.show_pause()
+		"Playing":
+			session.hide_all()
 	_show_city()
 	for node: CanvasItem in [top_bar, _minimap_frame, _minimap, _incoming_glow]:
-		node.visible = not _result
-	if _result:
+		node.visible = _phase != "Result"
+	if _phase == "Result":
 		_frost.visible = false
 		toast.clear()
 
@@ -159,7 +177,7 @@ func set_underground_open(open: bool) -> void:
 ## The bottom bar draws over the minimap, so it sits outside CityHud.
 func _show_city() -> void:
 	for node: CanvasItem in [_city_hud, bottom_bar]:
-		node.visible = not _result and not _underground
+		node.visible = _phase != "Result" and not _underground
 
 func _on_card_hovered(kind: String) -> void:
 	_hovered_card = kind
