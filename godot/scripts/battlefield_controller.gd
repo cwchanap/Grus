@@ -85,6 +85,9 @@ var _right_press_scan := {}
 var _camera_drag_moved := false
 var _scrolled_last_frame := false
 var _placement_kind := ""
+## Where the ghost stands on screen, and the tick it was last checked in.
+var _ghost_at := Vector2.ZERO
+var _ghost_tick := -1
 var _placement_generation := 0
 var _pending_placement_requests: Array[Dictionary] = []
 ## This generation's click-time refusal; the ghost shows why, so no toast.
@@ -205,6 +208,8 @@ func _ready() -> void:
 	_underground.city_requested.connect(_close_underground)
 	_build_tray.build_pressed.connect(_on_build_pressed)
 	_build_tray.train_pressed.connect(_on_train_pressed)
+	# The armed card leaves the screen with its tab, so it is put down.
+	_build_tray.tab_pressed.connect(_cancel_placement)
 	_hud.bottom_bar.selection.order_pressed.connect(_on_order_pressed)
 	$HUD/Minimap.recentred.connect(_close_underground)
 	analyze_button.pressed.connect(_on_analyze_pressed)
@@ -233,13 +238,6 @@ func _process(delta: float) -> void:
 		_clear_reset_state()
 	var scrolled := _scroll_camera(delta) or _camera_drag_moved
 	_camera_drag_moved = false
-	# The placement ghost follows the pointer's ground point, which moves with
-	# the camera even when the pointer is still. The camera's projection only
-	# catches up on the frame after it moves, so refresh once more after the
-	# last scrolling frame.
-	if _placement_kind != "" and (scrolled or _scrolled_last_frame):
-		_update_placement_preview(get_viewport().get_mouse_position())
-	_scrolled_last_frame = scrolled
 	_index_views()
 	if _fx != null:
 		_fx.listener_focus = _camera_focus()
@@ -253,6 +251,7 @@ func _process(delta: float) -> void:
 	_previous_unit_kinds = _unit_kinds
 	_reconcile_selection()
 	_refresh_hud(delta)
+	_refresh_ghost(scrolled)
 	# Reconcile the wind and music every frame so a direct reset+start without
 	# a visible phase edge still restarts them.
 	if not _shutting_down:
@@ -260,6 +259,21 @@ func _process(delta: float) -> void:
 		_fx.set_wind_phase(phase)
 		_fx.set_music(phase, _wave_number)
 	_refresh_underground()
+
+## The ghost follows the pointer's ground point, which moves with the camera
+## even when the pointer is still. The camera's projection only catches up on
+## the frame after it moves, so it follows once more after the last scrolling
+## frame. A still ghost is checked again every tick: a new building, a unit
+## walking under it or spent stock can turn a good spot bad.
+func _refresh_ghost(scrolled: bool) -> void:
+	var follow := scrolled or _scrolled_last_frame
+	_scrolled_last_frame = scrolled
+	if _placement_kind == "":
+		return
+	if follow:
+		_update_placement_preview(get_viewport().get_mouse_position())
+	elif int(GrusBridge.sim_tick()) != _ghost_tick:
+		_update_placement_preview(_ghost_at)
 
 ## Spec §6 neighbour rule for Wall/Gate shapes. `cells` maps every live
 ## Wall/Gate cell (sites included) to its kind: a Wall with only E/W
@@ -1805,6 +1819,8 @@ func _configure_ghost(kind: String) -> void:
 		_preview_ring.scale = Vector3(quad_half.x, 1.0, quad_half.y)
 
 func _update_placement_preview(screen_position: Vector2) -> void:
+	_ghost_at = screen_position
+	_ghost_tick = int(GrusBridge.sim_tick())
 	var target = _ground_target(screen_position)
 	if target == null:
 		_set_ghost_visible(false)
@@ -1855,6 +1871,7 @@ func _try_placement(screen_position: Vector2) -> void:
 		if refusal.is_empty():
 			refusal = tr("Can't build there")
 		_last_placement_refusal = {"generation": _placement_generation, "text": refusal}
+		_update_placement_preview(screen_position)
 		return
 	var request_id := int(GrusBridge.next_placement_request_id())
 	var kind := _placement_kind

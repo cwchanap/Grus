@@ -89,7 +89,6 @@ var _width := 0.0
 func _init() -> void:
 	theme = HudStyle.tooltip_theme()
 	texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
-	mouse_filter = Control.MOUSE_FILTER_PASS
 	_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_label.add_theme_font_override("font", HudStyle.FONT)
