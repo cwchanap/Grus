@@ -13,7 +13,6 @@ const I18n := preload("res://scripts/i18n.gd")
 
 const CLICK_RADIUS := 20.0
 const DRAG_THRESHOLD := 6.0
-const COMMAND_STATUS_MAX_WIDTH := 504.0
 const MIN_CAMERA_SIZE := 18.0
 const MAX_CAMERA_SIZE := 117.0
 const ZOOM_STEP := 9.0
@@ -37,37 +36,27 @@ const PAINTED_MUZZLE_UV := {
 }
 
 @onready var camera: Camera3D = $Camera3D
-@onready var command_status: Label = $HUD/CommandStatus
 ## Rendering lives on the HUD CanvasLayer's own script; it holds no gameplay
 ## state, so the controller stays the single owner of every snapshot read.
 @onready var _hud = $HUD
-@onready var analyze_button: Button = $HUD/ResearchPanel/AnalyzeButton
-@onready var idle_button: Button = $HUD/EconomyPanel/IdleButton
-@onready var _command_panel: Control = $HUD/CommandPanel
-@onready var _build_grid: Container = $HUD/CommandPanel/BuildGrid
-@onready var _train_grid: Container = $HUD/CommandPanel/RootRow/TrainGrid
-@onready var _order_grid: Container = $HUD/CommandPanel/OrderGrid
-@onready var _back_button: Button = $HUD/CommandPanel/BackButton
-@onready var _city_button: Button = $HUD/CommandPanel/RootRow/CityButton
-@onready var _defense_button: Button = $HUD/CommandPanel/RootRow/DefenseButton
+@onready var _build_tray = $HUD/CityHud/BuildTray
+@onready var analyze_button: Button = _hud.top_bar.research.analyze_button
+@onready var idle_button: Button = _hud.bottom_bar.idle_button
 @onready var _preview_root: Node3D = $PlacementPreview
 @onready var _preview_box: MeshInstance3D = $PlacementPreview/Footprint
 @onready var _preview_body: Node3D = $PlacementPreview/Body
 @onready var _preview_sprite: Sprite3D = $PlacementPreview/Body/Sprite
 @onready var _preview_ring: MeshInstance3D = $PlacementPreview/Body/RangeRing
-@onready var _preview_range_label: Label3D = $PlacementPreview/Body/RangeLabel
-@onready var _preview_range_chip: Sprite3D = $PlacementPreview/Body/RangeChip
 @onready var _fx: Node3D = $CombatFx
 @onready var start_button: Button = $HUD/SessionPanel/StartButton
 @onready var story_button: Button = $HUD/SessionPanel/StoryButton
 @onready var resume_button: Button = $HUD/SessionPanel/ResumeButton
 @onready var restart_button: Button = $HUD/SessionPanel/RestartButton
 @onready var quit_button: Button = $HUD/SessionPanel/QuitButton
-@onready var pause_button: Button = $HUD/PauseButton
-@onready var underground_button: Button = $HUD/UndergroundButton
+@onready var pause_button: Button = _hud.top_bar.pause_button
+@onready var underground_button: Button = _hud.bottom_bar.underground_button
 ## The drawer script on the existing panel owns its visual arming state and
-## emits `room_requested`; Tab/Esc, the Playing gate, dispatch and the
-## command status stay here.
+## emits `room_requested`; Tab/Esc, the Playing gate and dispatch stay here.
 @onready var _ug_drawer = $HUD/UndergroundPanel
 ## The Excavate button is static scene content, so the controller connects its
 ## pressed signal straight to `_on_excavate_requested` like every other static
@@ -79,6 +68,8 @@ const PAINTED_MUZZLE_UV := {
 
 var selected_ids: Array[int] = []
 var selected_building_id := -1
+## The alien shown in the bottom bar: looked at only, never ordered.
+var selected_enemy_id := -1
 var _control_groups: Dictionary = {}
 var _feedback_revision := -1
 ## Cached authored map shape from the static layout snapshot — the center-ray
@@ -101,25 +92,17 @@ var _right_press_scan := {}
 ## Set by every actual _pan_camera movement; _process folds it into the
 ## placement ghost refresh and clears it.
 var _camera_drag_moved := false
-## Focus captured before a left mouse press reaches GUI. A focus created by
-## that activating click must not decide menu focus restoration.
-var _click_pre_focus_owner: Control = null
-var _click_focus_capture := false
 var _scrolled_last_frame := false
 var _placement_kind := ""
 var _placement_generation := 0
 var _pending_placement_requests: Array[Dictionary] = []
-## This generation's click-time refusal, kept beside the shared status
-## label: the feedback mirror can overwrite `command_status` with an
-## unrelated route failure on any later tick, but an armed click's
-## pre-dispatch refusal is this placement's own verdict and must survive
-## that mirror until the next arm.
+## This generation's click-time refusal; the ghost shows why, so no toast.
 var _last_placement_refusal := {}
 ## Latest completed placement ticket verdict ({id, generation, kind, accepted,
-## feedback}), retained across _consume_placement_results so an unrelated route
-## failure overwriting `command_status` never hides a rejected ticket from
-## downstream observers.
+## feedback}), for observers after _consume_placement_results.
 var _last_placement_verdict := {}
+## Price of the last thing pressed, so a refusal can show what is missing.
+var _pressed_cost: Dictionary = {}
 var _idle_cursor := 0
 var _session_phase := ""
 var _session_winner := -2
@@ -148,24 +131,22 @@ var _views_indexed := false
 ## changes when views appear, disappear or are replaced by a restart, so
 ## shapes are recomputed once per structure topology change.
 var _structure_signature := ""
-## One controller-owned modal order: "", "attack_move", "move", "gather",
-## "rally". Build placement stays a separate `_placement_kind` because it has
+## One controller-owned modal order: "", "attack_move", "gather", "rally".
+## Build placement stays a separate `_placement_kind` because it has
 ## its own preview/queued-placement lifecycle.
 var _armed_order := ""
-## The one build menu state: "root" shows City/Defense plus eligible training;
-## "city"/"defense" show Back and that category's authored tiles.
-var _menu := "root"
 ## Producer building kinds come from the Rust catalogue via
 ## catalogue_snapshot — GDScript hardcodes no gameplay data.
 var _producer_kinds: Array[String] = []
+var _units: Dictionary = {}
+var _buildings: Dictionary = {}
+var _rooms: Dictionary = {}
+var _analyze_cost: Dictionary = {}
 ## Catalogue combat range and footprint rows keyed by building kind; kinds
 ## without `range` have no entry and no ghost range ring.
 var _building_ranges: Dictionary = {}
 ## The kind currently configured on the placement ghost's sprite and ring.
 var _ghost_kind := ""
-## Text the status plate width was last fitted for; unchanged frames skip the
-## font shaping work while any text change resizes the plate.
-var _fitted_command_text := ""
 ## The selected building's snapshot, fetched once per frame by _refresh_hud
 ## and shared with _selected_producer_kind; a mid-frame selection change
 ## refetches once so clicks never read the previous building.
@@ -209,11 +190,13 @@ func _ready() -> void:
 	camera.position.z += float(layout.get("research_center_y", 0.0))
 	camera.reset_physics_interpolation()
 	var catalogue: Dictionary = GrusBridge.catalogue_snapshot()
-	var units: Dictionary = catalogue.get("units", {})
-	var buildings: Dictionary = catalogue.get("buildings", {})
-	_producer_kinds = HudHelpers.producer_kinds(units)
-	for kind in buildings:
-		var entry: Dictionary = buildings[kind]
+	_units = catalogue.get("units", {})
+	_buildings = catalogue.get("buildings", {})
+	_rooms = (catalogue.get("underground", {}) as Dictionary).get("rooms", {})
+	_analyze_cost = (catalogue.get("research", {}) as Dictionary).get("analyze_cost", {})
+	_producer_kinds = HudHelpers.producer_kinds(_units)
+	for kind in _buildings:
+		var entry: Dictionary = _buildings[kind]
 		if entry.has("range"):
 			_building_ranges[kind] = {
 				"range": float(entry.get("range", 0.0)),
@@ -225,33 +208,18 @@ func _ready() -> void:
 	var launched_game := tree.current_scene == self and not OS.has_environment("BEVY_E2E")
 	I18n.apply_startup_locale(launched_game)
 	_feedback_revision = int(GrusBridge.command_feedback_revision())
-	command_status.text = _shown_feedback()
-	_fit_command_status()
-	_preview_range_chip.texture = _range_chip_texture()
 	_ug_drawer.room_requested.connect(_on_room_requested)
 	_underground_excavate.pressed.connect(_on_excavate_requested)
-	# The drawer creates its kind toggles in its own _ready (children ready
-	# before this node), so observe them here for the controller-owned hint —
-	# no third drawer signal and no duplicated armed state.
-	for button in _ug_drawer.get_node("KindsBox").get_children():
-		button.toggled.connect(_on_underground_kind_toggled.bind(str(button.get_meta("kind"))))
-	for button in _build_grid.get_children():
-		button.pressed.connect(_on_build_pressed.bind(str(button.get_meta("kind"))))
-	for button in _train_grid.get_children():
-		button.pressed.connect(_on_train_pressed.bind(str(button.get_meta("kind"))))
-	for button in _order_grid.get_children():
-		if button is Button:
-			button.pressed.connect(_on_order_pressed.bind(str(button.get_meta("order", ""))))
-	_city_button.pressed.connect(_on_category_pressed.bind("city"))
-	_defense_button.pressed.connect(_on_category_pressed.bind("defense"))
-	_back_button.pressed.connect(_on_back_pressed)
-	_hud.render_build_menu(_menu)
+	_build_tray.build_pressed.connect(_on_build_pressed)
+	_build_tray.train_pressed.connect(_on_train_pressed)
+	_hud.bottom_bar.selection.order_pressed.connect(_on_order_pressed)
+	$HUD/Minimap.recentred.connect(_close_underground)
 	analyze_button.pressed.connect(_on_analyze_pressed)
 	idle_button.pressed.connect(_on_idle_pressed)
 	start_button.pressed.connect(_on_start_pressed)
 	resume_button.pressed.connect(_on_resume_pressed)
 	pause_button.pressed.connect(_on_pause_pressed)
-	underground_button.pressed.connect(_toggle_underground_panel)
+	underground_button.pressed.connect(_toggle_underground)
 	restart_button.pressed.connect(_on_restart_pressed)
 	quit_button.pressed.connect(_on_quit_pressed)
 	story_button.pressed.connect(_on_story_pressed)
@@ -264,14 +232,10 @@ func _exit_tree() -> void:
 		tree.auto_accept_quit = _previous_auto_accept_quit
 
 func _process(delta: float) -> void:
-	if _click_focus_capture and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
-		_click_focus_capture = false
-		_click_pre_focus_owner = null
 	var revision := int(GrusBridge.command_feedback_revision())
 	# The revision goes first: reading the feedback builds the whole sentence.
 	if revision != _feedback_revision and GrusBridge.command_feedback() == "Ready":
 		_feedback_revision = revision
-		command_status.text = _shown_feedback()
 		_clear_reset_state()
 	var scrolled := _scroll_camera(delta) or _camera_drag_moved
 	_camera_drag_moved = false
@@ -290,7 +254,7 @@ func _process(delta: float) -> void:
 	if revision != _feedback_revision:
 		_feedback_revision = revision
 		if not placement_feedback_handled:
-			command_status.text = _shown_feedback()
+			_show_feedback()
 	_refresh_session()
 	_previous_unit_kinds = _unit_kinds
 	_reconcile_selection()
@@ -301,10 +265,7 @@ func _process(delta: float) -> void:
 		var phase := _wind_phase()
 		_fx.set_wind_phase(phase)
 		_fx.set_music(phase, _wave_number)
-	if _ug_drawer.visible \
-			and (int(GrusBridge.sim_tick()) != _ug_last_tick or _session_phase != _ug_last_phase):
-		_refresh_underground_panel()
-	_fit_command_status()
+	_refresh_underground()
 
 ## Spec §6 neighbour rule for Wall/Gate shapes. `cells` maps every live
 ## Wall/Gate cell (sites included) to its kind: a Wall with only E/W
@@ -398,9 +359,17 @@ func _consume_placement_results() -> bool:
 				handled_feedback = true
 			continue
 		handled_feedback = true
-		var message: Array = result.get("message", [])
-		command_status.text = feedback if message.is_empty() else I18n.render(message)
-		if accepted and _placement_kind != "Wall" and _placement_kind != "Gate":
+		if not accepted:
+			var message: Array = result.get("message", [])
+			var code := int(GrusBridge.last_reject_code()) \
+					if feedback == str(GrusBridge.command_feedback()) else -1
+			if message.is_empty():
+				_hud.refuse_text("Can't build there")
+			else:
+				_hud.refuse(message, code, _buildings.get(request_kind, {}))
+			continue
+		_hud.clear_refusal()
+		if _placement_kind != "Wall" and _placement_kind != "Gate":
 			_cancel_placement()
 	_pending_placement_requests = unresolved
 	return handled_feedback
@@ -418,9 +387,8 @@ func _refresh_session() -> void:
 	var previous_phase := _session_phase
 	_session_phase = str(snap.get("phase", ""))
 	if _session_phase == "Result":
-		# Result owns the screen; the drawer is inspection-only and must not
-		# sit behind the mouse-ignoring outcome composition.
-		_close_underground_panel()
+		# Result owns the screen.
+		_close_underground()
 	if _session_phase != "Playing":
 		_armed_order = ""
 	var winner_team := int(snap.get("winner_team", -1))
@@ -429,9 +397,8 @@ func _refresh_session() -> void:
 		# must never turn into a Playing order after resume, and Start/Result
 		# own the screen anyway.
 		_clear_right_gesture()
-		# A bridge-originated Start/Result edge hides the build panel and any
-		# armed category: clear placement (ghost and generation) and land on the
-		# root row without grabbing focus. Paused keeps the menu and targeting.
+		# A bridge-originated Start/Result edge clears placement (ghost and
+		# generation). Paused keeps targeting.
 		if _session_phase == "Start" or _session_phase == "Result":
 			_cancel_placement()
 			# Only a reset reseeds the world and clears the bridge result map.
@@ -440,11 +407,10 @@ func _refresh_session() -> void:
 			# shared-feedback echo.
 			if _session_phase == "Start":
 				_pending_placement_requests.clear()
-			_set_menu("root", false)
 		_fx.set_wind_phase(_wind_phase())
 	if _session_phase != previous_phase or winner_team != _session_winner:
 		_session_winner = winner_team
-		_hud.refresh_session(_session_phase, winner_team)
+		_show_session(_session_phase, winner_team)
 	var result_frame := _session_phase == "Result" and previous_phase != "Result"
 	if _session_phase != "Playing" and not result_frame:
 		return
@@ -575,6 +541,10 @@ func _reconcile_selection() -> void:
 			changed = true
 	if changed:
 		_apply_selection()
+	if selected_enemy_id > 0:
+		var enemy := _unit_view(selected_enemy_id)
+		if enemy == null or not enemy.is_visible_in_tree():
+			_set_enemy(-1)
 
 ## Returns true only on a cold rising edge. A warm snapshot re-arms that edge
 ## only after it stays warm through FREEZE_REARM_SECONDS; the state still
@@ -617,7 +587,6 @@ func _refresh_hud(delta: float) -> void:
 	if _session_phase == "Playing" and freeze_edge \
 			and _fx != null and not _shutting_down:
 		_fx.play_cue("freeze_warning")
-	var research: Dictionary = GrusBridge.research_snapshot()
 	var building: Dictionary = {}
 	var building_health := -1.0
 	if selected_building_id > 0:
@@ -627,63 +596,62 @@ func _refresh_hud(delta: float) -> void:
 			building_health = float(building_view.call("health_ratio"))
 	_selected_building_snap = building
 	_selected_building_snap_id = selected_building_id
-	var unit_task: Dictionary = {}
-	var unit_health := -1.0
-	if selected_ids.size() == 1:
-		var unit_id := selected_ids[0]
-		unit_task = GrusBridge.unit_task_snapshot(unit_id)
-		var unit_view := _unit_view(unit_id)
-		if unit_view != null:
-			unit_health = float(unit_view.call("health_ratio"))
-	_hud.refresh_selection(selected_ids, selected_building_id, building, _unit_kinds,
-		unit_task, unit_health, building_health)
+	var producer := _selected_producer_kind()
+	_hud.refresh_selection(_selection_data(building, building_health),
+		producer if _producer_kinds.has(producer) else "", selected_building_id)
 	_hud.refresh_orders(_armed_order, _playing())
-	_hud.refresh_build_placement(_placement_kind)
-	_hud.refresh_research_controls(research, _playing(), _research_center_id() > 0)
+	var core_id := _research_center_id()
+	_hud.refresh_research(GrusBridge.research_snapshot(), _playing(), core_id > 0)
+	_hud.refresh_placement(_placement_kind)
 	var core_health := -1.0
-	if _research_center_id() > 0 and _research_center_view.has_method("health_ratio"):
+	if core_id > 0 and _research_center_view.has_method("health_ratio"):
 		core_health = float(_research_center_view.call("health_ratio"))
-	_hud.refresh_rc_alert(core_health, Time.get_ticks_msec() < _rc_alert_until_msec)
+	_hud.refresh_core(core_health, Time.get_ticks_msec() < _rc_alert_until_msec)
 
-## The focus that existed before the activating mouse click, when that click
-## is what focused the control. Keyboard/programmatic focus is unchanged.
-func _menu_focus_owner() -> Control:
-	var owner := get_viewport().gui_get_focus_owner()
-	if _click_focus_capture and owner != _click_pre_focus_owner:
-		owner = _click_pre_focus_owner
-	if owner != null and is_instance_valid(owner) and _command_panel.is_ancestor_of(owner):
-		return owner
-	return null
+## This frame's selection for the bottom bar.
+func _selection_data(building: Dictionary, building_health: float) -> Dictionary:
+	var units: Array[Dictionary] = []
+	for id in selected_ids:
+		var view := _unit_view(id)
+		units.append({"kind": _unit_kind(id),
+			"health": float(view.call("health_ratio")) if view != null else 1.0})
+	var data := {"units": units, "building": building, "building_health": building_health}
+	if selected_ids.size() == 1:
+		var task: Dictionary = GrusBridge.unit_task_snapshot(selected_ids[0])
+		data["task"] = task
+		data["task_resource"] = _resource_kind(int(task.get("source", -1)))
+		data["task_building"] = str(_building_kinds.get(int(task.get("building", -1)), ""))
+	if selected_enemy_id > 0:
+		var enemy: Dictionary = GrusBridge.unit_stats_snapshot(selected_enemy_id)
+		if enemy.is_empty():
+			_set_enemy(-1)
+		data["enemy"] = enemy
+	return data
 
-## A double-click's second press can land on whichever overlapping menu row
-## replaced the first row under the pointer. Swallow it before GUI routing;
-## the press never arms a tile or reopens a category. Training tiles are not
-## included: repeated clicks there queue more units.
+func _resource_kind(resource_id: int) -> String:
+	if resource_id > 0:
+		for node in get_tree().get_nodes_in_group("resource_views"):
+			if int(node.get_meta("resource_id", -1)) == resource_id:
+				return str(node.get_meta("resource_kind", ""))
+	return ""
+
+## A double-click's second press can land on whichever tray button replaced the
+## first under the pointer. Swallow it before GUI routing; training cards are
+## not included: repeated clicks there queue more units.
 func _menu_double_click_target(position: Vector2) -> bool:
 	if _shutting_down or _intro.is_visible_in_tree() \
 			or (_session_phase != "Playing" and _session_phase != "Paused"):
 		return false
-	if not _command_panel.is_visible_in_tree():
-		return false
-	for control: Control in [_city_button, _defense_button, _back_button]:
-		if control.is_visible_in_tree() and control.get_global_rect().has_point(position):
-			return true
-	for node in _build_grid.get_children():
-		var button := node as Button
-		if button != null and button.is_visible_in_tree() \
-				and button.get_global_rect().has_point(position):
-			return true
-	return false
+	return _build_tray.is_menu_click_target(position)
 
 func _clear_right_gesture() -> void:
 	_right_pressed = false
 	_right_drag_latched = false
 	_right_press_scan = {}
 
-## Tab and Esc-while-open route through `_input` (not `_unhandled_input`)
-## and mark the event handled: `ui_focus_next` would otherwise consume Tab
-## once a panel button holds keyboard focus, and the open panel owns Esc
-## ahead of the pause shortcut. Every Tab event — press, echo and release
+## Tab and Esc-while-underground route through `_input` (not
+## `_unhandled_input`) and mark the event handled: `ui_focus_next` would
+## otherwise consume Tab once a button holds keyboard focus. Every Tab event — press, echo and release
 ## — is handled, since holding Tab repeats echo events that would
 ## otherwise walk GUI focus onto the panel's buttons. Every other key
 ## keeps its existing `_unhandled_input` route.
@@ -693,11 +661,9 @@ func _input(event: InputEvent) -> void:
 		return
 	if event is InputEventMouseButton:
 		var mouse := event as InputEventMouseButton
-		if mouse.button_index == MOUSE_BUTTON_LEFT and mouse.pressed:
-			_click_pre_focus_owner = get_viewport().gui_get_focus_owner()
-			_click_focus_capture = true
-			if mouse.double_click and _menu_double_click_target(mouse.position):
-				get_viewport().set_input_as_handled()
+		if mouse.button_index == MOUSE_BUTTON_LEFT and mouse.pressed \
+				and mouse.double_click and _menu_double_click_target(mouse.position):
+			get_viewport().set_input_as_handled()
 		return
 	if event is InputEventMouseMotion:
 		var motion := event as InputEventMouseMotion
@@ -726,13 +692,13 @@ func _input(event: InputEvent) -> void:
 	var key := event as InputEventKey
 	if key.keycode == KEY_TAB:
 		if key.pressed and not key.echo:
-			_toggle_underground_panel()
+			_toggle_underground()
 		get_viewport().set_input_as_handled()
 		return
 	if not key.pressed or key.echo:
 		return
-	if key.keycode == KEY_ESCAPE and _ug_drawer.visible:
-		_close_underground_panel()
+	if key.keycode == KEY_ESCAPE and _underground_open():
+		_handle_escape()
 		get_viewport().set_input_as_handled()
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -741,6 +707,9 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	if event is InputEventKey:
 		_handle_key(event as InputEventKey)
+		return
+	# Underground the city takes no orders.
+	if _underground_open():
 		return
 	if event is InputEventMouseMotion:
 		var motion := event as InputEventMouseMotion
@@ -756,9 +725,11 @@ func _unhandled_input(event: InputEvent) -> void:
 
 	if mouse_event.pressed and mouse_event.button_index == MOUSE_BUTTON_WHEEL_UP:
 		camera.size = maxf(MIN_CAMERA_SIZE, camera.size - ZOOM_STEP)
+		_camera_drag_moved = true
 		return
 	if mouse_event.pressed and mouse_event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
 		camera.size = minf(MAX_CAMERA_SIZE, camera.size + ZOOM_STEP)
+		_camera_drag_moved = true
 		return
 
 	if mouse_event.button_index == MOUSE_BUTTON_LEFT:
@@ -804,17 +775,9 @@ func _handle_key(event: InputEventKey) -> void:
 	if not event.pressed or event.echo:
 		return
 	if event.keycode == KEY_ESCAPE:
-		if _placement_kind != "":
-			_cancel_placement()
-		elif _armed_order != "":
-			_armed_order = ""
-			command_status.text = "Order canceled"
-		elif _session_phase == "Playing" and _menu != "root":
-			_set_menu("root")
-		elif _session_phase == "Playing":
-			GrusBridge.set_paused(true)
-		elif _session_phase == "Paused":
-			GrusBridge.set_paused(false)
+		_handle_escape()
+		return
+	if _underground_open():
 		return
 	# Real key events carry both codes; injected smoke events sometimes carry
 	# only keycode. Orders use the physical position when it exists so WASD
@@ -825,11 +788,10 @@ func _handle_key(event: InputEventKey) -> void:
 		_issue_stop()
 		return
 	if order_key == KEY_Q:
-		if _playing() and not selected_ids.is_empty():
+		if _playing() and _selected_worker_ids().size() < selected_ids.size():
 			if _placement_kind != "":
 				_cancel_placement()
 			_armed_order = "attack_move"
-			command_status.text = "Attack-move: right-click a ground target"
 		return
 	if event.keycode < KEY_1 or event.keycode > KEY_9:
 		return
@@ -845,7 +807,23 @@ func _handle_key(event: InputEventKey) -> void:
 	for id in _control_groups[group]:
 		selected_ids.append(int(id))
 	selected_building_id = -1
+	_set_enemy(-1)
 	_apply_selection()
+
+## Esc does one thing at a time.
+func _handle_escape() -> void:
+	if _hud.session.handle_escape():
+		return
+	if _session_phase == "Paused":
+		GrusBridge.set_paused(false)
+	elif _underground_open():
+		_close_underground()
+	elif _placement_kind != "":
+		_cancel_placement()
+	elif _armed_order != "":
+		_armed_order = ""
+	elif _session_phase == "Playing" and not _build_tray.close_tab():
+		GrusBridge.set_paused(true)
 
 ## Continuous camera pan (edge/keys) and the right-drag gesture share one
 ## gate. Start and Result cover the battlefield with a full-screen
@@ -853,7 +831,8 @@ func _handle_key(event: InputEventKey) -> void:
 ## drift the view out from under them; Paused keeps panning for deliberate
 ## inspection. Gameplay dispatch keeps its own _playing() guard.
 func _camera_input_allowed() -> bool:
-	return not _shutting_down and (_session_phase == "Playing" or _session_phase == "Paused")
+	return not _shutting_down and not _underground_open() \
+			and (_session_phase == "Playing" or _session_phase == "Paused")
 
 ## Arrow keys or WASD, and a mouse resting on the window edge, pan the
 ## camera. The edge only counts while the window is focused, the pointer is
@@ -962,6 +941,7 @@ func _select_at(screen_position: Vector2, additive: bool) -> void:
 		if not additive:
 			selected_ids.clear()
 		selected_building_id = -1
+		_set_enemy(-1)
 		var id := int(nearest.get_meta("unit_id", -1))
 		if id > 0 and not selected_ids.has(id):
 			selected_ids.append(id)
@@ -973,10 +953,14 @@ func _select_at(screen_position: Vector2, additive: bool) -> void:
 	if building != null and not bool(unit_pick.get("covered", false)):
 		selected_ids.clear()
 		selected_building_id = int(building.get_meta("building_id", -1))
+		_set_enemy(-1)
 		_apply_selection()
 		return
 	if not additive:
 		selected_ids.clear()
+		# Nothing of ours under the click: a visible alien is shown instead.
+		var enemy := _unit_pick_view(screen_position, 2, all_building_hit).get("view") as Node3D
+		_set_enemy(int(enemy.get_meta("unit_id", -1)) if enemy != null else -1)
 	selected_building_id = -1
 	_apply_selection()
 
@@ -988,6 +972,7 @@ func _select_box(start: Vector2, finish: Vector2, additive: bool) -> void:
 	if not additive:
 		selected_ids.clear()
 	selected_building_id = -1
+	_set_enemy(-1)
 	for unit in _friendly_units():
 		if camera.is_position_behind(unit.global_position):
 			continue
@@ -1010,9 +995,17 @@ func _apply_selection() -> void:
 	selected_ids = live_selected
 	_clear_invalid_armed_order()
 
+## Shows or drops the looked-at alien's ring.
+func _set_enemy(unit_id: int) -> void:
+	for id in [selected_enemy_id, unit_id]:
+		var view := _unit_view(id) if id > 0 else null
+		if view != null and view.has_method("set_selected"):
+			view.call("set_selected", id == unit_id)
+	selected_enemy_id = unit_id
+
 ## One modal order outlives a selection only while its context still exists:
-## units for move/attack-move/gather (workers for Gather), a selected
-## producer for Rally. Lost selection/context clears it, never a hidden fallback.
+## soldiers for attack-move, workers for Gather, a selected producer for
+## Rally. Lost selection/context clears it, never a hidden fallback.
 func _clear_invalid_armed_order() -> void:
 	match _armed_order:
 		"":
@@ -1023,8 +1016,8 @@ func _clear_invalid_armed_order() -> void:
 		"gather":
 			if _selected_worker_ids().is_empty():
 				_armed_order = ""
-		_:
-			if selected_ids.is_empty():
+		"attack_move":
+			if _selected_worker_ids().size() == selected_ids.size():
 				_armed_order = ""
 
 func _scan_context_click(screen_position: Vector2) -> Dictionary:
@@ -1064,7 +1057,6 @@ func _issue_context_command(screen_position: Vector2) -> void:
 
 func _issue_context_command_from_scan(scan: Dictionary) -> void:
 	if not _playing():
-		command_status.text = "Match is not playing"
 		return
 	if _placement_kind != "":
 		_cancel_placement()
@@ -1113,19 +1105,13 @@ func _issue_context_command_from_scan(scan: Dictionary) -> void:
 			elif resource_id <= 0 and resumable_id <= 0:
 				enemy_wins = true
 		if enemy_wins:
-			if GrusBridge.attack_units(PackedInt32Array(selected_ids), str(scan.get("enemy_kind", "")), enemy_id):
-				command_status.text = "Attack command queued"
-			else:
-				command_status.text = "Attack command rejected"
+			GrusBridge.attack_units(PackedInt32Array(selected_ids), str(scan.get("enemy_kind", "")), enemy_id)
 			return
 	if resource_id > 0:
 		_issue_gather(workers, resource_id)
 		return
 	if resumable_id > 0:
-		if GrusBridge.resume_construction(PackedInt32Array(workers), resumable_id):
-			command_status.text = "Construction resume queued"
-		else:
-			command_status.text = "Construction resume rejected"
+		GrusBridge.resume_construction(PackedInt32Array(workers), resumable_id)
 		return
 	var ground = scan.get("ground")
 	if _producer_kinds.has(_selected_producer_kind()):
@@ -1140,67 +1126,33 @@ func _dispatch_armed_order(order: String, scan: Dictionary) -> void:
 	match order:
 		"attack_move":
 			var target = scan.get("ground")
-			if target == null or selected_ids.is_empty():
-				command_status.text = "Attack-move rejected"
-				return
-			if GrusBridge.attack_move_units(PackedInt32Array(selected_ids), target):
-				command_status.text = "Attack-move queued"
-			else:
-				command_status.text = "Attack-move rejected"
-		"move":
-			_issue_move_target(scan.get("ground"))
+			if target != null and not selected_ids.is_empty():
+				GrusBridge.attack_move_units(PackedInt32Array(selected_ids), target)
 		"gather":
 			var workers := _selected_worker_ids()
 			var resource_id := int(scan.get("resource_id", -1))
 			if workers.is_empty() or resource_id <= 0:
-				command_status.text = "Gather command rejected"
+				_hud.refuse_text("Gather command rejected")
 				return
 			_issue_gather(workers, resource_id)
 		"rally":
 			var target = scan.get("ground")
-			if target == null or not _producer_kinds.has(_selected_producer_kind()):
-				command_status.text = "Rally point rejected"
-				return
-			_issue_rally(target)
-		_:
-			command_status.text = "Order canceled"
+			if target != null and _producer_kinds.has(_selected_producer_kind()):
+				_issue_rally(target)
 
 func _issue_gather(workers: Array[int], resource_id: int) -> void:
-	if GrusBridge.gather(PackedInt32Array(workers), resource_id):
-		command_status.text = "Gather command queued"
-	else:
-		command_status.text = "Gather command rejected"
+	GrusBridge.gather(PackedInt32Array(workers), resource_id)
 
 func _issue_rally(target: Vector2) -> void:
-	if GrusBridge.set_rally(selected_building_id, floori(target.x), floori(target.y)):
-		command_status.text = "Rally point queued"
-	else:
-		command_status.text = "Rally point rejected"
+	GrusBridge.set_rally(selected_building_id, floori(target.x), floori(target.y))
 
 func _issue_move_target(target) -> void:
-	if not _playing():
-		command_status.text = "Match is not playing"
-		return
-	if selected_ids.is_empty():
-		return
-	if target == null:
-		command_status.text = "No ground target"
-		return
-	if GrusBridge.move_units(PackedInt32Array(selected_ids), target):
-		command_status.text = "Move command queued"
-	else:
-		command_status.text = "Move command rejected"
+	if _playing() and target != null and not selected_ids.is_empty():
+		GrusBridge.move_units(PackedInt32Array(selected_ids), target)
 
 func _issue_stop() -> void:
-	if not _playing():
-		command_status.text = "Match is not playing"
-		return
-	if selected_ids.is_empty():
-		return
-	if GrusBridge.stop_units(PackedInt32Array(selected_ids)):
-		command_status.text = "Stop command queued"
-	else:
-		command_status.text = "Stop command rejected"
+	if _playing() and not selected_ids.is_empty():
+		GrusBridge.stop_units(PackedInt32Array(selected_ids))
 
 func _ground_target(screen_position: Vector2):
 	var origin := camera.project_ray_origin(screen_position)
@@ -1606,12 +1558,6 @@ func _finish_quit(tree: SceneTree) -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		request_quit()
-	# The plate holds a rendered sentence, which Godot cannot translate again.
-	# Only the Start screen switches language, where it shows the feedback.
-	# The ghost is built once per kind, so forget it to redraw its range label.
-	elif what == NOTIFICATION_TRANSLATION_CHANGED and is_node_ready():
-		command_status.text = _shown_feedback()
-		_ghost_kind = ""
 
 ## Restart clears every transient Godot-side fact while the bridge reseeds:
 ## selection, control groups, placement, attack-move arming, the armed
@@ -1621,6 +1567,8 @@ func _notification(what: int) -> void:
 func _clear_reset_state() -> void:
 	selected_ids.clear()
 	selected_building_id = -1
+	selected_enemy_id = -1
+	_pressed_cost = {}
 	_selected_building_snap = {}
 	_selected_building_snap_id = -1
 	_research_center_view = null
@@ -1640,20 +1588,20 @@ func _clear_reset_state() -> void:
 	_armed_order = ""
 	_clear_right_gesture()
 	_ug_drawer.reset()
+	_close_underground()
+	_ug_last_tick = -1
 	_pending_placement_requests.clear()
 	_last_placement_refusal = {}
 	_last_placement_verdict = {}
 	_cancel_placement()
-	_set_menu("root", false)
 	_fx.clear_all()
-	_hud.clear_minimap_pings()
+	_hud.reset()
 
 func _restart_match() -> void:
 	if _shutting_down:
 		return
 	GrusBridge.restart_match()
 	_feedback_revision = int(GrusBridge.command_feedback_revision())
-	command_status.text = _shown_feedback()
 	_clear_reset_state()
 
 func _selected_worker_ids() -> Array[int]:
@@ -1756,154 +1704,56 @@ func _selected_producer_kind() -> String:
 		return ""
 	return str(_selected_building_snap.get("kind", ""))
 
-## The one build-navigation transition. Focus follows navigation only when
-## the command panel already had focus before the transition; mouse-only
-## navigation leaves keyboard control with the battlefield. Lifecycle resets
-## call it with move_focus false so a hidden or quitting panel never grabs
-## focus.
-func _set_menu(menu: String, move_focus := true) -> void:
-	var previous := _menu
-	var focus_owner := _menu_focus_owner() if move_focus else null
-	_menu = menu
-	_hud.render_build_menu(menu)
-	if focus_owner == null:
-		return
-	if menu == "root":
-		if previous == "city" and _city_button.is_visible_in_tree():
-			_city_button.grab_focus()
-		elif previous == "defense" and _defense_button.is_visible_in_tree():
-			_defense_button.grab_focus()
-	elif _back_button.is_visible_in_tree():
-		_back_button.grab_focus()
-
-## Category and Back are UI-only: same session gate as camera scrolling (never
-## during Start/Result/shutdown), no command dispatch and no selection change.
-func _on_category_pressed(menu: String) -> void:
-	if _shutting_down or (_session_phase != "Playing" and _session_phase != "Paused"):
-		return
-	if _menu != menu:
-		_set_menu(menu)
-
-func _on_back_pressed() -> void:
-	if _shutting_down or (_session_phase != "Playing" and _session_phase != "Paused"):
-		return
-	# Back drops any active placement (ghost + stale request generation) but
-	# leaves a visible armed order alone, then returns to the category row.
-	# The modal placement hint would otherwise keep asking for a click that now
-	# only selects; a submitted site is untouched and keeps its own verdict.
-	var was_placing := _placement_kind != ""
-	_cancel_placement()
-	if was_placing:
-		command_status.text = "Placement mode cleared"
-	_set_menu("root")
-
 func _on_build_pressed(kind: String) -> void:
 	if not _playing():
-		command_status.text = "Match is not playing"
 		return
 	# Placement and a modal order are mutually exclusive targeting modes.
 	_armed_order = ""
 	_placement_generation += 1
 	_placement_kind = kind
-	command_status.text = tr("Placing %s: left-click to place, right-click or Esc to cancel") \
-			% HudHelpers.local_name(kind)
+	_hud.clear_refusal()
 	_configure_ghost(kind)
 	_update_placement_preview(get_viewport().get_mouse_position())
 
-## A real order-tile click arms the one modal order after checking its
-## context — clicking the armed tile again disarms it; Stop runs
-## immediately and Cancel clears placement/order without enqueueing a
-## gameplay command.
+## A real order-button click arms the one modal order after checking its
+## context; clicking the armed button again disarms it, and Stop runs
+## immediately.
 func _on_order_pressed(order: String) -> void:
-	if order == "cancel":
-		if _placement_kind != "":
-			_cancel_placement()
-			command_status.text = "Placement canceled"
-		elif _armed_order != "":
-			_armed_order = ""
-			command_status.text = "Order canceled"
-		return
 	if not _playing():
-		command_status.text = "Match is not playing"
 		return
 	if _armed_order == order:
 		_armed_order = ""
-		command_status.text = "Order canceled"
 		return
 	if order == "stop":
 		_armed_order = ""
 		_issue_stop()
-		return
-	if order in ["move", "attack_move"] and selected_ids.is_empty():
-		command_status.text = "Select units first"
-		return
-	if order == "gather" and _selected_worker_ids().is_empty():
-		command_status.text = "Select workers to gather"
-		return
-	if order == "rally" and not _producer_kinds.has(_selected_producer_kind()):
-		command_status.text = "Select a production building first"
 		return
 	# Entering a targeting order leaves placement first; the reverse entry
 	# (`_on_build_pressed`) clears a modal order. The two never coexist.
 	if _placement_kind != "":
 		_cancel_placement()
 	_armed_order = order
-	match order:
-		"move":
-			command_status.text = "Move: right-click a ground target"
-		"attack_move":
-			command_status.text = "Attack-move: right-click a ground target"
-		"gather":
-			command_status.text = "Gather: right-click a resource"
-		"rally":
-			command_status.text = "Rally: right-click a ground target"
+	_clear_invalid_armed_order()
 
 func _cancel_placement() -> void:
 	_placement_generation += 1
 	_placement_kind = ""
 	_set_ghost_visible(false)
 
-## The bridge's latest sentence in the chosen language.
-func _shown_feedback() -> String:
-	return I18n.render(GrusBridge.command_feedback_message())
-
-## The dark status plate grows with its text up to the authored 504 px row.
-func _fit_command_status() -> void:
-	# Godot translates literal status texts as it draws them.
-	var shown := tr(command_status.text)
-	if shown == _fitted_command_text:
-		return
-	_fitted_command_text = shown
-	var font := command_status.get_theme_font("font")
-	var font_size := command_status.get_theme_font_size("font_size")
-	var text_width := font.get_string_size(shown,
-		HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
-	var edge := float(command_status.get_theme_constant("outline_size")) * 2.0
-	var plate := command_status.get_theme_stylebox("normal")
-	var margins := plate.get_minimum_size().x if plate != null else 0.0
-	var width := clampf(ceilf(text_width + edge + margins), 1.0, COMMAND_STATUS_MAX_WIDTH)
-	command_status.offset_right = command_status.offset_left + width
+## A new command verdict: a refusal shows what is missing or why, anything
+## else clears the last one.
+func _show_feedback() -> void:
+	var code := int(GrusBridge.last_reject_code())
+	if code < 0:
+		_hud.clear_refusal()
+	else:
+		_hud.refuse(GrusBridge.command_feedback_message(), code, _pressed_cost)
 
 func _set_ghost_visible(shown: bool) -> void:
 	_preview_root.visible = shown
 	_preview_box.visible = shown
-
-## Rounded pill behind the RangeLabel chip: one tiny generated RGBA texture
-## so the label keeps its scene node contract and needs no imported asset.
-static func _range_chip_texture() -> ImageTexture:
-	const W := 144
-	const H := 44
-	const R := 9.0
-	var image := Image.create(W, H, false, Image.FORMAT_RGBA8)
-	var half := Vector2(float(W), float(H)) * 0.5
-	var inner := half - Vector2(R, R)
-	for y in range(H):
-		for x in range(W):
-			var q := (Vector2(float(x), float(y)) + Vector2(0.5, 0.5) - half).abs() - inner
-			var outside := Vector2(maxf(q.x, 0.0), maxf(q.y, 0.0)).length()
-			var distance := outside + minf(maxf(q.x, q.y), 0.0) - R
-			image.set_pixel(x, y, Color(1.0, 1.0, 1.0, clampf(0.5 - distance, 0.0, 1.0)))
-	return ImageTexture.create_from_image(image)
+	if not shown:
+		_hud.hide_placement_hint()
 
 ## Load the kind's painted sprite and catalogue range once per armed kind;
 ## the per-frame preview update only moves and tints the configured ghost.
@@ -1919,8 +1769,6 @@ func _configure_ghost(kind: String) -> void:
 	var range_shape: Dictionary = _building_ranges.get(kind, {})
 	var range_value := float(range_shape.get("range", 0.0))
 	_preview_ring.visible = range_value > 0.0
-	_preview_range_label.visible = range_value > 0.0
-	_preview_range_chip.visible = range_value > 0.0
 	if range_value > 0.0:
 		# Combat measures building range from the closest footprint point, so
 		# the shader draws the rectangle offset curve rather than a centre
@@ -1941,7 +1789,6 @@ func _configure_ghost(kind: String) -> void:
 			ring_material.set_shader_parameter("quad_half", quad_half)
 			ring_material.set_shader_parameter("range", range_value)
 		_preview_ring.scale = Vector3(quad_half.x, 1.0, quad_half.y)
-		_preview_range_label.text = tr("Range %s") % String.num(range_value, 1).trim_suffix(".0")
 
 func _update_placement_preview(screen_position: Vector2) -> void:
 	var target = _ground_target(screen_position)
@@ -1967,21 +1814,24 @@ func _update_placement_preview(screen_position: Vector2) -> void:
 		BuildingView.layout_painted_sprite(_preview_sprite, width, height,
 			BuildingView.sprite_pitch_degrees(get_viewport()))
 	var material := _preview_box.material_override as StandardMaterial3D
-	if bool(preview.get("valid", false)):
-		material.albedo_color = Color(0.3, 0.85, 0.3, 0.4)
-	else:
-		material.albedo_color = Color(0.9, 0.25, 0.2, 0.4)
+	var valid := bool(preview.get("valid", false))
+	material.albedo_color = Color(0.133, 0.776, 0.863, 0.35) if valid \
+			else Color(0.9, 0.25, 0.2, 0.4)
+	var footprint := Rect2(camera.unproject_position(Vector3(anchor_x, 0.0, anchor_y)), Vector2.ZERO)
+	for corner: Vector2 in [Vector2(width, 0.0), Vector2(0.0, height), Vector2(width, height)]:
+		footprint = footprint.expand(camera.unproject_position(
+			Vector3(anchor_x + corner.x, 0.0, anchor_y + corner.y)))
+	_hud.show_placement_hint(footprint, preview.get("reject_message", []),
+		-1 if valid else int(preview.get("reject_code", -1)), _buildings.get(_placement_kind, {}))
 
 func _try_placement(screen_position: Vector2) -> void:
 	if not _playing():
-		command_status.text = "Match is not playing"
 		return
 	var target = _ground_target(screen_position)
 	if target == null:
 		return
 	for request in _pending_placement_requests:
 		if int(request.get("generation", -1)) == _placement_generation:
-			command_status.text = "Previous placement still resolving"
 			return
 	var anchor_x := floori(target.x)
 	var anchor_y := floori(target.y)
@@ -1991,10 +1841,10 @@ func _try_placement(screen_position: Vector2) -> void:
 		if refusal.is_empty():
 			refusal = tr("Can't build there")
 		_last_placement_refusal = {"generation": _placement_generation, "text": refusal}
-		command_status.text = refusal
 		return
 	var request_id := int(GrusBridge.next_placement_request_id())
 	var kind := _placement_kind
+	_pressed_cost = _buildings.get(kind, {})
 	if GrusBridge.place_building_request(kind, anchor_x, anchor_y, request_id):
 		_last_placement_refusal = {}
 		_last_placement_verdict = {}
@@ -2003,21 +1853,12 @@ func _try_placement(screen_position: Vector2) -> void:
 			"generation": _placement_generation,
 			"kind": kind,
 		})
-		command_status.text = "Placement queued"
-	else:
-		command_status.text = "Placement rejected"
 
 func _on_train_pressed(kind: String) -> void:
-	if not _playing():
-		command_status.text = "Match is not playing"
+	if not _playing() or selected_building_id <= 0:
 		return
-	if selected_building_id <= 0:
-		command_status.text = "Select a production building first"
-		return
-	if GrusBridge.enqueue_unit(selected_building_id, kind):
-		command_status.text = tr("%s training queued") % HudHelpers.local_name(kind)
-	else:
-		command_status.text = "Training rejected"
+	_pressed_cost = _units.get(kind, {})
+	GrusBridge.enqueue_unit(selected_building_id, kind)
 
 ## The live friendly Research Center view id, resolved from the existing
 ## building_views metadata (kind/team/id) and cached until the view becomes
@@ -2056,21 +1897,16 @@ func _research_center_id() -> int:
 	return -1
 
 ## One Analyze conversion on the live Team-1 Research Center, independent of
-## the current selection — the same queued-command/feedback path as every
-## other order. The button's enabled state encodes Playing + core presence;
-## the sim stays the final validator for ownership, completion and Crystals.
+## the current selection. The button's enabled state encodes Playing + core
+## presence; the sim stays the final validator for ownership, completion and
+## Crystals.
 func _on_analyze_pressed() -> void:
 	if not _playing():
-		command_status.text = "Match is not playing"
 		return
 	var core_id := _research_center_id()
-	if core_id <= 0:
-		command_status.text = "Research Center unavailable"
-		return
-	if GrusBridge.analyze(core_id):
-		command_status.text = "Analyze queued"
-	else:
-		command_status.text = "Analyze rejected"
+	if core_id > 0:
+		_pressed_cost = _analyze_cost
+		GrusBridge.analyze(core_id)
 
 func _on_idle_pressed() -> void:
 	if _shutting_down:
@@ -2078,7 +1914,6 @@ func _on_idle_pressed() -> void:
 	var economy: Dictionary = GrusBridge.economy_snapshot()
 	var ids: PackedInt32Array = economy.get("idle_worker_ids", PackedInt32Array())
 	if ids.is_empty():
-		command_status.text = "No idle workers"
 		return
 	if _idle_cursor >= ids.size():
 		_idle_cursor = 0
@@ -2087,65 +1922,71 @@ func _on_idle_pressed() -> void:
 	selected_ids.clear()
 	selected_ids.append(worker_id)
 	selected_building_id = -1
+	_set_enemy(-1)
 	_apply_selection()
 	var view := _unit_view(worker_id)
 	if view != null:
 		camera.position.x = view.global_position.x
 		camera.position.z = view.global_position.z
-	command_status.text = tr("Selected idle worker #%d") % worker_id
 
-## Tab toggles the underground panel; the panel itself consumes mouse input
-## (Control STOP filter) so clicks never leak into ground selection,
-## placement or unit commands. Result never reopens it: the outcome screen
-## owns the frame.
-func _toggle_underground_panel() -> void:
-	if _session_phase == "Result":
+## Tab goes down and back up, only during a match.
+func _toggle_underground() -> void:
+	if _session_phase != "Playing":
 		return
-	if _ug_drawer.visible:
-		_close_underground_panel()
+	if _underground_open():
+		_close_underground()
 	else:
-		_ug_drawer.visible = true
-		# One immediate refresh so the first shown frame is current; the
-		# status line keeps the last command feedback — panel state never
-		# clobbers it (the Esc hint lives on the panel's own header).
-		_refresh_underground_panel()
+		_open_underground()
 
-func _close_underground_panel() -> void:
-	_ug_drawer.visible = false
+## The one way down: placement and any armed order end here.
+func _open_underground() -> void:
+	_cancel_placement()
+	_armed_order = ""
+	_clear_right_gesture()
+	_left_pressed = false
+	_hud.clear_refusal()
+	_hud.set_underground_open(true)
+	_ug_drawer.visible = true
+	_ug_last_tick = -1
+	_refresh_underground()
 
-## Dynamic underground refresh, only while the panel is visible and gated by
-## the applied-tick counter plus session phase: the snapshot can only change
-## inside a fixed tick, so a mid-tick frame never hands the drawer a repeat.
-func _refresh_underground_panel() -> void:
-	_ug_last_tick = int(GrusBridge.sim_tick())
+func _underground_open() -> bool:
+	return _ug_drawer.visible
+
+## The one place session screens are shown.
+func _show_session(phase: String, winner: int) -> void:
+	_hud.show_phase(phase, winner)
+
+func _close_underground() -> void:
+	if _underground_open():
+		_ug_drawer.visible = false
+		_hud.set_underground_open(false)
+
+## The underground snapshot only changes inside a fixed tick (and the drawer's
+## lock line with the phase); only the depth badge and the open drawer read it.
+func _refresh_underground() -> void:
+	var tick := int(GrusBridge.sim_tick())
+	if tick == _ug_last_tick and _session_phase == _ug_last_phase:
+		return
+	_ug_last_tick = tick
 	_ug_last_phase = _session_phase
-	_ug_drawer.refresh(GrusBridge.underground_snapshot(), _session_phase)
+	var snap: Dictionary = GrusBridge.underground_snapshot()
+	_hud.refresh_underground(int(snap.get("depth", 0)))
+	if _underground_open():
+		_ug_drawer.refresh(snap, _session_phase)
 
-## The drawer owns arming and emits no arm signal; the controller observes
-## the already-created room-kind toggles only to keep its own status hint.
-func _on_underground_kind_toggled(pressed: bool, kind: String) -> void:
-	if pressed:
-		command_status.text = tr("%s armed — click an eligible slot") % _ug_drawer.display_name(kind)
-
-## One paid excavation intent from the drawer — the same queued-command/
-## feedback path as every other order; the sim owns the single-dig rule and
+## One paid excavation intent; the sim owns the single-dig rule and
 ## affordability.
 func _on_excavate_requested() -> void:
 	if not _playing():
-		command_status.text = "Match is not playing"
 		return
-	if GrusBridge.excavate():
-		command_status.text = "Excavate queued"
-	else:
-		command_status.text = "Excavate rejected"
+	_pressed_cost = GrusBridge.underground_snapshot().get("next_cost", {})
+	GrusBridge.excavate()
 
-## An eligible empty-slot intent carries the drawer-resolved kind with its
-## 1-based level and 0-based slot; Rust revalidates everything authoritatively.
+## An eligible empty-slot intent carries the kind with its 1-based level and
+## 0-based slot; Rust revalidates everything authoritatively.
 func _on_room_requested(level: int, slot: int, kind: String) -> void:
 	if not _playing() or kind == "":
 		return
-	if GrusBridge.build_room(level, slot, kind):
-		command_status.text = tr("%s queued (L%d slot %d)") % [
-			_ug_drawer.display_name(kind), level, slot + 1]
-	else:
-		command_status.text = "Room command rejected"
+	_pressed_cost = _rooms.get(kind, {})
+	GrusBridge.build_room(level, slot, kind)

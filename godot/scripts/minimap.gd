@@ -1,5 +1,8 @@
 extends Control
 
+## A click recentred the camera.
+signal recentred
+
 ## Minimap: a W×H ImageTexture of the Team-1 fog states (1 px per cell),
 ## refreshed from the bridge only when the Team-1 visibility revision changes.
 ## Overlay drawing reads the live scene views: friendly unit/building
@@ -283,3 +286,4 @@ func _gui_input(event: InputEvent) -> void:
 		_camera.position.z += (cell.y + 0.5) - hit.z
 		_camera.reset_physics_interpolation()
 	accept_event()
+	recentred.emit()

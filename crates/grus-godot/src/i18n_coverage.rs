@@ -10,11 +10,7 @@ use std::path::PathBuf;
 use grus_sim::catalog::{BuildingKind, ResourceKind, RoomKind, UnitKind};
 
 /// Same in every language: the title, key names and number formats.
-const SAME_IN_ALL_LANGUAGES: &[&str] = &["GRUS", "Esc", "Q", "E", "L%d", "%se%d"];
-
-/// `(key, context, blank)` a translation may leave out: the narrow room slot
-/// shows the rate beside the room's own icon.
-const MAY_DROP: &[(&str, &str, &str)] = &[("+{rate} {resource}/s", "slot", "{resource}")];
+const SAME_IN_ALL_LANGUAGES: &[&str] = &["GRUS", "Esc", "Tab", "Q", "E", "L%d", "%se%d"];
 
 /// Scene text that code overwrites before anyone sees it.
 const RUNTIME_PLACEHOLDERS: &[&str] = &[
@@ -362,11 +358,16 @@ fn is_icon_kind(before: &str) -> bool {
         .is_some_and(|(call, _group)| call.trim_end().ends_with("inline_icon("))
 }
 
+/// Every shipped file of this kind under `directory`, subfolders included.
 fn production_files(directory: &str, extension: &str) -> Vec<(String, String)> {
     let mut files = Vec::new();
     for entry in fs::read_dir(repo_dir().join(directory)).expect("godot directory") {
         let path = entry.expect("directory entry").path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            files.extend(production_files(&format!("{directory}/{name}"), extension));
+            continue;
+        }
         let test_only =
             name.contains("_test.") || name.starts_with("benchmark") || name == "smoke_helpers.gd";
         if path.extension().is_some_and(|found| found == extension) && !test_only {
@@ -396,16 +397,8 @@ fn assert_translated(found: Vec<(String, Key)>) {
 fn every_row_translates_both_languages_and_keeps_placeholders() {
     let rows = translations();
     let mut broken = Vec::new();
-    for ((key, context), (ja, zh)) in &rows {
-        let mut wanted = placeholders(key);
-        for (row, row_context, blank) in MAY_DROP {
-            if row == key
-                && row_context == context
-                && let Some(at) = wanted.iter().rposition(|found| found == blank)
-            {
-                wanted.remove(at);
-            }
-        }
+    for ((key, _), (ja, zh)) in &rows {
+        let wanted = placeholders(key);
         for (language, text) in [("ja", ja), ("zh_TW", zh)] {
             if text.trim().is_empty() && !key.trim().is_empty() {
                 broken.push(format!("{key:?}: no {language} text"));
