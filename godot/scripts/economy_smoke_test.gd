@@ -14,6 +14,7 @@ const TEST_VIEWPORT_SIZE := Vector2i(1280, 720)
 ## RejectReason discriminant values (declaration order in
 ## crates/grus-sim/src/commands.rs); the bridge reports "no rejection" as -1.
 const REJECT_OCCUPIED := 10
+const REJECT_POPULATION_FULL := 12
 const REJECT_INSUFFICIENT := 8
 
 ## Authored fixture source ids (crates/grus-sim/src/fixture.rs).
@@ -66,13 +67,102 @@ const STAGING_MISS_OFFSET := Vector2(120.0, 0.0)
 const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
 const UnitView := preload("res://scripts/unit_view.gd")
 
-func _visible_text(control: Control) -> String:
-	if control is RichTextLabel:
-		return (control as RichTextLabel).get_parsed_text()
-	return str(control.get("text"))
+const HudHelpers := preload("res://scripts/hud_helpers.gd")
+const HudStyle := preload("res://scripts/hud/hud_style.gd")
+const PictureCard := preload("res://scripts/hud/picture_card.gd")
+const Chip := preload("res://scripts/hud/chip.gd")
 
-func _rich_text_has_icon(control: Control, resource_path: String) -> bool:
-	return control is RichTextLabel and (control as RichTextLabel).text.contains(resource_path)
+func _tray() -> Control:
+	return get_node("Main/HUD/CityHud/BuildTray") as Control
+
+func _card(kind: String) -> Button:
+	return _tray().get_node(kind + "Button") as Button
+
+func _selection_node(path: String) -> Control:
+	return get_node("Main/HUD/BottomBar/Selection/" + path) as Control
+
+func _session_screens() -> Control:
+	return get_node("Main/HUD/Session") as Control
+
+func _pill_text(pill: String) -> String:
+	return ((get_node("Main/HUD/TopBar/" + pill) as Control).get("label") as Label).text
+
+## The training cards on screen, sorted by kind.
+func _shown_train_kinds() -> Array:
+	var cards: Dictionary = _tray().get("train_cards")
+	var shown := cards.keys().filter(func(kind: String) -> bool:
+		return (cards[kind] as Control).is_visible_in_tree())
+	shown.sort()
+	return shown
+
+func _tray_details() -> String:
+	var main := get_node("Main")
+	return "showing=%s train=%s selected=%s building=%d placement=%s armed=%s" % [
+		_tray().call("showing"), _shown_train_kinds(), main.get("selected_ids"),
+		int(main.get("selected_building_id")), main.get("_placement_kind"),
+		main.get("_armed_order")]
+
+## Nothing selected: no portrait, task, site or queue on screen.
+func _empty_selection_error() -> String:
+	for node_name in ["Portrait0", "Portrait1", "Portrait2", "TaskFrom", "CarryPips",
+			"Site", "Queue"]:
+		if _selection_node(node_name).is_visible_in_tree():
+			return "an empty selection still shows %s" % node_name
+	return ""
+
+## The selected Worker's task pictures and their hover names.
+func _task_view_is(from: Texture2D, from_name: String, to: Texture2D = null,
+		to_name := "") -> bool:
+	var task_from := _selection_node("TaskFrom")
+	var task_to := _selection_node("TaskTo")
+	if not task_from.is_visible_in_tree() or task_from.get("art") != from \
+			or task_from.tooltip_text != from_name:
+		return false
+	if to == null:
+		return not task_to.is_visible_in_tree()
+	return task_to.is_visible_in_tree() and task_to.get("art") == to \
+			and task_to.tooltip_text == to_name
+
+## The carry pips name and draw the live Carry, a gather tick of slack between
+## the HUD's frame and this read.
+func _carry_view_is(unit_id: int, resource: String, limit: int) -> bool:
+	var pips := _selection_node("CarryPips")
+	var named := pips.tooltip_text
+	if not pips.is_visible_in_tree() or not named.begins_with(resource + " ") \
+			or not named.ends_with("/%d" % limit):
+		return false
+	var amount := named.trim_prefix(resource + " ").get_slice("/", 0).to_int()
+	return absi(amount - int(GrusBridge.unit_task_snapshot(unit_id).get("carry_amount", -1))) <= 3 \
+			and int(get_node("Main/HUD/BottomBar/Selection").get("_carried")) \
+				== roundi(amount * 10.0 / limit)
+
+func _task_view_details(unit_id: int) -> String:
+	return "task=%s from=\"%s\" to=\"%s\" carry=\"%s\"" % [
+		GrusBridge.unit_task_snapshot(unit_id), _selection_node("TaskFrom").tooltip_text,
+		_selection_node("TaskTo").tooltip_text, _selection_node("CarryPips").tooltip_text]
+
+## The Coal Furnace card carries the catalogue price, and hovering it shows the
+## catalogue's numbers.
+func _furnace_card_error(entry: Dictionary) -> String:
+	var card := _card("CoalFurnace")
+	var amounts: PackedInt32Array = card.get("_amounts")
+	for i in HudHelpers.CURRENCIES.size():
+		if amounts[i] != int(entry.get(HudHelpers.CURRENCIES[i], 0)):
+			return "Coal Furnace card price %s is not the catalogue's %s" % [amounts, entry]
+	_mouse_motion(card.get_global_rect().get_center())
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var hover := get_node("Main/HUD/CityHud/HoverCard") as Control
+	var stats: Dictionary = hover.get("stats")
+	if not hover.is_visible_in_tree() or str(hover.get("kind")) != "CoalFurnace" \
+			or (hover.get("title") as Label).text != "Coal Furnace" \
+			or stats.get("health") != str(int(entry.get("max_health", 0))) \
+			or stats.get("time") != str(int(entry.get("seconds", 0))) \
+			or stats.get("heat") != "+%d" % int(entry.get("heat_supply", 0)):
+		return "hover card does not show the catalogue Coal Furnace: kind=%s stats=%s" % [
+			hover.get("kind"), stats]
+	_mouse_motion(get_viewport().get_visible_rect().get_center())
+	return ""
 
 var _camera: Camera3D
 ## HPA-1198: set once any real Worker view reports the Rust-pushed working
@@ -213,7 +303,7 @@ var _input_speed := 1.0
 ## the windowed renderer every awaited frame advances ~4 simulated seconds
 ## at 20x, which is how the click-heavy legs overran the 300 s wave
 ## preparation while every scripted wait stayed green. Real clicks, taps
-## and tile presses therefore ride `_input_speed` (1x by default; each
+## and card presses therefore ride `_input_speed` (1x by default; each
 ## awaited frame then advances ~0.2 s) and restore the caller's march
 ## speed; long waits keep the march unchanged. Returns the march speed the
 ## caller must hand back.
@@ -465,12 +555,12 @@ func _click_button(button: Button) -> void:
 	await get_tree().process_frame
 	_restore_march(march)
 
-## Real category navigation before arming a build tile. When the tile is
-## already visible in the open submenu this proves the helper clicked nothing:
-## no category/Back round trip, no placement-generation bump, no feedback.
-func _show_build_tile(button: Button) -> bool:
+## Real tab navigation before arming a build card. When the card is already on
+## the open tab this proves the helper clicked nothing: no tab round trip, no
+## placement-generation bump, no feedback.
+func _show_build_card(button: Button) -> bool:
 	var main := get_node("Main") as Node3D
-	var menu_before := str(main.get("_menu"))
+	var showing_before := str(_tray().call("showing"))
 	var generation_before := int(main.get("_placement_generation"))
 	var already_visible := button.is_visible_in_tree()
 	var march := _slow_for_input()
@@ -485,30 +575,22 @@ func _show_build_tile(button: Button) -> bool:
 		_fail(menu_error)
 		return false
 	if int(GrusBridge.command_feedback_revision()) != revision_before:
-		_fail("opening the %s build submenu dispatched a command: revision=%d->%d feedback=%s" % [
+		_fail("opening the %s build tab dispatched a command: revision=%d->%d feedback=%s" % [
 			button.name, revision_before, int(GrusBridge.command_feedback_revision()),
 			GrusBridge.command_feedback()])
 		return false
 	if already_visible \
-			and (str(main.get("_menu")) != menu_before \
+			and (str(_tray().call("showing")) != showing_before \
 				or int(main.get("_placement_generation")) != generation_before):
-		_fail("an already-visible %s tile was navigated away from and back" % button.name)
+		_fail("an already-visible %s card was navigated away from and back" % button.name)
 		return false
 	return true
 
-## No selection, an incomplete/hostile site or a non-producer hides the whole
-## training row: the root and every tile are not visible in tree, and no tile
-## keeps a local visible flag behind a hidden ancestor.
+## No selection, an unfinished or hostile site and a non-producer put no
+## training card in the tray.
 func _training_row_hidden_error(where: String) -> String:
-	var grid := get_node_or_null("Main/HUD/CommandPanel/RootRow/TrainGrid") as Container
-	if grid == null:
-		return "%s: training row is missing" % where
-	if grid.is_visible_in_tree() or grid.visible:
-		return "%s: training row is visible" % where
-	for child in grid.get_children():
-		var button := child as Button
-		if button != null and (button.visible or button.is_visible_in_tree()):
-			return "%s: %s is visible" % [where, button.name]
+	if str(_tray().call("showing")) == "training" or not _shown_train_kinds().is_empty():
+		return "%s: training cards are on screen: %s" % [where, _shown_train_kinds()]
 	return ""
 
 ## Polls a condition every physics frame until it holds or the frame budget
@@ -607,203 +689,39 @@ func _training_queue(id: int) -> Array:
 func _blocked_reason(id: int) -> int:
 	return int(GrusBridge.building_snapshot(id).get("blocked_reason", -1))
 
-## HPA-698 queue presentation floor: every visible socket and its unit icon
-## must be visibly larger than the old 44 px / 30 px strip, sit inside the
-## selection panel's padded plate, and never overlap the status rows, the
-## portrait or each other. Returns "" only when the whole row holds.
-func _queue_layout_error(sockets: Container, where: String) -> String:
-	var panel := get_node("Main/HUD/SelectionPanel") as Control
-	var status := get_node("Main/HUD/SelectionPanel/SelectionLabel") as Control
-	var portrait := get_node("Main/HUD/SelectionPanel/PortraitBezel") as Control
-	if sockets == null or panel == null or status == null or portrait == null:
-		return "%s queue layout controls are missing" % where
-	var overflow := sockets.get_node_or_null("OverflowChip") as Control
-	if overflow == null:
-		return "%s queue overflow chip is missing" % where
-	var padded := panel.get_global_rect().grow(-8.0)
-	var row := sockets.get_global_rect()
-	if not padded.encloses(row):
-		return "%s queue row %s leaves the padded selection panel %s" % [where, row, padded]
-	if row.intersects(status.get_global_rect()) or row.intersects(portrait.get_global_rect()):
-		return "%s queue row %s overlaps the status/portrait content" % [where, row]
-	var previous := Rect2()
-	var seen := false
-	for socket_index in sockets.get_child_count():
-		var control := sockets.get_child(socket_index) as Control
-		if control == null or not control.visible:
-			continue
-		var rect := control.get_global_rect()
-		if not padded.encloses(rect):
-			return "%s queue control %s leaves the padded selection panel %s" % [
-				where, control.name, padded]
-		if seen and rect.intersects(previous):
-			return "%s queue controls overlap: %s intersects %s" % [where, control.name, previous]
-		previous = rect
-		seen = true
-		if control is Panel:
-			if rect.size.x < 64.0 or rect.size.y < 60.0:
-				return "%s socket %s is %s, below the 64x60 presentation floor" % [
-					where, control.name, rect.size]
-			var icon := control.get_node_or_null("Icon") as TextureRect
-			if icon == null or icon.size.x < 44.0 or icon.size.y < 44.0:
-				return "%s socket %s icon is %s, below the 44 px presentation floor" % [
-					where, control.name, icon.size if icon != null else Vector2.ZERO]
-			if not rect.encloses(icon.get_global_rect()):
-				return "%s socket %s icon escapes its socket" % [where, control.name]
-			if socket_index == 0:
-				var timer := control.get_node_or_null("Time") as Label
-				if timer == null:
-					return "%s queue head timer is missing" % where
-				var font_size := timer.get_theme_font_size("font_size")
-				if font_size < 14:
-					return "%s queue head timer font is below the 14 px floor: %d" % [
-						where, font_size]
-				var timer_rect := timer.get_global_rect()
-				if not rect.encloses(timer_rect):
-					return "%s queue head timer label escapes its socket: label=%s socket=%s" % [
-						where, timer_rect, rect]
-				if not timer.text.is_empty():
-					var text_size := SmokeHelpers.shaped_text_size(timer)
-					if text_size.x > timer_rect.size.x + 0.5 \
-							or text_size.y > timer_rect.size.y + 0.5:
-						return "%s queue head timer text does not fit its label: text=%s label=%s" % [
-							where, text_size, timer_rect.size]
-		elif control != overflow:
-			return "%s queue row has an unexpected visible child %s" % [where, control.name]
+## "" when the five queue sockets draw and name the jobs in the snapshot the
+## HUD rendered, the head's ring tracking its progress.
+func _queue_view_error(where: String) -> String:
+	var view := _selection_node("Queue")
+	if not view.is_visible_in_tree():
+		return "%s: no queue on screen" % where
+	var snap := _rendered_building_snapshot()
+	var queue: Array = snap.get("training_queue", [])
+	var remaining := float(snap.get("queue_remaining", 0.0))
+	for i in 5:
+		var socket := view.get_node("Queue%d" % i) as Button
+		var kind := str(queue[i]) if i < queue.size() else ""
+		var named := "Empty slot"
+		if kind != "" and i > 0:
+			named = "Queued %s" % kind
+		elif kind != "" and remaining < 0.0:
+			named = "Training %s — stalled" % kind
+		elif kind != "":
+			named = "Training %s — %ds remaining" % [kind, maxi(ceili(remaining), 0)]
+		var picture: Texture2D = HudStyle.icon("units", kind) if kind != "" else null
+		if socket.get("art") != picture or socket.accessibility_name != named:
+			return "%s: socket %d reads \"%s\", not \"%s\"" % [
+				where, i + 1, socket.accessibility_name, named]
+	var ratio := float(view.get_node("Queue0").get("ring_ratio"))
+	var progress := -1.0 if queue.is_empty() else float(snap.get("queue_progress", 0.0))
+	if absf(ratio - progress) > 0.02:
+		return "%s: head ring %.3f does not track progress %.3f" % [where, ratio, progress]
 	return ""
 
-## Queue separation: the active portrait owns its own cell — a flat plate with
-## a bright cyan border, a wider footprint and a dark timer backing — instead
-## of one more painted queued frame. Queued jobs keep the theme's square Tile
-## normal plate, read from the active theme so its texture path is never
-## copied here, and empty sockets keep the recessed flat square (the round
-## socket.png is not a queue bezel). Either plate must leave the sockets'
-## 64x64 floor and the queue row's bounds as the layout check validated.
-func _queue_separation_error(sockets: Container, filled: int, where: String) -> String:
-	if sockets == null:
-		return "%s queue sockets are missing" % where
-	var hud := get_node("Main/HUD/SelectionPanel") as Control
-	var tile_normal := hud.get_theme_stylebox("normal", "Tile")
-	if not tile_normal is StyleBoxTexture:
-		return "%s theme Tile normal style is not a texture" % where
-	var normal_path := (tile_normal as StyleBoxTexture).texture.resource_path
-	if normal_path.is_empty():
-		return "%s theme Tile normal style has no texture path" % where
-	var head := sockets.get_child(0) as Panel
-	if head == null:
-		return "%s active queue portrait is not a Panel" % where
-	var head_style := head.get_theme_stylebox("panel")
-	if not head_style is StyleBoxFlat:
-		return "%s active queue portrait does not own a flat plate: %s" % [where, head_style]
-	var head_plate := head_style as StyleBoxFlat
-	if head_plate.border_width_left < 2 or head_plate.border_width_top < 2 \
-			or head_plate.border_color.b < 0.9 or head_plate.border_color.g < 0.6 \
-			or head_plate.border_color.r > 0.6:
-		return "%s active queue plate has no bright cyan border: %s" % [
-			where, head_plate.border_color]
-	var timer := head.get_node_or_null("Time") as Label
-	if timer == null:
-		return "%s active queue portrait timer is missing" % where
-	var timer_backing := timer.get_theme_stylebox("normal") as StyleBoxFlat
-	if timer_backing == null or timer_backing.bg_color.a < 0.6 \
-			or timer_backing.bg_color.get_luminance() > 0.25:
-		return "%s active queue timer has no dark backing chip: %s" % [
-			where, timer_backing.bg_color if timer_backing != null else null]
-	# The portrait control rectangle must read: its ground is lifted above the
-	# empty recess so the dark unit art has a silhouette, and the timer chip
-	# covers at most a third of that rectangle. This measures the control rect
-	# only (not the fitted texture or its artwork pixels).
-	if head_plate.bg_color.get_luminance() < 0.16:
-		return "%s active portrait ground is too dark for its unit art: %s" % [
-			where, head_plate.bg_color]
-	var portrait := head.get_node_or_null("Icon") as TextureRect
-	if portrait == null or portrait.texture == null:
-		return "%s active portrait has no icon" % where
-	var portrait_rect := portrait.get_global_rect()
-	var covered := portrait_rect.intersection(timer.get_global_rect()).get_area()
-	var visible_fraction := 1.0 - covered / maxf(portrait_rect.get_area(), 1.0)
-	if visible_fraction < 0.68:
-		return "%s active portrait control rectangle is %d%% covered by its timer chip" % [
-			where, roundi((1.0 - visible_fraction) * 100.0)]
-	var row := sockets.get_global_rect()
-	for index in 5:
-		var panel := sockets.get_child(index) as Panel
-		if panel == null:
-			return "%s socket %d is not a Panel" % [where, index + 1]
-		if not row.encloses(panel.get_global_rect()):
-			return "%s socket %d bounds %s leave the queue row %s" % [
-				where, index + 1, panel.get_global_rect(), row]
-		if not panel.get_combined_minimum_size().is_equal_approx(panel.custom_minimum_size):
-			return "%s socket %d bounds grew with its plate: min %s, floor %s" % [
-				where, index + 1, panel.get_combined_minimum_size(), panel.custom_minimum_size]
-		var style := panel.get_theme_stylebox("panel")
-		if index < filled and index > 0:
-			if not style is StyleBoxTexture \
-					or (style as StyleBoxTexture).texture.resource_path != normal_path:
-				return "%s queued socket %d does not carry the theme Tile normal plate %s" % [
-					where, index + 1, normal_path]
-		elif index >= filled and style is StyleBoxTexture:
-			return "%s empty socket %d carries a painted plate instead of the recessed square" % [
-				where, index + 1]
-	var queued := sockets.get_child(1) as Panel
-	if queued == null or head.custom_minimum_size.x <= queued.custom_minimum_size.x:
-		return "%s active queue portrait is not wider than a queued socket: %s vs %s" % [
-			where, head.custom_minimum_size, queued.custom_minimum_size if queued != null else Vector2.ZERO]
-	return ""
-
-## HPA-698 finding 2: the queue row is icon-only, so each filled socket must
-## name the live ordered job it draws — the head also carries its rendered
-## remaining-time chip — and empty sockets must expose no stale name. The
-## comparison runs against the same live `training_queue` array the sockets
-## consume, so a shift or drain can never pass on an unchanged texture row.
-func _queue_accessibility_error(sockets: Container, queue: Array, where: String) -> String:
-	for index in 5:
-		var socket := sockets.get_child(index) as Control
-		var spoken := socket.accessibility_name
-		if index >= queue.size():
-			if not spoken.is_empty():
-				return "%s empty socket %d still names \"%s\"" % [where, index + 1, spoken]
-			continue
-		var kind := str(queue[index])
-		if not spoken.contains(kind):
-			return "%s socket %d does not name its live job %s: \"%s\"" % [
-				where, index + 1, kind, spoken]
-		for other in queue:
-			if str(other) != kind and spoken.contains(str(other)):
-				return "%s socket %d name \"%s\" also names the other job %s" % [
-					where, index + 1, spoken, other]
-	if queue.is_empty():
-		return ""
-	var head := sockets.get_child(0) as Control
-	var head_time := (head.get_node("Time") as Label).text
-	if head_time.is_empty() or not head.accessibility_name.contains(head_time):
-		return "%s head socket name does not carry its remaining time %s: \"%s\"" % [
-			where, head_time, head.accessibility_name]
-	return ""
-
-## One-sample acceptance for the overflow capture. The bounded wait, the
-## capture gate and the focused regression all judge this same state; the
-## regression passes explicit selection/queue copies so stale, wrong-producer
-## and drained cases are rejected without touching gameplay.
-func _queue_overflow_projection_error(sockets: Container, chip: Label,
-		expected_building: int, selection: int, queue: Array) -> String:
-	if sockets == null or chip == null:
-		return "queue sockets or overflow chip are missing"
-	if selection != expected_building:
-		return "overflow projection selection %d is not the intended producer %d" % [
-			selection, expected_building]
-	if not sockets.is_visible_in_tree() or not chip.is_visible_in_tree():
-		return "queue row or overflow chip is not visible in tree"
-	if sockets.get_child_count() != 6:
-		return "queue row has %d children, not five sockets plus the chip" % sockets.get_child_count()
-	if queue.size() != 6:
-		return "overflow projection has %d queued jobs, not six" % queue.size()
-	for kind in queue:
-		if str(kind) != "Worker":
-			return "overflow projection is not a six-Worker queue: %s" % [queue]
-	if chip.text != "+1":
-		return "overflow chip reads %s, not +1" % chip.text
-	return ""
+## The head's time chip, "" while hidden.
+func _queue_head_time() -> String:
+	var chip := _selection_node("Queue/QueueTime")
+	return str(chip.get("text")) if chip.is_visible_in_tree() else ""
 
 func _fixture_views_settled() -> bool:
 	var units := get_tree().get_nodes_in_group("unit_views")
@@ -832,39 +750,32 @@ func _stockpiles_at_least(scrap: int, food: int, coal: int) -> bool:
 func _building_complete_at(id: int) -> bool:
 	return bool(GrusBridge.building_snapshot(id).get("complete", false))
 
-## Heat boundary stage: the Rust snapshot's supply/demand/efficiency and the
-## rendered HUD third line must both report the expected stage — the HUD
-## text is the acceptance surface, the snapshot pins the exact fraction. The
-## top-bar heat bar and cold chip are display-only projections of that same
-## snapshot and must appear exactly while the surface is below full efficiency.
-func _heat_stage_ok(supply: int, demand: int, efficiency: float, hud_line: String) -> bool:
+## Heat boundary stage: the Rust snapshot's supply/demand/efficiency and what
+## the top bar draws of it: the gauge, its popup numbers, the cold chip and the
+## frost, both only while the surface is below full efficiency.
+func _heat_stage_ok(supply: int, demand: int, efficiency: float) -> bool:
 	var economy: Dictionary = GrusBridge.economy_snapshot()
 	if int(economy.get("heat_supply", -1)) != supply \
 			or int(economy.get("heat_demand", -1)) != demand \
 			or absf(float(economy.get("surface_efficiency", 0.0)) - efficiency) > 0.0001:
 		return false
-	var label := get_node("Main/HUD/EconomyPanel/EconomyLabel") as Control
-	var heat_bar := get_node_or_null("Main/HUD/EconomyPanel/HeatBar") as ProgressBar
-	var cold_chip := get_node_or_null("Main/HUD/EconomyPanel/ColdChip") as RichTextLabel
-	var frost_overlay := get_node_or_null("Main/HUD/Atmosphere/FrostOverlay") as TextureRect
-	if label == null or heat_bar == null or cold_chip == null or frost_overlay == null:
-		return false
+	var furnace := get_node("Main/HUD/TopBar/Furnace") as Control
+	var heat_bar := furnace.get_node("HeatBar") as ProgressBar
+	var cold_chip := furnace.get_node("ColdChip") as Control
+	var frost := get_node("Main/HUD/Atmosphere/FrostOverlay") as TextureRect
 	var deficit := efficiency < 1.0
-	if heat_bar.visible != deficit or cold_chip.visible != deficit \
-			or frost_overlay.visible != deficit \
-			or frost_overlay.mouse_filter != Control.MOUSE_FILTER_IGNORE \
-			or frost_overlay.texture == null:
+	var percent := mini(roundi(efficiency * 100.0), 99) if deficit else 100
+	if cold_chip.visible != deficit or frost.visible != deficit \
+			or frost.mouse_filter != Control.MOUSE_FILTER_IGNORE or frost.texture == null \
+			or (deficit and str(cold_chip.get("text")) != "%d%%" % percent) \
+			or not is_equal_approx(heat_bar.value, float(supply)) \
+			or not is_equal_approx(heat_bar.max_value, maxi(maxi(supply, demand), 1) * 1.2):
 		return false
-	if deficit:
-		var percent := roundi(efficiency * 100.0)
-		if percent >= 100:
-			percent = 99
-		if not is_equal_approx(heat_bar.max_value, float(maxi(demand, 1))) \
-				or not is_equal_approx(heat_bar.value, float(mini(supply, demand))) \
-				or not _visible_text(cold_chip).contains("%d%%" % percent) \
-				or not _rich_text_has_icon(cold_chip, "res://assets/ui/icons/status/surface_cold.png"):
-			return false
-	return _visible_text(label).contains(hud_line)
+	var tip := (furnace.get("make_tip") as Callable).call() as Control
+	var flow := (tip.find_child("Flow", true, false) as Label).text
+	var rate := (tip.find_child("Surface", true, false) as Label).text
+	tip.free()
+	return flow == "%d / %d" % [supply, demand] and rate == "%d%%" % percent
 
 ## Cold reads off the live representation (HPA-697/HPA-1108): every painted
 ## Sprite3D kind — Wall and Gate included — carries the script's shared icy
@@ -1361,10 +1272,10 @@ func _clear_selection_for_placement() -> bool:
 ## projection click on a 20x marcher lands where the synced view was, not
 ## where the worker is.
 func _place_building(builder: Node3D, button: Button, anchor: Vector2i, select_builder := true) -> void:
-	var kind := str(button.get_meta("kind", ""))
+	var kind := str(button.name).trim_suffix("Button")
 	var builder_id := int(builder.get_meta("unit_id", -1))
 	var stay_armed := kind == "Wall" or kind == "Gate"
-	if not await _show_build_tile(button):
+	if not await _show_build_card(button):
 		return
 	if not select_builder:
 		# Placement is worker-independent: clear every selection through a
@@ -1420,43 +1331,24 @@ func _place_building(builder: Node3D, button: Button, anchor: Vector2i, select_b
 		# not burn march seconds (each 20x frame is ~4 match-seconds).
 		var watch_march := _slow_for_input()
 		var watch_deadline := Time.get_ticks_msec() + 8000
-		var saw_request := false
 		var last_watch := "pending-verdict"
 		while Time.get_ticks_msec() < watch_deadline:
-			var pending_request := _placement_request_pending(armed_generation, kind)
-			saw_request = saw_request or pending_request
-			var refusal_text := ""
-			var refusal: Dictionary = get_node("Main").get("_last_placement_refusal")
-			if int(refusal.get("generation", -1)) == armed_generation:
-				refusal_text = str(refusal.get("text", ""))
-			var ticket_verdict := {}
-			var recorded_verdict: Dictionary = get_node("Main").get("_last_placement_verdict")
-			if int(recorded_verdict.get("generation", -1)) == armed_generation \
-					and str(recorded_verdict.get("kind", "")) == kind:
-				ticket_verdict = recorded_verdict
-			last_watch = _placement_watch_error(
-				baseline, _placement_view_ids(kind),
-				pending_request, saw_request,
-				int(get_node("Main").get("_placement_generation")), armed_generation,
-				str(get_node("Main").get("_placement_kind")), _controller_status_text(),
-				refusal_text, not stay_armed, ticket_verdict)
-			if _placement_watch_action(last_watch) != "keep-waiting":
+			last_watch = _placement_watch_error(baseline, kind, armed_generation, stay_armed)
+			if last_watch == "" or last_watch.begins_with("rejected:"):
 				break
 			await get_tree().process_frame
 		_restore_march(watch_march)
-		match _placement_watch_action(last_watch):
-			"settle":
-				if not stay_armed and (not button.is_visible_in_tree() \
-						or str(get_node("Main").get("_menu")) == "root" or preview.visible):
-					_fail("normal %s placement did not clear only its targeting" % kind)
-				return
-			"retry":
-				continue
+		if last_watch == "":
+			if not stay_armed and (not button.is_visible_in_tree() or preview.visible):
+				_fail("normal %s placement did not clear only its targeting" % kind)
+			return
+		if last_watch.begins_with("rejected:"):
+			continue
 		# Deadline with a pending class: this attempt is unresolved — no
 		# demonstrated rejection, no demonstrated no-dispatch — so it fails
 		# loudly here instead of ever re-arming onto the anchor.
-		_fail("%s placement at %s unresolved on attempt %d: watch=%s status=%s preview=%s ids=%s" % [
-			kind, anchor, attempt + 1, last_watch, _controller_status_text(),
+		_fail("%s placement at %s unresolved on attempt %d: watch=%s preview=%s ids=%s" % [
+			kind, anchor, attempt + 1, last_watch,
 			GrusBridge.placement_preview(kind, anchor.x, anchor.y),
 			_placement_view_ids(kind)])
 		return
@@ -1473,14 +1365,6 @@ func _placement_request_pending(generation: int, kind: String) -> bool:
 			return true
 	return false
 
-## The controller's correlated status label: "Can't build there: …"
-## is written only by the armed click's pre-dispatch refusal, and at
-## request resolution it carries this placement's own ticket verdict
-## before any later shared feedback could mask it.
-func _controller_status_text() -> String:
-	var label := get_node("Main").get("command_status") as Label
-	return "" if label == null else label.text
-
 ## Live ids of every building view of one kind — the watch's per-sample scan.
 func _placement_view_ids(kind: String) -> PackedInt32Array:
 	var ids := PackedInt32Array()
@@ -1489,89 +1373,31 @@ func _placement_view_ids(kind: String) -> PackedInt32Array:
 			ids.append(int(node.get_meta("building_id", -1)))
 	return ids
 
-## One armed-placement watch sample, classified synchronously from
-## caller-scanned controller/snapshot state — no frames, no gameplay
-## writes — so the journey watch above and the focused regression in _run
-## judge the identical decision:
-##   ""                     accepted and settled (new view + armed state final)
-##   "rejected:no-dispatch" the controller refused this armed click before
-##                          dispatching it ("Can't build there …")
-##   "rejected:<status>"    this placement's correlated typed rejection —
-##                          its own ticket result, or the same verdict
-##                          already consumed before the first poll caught
-##                          the pending ticket
-##   "pending-verdict"      dispatched or unresolved; may still resolve
-##   "pending-view"         accepted/resolved; the kind's new view has not
-##                          synced, or the resolution is ambiguous
-##   "pending-disarm"       accepted + view; the armed tool has not cleared
-##   "pending-rearm"        Wall/Gate view synced but this attempt's armed
-##                          tool was lost — it must stay armed to the same
-##                          kind and generation, so a cleared tool is the
-##                          placement regression itself, never a settle
-## Every verdict comes from this placement's own lifecycle — its request
-## ticket, the placement-generation cancel, or the click-time refusal —
-## never from the shared feedback surface, which an unrelated worker route
-## rejection can overwrite at any tick, and never from the live preview's
-## validity, which says nothing about whether the click dispatched. The
-## refusal text comes from the controller's generation-correlated
-## `_last_placement_refusal` record, so it survives that same overwrite the
-## visible status label cannot. The "Can't build there" prefix alone is safe
-## to honor per-attempt: arming rewrites the status before every attempt,
-## so during a watch only this placement's verdict (an unrelated route
-## failure reads "Worker can't get there…" or
-## "Destination unreachable for N unit(s)") can produce it.
-## Silence keeps waiting: an unresolved sample must never become a
-## rejection.
-func _placement_watch_error(baseline: PackedInt32Array, view_ids: PackedInt32Array,
-		request_pending: bool, request_resolved: bool, generation_now: int,
-		armed_generation: int, armed_kind_now: String, status_text: String,
-		refusal_text: String, require_disarm: bool, ticket_verdict: Dictionary = {}) -> String:
-	for id in view_ids:
+## One armed-placement sample: "" once accepted and settled, "rejected:..." on
+## this attempt's own refusal or ticket verdict (the only reason to re-arm),
+## else what is still pending.
+func _placement_watch_error(baseline: PackedInt32Array, kind: String, generation: int,
+		stay_armed: bool) -> String:
+	var main := get_node("Main")
+	var armed := str(main.get("_placement_kind"))
+	for id in _placement_view_ids(kind):
 		if not baseline.has(id):
-			if require_disarm:
-				if armed_kind_now != "":
-					return "pending-disarm"
-				return ""
-			# Wall/Gate stay armed on success by design — armed with THIS
-			# attempt's tool: every arm/cancel bumps the generation, so an
-			# unchanged generation plus a non-empty kind is the same armed
-			# session. A cleared tool here is the regression itself — let the
-			# deadline name it instead of settling into a pausing Esc.
-			if armed_kind_now == "" or generation_now != armed_generation:
-				return "pending-rearm"
-			return ""
-	if request_pending:
+			if stay_armed:
+				# Wall/Gate stay armed: a cleared tool is the regression itself.
+				return "" if armed == kind \
+						and int(main.get("_placement_generation")) == generation \
+						else "pending-rearm"
+			return "" if armed == "" else "pending-disarm"
+	if _placement_request_pending(generation, kind):
 		return "pending-verdict"
-	if not ticket_verdict.is_empty():
-		if not bool(ticket_verdict.get("accepted", false)):
-			return "rejected:%s" % str(ticket_verdict.get("feedback", "Placement rejected"))
-		return "pending-view"
-	if request_resolved and generation_now != armed_generation:
-		# The controller consumed this ticket's completed result and
-		# cancelled the tool: accepted; the view may still be syncing.
-		return "pending-view"
-	if status_text.begins_with("Can't build there"):
-		return "rejected:%s" % status_text
-	if request_resolved:
-		# Resolved while still armed and unchanged: a Wall/Gate acceptance
-		# with a delayed view, or a verdict masked by an unrelated command —
-		# ambiguous, so keep waiting; the deadline fails loudly instead of
-		# ever re-arming blind.
-		return "pending-view"
-	if not refusal_text.is_empty():
-		return "rejected:no-dispatch"
+	var verdict: Dictionary = main.get("_last_placement_verdict")
+	if int(verdict.get("generation", -1)) == generation and str(verdict.get("kind", "")) == kind:
+		return "pending-view" if bool(verdict.get("accepted", false)) \
+				else "rejected:%s" % str(verdict.get("feedback", ""))
+	var refusal: Dictionary = main.get("_last_placement_refusal")
+	if int(refusal.get("generation", -1)) == generation:
+		return "rejected:%s" % str(refusal.get("text", ""))
 	return "pending-verdict"
-
-## The retry decision over one classified sample: settle returns to the
-## caller, retry re-arms only on a demonstrated rejection/no-dispatch, and
-## every pending class keeps waiting until the deadline fails the attempt —
-## an unresolved placement is never re-armed onto its anchor.
-func _placement_watch_action(watch: String) -> String:
-	if watch == "":
-		return "settle"
-	if watch.begins_with("rejected:"):
-		return "retry"
-	return "keep-waiting"
 
 func _rally_stored(building_id: int) -> bool:
 	var snap: Dictionary = GrusBridge.building_snapshot(building_id)
@@ -1621,7 +1447,7 @@ func _session_phase_is(phase: String) -> bool:
 func _pause_freezes_worker_swings() -> bool:
 	if not await _wait_until(_any_worker_working, 30.0, "no Worker view was working before the pause leg"):
 		return false
-	await _click_button(get_node("Main/HUD/PauseButton") as Button)
+	await _click_button(get_node("Main/HUD/TopBar/PauseButton") as Button)
 	if not await _wait_until(_session_phase_is.bind("Paused"), 5.0, "the real Pause click never reached Paused"):
 		return false
 	if not await _wait_until(func(): return not _any_worker_working(), 5.0,
@@ -1633,7 +1459,7 @@ func _pause_freezes_worker_swings() -> bool:
 	if UnitView.actions_played != actions or _any_worker_working():
 		_fail("Paused Worker views kept swinging (%d new action poses)" % (UnitView.actions_played - actions))
 		return false
-	await _click_button(get_node("Main/HUD/SessionPanel/ResumeButton") as Button)
+	await _click_button(_session_screens().get("resume_button") as Button)
 	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0, "the real Resume click never returned to Playing"):
 		return false
 	if not await _wait_until(_any_worker_working, 30.0, "Worker views did not resume working after Resume"):
@@ -1696,11 +1522,11 @@ func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := C
 	var preview_box := get_node("Main/PlacementPreview/Footprint") as MeshInstance3D
 	if not await _clear_selection_for_placement():
 		return null
-	if not await _show_build_tile(button):
+	if not await _show_build_card(button):
 		return null
 	await _click_button(button)
 	if str(main.get("_placement_kind")) != kind:
-		_fail("%s build tile did not arm placement with nothing selected" % kind)
+		_fail("%s build card did not arm placement with nothing selected" % kind)
 		return null
 	var preview: Dictionary = GrusBridge.placement_preview(kind, anchor.x, anchor.y)
 	if not bool(preview.get("valid", false)):
@@ -1750,13 +1576,12 @@ func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := C
 				and not preview_box.visible,
 			10.0, "one armed click did not produce one accepted %s site" % kind,
 			func():
-				return "generation=%d pending=%s verdict=%s views=%s status=%s" % [
+				return "generation=%d pending=%s verdict=%s views=%s" % [
 					generation, str(main.get("_pending_placement_requests")),
-					str(main.get("_last_placement_verdict")), str(_placement_view_ids(kind)),
-					_controller_status_text()]):
+					str(main.get("_last_placement_verdict")), str(_placement_view_ids(kind))]):
 		return null
-	if not button.is_visible_in_tree() or str(main.get("_menu")) == "root":
-		_fail("accepted %s placement closed its build submenu" % kind)
+	if not button.is_visible_in_tree():
+		_fail("accepted %s placement closed its build tab" % kind)
 		return null
 	for node in get_tree().get_nodes_in_group("building_views"):
 		if str(node.get_meta("building_kind", "")) == kind \
@@ -1766,102 +1591,65 @@ func _place_once(button: Button, anchor: Vector2i, kind: String, pre_commit := C
 	_fail("accepted %s placement produced no new view outside the baseline" % kind)
 	return null
 
-## The shared SelectionLabel geometry contract: 384×34 px at font 13,
-## shaped text inside that rect on both axes, inside the padded selection
-## panel and clear of every other visible row. The same rect every building
-## state renders into — never resized per state.
-func _selection_label_fit_error(where: String) -> String:
-	var label := get_node("Main/HUD/SelectionPanel/SelectionLabel") as Label
-	var panel := get_node("Main/HUD/SelectionPanel") as Control
-	var sockets := get_node("Main/HUD/SelectionPanel/QueueSockets") as Control
-	var carry := get_node("Main/HUD/SelectionPanel/CarryBar") as Control
-	var name_label := get_node("Main/HUD/SelectionPanel/SelectionName") as Control
-	var health_bar := get_node("Main/HUD/SelectionPanel/HealthBar") as Control
-	var health_label := get_node("Main/HUD/SelectionPanel/HealthLabel") as Control
-	var carry_label := get_node("Main/HUD/SelectionPanel/CarryLabel") as Control
-	if label == null or panel == null or sockets == null or carry == null \
-			or name_label == null or health_bar == null or health_label == null \
-			or carry_label == null:
-		return "%s: selection panel controls are missing" % where
-	var rect := label.get_global_rect()
-	# The authored card is 384x34 at (112, 64) with the carry bar at y=104 and
-	# the queue row at y=126. A two-line Label's engine minimum may round its
-	# height up by a pixel; nothing may resize the width, move the rows or
-	# grow the card beyond that rounding.
-	if not is_equal_approx(rect.size.x, 384.0) \
-			or rect.size.y < 34.0 or rect.size.y > 36.0:
-		return "%s: SelectionLabel is %s, not the pinned 384x34" % [where, rect.size]
-	if not label.position.is_equal_approx(Vector2(112.0, 64.0)) \
-			or not carry.position.is_equal_approx(Vector2(112.0, 104.0)) \
-			or not sockets.position.is_equal_approx(Vector2(112.0, 126.0)):
-		return "%s: selection rows moved: label=%s carry=%s queue=%s" % [
-			where, label.position, carry.position, sockets.position]
-	if label.get_theme_font_size("font_size") != 13:
-		return "%s: SelectionLabel font is %d, not 13" % [
-			where, label.get_theme_font_size("font_size")]
-	var shaped := SmokeHelpers.shaped_text_size(label)
-	if shaped.x > rect.size.x + 0.5 or shaped.y > rect.size.y + 0.5:
-		return "%s: shaped text %s does not fit SelectionLabel %s: \"%s\"" % [
-			where, shaped, rect.size, label.text]
-	if not panel.get_global_rect().grow(-8.0).encloses(rect):
-		return "%s: SelectionLabel %s leaves the padded selection panel" % [where, rect]
-	# Every other visible row the selected-site panel draws must stay clear:
-	# the name/health rows above, the carry bar/label and the queue row.
-	for control in [name_label, health_bar, health_label, carry, carry_label, sockets]:
-		if control.visible and rect.intersects(control.get_global_rect()):
-			return "%s: SelectionLabel overlaps the visible %s" % [where, control.name]
-	return ""
-
 ## The building snapshot the controller handed to the HUD on the last rendered
-## frame — the exact data behind SelectionLabel, not a newer live read.
+## frame — the exact data behind the selection view, not a newer live read.
 func _rendered_building_snapshot() -> Dictionary:
 	var main := get_node_or_null("Main")
 	return main.get("_selected_building_snap") if main != null else {}
 
-## One incomplete friendly site's rendered readout, checked against the exact
-## building snapshot the controller handed to the HUD on the frame that
-## rendered the label — never a newer live read. Pins the full two-line text,
-## the live/frozen ETA and the shared label geometry. "" only while the whole
-## state holds.
-func _construction_label_error(building_id: int, cap: int, seconds: int, where: String) -> String:
-	var main := get_node_or_null("Main")
-	var label := get_node_or_null("Main/HUD/SelectionPanel/SelectionLabel") as Label
-	if main == null or label == null:
-		return "%s: selection surface is missing" % where
+## One unfinished friendly site on screen, checked against the snapshot the HUD
+## rendered: builder sockets, progress, and the time left or the wait.
+func _construction_view_error(building_id: int, cap: int, seconds: int, where: String) -> String:
+	var main := get_node("Main")
 	if int(main.get("_selected_building_snap_id")) != building_id:
 		return "%s: rendered snapshot is for %d, not %d" % [
 			where, int(main.get("_selected_building_snap_id")), building_id]
 	var snap: Dictionary = main.get("_selected_building_snap")
-	if snap.is_empty():
-		return "%s: rendered snapshot for %d is empty" % [where, building_id]
-	if bool(snap.get("complete", true)):
-		return "%s: site %d is already complete" % [where, building_id]
+	if snap.is_empty() or bool(snap.get("complete", true)):
+		return "%s: rendered snapshot for %d is not an open site: %s" % [where, building_id, snap]
 	var progress := float(snap.get("construction_progress", -1.0))
 	var assigned := int(snap.get("builder_count", -1))
 	var working := int(snap.get("working_builder_count", -1))
 	var remaining := int(snap.get("construction_remaining_seconds", -2))
 	if working > cap:
-		return "%s: rendered working builder count %d exceeds the cap %d" % [
-			where, working, cap]
-	var expected := "Construction %d%%\nBuilders %d / %d · %d× speed" % [
-		roundi(progress * 100.0), assigned, cap, working]
-	if working == 0:
-		expected += " · Waiting for workers" if assigned == 0 else " · Workers en route"
-	elif remaining < 0:
-		if remaining != -1:
-			return "%s: frozen ETA is %d, not the -1 wire value" % [where, remaining]
-		expected += " · —"
-	else:
+		return "%s: rendered working builder count %d exceeds the cap %d" % [where, working, cap]
+	if working > 0 and remaining >= 0:
 		var remaining_seconds := maxf(float(seconds) - progress * float(seconds), 0.0)
 		var expected_eta := _expected_construction_eta(remaining_seconds, working, cap)
 		if remaining != expected_eta:
 			return "%s: snapshot ETA %d s is not ceil(%.2f builder-seconds / %d) = %d" % [
 				where, remaining, remaining_seconds, mini(working, cap), expected_eta]
-		expected += " · %d s left" % remaining
-	if label.text != expected:
-		return "%s: rendered label \"%s\" is not the exact snapshot line \"%s\"" % [
-			where, label.text, expected]
-	return _selection_label_fit_error(where)
+	elif remaining != -1:
+		return "%s: frozen ETA is %d, not the -1 wire value" % [where, remaining]
+	var site := _selection_node("Site")
+	var portrait := _selection_node("Portrait0")
+	if not site.is_visible_in_tree() or _selection_node("Queue").is_visible_in_tree() \
+			or portrait.get("art") != HudStyle.kind_art("ConstructionSite") \
+			or bool(portrait.get("enemy")):
+		return "%s: the selection does not show the friendly site" % where
+	for i in cap:
+		var socket := site.get_node("Builder%d" % i) as Button
+		var filled := i < assigned
+		if (socket.get("art") != null) != filled \
+				or bool(socket.get("greyed")) != (filled and i >= working):
+			return "%s: builder socket %d does not show %d assigned, %d working" % [
+				where, i, assigned, working]
+	var bar := site.get_node("SiteBar") as ProgressBar
+	if not is_equal_approx(bar.value, progress):
+		return "%s: site bar %.3f is not the progress %.3f" % [where, bar.value, progress]
+	var time := site.get_node("SiteTime") as Control
+	var timed := assigned > 0 and remaining > 0
+	if time.visible != timed \
+			or (timed and str(time.get("text")) != HudHelpers.clock(remaining)):
+		return "%s: time chip visible=%s \"%s\" does not show %d s" % [
+			where, time.visible, time.get("text"), remaining]
+	var waiting := site.get_node("SiteWaiting") as Control
+	var waiting_count := site.get_node("SiteWaitingCount") as Label
+	if waiting.visible != (assigned == 0) or waiting_count.visible != (assigned == 0) \
+			or (assigned == 0 and waiting_count.text != "0/%d" % cap):
+		return "%s: waiting picture visible=%s count=\"%s\" with %d assigned" % [
+			where, waiting.visible, waiting_count.text, assigned]
+	return ""
 
 ## Matches Rust `construction_remaining_seconds`: subtracts 1e-4 before ceil so
 ## f32 fixed-tick drift just above an exact integer boundary does not round up.
@@ -1869,14 +1657,9 @@ func _expected_construction_eta(remaining_builder_seconds: float, working: int, 
 	var seconds_at_rate := remaining_builder_seconds / float(mini(working, cap))
 	return ceili(maxf(seconds_at_rate - 0.0001, 0.0))
 
-## A completed friendly site restores the existing two-line panel — the
-## completion line and rally/blocked row — with no builder line left behind,
-## checked against the same snapshot the HUD rendered.
-func _completed_label_error(building_id: int, where: String) -> String:
-	var main := get_node_or_null("Main")
-	var label := get_node_or_null("Main/HUD/SelectionPanel/SelectionLabel") as Label
-	if main == null or label == null:
-		return "%s: selection surface is missing" % where
+## A completed friendly site is a plain building again: no builders, no site.
+func _completed_view_error(building_id: int, where: String) -> String:
+	var main := get_node("Main")
 	if int(main.get("_selected_building_snap_id")) != building_id:
 		return "%s: rendered snapshot is for %d, not %d" % [
 			where, int(main.get("_selected_building_snap_id")), building_id]
@@ -1887,10 +1670,12 @@ func _completed_label_error(building_id: int, where: String) -> String:
 			or int(snap.get("working_builder_count", -1)) != 0 \
 			or int(snap.get("construction_remaining_seconds", -1)) != 0:
 		return "%s: completed site still reports builders: %s" % [where, snap]
-	if label.text != "Construction complete\nRally: none" \
-			or label.text.contains("Builders"):
-		return "%s: completed label \"%s\" is not the restored panel" % [where, label.text]
-	return _selection_label_fit_error(where)
+	var portrait := _selection_node("Portrait0")
+	if not portrait.is_visible_in_tree() \
+			or portrait.get("art") != HudStyle.kind_art(str(snap.get("kind", ""))) \
+			or _selection_node("Site").is_visible_in_tree():
+		return "%s: completed site still shows its construction view" % where
+	return ""
 
 ## HPA-1348 construction journey: the single repeatable real-input
 ## construction acceptance leg. Nothing here writes gameplay directly —
@@ -1901,8 +1686,7 @@ func _completed_label_error(building_id: int, where: String) -> String:
 ## march speed).
 func _run_construction_journey(research_center: Node3D) -> bool:
 	var main := get_node("Main") as Node3D
-	var label := get_node("Main/HUD/SelectionPanel/SelectionLabel") as Label
-	var bunkhouse_button := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
+	var bunkhouse_button := _card("Bunkhouse")
 	var preview_box := get_node("Main/PlacementPreview/Footprint") as MeshInstance3D
 	var catalogue: Dictionary = GrusBridge.catalogue_snapshot()
 	var bunkhouse: Dictionary = catalogue.get("buildings", {}).get("Bunkhouse", {})
@@ -1918,8 +1702,9 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	if not await _clear_selection_for_placement():
 		return false
 	await get_tree().process_frame
-	if label.text != "Nothing selected":
-		_fail("cleared selection does not read Nothing selected: \"%s\"" % label.text)
+	var empty_error := _empty_selection_error()
+	if not empty_error.is_empty():
+		_fail(empty_error)
 		return false
 	var no_selection_train_error := _training_row_hidden_error("no selection")
 	if not no_selection_train_error.is_empty():
@@ -1929,11 +1714,11 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	# --- green valid ghost (capture), then the red invalid probe --------
 	var buildings_before := get_tree().get_nodes_in_group("building_views").size()
 	var scrap_before := int(GrusBridge.economy_snapshot().get("scrap", -1))
-	if not await _show_build_tile(bunkhouse_button):
+	if not await _show_build_card(bunkhouse_button):
 		return false
 	await _click_button(bunkhouse_button)
 	if str(main.get("_placement_kind")) != "Bunkhouse":
-		_fail("Bunkhouse build tile did not arm placement with nothing selected")
+		_fail("Bunkhouse build card did not arm placement with nothing selected")
 		return false
 	var valid_preview: Dictionary = GrusBridge.placement_preview(
 		"Bunkhouse", _bunkhouse_anchor.x, _bunkhouse_anchor.y)
@@ -1948,7 +1733,7 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			material.albedo_color if material != null else null])
 		return false
 	# Opt-in rendered evidence for the visual comparison: the armed green
-	# ghost with no selection (Board B's state).
+	# ghost with no selection.
 	var armed_capture := await _capture_at_1x("economy-construction-armed")
 	if not armed_capture.is_empty():
 		_fail(armed_capture)
@@ -1972,8 +1757,14 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		return false
 	if not await _click_world_visible(Vector2(occupied.x, occupied.y), MOUSE_BUTTON_LEFT):
 		return false
-	if not _controller_status_text().begins_with("Can't build there"):
-		_fail("invalid placement click did not refuse before dispatch: \"%s\"" % _controller_status_text())
+	var refusal: Dictionary = main.get("_last_placement_refusal")
+	var ghost_cross := get_node("Main/HUD/CityHud/PlacementHint/GhostCross") as Control
+	var ghost_reason := get_node("Main/HUD/CityHud/PlacementHint/GhostReason") as Control
+	if int(refusal.get("generation", -1)) != int(main.get("_placement_generation")) \
+			or not str(refusal.get("text", "")).begins_with("Can't build there") \
+			or not ghost_cross.is_visible_in_tree() or not ghost_reason.is_visible_in_tree() \
+			or ghost_reason.get_child_count() == 0:
+		_fail("invalid placement click did not refuse before dispatch with a crossed ghost: %s" % refusal)
 		return false
 	if int(GrusBridge.economy_snapshot().get("scrap", -1)) != scrap_before \
 			or get_tree().get_nodes_in_group("building_views").size() != buildings_before:
@@ -1988,8 +1779,8 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	if str(main.get("_placement_kind")) != "" or preview_box.visible:
 		_fail("right-click did not cancel the armed placement")
 		return false
-	if str(main.get("_menu")) == "root" or not bunkhouse_button.is_visible_in_tree():
-		_fail("right-click cancellation closed the open build submenu")
+	if str(_tray().call("showing")) != "city" or not bunkhouse_button.is_visible_in_tree():
+		_fail("right-click cancellation closed the open build tab")
 		return false
 	if int(GrusBridge.command_feedback_revision()) != cancel_revision \
 			or int(GrusBridge.economy_snapshot().get("scrap", -1)) != scrap_before \
@@ -2131,6 +1922,13 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	# "queued" status.
 	if not await _select_unit(1):
 		return false
+	# A walking builder pictures what it goes to build, with no carry pips.
+	if not await _wait_until(func():
+			return _task_view_is(HudStyle.kind_art("Bunkhouse"), "Bunkhouse") \
+					and not _selection_node("CarryPips").is_visible_in_tree(),
+			5.0, "a selected builder does not picture its construction",
+			func(): return _task_view_details(1)):
+		return false
 	var second_builder := _unit_view(2)
 	if second_builder == null:
 		_fail("batch resume target worker 2 is missing")
@@ -2143,9 +1941,6 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	var batch_revision := int(GrusBridge.command_feedback_revision())
 	SmokeHelpers.push_mouse_click(get_tree(),
 		_camera.unproject_position(site_a.global_position), MOUSE_BUTTON_RIGHT)
-	if _controller_status_text() != "Construction resume queued":
-		_fail("batch right-click on the site did not queue the resume: \"%s\"" % _controller_status_text())
-		return false
 	if not await _wait_until(func(): return int(GrusBridge.command_feedback_revision()) > batch_revision,
 			10.0, "the two-worker batch resume produced no sim verdict",
 			func(): return "%s; feedback=%s" % [
@@ -2197,30 +1992,24 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			return int(main.get("selected_building_id")) == site_b_id \
 				and int(rendered.get("builder_count", -1)) == 0 \
 				and int(rendered.get("working_builder_count", -1)) == 0 \
-				and _construction_label_error(site_b_id, cap, seconds, "waiting site").is_empty(),
+				and _construction_view_error(site_b_id, cap, seconds, "waiting site").is_empty(),
 			5.0, "waiting site never rendered its exact builder line",
-			func(): return _construction_label_error(site_b_id, cap, seconds, "waiting site")):
+			func(): return _construction_view_error(site_b_id, cap, seconds, "waiting site")):
 		return false
-	var waiting_literal := "Construction 0%%\nBuilders 0 / %d · 0× speed · Waiting for workers" % cap
-	if not await _wait_until(func(): return label.text == waiting_literal, 5.0,
-			"waiting site label is not the literal waiting line: \"%s\"" % label.text):
-		return false
-	# Enemy presentation gets no builder line: the shared panel renders the
-	# same incomplete-site data under Team 2 and keeps the old two-line
-	# readout (presentation-only probe; the next frame restores the live
-	# selection).
+	# An enemy site shows its red portrait and no builders (presentation-only
+	# probe; the next frame restores the live selection).
 	var hostile: Dictionary = waiting.duplicate()
 	hostile["team_id"] = 2
-	var no_units: Array[int] = []
-	get_node("Main/HUD").call("refresh_selection", no_units, site_b_id, hostile, {}, {}, -1.0, -1.0)
-	if label.text != "Construction 0%\nRally: none":
-		_fail("enemy incomplete site rendered a builder line: \"%s\"" % label.text)
+	get_node("Main/HUD").call("refresh_selection",
+		{"units": [], "building": hostile, "building_health": 1.0}, "", site_b_id)
+	if _selection_node("Site").is_visible_in_tree() or not bool(_selection_node("Portrait0").get("enemy")):
+		_fail("an enemy construction site rendered its builders")
 		return false
 	await get_tree().process_frame
 
 	# Re-select the site while its builders still walk in: the origin is
-	# clear and the paused/live readouts below then render without a click
-	# that the Paused card's Resume button would intercept.
+	# clear, and the paused/live checks below then need no click that the
+	# pause screen would take.
 	await _select_building(site_a)
 	if not await _wait_until(func():
 			return int(main.get("selected_building_id")) == site_a_id, 5.0,
@@ -2273,13 +2062,13 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			return int(main.get("selected_building_id")) == site_a_id \
 				and int(rendered.get("working_builder_count", 0)) == cap \
 				and int(rendered.get("construction_remaining_seconds", -1)) >= 0 \
-				and _construction_label_error(site_a_id, cap, seconds, "four-working site").is_empty() \
+				and _construction_view_error(site_a_id, cap, seconds, "four-working site").is_empty() \
 				and _construction_presentation_error(site_a, true, "four-working site").is_empty(),
 			5.0, "four-working site never rendered its exact live speed/ETA line and in-world build feedback",
-			func(): return "%s; presentation=\"%s\"; selected=%d text=\"%s\"" % [
-				_construction_label_error(site_a_id, cap, seconds, "four-working site"),
+			func(): return "%s; presentation=\"%s\"; selected=%d" % [
+				_construction_view_error(site_a_id, cap, seconds, "four-working site"),
 				_construction_presentation_error(site_a, true, "four-working site"),
-				int(main.get("selected_building_id")), label.text]):
+				int(main.get("selected_building_id"))]):
 		return false
 	# HPA-1206 live mid-build picking: an opaque site texel still resolves to
 	# the unfinished view through the controller's own building pick path.
@@ -2303,15 +2092,14 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		return false
 	var baseline_rise_cut := live_rise.region_rect.position.y
 	# Opt-in rendered evidence for the visual comparison: the selected site
-	# with four working builders and its live speed/ETA line (Board C's
-	# state, at the smoke's pinned viewport).
+	# with four working builders and its time chip.
 	var working_capture := await _capture_at_1x("economy-construction-four-working")
 	if not working_capture.is_empty():
 		_fail(working_capture)
 		return false
 
 	# --- Paused freezes progress and reuses the em-dash ETA -------------
-	await _click_button(get_node("Main/HUD/PauseButton") as Button)
+	await _click_button(get_node("Main/HUD/TopBar/PauseButton") as Button)
 	if not await _wait_until(_session_phase_is.bind("Paused"), 5.0,
 			"the real Pause click never reached Paused"):
 		return false
@@ -2343,11 +2131,11 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			var rendered := _rendered_building_snapshot()
 			return int(rendered.get("working_builder_count", 0)) == cap \
 				and int(rendered.get("construction_remaining_seconds", 0)) == -1 \
-				and _construction_label_error(site_a_id, cap, seconds, "paused site").is_empty(),
+				and _construction_view_error(site_a_id, cap, seconds, "paused site").is_empty(),
 			5.0, "paused site never rendered the exact em-dash frozen ETA",
-			func(): return _construction_label_error(site_a_id, cap, seconds, "paused site")):
+			func(): return _construction_view_error(site_a_id, cap, seconds, "paused site")):
 		return false
-	await _click_button(get_node("Main/HUD/SessionPanel/ResumeButton") as Button)
+	await _click_button(_session_screens().get("resume_button") as Button)
 	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
 			"the real Resume click never returned to Playing"):
 		return false
@@ -2406,9 +2194,9 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 			var rendered := _rendered_building_snapshot()
 			return int(rendered.get("working_builder_count", 0)) == cap \
 				and int(rendered.get("construction_remaining_seconds", -1)) >= 0 \
-				and _construction_label_error(site_a_id, cap, seconds, "four-working site").is_empty(),
+				and _construction_view_error(site_a_id, cap, seconds, "four-working site").is_empty(),
 			5.0, "resumed four-working site never rendered its exact live speed/ETA line",
-			func(): return _construction_label_error(site_a_id, cap, seconds, "four-working site")):
+			func(): return _construction_view_error(site_a_id, cap, seconds, "four-working site")):
 		return false
 
 	# --- completion handoff: the four builders go to the waiting site --
@@ -2539,22 +2327,23 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 	if int(handoff.get("working_builder_count", -1)) != 0:
 		_fail("handoff builders had arrived before the en-route read: %s" % [handoff])
 		return false
-	var en_route_literal := "Construction 0%%\nBuilders %d / %d · 0× speed · Workers en route" % [cap, cap]
 	if not await _wait_until(func():
+			var en_route := _rendered_building_snapshot()
 			return int(main.get("selected_building_id")) == site_b_id \
-				and label.text == en_route_literal \
-				and _construction_label_error(site_b_id, cap, seconds, "handoff site").is_empty(),
-			5.0, "handoff site never rendered the literal en-route line: \"%s\"" % label.text,
-			func(): return _construction_label_error(site_b_id, cap, seconds, "handoff site")):
+				and int(en_route.get("builder_count", 0)) == cap \
+				and int(en_route.get("working_builder_count", -1)) == 0 \
+				and _construction_view_error(site_b_id, cap, seconds, "handoff site").is_empty(),
+			5.0, "handoff site never pictured its four builders on the way",
+			func(): return _construction_view_error(site_b_id, cap, seconds, "handoff site")):
 		return false
 
-	# --- completed panel restores the old two-line readout --------------
+	# --- completed panel is a plain building again ----------------------
 	await _select_building(site_a)
 	if not await _wait_until(func():
 			return int(main.get("selected_building_id")) == site_a_id \
-				and _completed_label_error(site_a_id, "completed site").is_empty(),
-			10.0, "completed site never restored its two-line panel",
-			func(): return _completed_label_error(site_a_id, "completed site")):
+				and _completed_view_error(site_a_id, "completed site").is_empty(),
+			10.0, "completed site never restored its plain building view",
+			func(): return _completed_view_error(site_a_id, "completed site")):
 		return false
 	var non_producer_train_error := _training_row_hidden_error("completed Bunkhouse")
 	if not non_producer_train_error.is_empty():
@@ -2567,11 +2356,11 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 
 	# --- handoff site works at the handoff speed and completes ----------
 	await _select_building(site_b)
-	if not await _wait_until(func(): return _completed_label_error(site_b_id, "handoff site").is_empty(), 25.0,
+	if not await _wait_until(func(): return _completed_view_error(site_b_id, "handoff site").is_empty(), 25.0,
 			"handoff site never completed with its four builders",
 			func(): return "%s; %s" % [
 				GrusBridge.building_snapshot(site_b_id),
-				_construction_label_error(site_b_id, cap, seconds, "handoff site")]):
+				_construction_view_error(site_b_id, cap, seconds, "handoff site")]):
 		return false
 
 	# --- uniquely identifiable preserved load: release, credit, return ---
@@ -2625,15 +2414,16 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 		return false
 
 	# --- production Restart from a selected site clears every transient --
-	# Result-only visibility is covered by the lifecycle smoke; emitting the
-	# real button's signal still travels signal → _on_restart_pressed →
-	# _restart_match (the same path the player's click takes), never a
-	# test-only reset.
+	# Pause, Restart, yes: the player's own path, never a test-only reset.
 	if int(main.get("selected_building_id")) != site_b_id:
 		_fail("Restart cleanup proof must start with the completed site selected")
 		return false
-	var restart_button := get_node("Main/HUD/SessionPanel/RestartButton") as Button
-	restart_button.pressed.emit()
+	await _click_button(get_node("Main/HUD/TopBar/PauseButton") as Button)
+	if not await _wait_until(_session_phase_is.bind("Paused"), 5.0,
+			"the real Pause click never reached Paused before the restart"):
+		return false
+	await _click_button(_session_screens().get("restart_button") as Button)
+	await _click_button(_session_screens().get("confirm_yes") as Button)
 	if not await _wait_until(func():
 			return _session_phase_is("Start") \
 				and int(main.get("selected_building_id")) <= 0 \
@@ -2645,8 +2435,9 @@ func _run_construction_journey(research_center: Node3D) -> bool:
 				int(main.get("selected_building_id")), str(_selected_ids()),
 				int(main.get("_selected_building_snap_id"))]):
 		return false
-	if not await _wait_until(func(): return label.text == "Nothing selected", 5.0,
-			"production Restart left a stale readout before any deselection input: \"%s\"" % label.text):
+	if not await _wait_until(func(): return _empty_selection_error().is_empty(), 5.0,
+			"production Restart left a stale selection view before any deselection input",
+			_empty_selection_error):
 		return false
 	if not GrusBridge.building_snapshot(site_a_id).is_empty() \
 			or not GrusBridge.building_snapshot(site_b_id).is_empty():
@@ -2749,6 +2540,78 @@ func _construction_slots_error(site_id: int, anchor: Vector2i, width: int, heigh
 		return "builders share %d slots for %d workers: %s" % [
 			cells.size(), workers.size(), str(cells.keys())]
 	return ""
+
+## A full population: the finished head stops red in its ring, and the row
+## under it names the cap and the two buildings that raise it, with their room.
+func _run_population_blocked_leg(catalogue: Dictionary) -> bool:
+	if not GrusBridge.reset_fixture():
+		_fail("fixture reset before the population leg was rejected")
+		return false
+	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
+			"economy fixture did not settle before the population leg"):
+		return false
+	await _click_button(_session_screens().get("start_button") as Button)
+	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
+			"Start never reached Playing for the population leg"):
+		return false
+	if not GrusBridge.set_sim_speed(_march_speed()):
+		_fail("could not speed up the population leg")
+		return false
+	for worker_id in [1, 2, 3]:
+		await _click_view(_unit_view(worker_id), MOUSE_BUTTON_LEFT)
+		await _click_view(_resource_view(RATIONS_ID), MOUSE_BUTTON_RIGHT)
+	# Seven Workers: six fill the cap of ten from four, the seventh waits.
+	var jobs := 7
+	var food := jobs * int(catalogue.get("units", {}).get("Worker", {}).get("food", 0))
+	if not await _wait_until(
+			func(): return int(GrusBridge.economy_snapshot().get("food", 0)) >= food,
+			120.0, "never banked the Food for seven Workers"):
+		return false
+	var research_center := _building_view(1)
+	var producer_id := int(research_center.get_meta("building_id", -1))
+	await _select_building(research_center)
+	if not await _wait_until(func(): return _shown_train_kinds() == ["Worker"], 5.0,
+			"the Research Center did not offer the Worker card", _tray_details):
+		return false
+	for _job in jobs:
+		await _click_button(_card("Worker"))
+	if not await _wait_until(func(): return _blocked_reason(producer_id) == REJECT_POPULATION_FULL,
+			180.0, "the seventh Worker was never blocked by the population cap",
+			func(): return "%s %s" % [GrusBridge.building_snapshot(producer_id),
+				GrusBridge.economy_snapshot()]):
+		return false
+	var queue := _selection_node("Queue")
+	var head := queue.get_node("Queue0") as Button
+	var population := queue.get_node("BlockedRow/PopulationFull") as Control
+	if not await _wait_until(func():
+			return int(head.get("family")) == HudStyle.Family.DANGER \
+					and head.get("ring_color") == HudStyle.RED and bool(head.get("greyed")) \
+					and is_equal_approx(float(head.get("ring_ratio")), 1.0) \
+					and head.accessibility_name.contains("Worker") \
+					and (queue.get_node("QueueBlocked") as Control).is_visible_in_tree() \
+					and _queue_head_time().is_empty() \
+					and population.is_visible_in_tree() and str(population.get("text")) == "10/10" \
+					and int(population.get("tone")) == Chip.Tone.REFUSED,
+			5.0, "a population-blocked queue does not draw its red head and 10/10 chip",
+			func(): return "family=%s ratio=%s name=\"%s\" chip=\"%s\"" % [
+				head.get("family"), head.get("ring_ratio"), head.accessibility_name,
+				population.get("text")]):
+		return false
+	var underground: Dictionary = catalogue.get("underground", {})
+	for house in [["BunkhouseRoom", "Bunkhouse", catalogue.get("buildings", {}).get("Bunkhouse", {})],
+			["ShelterRoom", "Shelter", underground.get("rooms", {}).get("Shelter", {})]]:
+		var chip := queue.get_node("BlockedRow/" + house[0]) as Control
+		var room := int((house[2] as Dictionary).get("population", 0))
+		if room != 10 or not chip.is_visible_in_tree() or str(chip.get("text")) != "+%d" % room \
+				or chip.get("icon") != HudStyle.kind_art(house[1]) \
+				or chip.accessibility_name != house[1]:
+			_fail("the blocked queue does not picture %s +%d: \"%s\"" % [house[1], room, chip.get("text")])
+			return false
+	var capture := await _capture_at_1x("economy-queue-population-full")
+	if not capture.is_empty():
+		_fail(capture)
+		return false
+	return true
 
 func _run() -> void:
 	_start_ms = Time.get_ticks_msec()
@@ -2873,127 +2736,6 @@ func _run() -> void:
 		if not await _park_at_staging(2):
 			print("GRUS_ECONOMY_STAGING_MISSED_CLICK_PROPAGATED")
 		return
-
-	# Focused armed-placement watch regression — synchronous and
-	# presentation-only (the decision reads scanned state, so nothing on
-	# screen or in gameplay is touched). It pins the watch/retry decision,
-	# not just string classes: an unrelated rejection must never decide a
-	# pending placement, a demonstrated rejection/no-dispatch is the only
-	# retry, silence keeps waiting, a late synced view reads as acceptance,
-	# a baseline view never serves as acceptance proof, non-Wall kinds wait
-	# for the armed tool to clear, and Wall/Gate stay armed by design —
-	# armed with this attempt's own kind and generation, or the watch holds.
-	var watch_baseline := PackedInt32Array([4242])
-	# Unrelated rejection while the placement view is delayed: the shared
-	# status was overwritten by a route failure, but this attempt's request
-	# ticket is still pending — the verdict stays pending, never retried.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			true, false, 7, 7, "Bunkhouse",
-			"Destination unreachable for 1 unit(s)", "", true) != "pending-verdict":
-		_fail("placement watch let an unrelated rejection decide a pending placement")
-		return
-	# Demonstrated placement refusal: the new prefix is written only by this
-	# armed placement's click-time refusal or its own ticket verdict.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, false, 7, 7, "Bunkhouse", "Can't build there: something is in the way", "", true) != "rejected:Can't build there: something is in the way":
-		_fail("placement watch missed the controller's pre-dispatch refusal")
-		return
-	# The same refusal read off the controller's generation-correlated
-	# record — the label can be overwritten by unrelated feedback between
-	# the click and the first watch sample; the record cannot.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, false, 7, 7, "Bunkhouse",
-			"Destination unreachable for 1 unit(s)", "Can't build there: something is in the way", true) != "rejected:no-dispatch":
-		_fail("placement watch lost a recorded click-time refusal to unrelated feedback")
-		return
-	# Silence beside the arming status (click possibly lost) stays pending.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, false, 7, 7, "Bunkhouse",
-			"Placing Bunkhouse: left-click to place, right-click or Esc to cancel", "", true) != "pending-verdict":
-		_fail("placement watch retried an unresolved attempt without a demonstrated rejection")
-		return
-	# This placement's own ticket resolved with a typed rejection: retry.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, true, 7, 7, "Bunkhouse", "Can't build there: there's no route there", "", true) != "rejected:Can't build there: there's no route there":
-		_fail("placement watch missed a demonstrated correlated rejection")
-		return
-	# The ticket resolved before the first poll caught it pending (fast
-	# fixed-step drain): the correlated reject status still retries.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, false, 7, 7, "Bunkhouse", "Can't build there: that's outside the map", "", true) != "rejected:Can't build there: that's outside the map":
-		_fail("placement watch missed a rejection resolved before the first poll")
-		return
-	# The same fast drain of an UNRELATED per-unit route failure must not
-	# read as this placement's verdict: pending, never retried.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, false, 7, 7, "Bunkhouse", "Destination unreachable for 1 unit(s)", "", true) != "pending-verdict":
-		_fail("placement watch treated an unrelated route failure as the placement verdict")
-		return
-	# Resolved beside a masked status: ambiguous — pending, never retried.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, true, 7, 7, "Bunkhouse", "Destination unreachable for 1 unit(s)", "", true) != "pending-view":
-		_fail("placement watch retried on an ambiguous masked verdict")
-		return
-	# Accepted: the controller cancelled the tool before the view synced.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, true, 8, 7, "", "Command accepted", "", true) != "pending-view":
-		_fail("placement watch judged an accepted placement before its view synced")
-		return
-	# Accepted and settled: new view outside the baseline + tool cleared.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242, 777]),
-			false, true, 8, 7, "", "Command accepted", "", true) != "":
-		_fail("placement watch did not settle an accepted, disarmed placement")
-		return
-	# New view but tool still armed: wait for the disarm.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242, 777]),
-			false, true, 8, 7, "Bunkhouse", "Command accepted", "", true) != "pending-disarm":
-		_fail("placement watch missed the armed tool after acceptance")
-		return
-	# A pre-existing/baseline view never serves as the acceptance proof.
-	if _placement_watch_error(watch_baseline, watch_baseline,
-			true, false, 7, 7, "Bunkhouse", "Placement queued", "", true) != "pending-verdict":
-		_fail("placement watch spent a baseline view as the acceptance proof")
-		return
-	# Wall/Gate stay armed on success by design (no disarm required).
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242, 777]),
-			false, true, 7, 7, "Wall", "Command accepted", "", false) != "":
-		_fail("placement watch did not keep a Wall/Gate placement armed on success")
-		return
-	# But armed means THIS attempt's tool: a new Gate view beside a cleared
-	# tool is the placement regression, never a settle the caller's Esc
-	# could turn into a pause.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242, 777]),
-			false, true, 7, 7, "", "Command accepted", "", false) != "pending-rearm":
-		_fail("placement watch settled a Gate whose armed tool was already cleared")
-		return
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242, 777]),
-			false, true, 8, 7, "Gate", "Command accepted", "", false) != "pending-rearm":
-		_fail("placement watch settled a Gate re-armed under a new generation")
-		return
-	# Recorded completed ticket verdicts survive shared-status overwrites
-	# after consumption: a rejected ticket retries, an accepted ticket waits
-	# for the new view.
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, true, 7, 7, "Depot", "Destination unreachable for 1 unit(s)", "", true,
-			{"id": 9, "generation": 7, "kind": "Depot", "accepted": false, "feedback": "Can't build there: the Research Center is in the way"}) != "rejected:Can't build there: the Research Center is in the way":
-		_fail("placement watch lost a consumed rejected ticket verdict to unrelated feedback")
-		return
-	if _placement_watch_error(watch_baseline, PackedInt32Array([4242]),
-			false, true, 8, 7, "", "Destination unreachable for 1 unit(s)", "", true,
-			{"id": 9, "generation": 7, "kind": "Depot", "accepted": true, "feedback": "Command accepted"}) != "pending-view":
-		_fail("placement watch did not keep waiting on a consumed accepted ticket before view sync")
-		return
-	# The retry mapping itself: only a demonstrated rejection/no-dispatch
-	# retries; every pending class keeps waiting; settle returns.
-	if _placement_watch_action("") != "settle" \
-			or _placement_watch_action("rejected:no-dispatch") != "retry" \
-			or _placement_watch_action("rejected:Can't build there: there's no route there") != "retry" \
-			or _placement_watch_action("pending-verdict") != "keep-waiting" \
-			or _placement_watch_action("pending-view") != "keep-waiting" \
-			or _placement_watch_action("pending-disarm") != "keep-waiting":
-		_fail("placement watch retry mapping broke its demonstrated-evidence contract")
-		return
-	print("GRUS_ECONOMY_PLACEMENT_WATCH_PROBE_OK")
 
 	# HPA-1354 coal-flap regression: one credited Coal keeps a furnace warm
 	# for only two seconds (0.5 Coal/s burn), so that pulse must never re-arm
@@ -3126,14 +2868,6 @@ func _run() -> void:
 			or int(furnace_entry.get("width", -1)) != 2 or int(furnace_entry.get("height", -1)) != 2:
 		_fail("catalogue snapshot is missing the 2x2 / 80-Scrap / 20 s Coal Furnace: %s" % [furnace_entry])
 		return
-	var furnace_button := get_node_or_null("Main/HUD/CommandPanel/BuildGrid/CoalFurnaceButton") as Button
-	if furnace_button == null \
-			or not furnace_button.tooltip_text.begins_with("Coal Furnace\nCost: 80 Scrap\nBuild: 20s") \
-			or not furnace_button.tooltip_text.contains("HP: %d" % int(furnace_entry.get("max_health", 0))) \
-			or not furnace_button.tooltip_text.contains("Heat: +12 supply"):
-		_fail("Coal Furnace build button does not show the catalogue-derived tooltip: \"%s\"" %
-				(furnace_button.tooltip_text if furnace_button != null else "<missing>"))
-		return
 	if catalogue.has("age_up"):
 		_fail("catalogue still advertises the deleted Age-up job")
 		return
@@ -3159,94 +2893,23 @@ func _run() -> void:
 	if boot.has("age"):
 		_fail("economy snapshot still carries the deleted age field: %s" % [boot])
 		return
-	# The HUD economy label must render all four currencies with the live
-	# boot values — Crystals included — straight off economy_snapshot. The
-	# session is still at Start, so the label cannot have drifted from the
-	# 200/300/150/0 seed; the placeholder's zero stocks differ on Food.
-	var economy_label := get_node("Main/HUD/EconomyPanel/EconomyLabel") as RichTextLabel
-	if economy_label == null:
-		_fail("economy HUD label is missing")
-		return
-	# Icon-first readability: the row uses 28 px painted icons and an 18 px
-	# value face — the approved mockup's prominent horizontal resource bar,
-	# not the old compressed three-line block.
-	if economy_label.get_theme_font_size("normal_font_size") < 18:
-		_fail("economy HUD value font is below the 18 px readability floor: %d" % economy_label.get_theme_font_size("normal_font_size"))
-		return
-	for icon_name in ["food", "scrap", "coal", "crystals", "heat"]:
-		var icon_path := "res://assets/ui/icons/resources/%s.png" % icon_name
-		if not _rich_text_has_icon(economy_label, icon_path):
-			_fail("economy HUD is missing required icon %s" % icon_path)
-			return
-	if not _rich_text_has_icon(economy_label, "res://assets/ui/icons/status/population.png"):
-		_fail("economy HUD is missing the population icon")
-		return
-	var heat_bar := get_node_or_null("Main/HUD/EconomyPanel/HeatBar") as ProgressBar
-	var cold_chip := get_node_or_null("Main/HUD/EconomyPanel/ColdChip") as RichTextLabel
-	if heat_bar == null or cold_chip == null:
-		_fail("economy HUD is missing the heat supply/demand bar or cold chip")
-		return
-	if heat_bar.visible or cold_chip.visible:
-		_fail("warm economy HUD shows the cold bar/chip at full efficiency")
-		return
-	if _rich_text_has_icon(economy_label, "res://assets/ui/icons/status/surface_cold.png"):
-		_fail("warm economy HUD shows an incorrect surface-cold warning")
-		return
-	var economy_text := _visible_text(economy_label)
-	if economy_text.contains("\n"):
-		_fail("economy HUD is not a single horizontal icon/value row: \"%s\"" % economy_text)
-		return
-	var economy_markup := economy_label.text
-	var previous_pair_end := 0
-	for resource in [
-		["Food", "food", "food", 0],
-		["Scrap", "scrap", "scrap", 0],
-		["Coal", "coal", "coal", 0],
-		["Crystals", "crystals", "crystals", 0],
-	]:
-		var currency := str(resource[0])
-		var icon_path := "res://assets/ui/icons/resources/%s.png" % str(resource[2])
-		var shown := str(int(boot.get(str(resource[1]), -1)))
-		var expected_pair := "[img=28x28 alt=\"%s\"]%s[/img] %s" % [currency, icon_path, shown]
-		var pair_position := economy_markup.find(expected_pair, previous_pair_end)
-		if pair_position < 0:
-			_fail("economy HUD does not pair the %s icon with its live value %s: \"%s\"" % [
-				currency, shown, economy_text])
-			return
-		previous_pair_end = pair_position + expected_pair.length()
-	var population_pair := "[img=28x28 alt=\"Population\"]res://assets/ui/icons/status/population.png[/img] %d / %d" % [
-		int(boot.get("population_used", -1)), int(boot.get("population_cap", -1))]
-	if not economy_markup.contains(population_pair):
-		_fail("economy HUD population pair is not the live used/cap value: %s" % economy_markup)
-		return
-	var heat_pair := "[img=28x28 alt=\"Heat\"]res://assets/ui/icons/resources/heat.png[/img] %d / %d" % [
-		int(boot.get("heat_supply", -1)), int(boot.get("heat_demand", -1))]
-	if not economy_markup.contains(heat_pair):
-		_fail("economy HUD heat pair is not the live supply/demand value: %s" % economy_markup)
-		return
-	# Rendered bounds, not just text: after the layout settles, the label's
-	# laid-out extent (rect grown to the minimum text size — wrapping is
-	# off, so a wide line expands past the authored offsets) must stay
-	# inside EconomyPanel and the baseline viewport.
+	# The top bar draws the boot values, still the 200/300/150/0 seed, and each
+	# number names itself on hover.
 	await get_tree().process_frame
-	var rendered := economy_label.get_global_rect()
-	var content_size := Vector2(economy_label.get_content_width(), economy_label.get_content_height())
-	rendered.size = rendered.size.max(content_size)
-	var panel_rect := (get_node("Main/HUD/EconomyPanel") as Control).get_global_rect()
-	if not panel_rect.encloses(rendered):
-		_fail("economy HUD label rendered bounds %s escape EconomyPanel %s" % [rendered, panel_rect])
+	for resource in HudHelpers.CURRENCIES:
+		var pill := str(resource).capitalize()
+		if _pill_text(pill) != str(int(boot.get(resource, -1))):
+			_fail("top bar %s shows \"%s\", not the live value %s" % [pill, _pill_text(pill), boot])
+			return
+	if _pill_text("Population") != "4/10":
+		_fail("top bar population shows \"%s\", not 4/10" % _pill_text("Population"))
 		return
-	var viewport_rect := Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size)
-	if not viewport_rect.encloses(rendered):
-		_fail("economy HUD label rendered bounds %s escape the %s viewport" % [rendered, viewport_rect])
-		return
-	if content_size.y > 40.0 or content_size.x > panel_rect.size.x - 20.0:
-		_fail("economy HUD row wraps or overflows instead of one horizontal bar: %s" % content_size)
-		return
-	# HPA-181: the live heat boundary stays in the same row; the boot is
-	# still at Start, so the warm Research Center baseline must be exact.
-	if not economy_text.contains("15 / 10 · surface 100%"):
-		_fail("economy HUD heat readout is not the warm 15/10 baseline: \"%s\"" % economy_text)
+	for named in ["Food", "Scrap", "Coal", "Crystals", "Population", "Furnace", "PauseButton"]:
+		if (get_node("Main/HUD/TopBar/" + named) as Control).accessibility_name.is_empty():
+			_fail("top bar %s has no hover name" % named)
+			return
+	if not _heat_stage_ok(15, 10, 1.0):
+		_fail("boot heat is not the warm 15/10 gauge: %s" % boot)
 		return
 	var research_center := _building_view(1)
 	if research_center == null:
@@ -3278,6 +2941,10 @@ func _run() -> void:
 	_authored_camera_size = _camera.size
 	await get_tree().process_frame
 	await get_tree().process_frame
+	var furnace_error: String = await _furnace_card_error(furnace_entry)
+	if not furnace_error.is_empty():
+		_fail(furnace_error)
+		return
 	# The premise legs below sample two physics frames apart: at 20x a slow
 	# windowed renderer stretches that into several simulated seconds, wide
 	# enough for a full gather-and-deposit cycle to slip between the
@@ -3321,44 +2988,17 @@ func _run() -> void:
 					and int(task.get("carry_amount", 0)) <= int(catalogue.get("carry_limit", 0)),
 			30.0, "worker 1 never reported a live Scrap carry through unit_task_snapshot"):
 		return
-	# HPA-698 carry detail: the selected worker's HUD bar and label mirror the
-	# same live carry amount and the Rust CARRY_LIMIT, with the resource icon
-	# only while a kind is held.
-	# The retrying staging selector, not a single projection click: worker 1
-	# is marching with its gather order, and a slow windowed renderer can
-	# move the synced view past the pick radius before the buffered click
-	# lands.
+	# The selected Worker pictures its gather and draws the live Carry. The
+	# retrying staging selector, not one projection click: it is marching.
 	if not await _select_unit(1):
 		return
-	var carry_bar := get_node_or_null("Main/HUD/SelectionPanel/CarryBar") as ProgressBar
-	var carry_label := get_node_or_null("Main/HUD/SelectionPanel/CarryLabel") as RichTextLabel
-	if carry_bar == null or carry_label == null:
-		_fail("selection carry detail nodes are missing under HUD/SelectionPanel")
-		return
+	var carry_limit := int(catalogue.get("carry_limit", 0))
 	if not await _wait_until(func():
-			var task: Dictionary = GrusBridge.unit_task_snapshot(1)
-			var parsed := carry_label.get_parsed_text()
-			var amount_text := parsed.split(" / ")[0].strip_edges()
-			var limit := int(catalogue.get("carry_limit", 0))
-			# The HUD refresh and this bridge read can straddle one gather tick;
-			# require the rendered bar/label to agree with each other exactly and
-			# with the live carry within one gather step, rather than forcing the
-			# same instant under frame throttling.
-			return carry_bar.visible and carry_label.visible \
-				and is_equal_approx(carry_bar.max_value, float(limit)) \
-				and amount_text.is_valid_int() and int(amount_text) == int(carry_bar.value) \
-				and parsed.contains("/ %d" % limit) \
-				and absf(carry_bar.value - float(task.get("carry_amount", -1))) <= 3.0 \
-				and carry_label.text.contains("alt=\"%s\"" % str(task.get("carry_kind", ""))) \
-				and carry_label.text.contains("resources/%s.png" % str(task.get("carry_kind", "")).to_snake_case()),
-			10.0, "selected worker carry detail does not mirror the live Carry snapshot",
-			func():
-				var t: Dictionary = GrusBridge.unit_task_snapshot(1)
-				var p := carry_label.get_parsed_text()
-				return "bar_visible=%s label_visible=%s bar=%.1f task_amount=%s task_kind=%s parsed=\"%s\" text_alt=%s" % [
-					str(carry_bar.visible), str(carry_label.visible), carry_bar.value,
-					str(t.get("carry_amount", -1)), str(t.get("carry_kind", "")), p,
-					str(carry_label.text.contains("alt=\"%s\"" % str(t.get("carry_kind", ""))))]):
+			return _task_view_is(HudHelpers.icon_for_kind("actions", "Gather"), "Gather",
+					HudHelpers.icon_for_kind("resources", "Scrap"), "Scrap") \
+					and _carry_view_is(1, "Scrap", carry_limit),
+			10.0, "selected Worker does not picture Gather -> Scrap with its live Carry",
+			func(): return _task_view_details(1)):
 		return
 	if not GrusBridge.set_sim_speed(_march_speed()):
 		_fail("could not resume the economy march after the carry detail")
@@ -3388,7 +3028,7 @@ func _run() -> void:
 	# progress ramps through snapshots (Step 10 evidence). Placed with no
 	# selection at all to prove worker-independent placement through the real
 	# armed-click/request path.
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button, _bunkhouse_anchor, false)
+	await _place_building(builder, _card("Bunkhouse"), _bunkhouse_anchor, false)
 	var bunkhouse := await _wait_building("Bunkhouse", 20.0)
 	if bunkhouse == null:
 		return
@@ -3462,7 +3102,7 @@ func _run() -> void:
 	# Step 5: Depot delivery proof. Retask worker 1 to the northwest
 	# expansion salvage (a few cells from the Depot, ~30 from the Research
 	# Center): every later Scrap deposit must land at the Depot.
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/DepotButton") as Button, _depot_anchor)
+	await _place_building(builder, _card("Depot"), _depot_anchor)
 	var depot := await _wait_building("Depot", 25.0)
 	if depot == null:
 		return
@@ -3479,6 +3119,21 @@ func _run() -> void:
 		return
 	# The far salvage's view is boot-explored: it pays the fog settle.
 	await _click_view_visible(far_salvage, MOUSE_BUTTON_RIGHT, true)
+	# Loaded and walking back, it pictures Scrap -> Depot with full pips.
+	if not GrusBridge.set_sim_speed(1.0):
+		_fail("could not slow the sim for the deposit pictures")
+		return
+	if not await _wait_until(func():
+			return str(GrusBridge.unit_task_snapshot(1).get("task", "")) == "ToDropoff" \
+					and _task_view_is(HudHelpers.icon_for_kind("resources", "Scrap"), "Scrap",
+						HudStyle.kind_art("Depot"), "Depot") \
+					and _carry_view_is(1, "Scrap", carry_limit),
+			40.0, "a loaded Worker does not picture Scrap -> Depot",
+			func(): return _task_view_details(1)):
+		return
+	if not GrusBridge.set_sim_speed(_march_speed()):
+		_fail("could not resume the economy march after the deposit pictures")
+		return
 	var delivery_box := {"scrap": int(GrusBridge.economy_snapshot().get("scrap", -1))}
 	if not await _wait_until(_scrap_deposited_at_depot.bind(1, depot.global_position, delivery_box), 45.0,
 			"no scrap delivery ever reached the Depot",
@@ -3525,53 +3180,28 @@ func _run() -> void:
 	if not await _park_at_staging(4, true):
 		return
 	await _select_building(research_center)
-	# HPA-698 contextual train filtering: the Research Center is the Worker
-	# producer, so only its catalogue-matching tile is visible. HPA-1349: the
-	# City submenu is still open from the last placement; selecting the
-	# producer keeps it open, and the hidden RootRow suppresses the training
-	# row until a real Back click.
-	var menu_main := get_node("Main") as Node3D
-	var root_row := get_node("Main/HUD/CommandPanel/RootRow") as Container
-	var train_grid := get_node("Main/HUD/CommandPanel/RootRow/TrainGrid") as Container
-	var worker_button := get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/WorkerButton") as Button
-	var filter_guard_button := get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/GuardButton") as Button
-	var filter_rifleman_button := get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/RiflemanButton") as Button
-	if str(menu_main.get("_menu")) != "city":
-		_fail("selecting the Research Center dismissed the open City submenu")
-		return
+	# The Worker producer's tray shows its card alone; City opens over it and
+	# Esc returns to the training card without pausing.
+	var worker_button := _card("Worker")
 	if not await _wait_until(func():
-			return train_grid.visible and worker_button.visible \
-				and not filter_guard_button.visible and not filter_rifleman_button.visible \
-				and not train_grid.is_visible_in_tree() \
-				and not worker_button.is_visible_in_tree() \
-				and not filter_guard_button.is_visible_in_tree() \
-				and not filter_rifleman_button.is_visible_in_tree(),
-			5.0, "Research Center selection did not filter train tiles to Worker behind the City submenu",
-			func():
-				var rc_screen := _camera.unproject_position(research_center.global_position)
-				var hit: Dictionary = menu_main.call("_building_hit_at", rc_screen, 1)
-				var status := menu_main.get_node_or_null("HUD/CommandStatus") as Label
-				return "menu=%s selected=%s building_id=%s placement=%s armed=%s camera=%.1f rc_screen=%s hit=%s status=%s" % [
-					str(menu_main.get("_menu")), str(_selected_ids()), str(menu_main.get("selected_building_id")),
-					str(menu_main.get("_placement_kind")), str(menu_main.get("_armed_order")),
-					_camera.size, str(rc_screen), str(hit),
-					status.text if status != null else "?"]):
+			return str(_tray().call("showing")) == "training" \
+					and _shown_train_kinds() == ["Worker"],
+			5.0, "Research Center selection did not show the Worker card alone", _tray_details):
 		return
-	SmokeHelpers.push_mouse_click(get_tree(),
-		(get_node("Main/HUD/CommandPanel/BackButton") as Button).get_global_rect().get_center(),
-		MOUSE_BUTTON_LEFT)
+	await _click_button(_tray().get_node("CityButton") as Button)
 	if not await _wait_until(func():
-			return str(menu_main.get("_menu")) == "root" and root_row.is_visible_in_tree() \
-				and train_grid.is_visible_in_tree() and worker_button.is_visible_in_tree() \
-				and not filter_guard_button.is_visible_in_tree() \
-				and not filter_rifleman_button.is_visible_in_tree() \
-				and str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
-			5.0, "Back did not expose the Worker training row at the root",
-			func(): return "menu=%s root=%s train=%s worker=%s guard=%s rifleman=%s" % [
-				str(menu_main.get("_menu")), str(root_row.is_visible_in_tree()),
-				str(train_grid.is_visible_in_tree()), str(worker_button.is_visible_in_tree()),
-				str(filter_guard_button.is_visible_in_tree()),
-				str(filter_rifleman_button.is_visible_in_tree())]):
+			return str(_tray().call("showing")) == "city" \
+					and _card("Bunkhouse").is_visible_in_tree() and _shown_train_kinds().is_empty(),
+			5.0, "the City button did not open the City tab over training", _tray_details):
+		return
+	var tab_march := _slow_for_input()
+	_key_tap(KEY_ESCAPE)
+	await get_tree().process_frame
+	_restore_march(tab_march)
+	if _shown_train_kinds() != ["Worker"] or not _session_phase_is("Playing") \
+			or int(get_node("Main").get("selected_building_id")) != research_center_id:
+		_fail("Esc did not return to the Worker card: %s phase=%s" % [
+			_tray_details(), GrusBridge.session_snapshot().get("phase", "")])
 		return
 	# The rally apron sits at the map's west edge like the staging apron:
 	# the right-click takes the visibility-honest recenter/restore path.
@@ -3585,7 +3215,7 @@ func _run() -> void:
 			"Research Center rally point was never stored"):
 		return
 	# HPA-698 five-socket FIFO projection: six real Worker clicks fill all
-	# five sockets and surface the +1 overflow chip. The queue is asserted
+	# five sockets and surface the +1 badge. The queue is asserted
 	# before the head job (15 s) can finish at 1x.
 	if not GrusBridge.set_sim_speed(1.0):
 		_fail("failed to slow Bevy virtual time for the overflow enqueue")
@@ -3595,114 +3225,31 @@ func _run() -> void:
 	if not await _wait_until(func(): return _training_queue(research_center_id).size() == 6,
 			10.0, "six real Worker enqueues never reached the FIFO queue"):
 		return
-	var sockets := get_node("Main/HUD/SelectionPanel/QueueSockets") as Container
-	var overflow_chip := sockets.get_node_or_null("OverflowChip") as Label
-	if sockets == null or overflow_chip == null or sockets.get_child_count() != 6:
-		_fail("five-socket queue does not render its +1 overflow chip: sockets=%s chip=%s" % [
-			sockets.get_child_count() if sockets != null else -1,
-			overflow_chip.text if overflow_chip != null else "missing"])
-		return
-	# The chip is a per-frame projection of the bridge queue: let the HUD
-	# refresh catch up, then require the intended producer selection, a
-	# visible row/chip, the current six-Worker snapshot and +1 in one sample.
+	# The chip and sockets follow the bridge queue on the next HUD refresh.
 	var queue_main := get_node("Main") as Node3D
-	var queue_error := func() -> String:
-		return _queue_overflow_projection_error(sockets, overflow_chip, research_center_id,
-			int(queue_main.get("selected_building_id")), _training_queue(research_center_id))
-	if not await _wait_until(func(): return queue_error.call().is_empty(), 5.0,
-			"five-socket queue never showed the current six-Worker +1 projection",
-			queue_error):
+	var overflow_error := func() -> String:
+		if int(queue_main.get("selected_building_id")) != research_center_id:
+			return "the Research Center lost its selection"
+		var badge := str(_selection_node("Queue/Queue4").get("badge_text"))
+		if badge != "+1":
+			return "the fifth socket badge reads \"%s\", not +1" % badge
+		return _queue_view_error("Research Center overflow")
+	if not await _wait_until(func(): return overflow_error.call().is_empty(), 5.0,
+			"five-socket queue never showed six Workers as five and +1", overflow_error):
 		return
-	var queue_layout_error := _queue_layout_error(sockets, "Research Center overflow")
-	if not queue_layout_error.is_empty():
-		_fail(queue_layout_error)
-		return
-	var painted_error := _queue_separation_error(sockets, 5, "Research Center overflow")
-	if not painted_error.is_empty():
-		_fail(painted_error)
-		return
-	# Re-check the same projection at the capture point so the frame cannot be
-	# certified from a historical six-job observation.
-	var capture_error := str(queue_error.call())
-	if not capture_error.is_empty():
-		_fail("queue overflow projection changed before capture: %s" % capture_error)
-		return
-	capture_error = await SmokeHelpers.capture_frame(get_tree(), "economy-queue-overflow")
+	var capture_error: String = await SmokeHelpers.capture_frame(get_tree(), "economy-queue-overflow")
 	if not capture_error.is_empty():
 		_fail(capture_error)
 		return
-	# Focused acceptance regression (presentation-only and synchronous, so no
-	# frame renders while the row/chip is altered): the live six-Worker row is
-	# accepted; a hidden row, hidden or stale chip, wrong-producer selection
-	# and a drained or non-Worker queue are rejected. The selection/queue
-	# arguments are copies from this sample; no gameplay or HUD data is
-	# fabricated on screen.
-	var live_selection := int(queue_main.get("selected_building_id"))
-	var live_queue: Array = _training_queue(research_center_id).duplicate()
-	var probe_error := str(queue_error.call())
-	if not probe_error.is_empty():
-		_fail("live six-Worker overflow projection was rejected: %s" % probe_error)
-		return
-	var sockets_visible := sockets.visible
-	sockets.visible = false
-	probe_error = _queue_overflow_projection_error(sockets, overflow_chip,
-		research_center_id, live_selection, live_queue)
-	sockets.visible = sockets_visible
-	if not probe_error.contains("not visible in tree"):
-		_fail("hidden queue row did not fail the overflow projection: %s" % probe_error)
-		return
-	var chip_visible := overflow_chip.visible
-	overflow_chip.visible = false
-	probe_error = _queue_overflow_projection_error(sockets, overflow_chip,
-		research_center_id, live_selection, live_queue)
-	overflow_chip.visible = chip_visible
-	if not probe_error.contains("not visible in tree"):
-		_fail("hidden overflow chip did not fail the overflow projection: %s" % probe_error)
-		return
-	var chip_text := overflow_chip.text
-	overflow_chip.text = "+0"
-	probe_error = _queue_overflow_projection_error(sockets, overflow_chip,
-		research_center_id, live_selection, live_queue)
-	overflow_chip.text = chip_text
-	if not probe_error.contains("not +1"):
-		_fail("stale overflow chip did not fail the overflow projection: %s" % probe_error)
-		return
-	probe_error = _queue_overflow_projection_error(sockets, overflow_chip,
-		research_center_id, live_selection + 1, live_queue)
-	if not probe_error.contains("not the intended"):
-		_fail("wrong-producer selection did not fail the overflow projection: %s" % probe_error)
-		return
-	probe_error = _queue_overflow_projection_error(sockets, overflow_chip,
-		research_center_id, live_selection, live_queue.slice(1))
-	if not probe_error.contains("not six"):
-		_fail("drained queue did not fail the overflow projection: %s" % probe_error)
-		return
-	var wrong_kind := live_queue.duplicate()
-	wrong_kind[0] = "Guard"
-	probe_error = _queue_overflow_projection_error(sockets, overflow_chip,
-		research_center_id, live_selection, wrong_kind)
-	if not probe_error.contains("six-Worker"):
-		_fail("non-Worker queue did not fail the overflow projection: %s" % probe_error)
-		return
-	var worker_icon := "res://assets/ui/icons/units/worker.png"
-	for socket_index in 5:
-		var socket := sockets.get_child(socket_index) as Panel
-		var icon := socket.get_node("Icon") as TextureRect
-		if icon.texture == null or icon.texture.resource_path != worker_icon:
-			_fail("queue socket %d does not carry the Worker FIFO icon" % (socket_index + 1))
-			return
-	var head_time := (sockets.get_child(0).get_node("Time") as Label).text
-	# A blocked/frozen head renders the stalled marker instead of a countdown.
-	if head_time.is_empty() or (head_time != "—" and not head_time.ends_with("s")) \
-			or not (sockets.get_child(1).get_node("Time") as Label).text.is_empty():
-		_fail("queue sockets do not show the head remaining time only: %s" % [head_time])
-		return
+	# The head counts down: its chip reads the snapshot's seconds and its ring grows.
+	var head_ratio := float(_selection_node("Queue/Queue0").get("ring_ratio"))
 	if not await _wait_until(func():
-			var head_progress := sockets.get_child(0).get_node("Progress") as ProgressBar
-			var next_progress := sockets.get_child(1).get_node("Progress") as ProgressBar
-			return head_progress.visible and not next_progress.visible \
-				and absf(head_progress.value - _queue_progress(research_center_id) * 100.0) <= 12.0,
-			5.0, "head socket progress does not track the live queue_progress"):
+			var remaining := float(_rendered_building_snapshot().get("queue_remaining", -1.0))
+			return float(_selection_node("Queue/Queue0").get("ring_ratio")) > head_ratio \
+					and _queue_head_time() == HudHelpers.clock(remaining) \
+					and _queue_view_error("counting down").is_empty(),
+			5.0, "the head socket does not count down",
+			func(): return "time=\"%s\" %s" % [_queue_head_time(), _queue_view_error("counting down")]):
 		return
 	if not GrusBridge.set_sim_speed(_march_speed()):
 		_fail("failed to resume accelerated Bevy virtual time")
@@ -3738,7 +3285,7 @@ func _run() -> void:
 	# START through the real button (not the bridge): verify the production
 	# Start button path first, then exercise the hidden reset_fixture()+
 	# start_match() wind edge before the construction leg runs.
-	await _click_button(get_node("Main/HUD/SessionPanel/StartButton") as Button)
+	await _click_button(_session_screens().get("start_button") as Button)
 	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
 			"the real Start click never reached Playing for the construction journey"):
 		return
@@ -3807,7 +3354,7 @@ func _run() -> void:
 	if research_center == null or builder == null:
 		_fail("Research Center or builder worker missing after the construction restart")
 		return
-	await _click_button(get_node("Main/HUD/SessionPanel/StartButton") as Button)
+	await _click_button(_session_screens().get("start_button") as Button)
 	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
 			"the real Start click never reached Playing after the construction restart"):
 		return
@@ -3832,7 +3379,7 @@ func _run() -> void:
 	if barracks_anchor.x < 0:
 		_fail("no valid Barracks anchor in the Research Center's west ring")
 		return
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/BarracksButton") as Button, barracks_anchor)
+	await _place_building(builder, _card("Barracks"), barracks_anchor)
 	var barracks := await _wait_building("Barracks", 25.0)
 	if barracks == null:
 		return
@@ -3850,7 +3397,7 @@ func _run() -> void:
 	if wall_anchor.x < 0:
 		_fail("no valid heat-leg Wall anchor near the Research Center")
 		return
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/WallButton") as Button, wall_anchor)
+	await _place_building(builder, _card("Wall"), wall_anchor)
 	var heat_wall := await _wait_building("Wall", 25.0)
 	if heat_wall == null:
 		return
@@ -3861,11 +3408,11 @@ func _run() -> void:
 	# already ran; the frame only syncs view state before the read.
 	await get_tree().process_frame
 	_restore_march(wall_esc_march)
-	if str(get_node("Main").get("_menu")) != "defense" \
+	if str(_tray().call("showing")) != "defense" \
 			or str(get_node("Main").get("_placement_kind")) != "" \
 			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("Wall Esc left placement/Defense open or paused the match: menu=%s placement=%s phase=%s" % [
-			str(get_node("Main").get("_menu")), str(get_node("Main").get("_placement_kind")),
+		_fail("Wall Esc left placement/Defense open or paused the match: tab=%s placement=%s phase=%s" % [
+			str(_tray().call("showing")), str(get_node("Main").get("_placement_kind")),
 			str(GrusBridge.session_snapshot().get("phase", ""))])
 		return
 	if not await _wait_until(_building_complete_at.bind(heat_wall_id), 15.0, "heat-leg Wall never completed"):
@@ -3875,7 +3422,7 @@ func _run() -> void:
 	if gate_anchor.x < 0:
 		_fail("no valid heat-leg Gate anchor near the Research Center")
 		return
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/GateButton") as Button, gate_anchor)
+	await _place_building(builder, _card("Gate"), gate_anchor)
 	var heat_gate := await _wait_building("Gate", 25.0)
 	if heat_gate == null:
 		return
@@ -3885,11 +3432,11 @@ func _run() -> void:
 	# _key_tap dispatched synchronously; the frame only syncs view state.
 	await get_tree().process_frame
 	_restore_march(gate_esc_march)
-	if str(get_node("Main").get("_menu")) != "defense" \
+	if str(_tray().call("showing")) != "defense" \
 			or str(get_node("Main").get("_placement_kind")) != "" \
 			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing":
-		_fail("Gate Esc left placement/Defense open or paused the match: menu=%s placement=%s phase=%s" % [
-			str(get_node("Main").get("_menu")), str(get_node("Main").get("_placement_kind")),
+		_fail("Gate Esc left placement/Defense open or paused the match: tab=%s placement=%s phase=%s" % [
+			str(_tray().call("showing")), str(get_node("Main").get("_placement_kind")),
 			str(GrusBridge.session_snapshot().get("phase", ""))])
 		return
 	if not await _wait_until(_building_complete_at.bind(heat_gate_id), 15.0, "heat-leg Gate never completed"):
@@ -3914,7 +3461,7 @@ func _run() -> void:
 	# Center (15 supply / 10 demand) plus the completed Barracks (+3 demand)
 	# reads 15/13, still a full 100%.
 	if not await _wait_until(
-			_heat_stage_ok.bind(15, 13, 1.0, "15 / 13 · surface 100%"),
+			_heat_stage_ok.bind(15, 13, 1.0),
 			10.0, "heat baseline after the Barracks never read 15/13 at 100%"):
 		return
 	# HPA-1354 freeze-warning baseline while warm: the count is a delta
@@ -3944,7 +3491,7 @@ func _run() -> void:
 	if depot_anchor.x < 0:
 		_fail("no valid heat-leg Depot anchor near the Research Center")
 		return
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/DepotButton") as Button, depot_anchor)
+	await _place_building(builder, _card("Depot"), depot_anchor)
 	var heat_depot := await _wait_building("Depot", 25.0)
 	if heat_depot == null:
 		return
@@ -3956,7 +3503,7 @@ func _run() -> void:
 	if turret_anchor.x < 0:
 		_fail("no valid heat-leg Gun Turret anchor near the Research Center")
 		return
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/GunTurretButton") as Button, turret_anchor)
+	await _place_building(builder, _card("GunTurret"), turret_anchor)
 	var heat_turret := await _wait_building("GunTurret", 25.0)
 	if heat_turret == null:
 		return
@@ -3964,7 +3511,7 @@ func _run() -> void:
 	if not await _wait_until(_building_complete_at.bind(heat_turret_id), 35.0, "heat-leg Gun Turret never completed"):
 		return
 	if not await _wait_until(
-			_heat_stage_ok.bind(15, 16, 0.9375, "15 / 16 · surface 94%"),
+			_heat_stage_ok.bind(15, 16, 0.9375),
 			10.0, "cold stage after Depot+Turret never read 15/16 at 94%"):
 		return
 	var heat_views: Array[Node3D] = [research_center, barracks, heat_depot, heat_turret]
@@ -3988,7 +3535,7 @@ func _run() -> void:
 	if heat_bunkhouse_anchor.x < 0:
 		_fail("no valid heat-leg Bunkhouse anchor near the Research Center")
 		return
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button, heat_bunkhouse_anchor)
+	await _place_building(builder, _card("Bunkhouse"), heat_bunkhouse_anchor)
 	var heat_bunkhouse := await _wait_building("Bunkhouse", 25.0)
 	if heat_bunkhouse == null:
 		return
@@ -3996,7 +3543,7 @@ func _run() -> void:
 	if not await _wait_until(_building_complete_at.bind(heat_bunkhouse_id), 30.0, "heat-leg Bunkhouse never completed"):
 		return
 	if not await _wait_until(
-			_heat_stage_ok.bind(15, 17, 15.0 / 17.0, "15 / 17 · surface 88%"),
+			_heat_stage_ok.bind(15, 17, 15.0 / 17.0),
 			10.0, "cold stage after the Bunkhouse completion never read 15/17 at 88%"):
 		return
 	heat_views.append(heat_bunkhouse)
@@ -4029,7 +3576,7 @@ func _run() -> void:
 	if furnace_anchor.x < 0:
 		_fail("no valid heat-leg Coal Furnace anchor near the Research Center")
 		return
-	await _place_building(builder, get_node("Main/HUD/CommandPanel/BuildGrid/CoalFurnaceButton") as Button, furnace_anchor)
+	await _place_building(builder, _card("CoalFurnace"), furnace_anchor)
 	var heat_furnace := await _wait_building("CoalFurnace", 25.0)
 	if heat_furnace == null:
 		return
@@ -4037,7 +3584,7 @@ func _run() -> void:
 	if not await _wait_until(_building_complete_at.bind(furnace_id), 30.0, "heat-leg Coal Furnace never completed"):
 		return
 	if not await _wait_until(
-			_heat_stage_ok.bind(27, 17, 1.0, "27 / 17 · surface 100%"),
+			_heat_stage_ok.bind(27, 17, 1.0),
 			10.0, "warm stage after the Coal Furnace never read 27/17 at 100%"):
 		return
 	if not await _wait_until_at_1x(_all_overlaid.bind(heat_views, false), 10.0,
@@ -4085,81 +3632,37 @@ func _run() -> void:
 
 	await _select_building(barracks)
 	var barracks_main := get_node("Main") as Node3D
-	if str(barracks_main.get("_menu")) != "city":
-		_fail("selecting the Barracks dismissed the open City submenu")
-		return
 	if not await _wait_until(func():
-			return not worker_button.visible and filter_guard_button.visible \
-				and filter_rifleman_button.visible \
-				and not train_grid.is_visible_in_tree() \
-				and not worker_button.is_visible_in_tree() \
-				and not filter_guard_button.is_visible_in_tree() \
-				and not filter_rifleman_button.is_visible_in_tree(),
-			5.0, "Barracks selection did not filter train tiles to Guard/Rifleman behind the City submenu",
-			func(): return "menu=%s train=%s worker=%s guard=%s rifleman=%s" % [
-				str(barracks_main.get("_menu")), str(train_grid.is_visible_in_tree()),
-				str(worker_button.is_visible_in_tree()), str(filter_guard_button.is_visible_in_tree()),
-				str(filter_rifleman_button.is_visible_in_tree())]):
+			return str(_tray().call("showing")) == "training" \
+					and _shown_train_kinds() == ["Guard", "Rifleman"],
+			5.0, "Barracks selection did not show the Guard and Rifleman cards", _tray_details):
 		return
-	SmokeHelpers.push_mouse_click(get_tree(),
-		(get_node("Main/HUD/CommandPanel/BackButton") as Button).get_global_rect().get_center(),
-		MOUSE_BUTTON_LEFT)
-	if not await _wait_until(func():
-			return str(barracks_main.get("_menu")) == "root" and root_row.is_visible_in_tree() \
-				and train_grid.is_visible_in_tree() \
-				and not worker_button.is_visible_in_tree() \
-				and filter_guard_button.is_visible_in_tree() \
-				and filter_rifleman_button.is_visible_in_tree() \
-				and str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
-			5.0, "Back did not expose the Guard/Rifleman training row at the root",
-			func(): return "menu=%s root=%s train=%s worker=%s guard=%s rifleman=%s" % [
-				str(barracks_main.get("_menu")), str(root_row.is_visible_in_tree()),
-				str(train_grid.is_visible_in_tree()), str(worker_button.is_visible_in_tree()),
-				str(filter_guard_button.is_visible_in_tree()),
-				str(filter_rifleman_button.is_visible_in_tree())]):
+	# An unfinished or hostile copy of the same Barracks is no producer: the
+	# controller's gate says so and the HUD drops the cards and the queue.
+	# Synchronous, the live snapshot restored before any frame runs.
+	var live_barracks: Dictionary = (barracks_main.get("_selected_building_snap") as Dictionary).duplicate()
+	if not bool(live_barracks.get("complete", false)):
+		_fail("the producer probe did not start from a completed Barracks: %s" % live_barracks)
 		return
-	# Incomplete producer: the same completed Barracks snapshot marked
-	# incomplete must hide Guard/Rifleman from an already visible row, so
-	# removing the HUD's `complete` gate would fail here (a Bunkhouse has no
-	# matching training tiles and could not catch that). Presentation-only and
-	# synchronous — the live snapshot is restored immediately, so no gameplay
-	# frame or accelerated leg is perturbed.
-	var no_units: Array[int] = []
-	var live_barracks: Dictionary = GrusBridge.building_snapshot(barracks_id).duplicate()
-	var incomplete_barracks: Dictionary = live_barracks.duplicate()
-	incomplete_barracks["complete"] = false
-	if not bool(live_barracks.get("complete", false)) \
-			or bool(incomplete_barracks.get("complete", true)):
-		_fail("incomplete-Barracks probe did not start from a completed producer copy: %s / %s" % [
-			live_barracks, incomplete_barracks])
-		return
-	get_node("Main/HUD").call("refresh_selection", no_units, barracks_id,
-		incomplete_barracks, {}, {}, -1.0, -1.0)
-	var incomplete_train_error := _training_row_hidden_error("incomplete Barracks")
-	if not incomplete_train_error.is_empty():
-		_fail(incomplete_train_error)
-		return
-	get_node("Main/HUD").call("refresh_selection", no_units, barracks_id,
-		live_barracks, {}, {}, -1.0, -1.0)
-	if not (filter_guard_button.is_visible_in_tree() \
-			and filter_rifleman_button.is_visible_in_tree()):
-		_fail("the live training row did not return after the incomplete Barracks probe")
-		return
-	# Hostile producer: the same completed Barracks snapshot under Team 2 must
-	# hide the row. The row is visible here, so the check is not vacuous.
-	var hostile_barracks: Dictionary = live_barracks.duplicate()
-	hostile_barracks["team_id"] = 2
-	get_node("Main/HUD").call("refresh_selection", no_units, barracks_id,
-		hostile_barracks, {}, {}, -1.0, -1.0)
-	var hostile_train_error := _training_row_hidden_error("hostile Barracks")
-	if not hostile_train_error.is_empty():
-		_fail(hostile_train_error)
-		return
-	get_node("Main/HUD").call("refresh_selection", no_units, barracks_id,
-		live_barracks, {}, {}, -1.0, -1.0)
-	if not (filter_guard_button.is_visible_in_tree() \
-			and filter_rifleman_button.is_visible_in_tree()):
-		_fail("the live training row did not return after the hostile Barracks probe")
+	var hud := get_node("Main/HUD")
+	for change in [["complete", false], ["team_id", 2]]:
+		var altered := live_barracks.duplicate()
+		altered[change[0]] = change[1]
+		barracks_main.set("_selected_building_snap", altered)
+		var producer := str(barracks_main.call("_selected_producer_kind"))
+		barracks_main.set("_selected_building_snap", live_barracks)
+		hud.call("refresh_selection",
+			{"units": [], "building": altered, "building_health": 1.0}, producer, barracks_id)
+		var probe_error := _training_row_hidden_error("Barracks with %s=%s" % change)
+		if producer != "" or _selection_node("Queue").is_visible_in_tree():
+			probe_error = "Barracks with %s=%s still counts as a producer" % change
+		hud.call("refresh_selection",
+			{"units": [], "building": live_barracks, "building_health": 1.0}, "Barracks", barracks_id)
+		if not probe_error.is_empty():
+			_fail(probe_error)
+			return
+	if _shown_train_kinds() != ["Guard", "Rifleman"] or not _selection_node("Queue").is_visible_in_tree():
+		_fail("the live Barracks view did not return after the producer probes: %s" % _tray_details())
 		return
 	# HPA-698 modal Rally: the tile arms rally, the next real right-click
 	# dispatches set_rally and consumes the order once. The rally apron is
@@ -4169,11 +3672,11 @@ func _run() -> void:
 	# mirrors over with the bridge verdict, so it must be read before any
 	# awaited frame. The pre-dispatch slot re-verifies the armed order and
 	# the Barracks selection after the buffered-input drain.
-	var barracks_status := barracks_main.get_node("HUD/CommandStatus") as Label
-	var rally_tile := barracks_main.get_node("HUD/CommandPanel/OrderGrid/RallyButton") as Button
+	var rally_tile := _selection_node("RallyButton") as Button
 	await _click_button(rally_tile)
-	if str(barracks_main.get("_armed_order")) != "rally" or not rally_tile.button_pressed:
-		_fail("Rally tile did not arm the modal rally on the selected Barracks")
+	if str(barracks_main.get("_armed_order")) != "rally" \
+			or int(rally_tile.get("glow")) == 0:
+		_fail("Rally button did not arm the modal rally on the selected Barracks")
 		return
 	var rally_revision := int(GrusBridge.command_feedback_revision())
 	var rally_march := _slow_for_input()
@@ -4188,18 +3691,17 @@ func _run() -> void:
 		_fail("the armed Barracks Rally lost its order or selection before dispatch")
 		return
 	SmokeHelpers.push_mouse_click(get_tree(), rally_screen, MOUSE_BUTTON_RIGHT)
-	# Capture the transient and the consumed order before the framing
-	# restore's awaited frames let _process mirror the bridge verdict over
-	# the status text.
-	var rally_status := barracks_status.text
 	var rally_consumed := str(barracks_main.get("_armed_order")) == ""
 	var rally_restored := await _restore_view_framing(rally_screen)
 	_restore_march(rally_march)
 	if not rally_restored:
 		_fail("the armed Rally framing restore never settled")
 		return
-	if rally_status != "Rally point queued" or not rally_consumed:
-		_fail("armed Rally did not consume into set_rally: %s" % rally_status)
+	if not rally_consumed:
+		_fail("armed Rally was not consumed by its right-click")
+		return
+	if not await _wait_until(func(): return int(rally_tile.get("glow")) == 0, 2.0,
+			"the consumed Rally button kept glowing"):
 		return
 	if not await _wait_until(_rally_stored.bind(barracks_id), 10.0,
 			"armed Rally did not store the Barracks rally point"):
@@ -4209,8 +3711,8 @@ func _run() -> void:
 		return
 	var food_before := int(GrusBridge.economy_snapshot().get("food", -1))
 	var scrap_before := int(GrusBridge.economy_snapshot().get("scrap", -1))
-	await _click_button(get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/GuardButton") as Button)
-	await _click_button(get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/RiflemanButton") as Button)
+	await _click_button(_card("Guard"))
+	await _click_button(_card("Rifleman"))
 	if not await _wait_until(func(): return _queue_label(barracks_id) == "Guard", 10.0,
 			"Guard never entered the Barracks queue"):
 		return
@@ -4237,96 +3739,46 @@ func _run() -> void:
 		_fail("Barracks training_queue lost FIFO order while Guard is the head: %s" % [
 			_training_queue(barracks_id)])
 		return
-	# The Barracks is a Guard/Rifleman producer: the Worker tile is hidden and
-	# the two FIFO jobs fill the first two of the five fixed sockets.
 	if not await _wait_until(func():
-			return not worker_button.is_visible_in_tree() \
-				and filter_guard_button.is_visible_in_tree() \
-				and filter_rifleman_button.is_visible_in_tree(),
-			5.0, "Barracks selection did not filter train tiles to Guard/Rifleman"):
-		return
-	if not await _wait_until(func():
-			return (sockets.get_child(0).get_node("Icon") as TextureRect).texture != null \
-				and (sockets.get_child(0).get_node("Icon") as TextureRect).texture.resource_path \
-					== "res://assets/ui/icons/units/guard.png" \
-				and (sockets.get_child(1).get_node("Icon") as TextureRect).texture != null \
-				and (sockets.get_child(1).get_node("Icon") as TextureRect).texture.resource_path \
-					== "res://assets/ui/icons/units/rifleman.png" \
-				and (sockets.get_child(2).get_node("Icon") as TextureRect).texture == null \
-				and not overflow_chip.visible,
-			5.0, "Barracks FIFO sockets do not render Guard then Rifleman with empty overflow"):
-		return
-	queue_layout_error = _queue_layout_error(sockets, "Barracks FIFO")
-	if not queue_layout_error.is_empty():
-		_fail(queue_layout_error)
-		return
-	painted_error = _queue_separation_error(sockets, 2, "Barracks FIFO")
-	if not painted_error.is_empty():
-		_fail(painted_error)
-		return
-	# HPA-698 finding 2: the two painted portraits are named from the same live
-	# ordered FIFO, and the head's accessible name carries its live timer text.
-	if not await _wait_until(
-			func():
-				var fifo_queue := _training_queue(barracks_id)
-				return fifo_queue.size() == 2 \
-					and _queue_accessibility_error(sockets, fifo_queue, "Barracks FIFO").is_empty(),
-			5.0, "Barracks FIFO sockets do not name the live Guard then Rifleman jobs",
+			return _queue_view_error("Barracks FIFO").is_empty() \
+					and _rendered_building_snapshot().get("training_queue", []) == ["Guard", "Rifleman"] \
+					and str(_selection_node("Queue/Queue4").get("badge_text")) == "",
+			5.0, "the Barracks queue does not picture Guard then Rifleman",
 			func(): return "queue=%s %s" % [
-				_training_queue(barracks_id),
-				_queue_accessibility_error(sockets, _training_queue(barracks_id), "Barracks FIFO")]):
+				_training_queue(barracks_id), _queue_view_error("Barracks FIFO")]):
 		return
 	capture_error = await _capture_at_1x("economy-queue-barracks")
 	if not capture_error.is_empty():
 		_fail(capture_error)
 		return
-	# HPA-698 deferred gap: losing producer selection must clear the row only
-	# through the selection change itself. Exercise that while the live FIFO
-	# still names a job, then reselect the producer and keep the journey live;
-	# the drained check later can no longer stand in for a populated clear.
-	# Both selection changes run on the 1x clock and each observation requires
-	# a still-queued job, so a 20x drain can never pass for a selection clear.
+	# Losing the producer selection hides a populated queue, and reselecting it
+	# brings the live one back. Both run at 1x so a drain cannot pass for it.
 	if not GrusBridge.set_sim_speed(1.0):
 		_fail("failed to slow Bevy virtual time for the populated selection-loss probe")
-		return
-	var populated_queue := _training_queue(barracks_id)
-	if populated_queue.is_empty() \
-			or (sockets.get_child(0) as Control).accessibility_name.is_empty():
-		_fail("populated selection-loss probe started without a named live job: %s" % [populated_queue])
 		return
 	if not await _select_unit(4):
 		return
 	if not await _wait_until(func():
-				return _selected_ids() == [4] and not sockets.is_visible_in_tree() \
-					and not _training_queue(barracks_id).is_empty() \
-					and _queue_accessibility_error(sockets, [], "populated selection loss").is_empty(),
-			5.0, "selecting a non-producer with a populated FIFO did not clear the queue names"):
+				return _selected_ids() == [4] and not _selection_node("Queue").is_visible_in_tree() \
+					and not _training_queue(barracks_id).is_empty(),
+			5.0, "selecting a non-producer with a populated FIFO did not hide the queue"):
 		return
 	await _select_building(barracks)
 	if not await _wait_until(func():
 				return int((get_node("Main") as Node3D).get("selected_building_id")) == barracks_id \
-					and sockets.is_visible_in_tree() \
 					and not _training_queue(barracks_id).is_empty() \
-					and _queue_accessibility_error(
-						sockets, _training_queue(barracks_id), "reselected Barracks").is_empty(),
-			5.0, "reselected Barracks did not restore its live queue row"):
+					and _queue_view_error("reselected Barracks").is_empty(),
+			5.0, "reselected Barracks did not restore its live queue"):
 		return
 	if not GrusBridge.set_sim_speed(_march_speed()):
 		_fail("failed to restore the march clock after the populated selection-loss probe")
 		return
 	var guard_seconds := float(catalogue_units.get("Guard", {}).get("seconds", 0))
-	var head_time_text := (sockets.get_child(0).get_node("Time") as Label).text
-	var head_time_value := head_time_text.trim_suffix("s")
-	if not head_time_value.is_valid_int() \
-			or int(head_time_value) < 0 or int(head_time_value) > int(ceilf(guard_seconds)):
-		_fail("Guard head socket shows %s, outside the catalogue %ds train time" % [
-			head_time_text, int(guard_seconds)])
-		return
-	if not await _wait_until(func():
-			var progress_bar := sockets.get_child(0).get_node("Progress") as ProgressBar
-			return progress_bar.visible \
-				and absf(progress_bar.value - _queue_progress(barracks_id) * 100.0) <= 12.0,
-			5.0, "Guard head socket progress does not track the live queue_progress"):
+	var head_clock := _queue_head_time().split(":")
+	if head_clock.size() != 2 \
+			or head_clock[0].to_int() * 60 + head_clock[1].to_int() > int(ceilf(guard_seconds)):
+		_fail("Guard head shows \"%s\", outside the catalogue %ds train time" % [
+			_queue_head_time(), int(guard_seconds)])
 		return
 	var guard_box := {}
 	if not await _wait_until(_unit_of_kind_present.bind("Guard", 5, guard_box), 30.0,
@@ -4340,13 +3792,10 @@ func _run() -> void:
 			_training_queue(barracks_id)])
 		return
 	if not await _wait_until(func():
-			return (sockets.get_child(0).get_node("Icon") as TextureRect).texture != null \
-				and (sockets.get_child(0).get_node("Icon") as TextureRect).texture.resource_path \
-					== "res://assets/ui/icons/units/rifleman.png" \
-				and (sockets.get_child(1).get_node("Icon") as TextureRect).texture == null \
-				and _queue_accessibility_error(
-					sockets, _training_queue(barracks_id), "Rifleman head").is_empty(),
-			5.0, "queue sockets did not shift to the named Rifleman FIFO head"):
+			return _queue_view_error("Rifleman head").is_empty() \
+					and _rendered_building_snapshot().get("training_queue", []) == ["Rifleman"],
+			5.0, "queue sockets did not shift to the Rifleman head",
+			func(): return _queue_view_error("Rifleman head")):
 		return
 	var rifleman_box := {}
 	if not await _wait_until(_unit_of_kind_present.bind("Rifleman", 5, rifleman_box), 35.0,
@@ -4359,21 +3808,19 @@ func _run() -> void:
 		_fail("Barracks training_queue did not empty after the Rifleman spawned: %s" % [
 			_training_queue(barracks_id)])
 		return
-	# HPA-698 finding 2: an emptied queue keeps the producer selected but must
-	# drop every job name, so the drained sockets cannot read as stale jobs.
+	# The drained queue keeps its producer selected and pictures five empty slots.
 	if not await _wait_until(
-			func(): return _queue_accessibility_error(sockets, _training_queue(barracks_id), "Barracks drained").is_empty(),
-			5.0, "drained Barracks sockets still name a finished job",
-			func(): return _queue_accessibility_error(sockets, _training_queue(barracks_id), "Barracks drained")):
+			func(): return _queue_view_error("Barracks drained").is_empty() \
+				and _rendered_building_snapshot().get("training_queue", []).is_empty(),
+			5.0, "drained Barracks queue still pictures a job",
+			func(): return _queue_view_error("Barracks drained")):
 		return
-	# ...and losing producer selection clears the row and its names: the parked
-	# worker is a real non-producer selection reached through real left clicks.
+	# ...and a worker selection takes the queue away.
 	if not await _select_unit(4):
 		return
 	if not await _wait_until(func():
-			return _selected_ids() == [4] and not sockets.is_visible_in_tree() \
-				and _queue_accessibility_error(sockets, [], "cleared selection").is_empty(),
-			5.0, "losing producer selection did not clear the queue names"):
+			return _selected_ids() == [4] and not _selection_node("Queue").is_visible_in_tree(),
+			5.0, "losing producer selection did not hide the queue"):
 		return
 	# Park both combatants at staging so their live views cannot intercept the
 	# Barracks-origin click below. Stable ids, never the captured view.
@@ -4408,21 +3855,21 @@ func _run() -> void:
 		var unit_pick = main.call("_nearest_view", "unit_views", screen, 1) as Node3D
 		var building_pick = main.call("_building_at", screen, 1) as Node3D
 		var selected_unit := _unit_view(6)
-		var session_panel := main.get_node("HUD/SessionPanel") as Control
+		var session := _session_screens()
 		_fail("Barracks click did not select its producer: wanted=%d selected=%d unit_pick=%s building_pick=%s screen=%s barracks=%s visible=%s panel=%s phase=%s placement=%s left_pressed=%s last_press=%s selected_units=%s selected_unit_screen=%s" % [
 			barracks_id, selected_after_pick,
 			str(unit_pick.get_meta("unit_id", -1)) if unit_pick != null else "none",
 			str(building_pick.get_meta("building_id", -1)) if building_pick != null else "none",
-			screen, barracks.global_position, barracks.is_visible_in_tree(), session_panel.visible,
+			screen, barracks.global_position, barracks.is_visible_in_tree(), session.visible,
 			str(main.get("_session_phase")), str(main.get("_placement_kind")),
 			str(main.get("_left_pressed")), str(main.get("_left_press_position")),
 			str(main.get("selected_ids")),
 			_camera.unproject_position(selected_unit.global_position) if selected_unit != null else "missing"])
 		return
-	if not await _wait_until(func(): return filter_guard_button.is_visible_in_tree(),
-			5.0, "reselecting the Barracks did not restore its Guard tile"):
+	if not await _wait_until(func(): return _shown_train_kinds().has("Guard"),
+			5.0, "reselecting the Barracks did not restore its Guard card", _tray_details):
 		return
-	var guard_button := get_node("Main/HUD/CommandPanel/RootRow/TrainGrid/GuardButton") as Button
+	var guard_button := _card("Guard")
 	var insufficient := false
 	# The bound comes from live Food: each accepted click charges
 	# guard_food, so food/guard_food + 1 clicks always reach the reject.
@@ -4450,9 +3897,9 @@ func _run() -> void:
 			if int(after_click.get("food", -1)) != before_click["food"] - guard_food:
 				var selected_id := int(get_node("Main").get("selected_building_id"))
 				var selected: Dictionary = GrusBridge.building_snapshot(selected_id)
-				_fail("accepted Guard enqueue did not charge exactly %d food: %s -> %s; selected=%d kind=%s status=%s feedback=%s phase=%s wave=%s" % [
+				_fail("accepted Guard enqueue did not charge exactly %d food: %s -> %s; selected=%d kind=%s feedback=%s phase=%s wave=%s" % [
 					guard_food, before_click, after_click, selected_id, str(selected.get("kind", "")),
-					str((get_node("Main/HUD/CommandStatus") as Label).text), GrusBridge.command_feedback(),
+					GrusBridge.command_feedback(),
 					str(GrusBridge.session_snapshot()), GrusBridge.wave_snapshot()])
 				return
 			continue
@@ -4500,22 +3947,12 @@ func _run() -> void:
 		"blocked": _blocked_reason(barracks_id),
 		"buildings": get_tree().get_nodes_in_group("building_views").size(),
 	}
-	# HPA-698: the unaffordable Guard tile must present the painted unaffordable
-	# frame with its own hover lift while staying enabled, so this real click
-	# still reaches the Rust InsufficientResources gate below.
+	# The unaffordable Guard card turns red but stays enabled, so this real
+	# click still reaches the Rust InsufficientResources gate.
 	if not await _wait_until(func():
-			return guard_button.theme_type_variation == &"UnaffordableTile",
-			5.0, "unaffordable Guard tile never painted the unaffordable state"):
-		return
-	var unaffordable_tile := SmokeHelpers.unaffordable_tile_error(guard_button)
-	if not unaffordable_tile.is_empty():
-		_fail("unaffordable Guard tile: %s" % unaffordable_tile)
-		return
-	# HPA-698 readability follow-up: the clickable unaffordable state keeps its
-	# catalogue price on the same readable band as the normal tiles.
-	var unaffordable_price := SmokeHelpers.command_price_error(guard_button, "unaffordable Guard")
-	if not unaffordable_price.is_empty():
-		_fail(unaffordable_price)
+			return int(guard_button.call("shown_state")) == PictureCard.State.UNAFFORDABLE \
+					and bool(guard_button.call("is_short")) and not guard_button.disabled,
+			5.0, "unaffordable Guard card never showed the unaffordable state"):
 		return
 	await _click_button(guard_button)
 	if not await _wait_until(
@@ -4544,8 +3981,15 @@ func _run() -> void:
 	if get_tree().get_nodes_in_group("building_views").size() != unaffordable_before["buildings"]:
 		_fail("rejected Guard enqueue still changed the building census")
 		return
-	# The refused click leaves the Guard tile focused, still enabled and still
-	# on its unaffordable plate: the real frame proves the clickable state.
+	# The refusal pictures what is missing: the Food short of a Guard.
+	var toast := get_node("Main/HUD/RefusalToast")
+	var missing := "−%d" % (guard_food - unaffordable_before["food"])
+	if not await _wait_until(func(): return str(toast.call("message")) == missing, 2.0,
+			"the refused Guard did not toast the missing Food",
+			func(): return "toast=\"%s\" wanted=%s" % [toast.call("message"), missing]):
+		return
+	# The refused click leaves the Guard card focused, still enabled and still
+	# red: the real frame proves the clickable state.
 	var unaffordable_capture := await _capture_at_1x(
 		"command-tiles-unaffordable")
 	if not unaffordable_capture.is_empty():
@@ -4554,7 +3998,14 @@ func _run() -> void:
 	if int(GrusBridge.economy_snapshot().get("idle_workers", 0)) < 1:
 		_fail("no idle workers before idle navigation")
 		return
-	await _click_button(get_node("Main/HUD/EconomyPanel/IdleButton") as Button)
+	var idle_button := get_node("Main/HUD/BottomBar/IdleButton") as Button
+	var idle_count := str(int(GrusBridge.economy_snapshot().get("idle_workers", 0)))
+	if not await _wait_until(func():
+			return idle_button.is_visible_in_tree() and str(idle_button.get("badge_text")) == idle_count,
+			5.0, "idle button does not count the idle workers",
+			func(): return "badge=\"%s\" idle=%s" % [idle_button.get("badge_text"), idle_count]):
+		return
+	await _click_button(idle_button)
 	if not await _wait_until(_single_ringed_idle_worker, 10.0,
 			"idle navigation did not select an idle_worker_ids member"):
 		return
@@ -4575,13 +4026,18 @@ func _run() -> void:
 		return
 
 	var end: Dictionary = GrusBridge.economy_snapshot()
+	var end_units := get_tree().get_nodes_in_group("unit_views").size()
+	var end_buildings := get_tree().get_nodes_in_group("building_views").size()
+	if not await _run_population_blocked_leg(catalogue):
+		return
+	GrusBridge.set_sim_speed(1.0)
 	print("GRUS_ECONOMY_SMOKE_OK bunkhouse_model=site_to_sprite overlays=cold_warm_recovery zero_demand=wall_gate_furnace bounds=catalogue_grounded food=%d scrap=%d coal=%d cap=%d units=%d buildings=%d unaffordable_reject=%d elapsed_ms=%d" % [
 		int(end.get("food", 0)),
 		int(end.get("scrap", 0)),
 		int(end.get("coal", 0)),
 		int(end.get("population_cap", 0)),
-		get_tree().get_nodes_in_group("unit_views").size(),
-		get_tree().get_nodes_in_group("building_views").size(),
+		end_units,
+		end_buildings,
 		REJECT_INSUFFICIENT,
 		Time.get_ticks_msec() - _start_ms,
 	])
