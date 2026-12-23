@@ -360,7 +360,7 @@ func _consume_placement_results() -> bool:
 			if message.is_empty():
 				_hud.refuse_text("Can't build there")
 			else:
-				_hud.refuse(message, code, _buildings.get(request_kind, {}))
+				_refuse(message, code, _buildings.get(request_kind, {}))
 			continue
 		_hud.clear_refusal()
 		if _placement_kind != "Wall" and _placement_kind != "Gate":
@@ -1740,7 +1740,13 @@ func _show_feedback() -> void:
 	if code < 0:
 		_hud.clear_refusal()
 	else:
-		_hud.refuse(GrusBridge.command_feedback_message(), code, _pressed_cost)
+		_refuse(GrusBridge.command_feedback_message(), code, _pressed_cost)
+
+## The chips name what is short now, so the HUD takes this stock first: the
+## refused command may share its tick with the spend that emptied it.
+func _refuse(message: Array, code: int, cost: Dictionary) -> void:
+	_hud.refresh_economy(GrusBridge.economy_snapshot())
+	_hud.refuse(message, code, cost)
 
 func _set_ghost_visible(shown: bool) -> void:
 	_preview_root.visible = shown
