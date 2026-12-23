@@ -240,7 +240,7 @@ def main(argv) -> int:
         i = argv.index("--n")
         n = int(argv[i + 1])
         del argv[i : i + 2]
-    names = [name for a in argv for name in GROUPS.get(a, [a])]
+    names = list(dict.fromkeys(name for a in argv for name in GROUPS.get(a, [a])))  # once each
     if not names or any(name not in SPECS for name in names):
         sys.exit(__doc__)
     RAW.mkdir(exist_ok=True)
