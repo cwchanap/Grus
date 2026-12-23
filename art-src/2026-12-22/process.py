@@ -272,7 +272,7 @@ def verify() -> int:
             corners = alpha[[0, 0] if name == "surface_strip" else [0, 0, -1, -1], [0, -1] if name == "surface_strip" else [0, -1, 0, -1]]
             ok = ok and not corners.any()
         else:
-            ok = ok and img.mode == "RGB"  # no alpha channel, so nothing can be see-through
+            ok = ok and img.mode == "RGB" and "transparency" not in img.info  # no alpha channel, no colour key
         print(f"{'ok  ' if ok else 'BAD '} {name} {img.size} {img.mode}")
         bad += not ok
     for name, axes in (("rock_wall", (0, 1)), ("shaft", (0,)), ("surface_strip", (1,))):
