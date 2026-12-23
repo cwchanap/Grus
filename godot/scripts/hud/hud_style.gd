@@ -96,9 +96,11 @@ static func art(texture: Texture2D, saturation := 1.0, brightness := 1.0) -> Tex
 	return _art[key] as Texture2D
 
 static func _prepare_art(texture: Texture2D, saturation: float, brightness: float) -> Texture2D:
-	var image := texture.get_image()
-	if image == null or image.is_empty():
+	var source := texture.get_image()
+	if source == null or source.is_empty():
 		return texture
+	# The headless renderer hands out the texture's own image, so edit a copy.
+	var image := source.duplicate() as Image
 	if image.is_compressed():
 		image.decompress()
 	image.clear_mipmaps()
