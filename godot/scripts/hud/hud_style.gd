@@ -76,6 +76,7 @@ const ART_LIMIT := 384
 const CORNER_STEPS := 10
 
 static var _art := {}
+static var _kind_art := {}
 static var _gradients := {}
 static var _flats := {}
 static var _shadows := {}
@@ -123,6 +124,12 @@ static func icon(group: String, kind: String) -> Texture2D:
 ## art, except Wall and Gate (icons), then whichever icon exists. `action` asks
 ## for a unit's working pose.
 static func kind_art(kind: String, action := false) -> Texture2D:
+	var key := [kind, action]
+	if not _kind_art.has(key):
+		_kind_art[key] = _find_kind_art(kind, action)
+	return _kind_art[key] as Texture2D
+
+static func _find_kind_art(kind: String, action: bool) -> Texture2D:
 	var snake := kind.to_snake_case()
 	var path := ""
 	if UNIT_KINDS.has(kind):

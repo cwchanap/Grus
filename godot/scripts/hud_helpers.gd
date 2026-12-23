@@ -90,11 +90,10 @@ static func cost_markup(cost: Dictionary, icon_size := 15) -> String:
 			parts.append("%s%d" % [inline_icon("resources", resource.capitalize(), icon_size).strip_edges(), amount])
 	return " ".join(parts)
 
-static func can_afford(cost: Dictionary, economy: Dictionary) -> bool:
-	for resource in CURRENCIES:
-		if int(cost.get(resource, 0)) > int(economy.get(resource, 0)):
-			return false
-	return true
+## A countdown as minutes and seconds.
+static func clock(seconds: float) -> String:
+	var total := maxi(ceili(seconds), 0)
+	return "%d:%02d" % [total / 60, total % 60]
 
 static func format_int(value: int) -> String:
 	var raw := str(value)

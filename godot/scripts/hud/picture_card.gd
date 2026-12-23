@@ -145,8 +145,9 @@ func _draw() -> void:
 	var shown := shown_state()
 	var mode := get_draw_mode()
 	var down := mode == DRAW_PRESSED or mode == DRAW_HOVER_PRESSED
-	var off := mode == DRAW_DISABLED
-	var lit := is_hovered() and not off
+	# A locked card is disabled but keeps its own frosted look.
+	var off := mode == DRAW_DISABLED and shown != State.LOCKED
+	var lit := is_hovered() and mode != DRAW_DISABLED
 	var raised := 8.0 if lift_selected else 0.0
 	var lift := raised if shown == State.SELECTED else 4.0 if lit else 0.0
 	if down:

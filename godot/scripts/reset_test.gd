@@ -2,14 +2,6 @@ extends Node
 
 const SmokeHelpers := preload("res://scripts/smoke_helpers.gd")
 
-func _visible_text(control: Control) -> String:
-	if control is RichTextLabel:
-		return (control as RichTextLabel).get_parsed_text()
-	return str(control.get("text"))
-
-func _rich_text_has_icon(control: Control, resource_path: String) -> bool:
-	return control is RichTextLabel and (control as RichTextLabel).text.contains(resource_path)
-
 func _ready() -> void:
 	call_deferred("_run")
 
@@ -245,8 +237,8 @@ func _run() -> void:
 		_fail(wave_error)
 		return
 	# HPA-1349: a bridge-originated Start followed by a bridge reset from an
-	# armed placement must clear the placement/ghost and land the build menu on
-	# root — not only the controller's own Restart path.
+	# armed placement must clear the placement/ghost and land the build tray on
+	# its City tab — not only the controller's own Restart path.
 	if not GrusBridge.start_match():
 		_fail("bridge Start before the armed-reset probe was rejected")
 		return
@@ -295,7 +287,8 @@ func _run() -> void:
 	if not fog_advanced:
 		_fail("pre-reset fog advance never reached a consumer-synced revision past %d" % fog_baseline)
 		return
-	var bunkhouse := get_node("Main/HUD/CommandPanel/BuildGrid/BunkhouseButton") as Button
+	var tray := get_node("Main/HUD/CityHud/BuildTray")
+	var bunkhouse := tray.get_node("BunkhouseButton") as Button
 	var menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), bunkhouse)
 	if not menu_error.is_empty():
 		_fail(menu_error)
@@ -315,15 +308,15 @@ func _run() -> void:
 	var preview := get_node("Main/PlacementPreview/Footprint") as MeshInstance3D
 	var armed_generation := int(main.get("_placement_generation"))
 	if str(main.get("_placement_kind")) != "Bunkhouse" \
-			or str(main.get("_menu")) != "city" \
+			or str(tray.showing()) != "city" \
 			or preview == null or not preview.visible:
-		_fail("could not arm a Bunkhouse placement for the bridge reset: placement=%s menu=%s ghost=%s" % [
-			str(main.get("_placement_kind")), str(main.get("_menu")),
+		_fail("could not arm a Bunkhouse placement for the bridge reset: placement=%s tray=%s ghost=%s" % [
+			str(main.get("_placement_kind")), str(tray.showing()),
 			str(preview != null and preview.visible)])
 		return
 	# Queue the placement and reset before the next fixed step applies it: the
 	# bridge reset must also drop the in-flight request ticket, not just the
-	# ghost and menu. No frame may run between these calls; the synchronous
+	# ghost and tray. No frame may run between these calls; the synchronous
 	# start hides the Start phase edge the controller otherwise uses.
 	SmokeHelpers.push_mouse_click(get_tree(),
 		camera.unproject_position(Vector3(anchor.x + 0.25, 0.0, anchor.y + 0.25)),
@@ -385,26 +378,20 @@ func _run() -> void:
 		_fail("fixture reset expected %d unique resource views: nodes=%d unique_ids=%d" % [SmokeHelpers.resource_count(), resources.size(), resource_ids.size()])
 		return
 	for _frame in range(60):
-		if str(main.get("_menu")) == "root" \
+		if str(tray.showing()) == "city" \
 				and str(main.get("_placement_kind")) == "" \
 				and not preview.visible:
 			break
 		await get_tree().process_frame
-	var focus_owner := get_viewport().gui_get_focus_owner()
-	if str(main.get("_menu")) != "root" \
+	if str(tray.showing()) != "city" \
 			or str(main.get("_placement_kind")) != "" \
 			or preview.visible \
 			or int(main.get("_placement_generation")) <= armed_generation \
-			or not (main.get("_pending_placement_requests") as Array).is_empty() \
-			or (get_node("Main/HUD/CommandPanel/BuildGrid") as Control).is_visible_in_tree() \
-			or (get_node("Main/HUD/CommandPanel/BackButton") as Control).is_visible_in_tree() \
-			or not (get_node("Main/HUD/CommandPanel/RootRow") as Control).is_visible_in_tree() \
-			or focus_owner == get_node("Main/HUD/CommandPanel/RootRow/CityButton") \
-			or focus_owner == get_node("Main/HUD/CommandPanel/RootRow/DefenseButton"):
-		_fail("bridge reset did not clear the armed placement/ghost and restore the unfocused root build menu: menu=%s placement=%s ghost=%s generation=%d->%d pending=%s focus=%s" % [
-			str(main.get("_menu")), str(main.get("_placement_kind")), str(preview.visible),
+			or not (main.get("_pending_placement_requests") as Array).is_empty():
+		_fail("bridge reset did not clear the armed placement/ghost and keep the City tab: tray=%s placement=%s ghost=%s generation=%d->%d pending=%s" % [
+			str(tray.showing()), str(main.get("_placement_kind")), str(preview.visible),
 			armed_generation, int(main.get("_placement_generation")),
-			str(main.get("_pending_placement_requests")), str(focus_owner)])
+			str(main.get("_pending_placement_requests"))])
 		return
 	for id in range(1, 5):
 		if not unique_ids.has(id):
@@ -505,31 +492,22 @@ func _run() -> void:
 			or absf(float(economy.get("surface_efficiency", 0.0)) - 1.0) > 0.0001:
 		_fail("heat baseline after reset is not 15 supply / 10 demand at 100 percent: %s" % [economy])
 		return
-	var heat_label_text := ""
+	var top_bar := get_node("Main/HUD/TopBar")
+	var heat_bar := top_bar.get_node("Furnace/HeatBar") as ProgressBar
+	var shown: Array[String] = []
 	for _frame in range(30):
-		var economy_label := get_node("Main/HUD/EconomyPanel/EconomyLabel") as Control
-		heat_label_text = _visible_text(economy_label)
-		if heat_label_text.contains("15 / 10 · surface 100%"):
+		shown = []
+		for pill in ["Food", "Scrap", "Coal", "Crystals", "Population"]:
+			shown.append(str(top_bar.get_node(pill).label.text))
+		if is_equal_approx(heat_bar.value, 15.0):
 			break
 		await get_tree().process_frame
-	if not heat_label_text.contains("15 / 10 · surface 100%"):
-		_fail("reset smoke HUD does not show the warm heat baseline: \"%s\"" % heat_label_text)
+	if shown != ["200", "300", "150", "0", "4/10"] or not is_equal_approx(heat_bar.value, 15.0):
+		_fail("reset top bar does not show the fresh stockpile and warm heat: %s, heat %s" % [
+			shown, heat_bar.value])
 		return
-	var reset_economy_label := get_node("Main/HUD/EconomyPanel/EconomyLabel") as Control
-	for icon_name in ["food", "scrap", "coal", "crystals", "heat"]:
-		if not _rich_text_has_icon(reset_economy_label, "res://assets/ui/icons/resources/%s.png" % icon_name):
-			_fail("reset HUD is missing resource icon %s" % icon_name)
-			return
-	var reset_heat_bar := get_node_or_null("Main/HUD/EconomyPanel/HeatBar") as ProgressBar
-	var reset_cold_chip := get_node_or_null("Main/HUD/EconomyPanel/ColdChip") as Control
-	if reset_heat_bar == null or reset_cold_chip == null:
-		_fail("reset HUD is missing the heat bar/cold chip")
-		return
-	if reset_heat_bar.visible or reset_cold_chip.visible:
-		_fail("reset HUD shows the cold bar/chip at full efficiency")
-		return
-	if _rich_text_has_icon(reset_economy_label, "res://assets/ui/icons/status/surface_cold.png"):
-		_fail("reset HUD shows an incorrect cold warning at 100% efficiency")
+	if (top_bar.get_node("Furnace/ColdChip") as Control).visible:
+		_fail("reset HUD shows the cold chip at full efficiency")
 		return
 	wave_error = SmokeHelpers.no_launched_wave_error("reset smoke")
 	if not wave_error.is_empty():

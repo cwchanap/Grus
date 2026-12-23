@@ -1,4 +1,4 @@
-[gd_scene load_steps=22 format=3]
+[gd_scene load_steps=31 format=3]
 
 [ext_resource type="PackedScene" path="res://scenes/battlefield.tscn" id="1_battlefield"]
 [ext_resource type="Script" path="res://scripts/battlefield_controller.gd" id="2_controller"]
@@ -6,9 +6,6 @@
 [ext_resource type="Script" path="res://scripts/minimap.gd" id="4_minimap"]
 [ext_resource type="Script" path="res://scripts/frostline_hud.gd" id="5_hud"]
 [ext_resource type="Script" path="res://scripts/underground_drawer.gd" id="6_underground"]
-[ext_resource type="PackedScene" path="res://scenes/action_tile.tscn" id="7_tile"]
-[ext_resource type="Texture2D" path="res://assets/ui/frostline/ui/portrait_bezel.png" id="8_portrait"]
-[ext_resource type="Script" path="res://scripts/wave_ring.gd" id="9_wave_ring"]
 [ext_resource type="Texture2D" path="res://assets/ui/frostline/screens/start_key_art.png" id="10_start_art"]
 [ext_resource type="Texture2D" path="res://assets/ui/frostline/screens/emblem.png" id="11_emblem"]
 [ext_resource type="Texture2D" path="res://assets/ui/frostline/screens/victory_banner.png" id="12_victory"]
@@ -22,7 +19,13 @@
 [ext_resource type="PackedScene" path="res://scenes/weather.tscn" id="20_weather"]
 [ext_resource type="Shader" path="res://scripts/placement_range_ring.gdshader" id="21_range_ring"]
 [ext_resource type="Script" path="res://scripts/language_picker.gd" id="22_language"]
-[ext_resource type="FontFile" path="res://assets/fonts/Barlow-Regular.ttf" id="23_barlow"]
+[ext_resource type="PackedScene" path="res://scenes/hud/bottom_bar.tscn" id="30_bottom_bar"]
+[ext_resource type="PackedScene" path="res://scenes/hud/build_tray.tscn" id="31_build_tray"]
+[ext_resource type="PackedScene" path="res://scenes/hud/hover_card.tscn" id="32_hover_card"]
+[ext_resource type="PackedScene" path="res://scenes/hud/placement_hint.tscn" id="33_placement_hint"]
+[ext_resource type="PackedScene" path="res://scenes/hud/top_bar.tscn" id="34_top_bar"]
+[ext_resource type="PackedScene" path="res://scenes/hud/refusal_toast.tscn" id="35_refusal_toast"]
+[ext_resource type="Script" path="res://scripts/hud/session_panel_legacy.gd" id="36_session_legacy"]
 
 [sub_resource type="QuadMesh" id="QuadMesh_placement"]
 size = Vector2(1, 1)
@@ -31,7 +34,7 @@ orientation = 1
 [sub_resource type="StandardMaterial3D" id="Material_placement"]
 resource_local_to_scene = true
 transparency = 1
-albedo_color = Color(0.3, 0.85, 0.3, 0.4)
+albedo_color = Color(0.133, 0.776, 0.863, 0.35)
 render_priority = 1
 
 [sub_resource type="QuadMesh" id="QuadMesh_range_ring"]
@@ -41,106 +44,9 @@ orientation = 1
 [sub_resource type="ShaderMaterial" id="ShaderMaterial_range_ring"]
 render_priority = 1
 shader = ExtResource("21_range_ring")
-shader_parameter/ring_color = Color(0.451, 0.898, 0.561, 0.9)
+shader_parameter/ring_color = Color(0.133, 0.776, 0.863, 0.9)
 shader_parameter/thickness = 0.04
 shader_parameter/dashes = 90.0
-
-[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_command_status"]
-content_margin_left = 8.0
-content_margin_top = 2.0
-content_margin_right = 8.0
-content_margin_bottom = 2.0
-bg_color = Color(0.03, 0.05, 0.07, 0.88)
-border_width_left = 1
-border_width_top = 1
-border_width_right = 1
-border_width_bottom = 1
-border_color = Color(0.27, 0.35, 0.4, 0.9)
-corner_radius_top_left = 4
-corner_radius_top_right = 4
-corner_radius_bottom_right = 4
-corner_radius_bottom_left = 4
-
-[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_rc_alert"]
-bg_color = Color(0.17, 0.08, 0.09, 0.92)
-border_width_left = 2
-border_width_top = 2
-border_width_right = 2
-border_width_bottom = 2
-border_color = Color(0.85, 0.39, 0.29, 1)
-corner_radius_top_left = 6
-corner_radius_top_right = 6
-corner_radius_bottom_right = 6
-corner_radius_bottom_left = 6
-shadow_color = Color(0.85, 0.39, 0.29, 0.45)
-shadow_size = 8
-
-[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_rc_fill"]
-bg_color = Color(0.88, 0.35, 0.24, 1)
-corner_radius_top_left = 3
-corner_radius_top_right = 3
-corner_radius_bottom_right = 3
-corner_radius_bottom_left = 3
-
-[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_rc_back"]
-bg_color = Color(0.1, 0.06, 0.06, 1)
-corner_radius_top_left = 3
-corner_radius_top_right = 3
-corner_radius_bottom_right = 3
-corner_radius_bottom_left = 3
-
-[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_heat_fill"]
-bg_color = Color(0.94, 0.58, 0.22, 0.95)
-corner_radius_top_left = 4
-corner_radius_top_right = 4
-corner_radius_bottom_right = 4
-corner_radius_bottom_left = 4
-
-[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_cold_chip"]
-content_margin_left = 6.0
-content_margin_top = 3.0
-content_margin_right = 6.0
-content_margin_bottom = 3.0
-bg_color = Color(0.12, 0.09, 0.06, 0.94)
-border_width_left = 1
-border_width_top = 1
-border_width_right = 1
-border_width_bottom = 1
-border_color = Color(0.93, 0.55, 0.22, 0.9)
-corner_radius_top_left = 3
-corner_radius_top_right = 3
-corner_radius_bottom_right = 3
-corner_radius_bottom_left = 3
-
-[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_health_fill"]
-bg_color = Color(0.36, 0.76, 0.42, 0.95)
-corner_radius_top_left = 4
-corner_radius_top_right = 4
-corner_radius_bottom_right = 4
-corner_radius_bottom_left = 4
-
-[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_carry_fill"]
-bg_color = Color(0.85, 0.6, 0.2, 0.95)
-corner_radius_top_left = 3
-corner_radius_top_right = 3
-corner_radius_bottom_right = 3
-corner_radius_bottom_left = 3
-
-[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_shortcut_badge"]
-content_margin_left = 2.0
-content_margin_top = 0.0
-content_margin_right = 2.0
-content_margin_bottom = 0.0
-bg_color = Color(0.05, 0.09, 0.13, 0.92)
-border_width_left = 1
-border_width_top = 1
-border_width_right = 1
-border_width_bottom = 1
-border_color = Color(0.45, 0.85, 1, 1)
-corner_radius_top_left = 2
-corner_radius_top_right = 2
-corner_radius_bottom_right = 2
-corner_radius_bottom_left = 2
 
 [node name="Main" type="Node3D"]
 script = ExtResource("2_controller")
@@ -185,31 +91,6 @@ transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.03, 0)
 visible = false
 mesh = SubResource("QuadMesh_range_ring")
 material_override = SubResource("ShaderMaterial_range_ring")
-
-[node name="RangeLabel" type="Label3D" parent="PlacementPreview/Body"]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.8, 3, 0)
-visible = false
-modulate = Color(0.05, 0.15, 0.09, 1)
-outline_size = 0
-billboard = 1
-no_depth_test = true
-pixel_size = 0.014
-render_priority = 2
-text = "Range"
-font = ExtResource("23_barlow")
-horizontal_alignment = 1
-vertical_alignment = 1
-
-[node name="RangeChip" type="Sprite3D" parent="PlacementPreview/Body"]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.8, 3, 0)
-visible = false
-modulate = Color(0.6, 0.937, 0.678, 0.95)
-pixel_size = 0.016
-billboard = 1
-shaded = false
-no_depth_test = true
-alpha_cut = 0
-render_priority = 1
 
 [node name="HUD" type="CanvasLayer" parent="."]
 script = ExtResource("5_hud")
@@ -301,734 +182,28 @@ mouse_filter = 2
 expand_mode = 1
 stretch_mode = 0
 
-[node name="CommandStatus" type="Label" parent="HUD"]
-anchor_top = 1.0
+[node name="CityHud" type="Control" parent="HUD"]
+anchors_preset = 15
+anchor_right = 1.0
 anchor_bottom = 1.0
-offset_left = 216.0
-offset_top = -242.0
-offset_right = 720.0
-offset_bottom = -218.0
-grow_vertical = 0
-mouse_filter = 2
-theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
-theme_override_constants/outline_size = 3
-theme_override_font_sizes/font_size = 12
-theme_override_styles/normal = SubResource("StyleBoxFlat_command_status")
-vertical_alignment = 1
-text = "ECS bridge initializing…"
-
-[node name="WavePanel" type="Panel" parent="HUD"]
-offset_left = 10.0
-offset_top = 60.0
-offset_right = 268.0
-offset_bottom = 144.0
-tooltip_text = "Wave prep, live aliens and the next wave countdown"
-
-[node name="WaveRing" type="Control" parent="HUD"]
-layout_mode = 0
-offset_left = 24.0
-offset_top = 63.0
-offset_right = 80.0
-offset_bottom = 119.0
-mouse_filter = 2
-script = ExtResource("9_wave_ring")
-
-[node name="ClockIcon" type="TextureRect" parent="HUD/WaveRing"]
-layout_mode = 0
-offset_left = 14.0
-offset_top = 14.0
-offset_right = 42.0
-offset_bottom = 42.0
-mouse_filter = 2
-expand_mode = 1
-stretch_mode = 5
-
-[node name="WaveNumber" type="Label" parent="HUD/WaveRing"]
-visible = false
-layout_mode = 0
-offset_left = 4.0
-offset_top = 4.0
-offset_right = 52.0
-offset_bottom = 52.0
-mouse_filter = 2
-theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
-theme_override_constants/outline_size = 4
-theme_override_font_sizes/font_size = 22
-text = "1"
-horizontal_alignment = 1
-vertical_alignment = 1
-
-[node name="WaveLabel" type="RichTextLabel" parent="HUD"]
-offset_left = 84.0
-offset_top = 64.0
-offset_right = 258.0
-offset_bottom = 120.0
-mouse_filter = 2
-theme_override_font_sizes/normal_font_size = 14
-bbcode_enabled = true
-scroll_active = false
-autowrap_mode = 0
-text = "Wave"
-
-[node name="WaveWarning" type="RichTextLabel" parent="HUD"]
-visible = false
-offset_left = 20.0
-offset_top = 122.0
-offset_right = 258.0
-offset_bottom = 142.0
-mouse_filter = 2
-theme_override_font_sizes/normal_font_size = 14
-bbcode_enabled = true
-scroll_active = false
-autowrap_mode = 0
-
-[node name="ResearchPanel" type="Panel" parent="HUD"]
-anchor_left = 0.5
-anchor_right = 0.5
-offset_left = -180.0
-offset_top = 64.0
-offset_right = 200.0
-offset_bottom = 176.0
 grow_horizontal = 2
-tooltip_text = "Research points toward the 9,000-point victory target"
-
-[node name="ResearchBar" type="ProgressBar" parent="HUD/ResearchPanel"]
-layout_mode = 0
-offset_left = 42.0
-offset_top = 12.0
-offset_right = 244.0
-offset_bottom = 40.0
+grow_vertical = 2
 mouse_filter = 2
-show_percentage = false
 
-[node name="ResearchLabel" type="Label" parent="HUD/ResearchPanel"]
-layout_mode = 0
-offset_left = 42.0
-offset_top = 42.0
-offset_right = 252.0
-offset_bottom = 80.0
-mouse_filter = 2
-theme_override_constants/line_spacing = 0
-theme_override_font_sizes/font_size = 16
-text = "Research"
+[node name="BuildTray" parent="HUD/CityHud" instance=ExtResource("31_build_tray")]
 
-[node name="ResearchMarkers" type="RichTextLabel" parent="HUD/ResearchPanel"]
-layout_mode = 0
-offset_left = 42.0
-offset_top = 82.0
-offset_right = 368.0
-offset_bottom = 106.0
-mouse_filter = 0
-theme_override_font_sizes/normal_font_size = 13
-bbcode_enabled = true
-scroll_active = false
-autowrap_mode = 0
-text = "Markers"
+[node name="HoverCard" parent="HUD/CityHud" instance=ExtResource("32_hover_card")]
 
-[node name="ResearchIcon" type="TextureRect" parent="HUD/ResearchPanel"]
-layout_mode = 0
-offset_left = 12.0
-offset_top = 22.0
-offset_right = 30.0
-offset_bottom = 40.0
-mouse_filter = 2
-expand_mode = 1
-stretch_mode = 5
-
-[node name="AnalyzeButton" type="Button" parent="HUD/ResearchPanel"]
-layout_mode = 0
-offset_left = 252.0
-offset_top = 22.0
-offset_right = 368.0
-offset_bottom = 78.0
-disabled = true
-text = "Analyze"
-
-[node name="RcAlert" type="Panel" parent="HUD"]
-visible = false
-anchor_left = 0.5
-anchor_right = 0.5
-offset_left = -180.0
-offset_top = 182.0
-offset_right = 200.0
-offset_bottom = 216.0
-grow_horizontal = 2
-mouse_filter = 2
-theme_override_styles/panel = SubResource("StyleBoxFlat_rc_alert")
-
-[node name="RcAlertLabel" type="Label" parent="HUD/RcAlert"]
-layout_mode = 0
-offset_left = 10.0
-offset_top = 2.0
-offset_right = 370.0
-offset_bottom = 26.0
-mouse_filter = 2
-theme_override_colors/font_color = Color(1, 0.7, 0.63, 1)
-theme_override_font_sizes/font_size = 16
-text = "Research Center under attack!"
-
-[node name="RcHealthBar" type="ProgressBar" parent="HUD/RcAlert"]
-layout_mode = 0
-offset_left = 10.0
-offset_top = 25.0
-offset_right = 370.0
-offset_bottom = 30.0
-mouse_filter = 2
-max_value = 1.0
-value = 1.0
-show_percentage = false
-theme_override_styles/background = SubResource("StyleBoxFlat_rc_back")
-theme_override_styles/fill = SubResource("StyleBoxFlat_rc_fill")
-
-[node name="EconomyPanel" type="Panel" parent="HUD"]
-anchor_right = 1.0
-offset_left = 0.0
-offset_top = 0.0
-offset_right = 0.0
-offset_bottom = 56.0
-theme_type_variation = &"TopBar"
-tooltip_text = "Resource icons in order: Food, Scrap, Coal, Crystals, Population, Heat. Heat shows supply / demand."
-
-[node name="EconomyLabel" type="RichTextLabel" parent="HUD/EconomyPanel"]
-layout_mode = 0
-offset_left = 10.0
-offset_top = 14.0
-offset_right = 1010.0
-offset_bottom = 48.0
-mouse_filter = 2
-theme_override_font_sizes/normal_font_size = 18
-bbcode_enabled = true
-scroll_active = false
-autowrap_mode = 0
-
-[node name="HeatBar" type="ProgressBar" parent="HUD/EconomyPanel"]
-visible = false
-layout_mode = 0
-offset_left = 720.0
-offset_top = 18.0
-offset_right = 900.0
-offset_bottom = 38.0
-tooltip_text = "Heat supply / demand"
-show_percentage = false
-theme_override_styles/fill = SubResource("StyleBoxFlat_heat_fill")
-
-[node name="ColdChip" type="RichTextLabel" parent="HUD/EconomyPanel"]
-visible = false
-layout_mode = 0
-offset_left = 914.0
-offset_top = 12.0
-offset_right = 1002.0
-offset_bottom = 44.0
-tooltip_text = "Surface efficiency below full"
-theme_override_font_sizes/normal_font_size = 14
-theme_override_styles/normal = SubResource("StyleBoxFlat_cold_chip")
-bbcode_enabled = true
-scroll_active = false
-
-[node name="IdleButton" type="Button" parent="HUD/EconomyPanel"]
-layout_mode = 1
-anchor_left = 1.0
-anchor_right = 1.0
-offset_left = -266.0
-offset_top = 4.0
-offset_right = -104.0
-grow_horizontal = 0
-offset_bottom = 52.0
-text = "Idle: 0 — Next"
-
-[node name="SelectionPanel" type="Panel" parent="HUD"]
-anchor_top = 1.0
-anchor_bottom = 1.0
-offset_left = 216.0
-offset_top = -210.0
-offset_right = 724.0
-offset_bottom = -10.0
-grow_vertical = 0
-
-[node name="PortraitBezel" type="TextureRect" parent="HUD/SelectionPanel"]
-layout_mode = 0
-offset_left = 12.0
-offset_top = 34.0
-offset_right = 104.0
-offset_bottom = 156.0
-mouse_filter = 2
-texture = ExtResource("8_portrait")
-expand_mode = 1
-stretch_mode = 5
-
-[node name="PortraitIcon" type="TextureRect" parent="HUD/SelectionPanel"]
-layout_mode = 0
-offset_left = 36.0
-offset_top = 70.0
-offset_right = 80.0
-offset_bottom = 114.0
-mouse_filter = 2
-expand_mode = 1
-stretch_mode = 5
-
-[node name="SelectionName" type="Label" parent="HUD/SelectionPanel"]
-layout_mode = 0
-offset_left = 112.0
-offset_top = 8.0
-offset_right = 496.0
-offset_bottom = 36.0
-mouse_filter = 2
-theme_type_variation = &"Header"
-text = "Nothing selected"
-
-[node name="HealthBar" type="ProgressBar" parent="HUD/SelectionPanel"]
-visible = false
-layout_mode = 0
-offset_left = 112.0
-offset_top = 40.0
-offset_right = 496.0
-offset_bottom = 58.0
-mouse_filter = 2
-show_percentage = false
-theme_override_styles/fill = SubResource("StyleBoxFlat_health_fill")
-
-[node name="HealthLabel" type="Label" parent="HUD/SelectionPanel"]
-visible = false
-layout_mode = 0
-offset_left = 112.0
-offset_top = 38.0
-offset_right = 496.0
-offset_bottom = 60.0
-mouse_filter = 2
-theme_override_font_sizes/font_size = 14
-text = "50 / 50"
-horizontal_alignment = 2
-
-[node name="SelectionLabel" type="Label" parent="HUD/SelectionPanel"]
-layout_mode = 0
-offset_left = 112.0
-offset_top = 64.0
-offset_right = 496.0
-offset_bottom = 98.0
-mouse_filter = 2
-theme_override_font_sizes/font_size = 13
-text = "Nothing selected"
-autowrap_mode = 2
-
-[node name="CarryBar" type="ProgressBar" parent="HUD/SelectionPanel"]
-visible = false
-layout_mode = 0
-offset_left = 112.0
-offset_top = 104.0
-offset_right = 300.0
-offset_bottom = 118.0
-mouse_filter = 2
-show_percentage = false
-theme_override_styles/fill = SubResource("StyleBoxFlat_carry_fill")
-
-[node name="CarryLabel" type="RichTextLabel" parent="HUD/SelectionPanel"]
-visible = false
-layout_mode = 0
-offset_left = 306.0
-offset_top = 100.0
-offset_right = 496.0
-offset_bottom = 124.0
-mouse_filter = 2
-theme_override_font_sizes/normal_font_size = 13
-bbcode_enabled = true
-scroll_active = false
-
-[node name="QueueSockets" type="HBoxContainer" parent="HUD/SelectionPanel"]
-layout_mode = 0
-offset_left = 112.0
-offset_top = 126.0
-offset_right = 496.0
-offset_bottom = 190.0
-mouse_filter = 2
-theme_override_constants/separation = 4
-
-[node name="CommandPanel" type="Panel" parent="HUD"]
-anchor_left = 1.0
-anchor_top = 1.0
-anchor_right = 1.0
-anchor_bottom = 1.0
-offset_left = -544.0
-offset_top = -210.0
-offset_right = -8.0
-offset_bottom = -10.0
-grow_horizontal = 0
-grow_vertical = 0
-
-[node name="OrderGrid" type="HBoxContainer" parent="HUD/CommandPanel"]
-layout_mode = 0
-offset_left = 12.0
-offset_top = 8.0
-offset_right = 524.0
-offset_bottom = 68.0
-theme_override_constants/separation = 10
-alignment = 1
-
-[node name="MoveButton" type="Button" parent="HUD/CommandPanel/OrderGrid"]
-metadata/order = "move"
-custom_minimum_size = Vector2(60, 60)
-layout_mode = 2
-theme_type_variation = &"OrderButton"
-toggle_mode = true
-tooltip_text = "Move: arm, then right-click a ground target"
-icon_alignment = 1
-
-[node name="ActionLabel" type="Label" parent="HUD/CommandPanel/OrderGrid/MoveButton"]
-layout_mode = 1
-anchors_preset = 12
-anchor_top = 1.0
-anchor_right = 1.0
-anchor_bottom = 1.0
-offset_top = -16.0
-offset_bottom = -2.0
-grow_horizontal = 2
-grow_vertical = 0
-mouse_filter = 2
-theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
-theme_override_constants/outline_size = 5
-theme_override_font_sizes/font_size = 11
-text = "Move"
-horizontal_alignment = 1
-
-[node name="StopButton" type="Button" parent="HUD/CommandPanel/OrderGrid"]
-metadata/order = "stop"
-custom_minimum_size = Vector2(60, 60)
-layout_mode = 2
-theme_type_variation = &"OrderButton"
-toggle_mode = true
-tooltip_text = "Stop immediately (E)"
-accessibility_name = "Stop (E)"
-icon_alignment = 1
-
-[node name="ActionLabel" type="Label" parent="HUD/CommandPanel/OrderGrid/StopButton"]
-layout_mode = 1
-anchors_preset = 12
-anchor_top = 1.0
-anchor_right = 1.0
-anchor_bottom = 1.0
-offset_top = -16.0
-offset_bottom = -2.0
-grow_horizontal = 2
-grow_vertical = 0
-mouse_filter = 2
-theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
-theme_override_constants/outline_size = 5
-theme_override_font_sizes/font_size = 11
-text = "Stop"
-horizontal_alignment = 1
-
-[node name="ShortcutBadge" type="Label" parent="HUD/CommandPanel/OrderGrid/StopButton"]
-layout_mode = 1
-anchors_preset = 1
-anchor_left = 1.0
-anchor_right = 1.0
-offset_left = -16.0
-offset_top = 3.0
-offset_right = -3.0
-offset_bottom = 15.0
-grow_horizontal = 0
-mouse_filter = 2
-theme_override_colors/font_color = Color(0.78, 0.95, 1, 1)
-theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
-theme_override_constants/outline_size = 4
-theme_override_font_sizes/font_size = 10
-theme_override_styles/normal = SubResource("StyleBoxFlat_shortcut_badge")
-text = "E"
-horizontal_alignment = 1
-vertical_alignment = 1
-
-[node name="AttackMoveButton" type="Button" parent="HUD/CommandPanel/OrderGrid"]
-metadata/order = "attack_move"
-custom_minimum_size = Vector2(60, 60)
-layout_mode = 2
-theme_type_variation = &"OrderButton"
-toggle_mode = true
-tooltip_text = "Attack-move: arm, then right-click a ground target (Q)"
-accessibility_name = "Attack-move (Q)"
-icon_alignment = 1
-
-[node name="ActionLabel" type="Label" parent="HUD/CommandPanel/OrderGrid/AttackMoveButton"]
-layout_mode = 1
-anchors_preset = 12
-anchor_top = 1.0
-anchor_right = 1.0
-anchor_bottom = 1.0
-offset_top = -16.0
-offset_bottom = -2.0
-grow_horizontal = 2
-grow_vertical = 0
-mouse_filter = 2
-theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
-theme_override_constants/outline_size = 5
-theme_override_font_sizes/font_size = 11
-text = "A-Move"
-horizontal_alignment = 1
-
-[node name="ShortcutBadge" type="Label" parent="HUD/CommandPanel/OrderGrid/AttackMoveButton"]
-layout_mode = 1
-anchors_preset = 1
-anchor_left = 1.0
-anchor_right = 1.0
-offset_left = -16.0
-offset_top = 3.0
-offset_right = -3.0
-offset_bottom = 15.0
-grow_horizontal = 0
-mouse_filter = 2
-theme_override_colors/font_color = Color(0.78, 0.95, 1, 1)
-theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
-theme_override_constants/outline_size = 4
-theme_override_font_sizes/font_size = 10
-theme_override_styles/normal = SubResource("StyleBoxFlat_shortcut_badge")
-text = "Q"
-horizontal_alignment = 1
-vertical_alignment = 1
-
-[node name="GatherButton" type="Button" parent="HUD/CommandPanel/OrderGrid"]
-metadata/order = "gather"
-custom_minimum_size = Vector2(60, 60)
-layout_mode = 2
-theme_type_variation = &"OrderButton"
-toggle_mode = true
-tooltip_text = "Gather: arm, then right-click a resource"
-icon_alignment = 1
-
-[node name="ActionLabel" type="Label" parent="HUD/CommandPanel/OrderGrid/GatherButton"]
-layout_mode = 1
-anchors_preset = 12
-anchor_top = 1.0
-anchor_right = 1.0
-anchor_bottom = 1.0
-offset_top = -16.0
-offset_bottom = -2.0
-grow_horizontal = 2
-grow_vertical = 0
-mouse_filter = 2
-theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
-theme_override_constants/outline_size = 5
-theme_override_font_sizes/font_size = 11
-text = "Gather"
-horizontal_alignment = 1
-
-[node name="RallyButton" type="Button" parent="HUD/CommandPanel/OrderGrid"]
-metadata/order = "rally"
-custom_minimum_size = Vector2(60, 60)
-layout_mode = 2
-theme_type_variation = &"OrderButton"
-toggle_mode = true
-tooltip_text = "Rally: arm, then right-click a ground point with a producer selected"
-icon_alignment = 1
-
-[node name="ActionLabel" type="Label" parent="HUD/CommandPanel/OrderGrid/RallyButton"]
-layout_mode = 1
-anchors_preset = 12
-anchor_top = 1.0
-anchor_right = 1.0
-anchor_bottom = 1.0
-offset_top = -16.0
-offset_bottom = -2.0
-grow_horizontal = 2
-grow_vertical = 0
-mouse_filter = 2
-theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
-theme_override_constants/outline_size = 5
-theme_override_font_sizes/font_size = 11
-text = "Rally"
-horizontal_alignment = 1
-
-[node name="CancelButton" type="Button" parent="HUD/CommandPanel/OrderGrid"]
-metadata/order = "cancel"
-custom_minimum_size = Vector2(60, 60)
-layout_mode = 2
-theme_type_variation = &"OrderButton"
-tooltip_text = "Cancel placement or armed order (Esc)"
-accessibility_name = "Cancel (Esc)"
-icon_alignment = 1
-
-[node name="ActionLabel" type="Label" parent="HUD/CommandPanel/OrderGrid/CancelButton"]
-layout_mode = 1
-anchors_preset = 12
-anchor_top = 1.0
-anchor_right = 1.0
-anchor_bottom = 1.0
-offset_top = -16.0
-offset_bottom = -2.0
-grow_horizontal = 2
-grow_vertical = 0
-mouse_filter = 2
-theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
-theme_override_constants/outline_size = 5
-theme_override_font_sizes/font_size = 11
-text = "Cancel"
-horizontal_alignment = 1
-
-[node name="ShortcutBadge" type="Label" parent="HUD/CommandPanel/OrderGrid/CancelButton"]
-layout_mode = 1
-anchors_preset = 1
-anchor_left = 1.0
-anchor_right = 1.0
-offset_left = -24.0
-offset_top = 3.0
-offset_right = -3.0
-offset_bottom = 15.0
-grow_horizontal = 0
-mouse_filter = 2
-theme_override_colors/font_color = Color(0.78, 0.95, 1, 1)
-theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 0.95)
-theme_override_constants/outline_size = 4
-theme_override_font_sizes/font_size = 10
-theme_override_styles/normal = SubResource("StyleBoxFlat_shortcut_badge")
-text = "Esc"
-horizontal_alignment = 1
-vertical_alignment = 1
-
-[node name="BuildHeading" type="Label" parent="HUD/CommandPanel"]
-layout_mode = 0
-offset_left = 12.0
-offset_top = 70.0
-offset_right = 524.0
-offset_bottom = 88.0
-mouse_filter = 2
-theme_override_colors/font_color = Color(0.62, 0.72, 0.78, 1)
-theme_override_font_sizes/font_size = 13
-text = "BUILD"
-vertical_alignment = 1
-
-[node name="BackButton" type="Button" parent="HUD/CommandPanel"]
-visible = false
-layout_mode = 0
-offset_left = 12.0
-offset_top = 90.0
-offset_right = 64.0
-offset_bottom = 162.0
-theme_type_variation = &"CommandTile"
-text = "‹ Back"
-accessibility_name = "Back to build categories"
-tooltip_text = "Back to City and Defense"
-
-[node name="BuildGrid" type="HBoxContainer" parent="HUD/CommandPanel"]
-visible = false
-layout_mode = 0
-offset_left = 70.0
-offset_top = 90.0
-offset_right = 524.0
-offset_bottom = 162.0
-theme_override_constants/separation = 6
-
-[node name="BunkhouseButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
-visible = false
-layout_mode = 2
-metadata/kind = "Bunkhouse"
-metadata/category = "city"
-
-[node name="DepotButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
-visible = false
-layout_mode = 2
-metadata/kind = "Depot"
-metadata/category = "city"
-
-[node name="BarracksButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
-visible = false
-layout_mode = 2
-metadata/kind = "Barracks"
-metadata/category = "city"
-
-[node name="WallButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
-visible = false
-layout_mode = 2
-metadata/kind = "Wall"
-metadata/category = "defense"
-
-[node name="GateButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
-visible = false
-layout_mode = 2
-metadata/kind = "Gate"
-metadata/category = "defense"
-
-[node name="GunTurretButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
-visible = false
-layout_mode = 2
-metadata/kind = "GunTurret"
-metadata/category = "defense"
-
-[node name="CoalFurnaceButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
-visible = false
-layout_mode = 2
-metadata/kind = "CoalFurnace"
-metadata/category = "city"
-
-[node name="FlameTowerButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
-visible = false
-layout_mode = 2
-metadata/kind = "FlameTower"
-metadata/category = "defense"
-
-[node name="CrystalLanceButton" parent="HUD/CommandPanel/BuildGrid" instance=ExtResource("7_tile")]
-visible = false
-layout_mode = 2
-metadata/kind = "CrystalLance"
-metadata/category = "defense"
-
-[node name="RootRow" type="HBoxContainer" parent="HUD/CommandPanel"]
-layout_mode = 0
-offset_left = 12.0
-offset_top = 90.0
-offset_right = 522.0
-offset_bottom = 162.0
-theme_override_constants/separation = 6
-
-[node name="CityButton" type="Button" parent="HUD/CommandPanel/RootRow"]
-custom_minimum_size = Vector2(160, 72)
-layout_mode = 2
-theme_type_variation = &"CommandTile"
-text = "City ›"
-accessibility_name = "City build menu"
-tooltip_text = "Open the city building menu"
-
-[node name="DefenseButton" type="Button" parent="HUD/CommandPanel/RootRow"]
-custom_minimum_size = Vector2(160, 72)
-layout_mode = 2
-theme_type_variation = &"CommandTile"
-text = "Defense ›"
-accessibility_name = "Defense build menu"
-tooltip_text = "Open the defense building menu"
-
-[node name="TrainGrid" type="GridContainer" parent="HUD/CommandPanel/RootRow"]
-visible = false
-custom_minimum_size = Vector2(178, 72)
-layout_mode = 2
-theme_override_constants/h_separation = 6
-columns = 2
-
-[node name="WorkerButton" parent="HUD/CommandPanel/RootRow/TrainGrid" instance=ExtResource("7_tile")]
-layout_mode = 2
-metadata/kind = "Worker"
-
-[node name="GuardButton" parent="HUD/CommandPanel/RootRow/TrainGrid" instance=ExtResource("7_tile")]
-layout_mode = 2
-metadata/kind = "Guard"
-
-[node name="RiflemanButton" parent="HUD/CommandPanel/RootRow/TrainGrid" instance=ExtResource("7_tile")]
-layout_mode = 2
-metadata/kind = "Rifleman"
-
-[node name="PauseButton" type="Button" parent="HUD"]
-anchor_left = 1.0
-anchor_right = 1.0
-offset_left = -84.0
-offset_top = 4.0
-offset_right = -22.0
-offset_bottom = 52.0
-grow_horizontal = 0
-tooltip_text = "Pause (Esc when no menu/targeting is open)"
+[node name="PlacementHint" parent="HUD/CityHud" instance=ExtResource("33_placement_hint")]
 
 [node name="UndergroundPanel" type="Panel" parent="HUD"]
 visible = false
 anchor_left = 1.0
 anchor_right = 1.0
 offset_left = -432.0
-offset_top = 56.0
+offset_top = 212.0
 offset_right = -8.0
-offset_bottom = 398.0
+offset_bottom = 554.0
 grow_horizontal = 0
 script = ExtResource("6_underground")
 
@@ -1114,37 +289,31 @@ horizontal_scroll_mode = 0
 layout_mode = 2
 size_flags_horizontal = 3
 
-[node name="UndergroundButton" type="Button" parent="HUD"]
-anchor_top = 1.0
-anchor_bottom = 1.0
-offset_left = 2.0
-offset_top = -206.0
-offset_right = 206.0
-offset_bottom = -176.0
-grow_vertical = 0
-focus_mode = 0
-tooltip_text = "Underground rooms and excavation (Tab)"
-text = "Underground  [Tab]"
+[node name="TopBar" parent="HUD" instance=ExtResource("34_top_bar")]
+
+[node name="RefusalToast" parent="HUD" instance=ExtResource("35_refusal_toast")]
 
 [node name="MinimapFrame" type="Panel" parent="HUD"]
 anchor_top = 1.0
 anchor_bottom = 1.0
-offset_left = 2.0
+offset_left = 12.0
 offset_top = -174.0
-offset_right = 206.0
-offset_bottom = -18.0
+offset_right = 228.0
+offset_bottom = -12.0
 grow_vertical = 0
 mouse_filter = 2
 
 [node name="Minimap" type="Control" parent="HUD"]
 anchor_top = 1.0
 anchor_bottom = 1.0
-offset_left = 8.0
-offset_top = -168.0
-offset_right = 200.0
-offset_bottom = -24.0
+offset_left = 15.0
+offset_top = -171.0
+offset_right = 225.0
+offset_bottom = -15.0
 grow_vertical = 0
 script = ExtResource("4_minimap")
+
+[node name="BottomBar" parent="HUD" instance=ExtResource("30_bottom_bar")]
 
 [node name="SessionBackdrop" type="Control" parent="HUD"]
 anchors_preset = 15
@@ -1256,6 +425,7 @@ offset_left = 60.0
 offset_top = 64.0
 offset_right = 640.0
 offset_bottom = 656.0
+script = ExtResource("36_session_legacy")
 
 [node name="SessionEmblem" type="TextureRect" parent="HUD/SessionPanel"]
 layout_mode = 0
