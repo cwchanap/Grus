@@ -127,13 +127,14 @@ func _run() -> void:
 		return
 	var gather_revision := int(GrusBridge.command_feedback_revision())
 	SmokeHelpers.push_mouse_click(get_tree(), _main.camera.unproject_position(scrap_source.global_position), MOUSE_BUTTON_RIGHT)
-	if str(_main.command_status.text) != "Gather command queued":
-		_fail("controller did not queue a real concurrent Scrap gather: %s" % [_main.command_status.text])
-		return
 	if not await _wait_until(func():
 			return int(GrusBridge.command_feedback_revision()) > gather_revision \
 				and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
 			8.0, "the independent Worker's Scrap gather command was rejected"):
+		return
+	if int(GrusBridge.unit_task_snapshot(gatherer_id).get("source", -1)) != scrap_source_id:
+		_fail("the real right-click did not send the Worker to the Scrap source: %s" % [
+			GrusBridge.unit_task_snapshot(gatherer_id)])
 		return
 	if not await _wait_for_gatherer_settled(gatherer, scrap_source, 8.0):
 		return
@@ -183,7 +184,7 @@ func _run() -> void:
 	if str(_main._placement_kind) != "" \
 			or int(GrusBridge.command_feedback_revision()) != placement_revision \
 			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing" \
-			or str(_main._menu) != "defense":
+			or str(_build_tray().showing()) != "defense":
 		_fail("right-click while placing Gate did not cancel cleanly without a command, pause or closed submenu")
 		return
 
@@ -209,7 +210,7 @@ func _run() -> void:
 	_restore_march(esc_march)
 	if str(_main._placement_kind) != "" \
 			or str(GrusBridge.session_snapshot().get("phase", "")) != "Playing" \
-			or str(_main._menu) != "defense":
+			or str(_build_tray().showing()) != "defense":
 		_fail("Esc did not cancel Wall placement while keeping the match Playing and Defense open")
 		return
 
@@ -295,9 +296,6 @@ func _run() -> void:
 		return
 	var move_revision := int(GrusBridge.command_feedback_revision())
 	SmokeHelpers.push_mouse_click(get_tree(), _cell_screen(outside_gate), MOUSE_BUTTON_RIGHT)
-	if str(_main.command_status.text) != "Move command queued":
-		_fail("controller did not issue the ordinary move through the Gate: %s" % [_main.command_status.text])
-		return
 	if not await _wait_until(func():
 			return int(GrusBridge.command_feedback_revision()) > move_revision \
 				and str(GrusBridge.command_feedback()).begins_with("Command accepted"),
@@ -656,47 +654,37 @@ func _place_armed_defense(kind: String, cell: Vector2i, timeout_s: float) -> int
 			continue
 
 		await _click_cell(cell, MOUSE_BUTTON_LEFT)
+		while Time.get_ticks_msec() < deadline_msec \
+				and not _main._pending_placement_requests.is_empty():
+			await get_tree().physics_frame
 		if not _main._pending_placement_requests.is_empty():
+			_fail("%s placement at %s never returned an authoritative result" % [kind, cell])
+			return -1
+		placed_id = _new_defense_id(kind, cell, before_ids)
+		if placed_id > 0:
+			_restore_march(march)
+			return placed_id
+		# A queued request clears the local refusal; its verdict is the sim's.
+		var refusal: Dictionary = _main._last_placement_refusal
+		var verdict: Dictionary = _main._last_placement_verdict
+		if refusal.is_empty() and bool(verdict.get("accepted", false)):
 			while Time.get_ticks_msec() < deadline_msec \
-					and not _main._pending_placement_requests.is_empty():
+					and _new_defense_id(kind, cell, before_ids) < 0:
 				await get_tree().physics_frame
-			if not _main._pending_placement_requests.is_empty():
-				_fail("%s placement at %s never returned an authoritative result" % [kind, cell])
-				return -1
 			placed_id = _new_defense_id(kind, cell, before_ids)
 			if placed_id > 0:
 				_restore_march(march)
 				return placed_id
-			var feedback := str(_main.command_status.text)
-			if feedback == "Command accepted":
-				while Time.get_ticks_msec() < deadline_msec \
-						and _new_defense_id(kind, cell, before_ids) < 0:
-					await get_tree().physics_frame
-				placed_id = _new_defense_id(kind, cell, before_ids)
-				if placed_id > 0:
-					_restore_march(march)
-					return placed_id
-				var orphan_preview: Dictionary = GrusBridge.placement_preview(kind, cell.x, cell.y)
-				_fail("simulation accepted %s placement at %s but its view never appeared (paid_id=%d preview_now=%s feedback=%s)" % [
-					kind, cell, placed_id, orphan_preview,
-					GrusBridge.command_feedback()])
-				return -1
-			if not (feedback.begins_with("Can't build there") and feedback.ends_with("is in the way")):
-				_fail("%s placement at %s was rejected: %s" % [kind, cell, feedback])
-				return -1
-		else:
-			var status := str(_main.command_status.text)
-			last_preview = GrusBridge.placement_preview(kind, cell.x, cell.y)
-			if status.begins_with("Can't build there") and status.ends_with("is in the way"):
-				await get_tree().physics_frame
-				continue
-			if status == "Command accepted":
-				# The request resolved within the click frame; the building
-				# view lands on the next sync, so the census loop confirms it.
-				await get_tree().physics_frame
-				continue
-			_fail("%s placement at %s was not queued: %s; preview=%s" % [kind, cell, status, last_preview])
+			var orphan_preview: Dictionary = GrusBridge.placement_preview(kind, cell.x, cell.y)
+			_fail("simulation accepted %s placement at %s but its view never appeared (preview_now=%s verdict=%s)" % [
+				kind, cell, orphan_preview, verdict])
 			return -1
+		var reason := str(refusal.get("text", verdict.get("feedback", "")))
+		if not (reason.begins_with("Can't build there") and reason.ends_with("is in the way")):
+			_fail("%s placement at %s was rejected or not queued: %s; preview=%s" % [
+				kind, cell, reason, GrusBridge.placement_preview(kind, cell.x, cell.y)])
+			return -1
+		await get_tree().physics_frame
 
 	_fail("%s placement at %s did not become valid and reach the simulation: %s" % [kind, cell, last_preview])
 	return -1
@@ -782,9 +770,11 @@ func _worker_pick_point(worker: Node3D) -> Vector2:
 				best_distance = distance
 	return best
 
+func _build_tray() -> Control:
+	return _main.get_node("HUD/CityHud/BuildTray") as Control
+
 func _arm_build(kind: String) -> bool:
-	var button_name := "GunTurretButton" if kind == "GunTurret" else "%sButton" % kind
-	var button := _main.get_node("HUD/CommandPanel/BuildGrid/%s" % button_name) as Button
+	var button := _build_tray().get_node("%sButton" % kind) as Button
 	var march := _slow_for_input()
 	var menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), button)
 	if not menu_error.is_empty():
