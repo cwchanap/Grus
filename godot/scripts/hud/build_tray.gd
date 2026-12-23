@@ -85,13 +85,14 @@ func setup(catalogue: Dictionary) -> void:
 	_layout()
 
 ## The selection's finished producer, or "" with id -1. A new selection shows
-## its training cards again.
-func set_producer(kind: String, id: int) -> void:
+## its training cards again, unless a building is in hand: a selected site can
+## finish while its player places the next one, and the armed card must stay.
+func set_producer(kind: String, id: int, placing := false) -> void:
 	if kind == producer and id == _producer_id:
 		return
 	producer = kind
 	_producer_id = id
-	_browsing = false
+	_browsing = placing and kind != ""
 	_layout()
 
 ## Pressing the open tab again returns to the training cards.

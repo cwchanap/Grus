@@ -97,7 +97,6 @@ func refresh_economy(economy: Dictionary) -> void:
 		heat_bar.add_theme_stylebox_override("fill", _cold_fill if cold else _warm_fill)
 		_furnace_icon.art = HudHelpers.icon_for_kind("status", "SurfaceCold") if cold \
 				else HudHelpers.icon_for_kind("resources", "heat")
-		_retranslate()
 
 func refresh_research(snapshot: Dictionary, playing: bool, core_available: bool) -> void:
 	research.refresh(snapshot, _crystals, playing, core_available)

@@ -344,6 +344,15 @@ func _screen_isolation_leg(workers: Array[Node3D]) -> bool:
 			"a double click on the City button reached the world: %s -> %s" % [
 				kept, _main.selected_ids]):
 		return false
+	# The hidden door is open ground again: rapid clicks there reach the world.
+	await _click_at(door, MOUSE_BUTTON_LEFT)
+	_main.selected_ids.assign(kept)
+	SmokeHelpers.push_mouse_click(get_tree(), door, MOUSE_BUTTON_LEFT, true)
+	await _settle()
+	if not _check(_main.selected_ids != kept, "the hidden City button swallowed a world click"):
+		return false
+	_main.selected_ids.assign(kept)
+	_main._apply_selection()
 	var tray: Control = _main.get_node("HUD/CityHud/BuildTray")
 	var turret: Button = tray.get_node("GunTurretButton")
 	var menu_error: String = await SmokeHelpers.open_build_menu(get_tree(), turret)

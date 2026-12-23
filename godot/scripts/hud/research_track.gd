@@ -134,13 +134,19 @@ func _add(control: Control, node_name: String, rect: Rect2) -> void:
 func _build_gauge() -> void:
 	_add(_gauge, "ResearchGauge", TRACK)
 	_gauge.make_tip = _make_tip
+	var track := Panel.new()
+	track.name = "Track"
+	track.size = TRACK.size
+	track.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	track.add_theme_stylebox_override("panel", HudStyle.research_track_box())
+	_gauge.add_child(track)
 	bar.name = "ResearchBar"
-	bar.size = TRACK.size
+	bar.size = Vector2(SPAN, TRACK.size.y)
 	bar.max_value = _target
 	bar.step = 0.0
 	bar.show_percentage = false
 	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	bar.add_theme_stylebox_override("background", HudStyle.research_track_box())
+	bar.add_theme_stylebox_override("background", StyleBoxEmpty.new())
 	bar.add_theme_stylebox_override("fill", HudStyle.research_fill_box())
 	_gauge.add_child(bar)
 	var ticks := Control.new()
