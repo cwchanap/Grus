@@ -73,6 +73,6 @@ pub use visibility::{
     refresh_visibility, visible_to,
 };
 pub use waves::{
-    TIMER_BOUNDARY_EPSILON_SECONDS, WaveRoster, WaveState, live_alien_ids, plan_roster, step_waves,
-    wave_budget, wave_deadline, zones_for,
+    TIMER_BOUNDARY_EPSILON_SECONDS, WaveRoster, WaveState, live_alien_ids, next_wave_roster,
+    plan_roster, step_waves, wave_budget, wave_deadline, zones_for,
 };

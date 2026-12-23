@@ -505,14 +505,6 @@ fn every_bridge_sentence_has_a_row() {
         for literal in literals(production, "//") {
             if is_call(&literal.before, "Phrase::new") {
                 found.push((file.to_string(), (literal.value, String::new())));
-            } else if is_call(&literal.before, "Phrase::in_context") {
-                let context = literal
-                    .after
-                    .strip_prefix(',')
-                    .and_then(|after| after.trim_start().strip_prefix('"'))
-                    .and_then(|after| after.split('"').next())
-                    .unwrap_or("");
-                found.push((file.to_string(), (literal.value, context.to_string())));
             }
         }
     }

@@ -158,8 +158,8 @@ pub struct RoomSpec {
 impl RoomSpec {
     /// Geothermal heat supply of a completed room at `level`: the base at
     /// `min_level` plus the per-level bonus for each deeper level, all
-    /// saturating. The one formula both the heat system and the panel's
-    /// benefit line consume — no copy of it lives anywhere else.
+    /// saturating. The one formula both the heat system and the room's
+    /// shown output consume — no copy of it lives anywhere else.
     pub fn heat_supply_at(&self, level: u32) -> u32 {
         self.heat_supply_base.saturating_add(
             self.heat_supply_per_level

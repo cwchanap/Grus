@@ -25,10 +25,10 @@ use grus_sim::{
     UnitIndex, UnitKind, VisibilityMap, WAVE_INTERVAL_SECONDS, WAVE_PREPARATION_SECONDS, WaveState,
     WorkerTask, active_phase, apply_player_command, benchmark_building_count, builder_counts,
     clear_match_world, explore_area, explored_by, extend_with_benchmark_workload, gameplay_active,
-    idle_worker_ids, live_alien_ids, population_cap, population_used, produces, refresh_visibility,
-    research_points, research_rate, resolve_target, seed_skirmish, seed_survival, set_paused,
-    start_match, starting_city_area, step_tick, surface_efficiency, survival_building_count,
-    target_eligible, unlock_points, validate_placement, visible_to,
+    idle_worker_ids, live_alien_ids, next_wave_roster, population_cap, population_used, produces,
+    refresh_visibility, research_points, research_rate, resolve_target, seed_skirmish,
+    seed_survival, set_paused, start_match, starting_city_area, step_tick, surface_efficiency,
+    survival_building_count, target_eligible, unlock_points, validate_placement, visible_to,
 };
 
 #[cfg(feature = "e2e")]
@@ -463,7 +463,9 @@ impl GrusBridgeNode {
     /// warning; individual alien positions remain behind normal fog views.
     /// `timer_total_seconds` is the current interval's full Rust duration
     /// (first preparation, then the regular wave interval) so the HUD ring
-    /// can render `seconds_remaining / timer_total_seconds`.
+    /// can render `seconds_remaining / timer_total_seconds`. `next_roster`
+    /// is `[{kind, count}]`, weakest first and only the kinds that come: what
+    /// the next wave would spawn if it launched now.
     #[func]
     fn wave_snapshot(&self) -> VarDictionary {
         with_app(|app| wave_snapshot_dict(app.world())).unwrap_or_default()
@@ -494,7 +496,8 @@ impl GrusBridgeNode {
     /// session phase and before any fixture exists: completed depth, the
     /// dig's target/progress/remaining plus the Rust-computed next-level
     /// price/time, and each level's four slots — empty, building with
-    /// progress, or complete with its Rust-computed benefit line.
+    /// progress, or complete. An occupied slot carries `output: {kind,
+    /// amount}` at its real level.
     #[func]
     fn underground_snapshot(&self) -> VarDictionary {
         with_app(|app| underground_snapshot_dict(app.world())).unwrap_or_default()
@@ -1091,6 +1094,26 @@ impl GrusBridgeNode {
         .unwrap_or_default()
     }
 
+    /// `{kind, team_id, health, max_health, damage}` of one unit the local
+    /// player can see, empty otherwise. Read per unit: health is the live
+    /// component, which crowded waves raise per spawn.
+    #[func]
+    fn unit_stats_snapshot(&self, unit_id: i32) -> VarDictionary {
+        with_app(|app| {
+            let mut dict = VarDictionary::new();
+            let Some(stats) = unit_stats(app.world(), unit_id) else {
+                return dict;
+            };
+            dict.set("kind", &kind_name(stats.kind));
+            dict.set("team_id", i64::from(stats.team.0));
+            dict.set("health", i64::from(stats.health));
+            dict.set("max_health", i64::from(stats.max_health));
+            dict.set("damage", i64::from(stats.damage));
+            dict
+        })
+        .unwrap_or_default()
+    }
+
     /// Read-only placement validation through the authoritative
     /// `validate_placement`; mutates nothing. Reports the spec footprint plus
     /// validity and reject code (-1 = valid).
@@ -1166,9 +1189,10 @@ impl GrusBridgeNode {
     ///   live state rides the separate dynamic `research_snapshot`.
     /// - "underground": {slots, room_kinds, rooms} — the slot count per
     ///   level, the wire-name order for menus, and each room's `min_level`,
-    ///   typed cost, build seconds and benefit fields straight off the
-    ///   catalogue table. The live depth/dig/slot state rides the separate
-    ///   dynamic `underground_snapshot`.
+    ///   typed cost, build seconds, effect fields and `output: {kind,
+    ///   amount}` (at `min_level`) straight off the catalogue table. The
+    ///   live depth/dig/slot state rides the separate dynamic
+    ///   `underground_snapshot`.
     /// - "carry_limit": the Rust `CARRY_LIMIT` a worker Carry can reach.
     /// - "max_builders_per_site": the catalogue builder cap the selection
     ///   panel renders beside the live builder count.
@@ -1256,7 +1280,7 @@ fn catalogue_snapshot_dict() -> VarDictionary {
     );
     // Static underground tuning, read once at panel init: the slot count
     // per level, the wire-name order for menus, and each room's
-    // min_level/cost/build-time/benefit fields straight off the catalogue
+    // min_level/cost/build-time/effect fields straight off the catalogue
     // table — the only room-rule/price source.
     let mut rooms = VarDictionary::new();
     let mut room_kinds: Array<GString> = Array::new();
@@ -1282,12 +1306,9 @@ fn catalogue_snapshot_dict() -> VarDictionary {
             "heat_supply_per_level",
             i64::from(spec.heat_supply_per_level),
         );
-        // The rendered effect line, computed in Rust like every other
-        // catalogue field: GDScript tooltips render it verbatim and never
-        // rebuild the priority/order logic a second time.
-        let effect = room_effect_message(&spec);
-        entry.set("effect", &GString::from(effect.to_string().as_str()));
-        entry.set("effect_message", &effect.to_array());
+        if let Some(output) = room_effect(&spec, spec.min_level) {
+            entry.set("output", &room_output_dict(&output).to_variant());
+        }
         rooms.set(&kind_name(kind), &entry.to_variant());
         room_kinds.push(&kind_name(kind));
     }
@@ -1363,8 +1384,9 @@ struct UndergroundSlotView {
     progress: f32,
     /// Build seconds left.
     remaining: f32,
-    /// The Rust-computed benefit line a completed room renders.
-    benefit: Message,
+    /// `room_effect` at this slot's level, also while building; `None` in an
+    /// empty slot.
+    output: Option<(String, f64)>,
 }
 
 /// One completed level of the dynamic underground read.
@@ -1397,74 +1419,31 @@ struct UndergroundView {
     levels: Vec<UndergroundLevelView>,
 }
 
-/// The single display effect a room advertises, in the one catalogue
-/// priority order — population, stockpile output, research, then heat.
-/// The kind tooltip (`room_effect_message`) and the completed slot's benefit
-/// line (`room_benefit_message`) both pick through this, so they can never
-/// disagree about which effect a multi-effect room leads with.
-enum RoomEffect {
-    Population(u32),
-    Output(ResourceKind, f32),
-    Research(f64),
-    Heat,
-}
-
-fn room_effect(spec: &RoomSpec) -> Option<RoomEffect> {
-    if spec.population_capacity > 0 {
-        Some(RoomEffect::Population(spec.population_capacity))
+/// The one effect a room shows at `level`, as `(kind, amount)` in the
+/// catalogue priority order — population, stockpile output (per second),
+/// research (per second), then heat. The kind names the picture.
+fn room_effect(spec: &RoomSpec, level: u32) -> Option<(String, f64)> {
+    let (kind, amount) = if spec.population_capacity > 0 {
+        ("Population".into(), f64::from(spec.population_capacity))
     } else if let Some((resource, rate)) = spec.output {
-        Some(RoomEffect::Output(resource, rate))
+        // Catalogue rates are `f32`: widened as is, 0.4 reads 0.400000006.
+        let rate = (f64::from(rate) * 1000.0).round() / 1000.0;
+        (kind_name_str(resource), rate)
     } else if spec.research_per_second > 0.0 {
-        Some(RoomEffect::Research(spec.research_per_second))
+        ("Research".into(), spec.research_per_second)
     } else if spec.heat_supply_base > 0 || spec.heat_supply_per_level > 0 {
-        Some(RoomEffect::Heat)
+        ("Heat".into(), f64::from(spec.heat_supply_at(level)))
     } else {
-        None
-    }
+        return None;
+    };
+    Some((kind, amount))
 }
 
-/// The one benefit line a completed room renders in the panel — named
-/// straight off the catalogue row, geothermal depth bonus included
-/// through the same shared `RoomSpec::heat_supply_at` the heat system
-/// consumes.
-fn room_benefit_message(kind: RoomKind, level: u32) -> Message {
-    let spec = room_spec(kind);
-    match room_effect(&spec) {
-        Some(RoomEffect::Population(pop)) => Phrase::new("+{pop} pop").number("pop", pop),
-        Some(RoomEffect::Output(resource, rate)) => {
-            Phrase::in_context("+{rate} {resource}/s", "slot")
-                .number("rate", rate)
-                .term("resource", Phrase::new(format!("{resource:?}")))
-        }
-        Some(RoomEffect::Research(rate)) => Phrase::new("+{rate} rp/s").number("rate", rate),
-        Some(RoomEffect::Heat) => {
-            Phrase::new("+{heat} heat").number("heat", spec.heat_supply_at(level))
-        }
-        None => return Message::default(),
-    }
-    .into()
-}
-
-/// The explanatory effect line the static catalogue row carries for kind
-/// tooltips: same `room_effect` pick as the benefit line, but the
-/// geothermal row explains its min-level base and per-level bonus instead
-/// of quoting a fixed depth value.
-fn room_effect_message(spec: &RoomSpec) -> Message {
-    match room_effect(spec) {
-        Some(RoomEffect::Population(pop)) => Phrase::new("+{pop} pop").number("pop", pop),
-        Some(RoomEffect::Output(resource, rate)) => Phrase::new("+{rate} {resource}/s")
-            .number("rate", rate)
-            .term("resource", Phrase::new(format!("{resource:?}"))),
-        Some(RoomEffect::Research(rate)) => Phrase::new("+{rate} research/s").number("rate", rate),
-        Some(RoomEffect::Heat) => {
-            Phrase::new("+{heat} heat at L{level} (+{per_level}/level deeper)")
-                .number("heat", spec.heat_supply_at(spec.min_level))
-                .number("level", spec.min_level)
-                .number("per_level", spec.heat_supply_per_level)
-        }
-        None => return Message::default(),
-    }
-    .into()
+fn room_output_dict((kind, amount): &(String, f64)) -> VarDictionary {
+    let mut dict = VarDictionary::new();
+    dict.set("kind", &GString::from(kind.as_str()));
+    dict.set("amount", *amount);
+    dict
 }
 
 /// The read itself. `next_cost`/`next_seconds` always describe `target` —
@@ -1510,11 +1489,7 @@ fn underground_view(world: &World) -> UndergroundView {
                             complete,
                             progress,
                             remaining,
-                            benefit: if complete {
-                                room_benefit_message(room.kind, level_number)
-                            } else {
-                                Message::default()
-                            },
+                            output: room_effect(&room_spec(room.kind), level_number),
                         }
                     }
                 };
@@ -1565,8 +1540,9 @@ fn underground_snapshot_dict(world: &World) -> VarDictionary {
             slot_dict.set("complete", slot.complete);
             slot_dict.set("progress", f64::from(slot.progress));
             slot_dict.set("remaining", f64::from(slot.remaining));
-            slot_dict.set("benefit", &GString::from(slot.benefit.to_string().as_str()));
-            slot_dict.set("benefit_message", &slot.benefit.to_array());
+            if let Some(output) = &slot.output {
+                slot_dict.set("output", &room_output_dict(output).to_variant());
+            }
             slots.push(&slot_dict);
         }
         level_dict.set("slots", &slots.to_variant());
@@ -1859,6 +1835,37 @@ fn unit_hidden_from_local_player(world: &World, entity: Entity) -> bool {
         return true;
     };
     !visible_to(world, TeamId(1), map.world_to_cell(position.current))
+}
+
+/// Engine-free read behind `unit_stats_snapshot`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct UnitStats {
+    kind: UnitKind,
+    team: TeamId,
+    health: u32,
+    max_health: u32,
+    /// Base damage, without the counter bonus; 0 for noncombatants.
+    damage: u32,
+}
+
+/// `None` for a missing, dead or fog-hidden unit.
+fn unit_stats(world: &World, unit_id: i32) -> Option<UnitStats> {
+    let id = UnitId(u32::try_from(unit_id).ok()?);
+    let entity = world.get_resource::<UnitIndex>()?.entity(id)?;
+    if unit_hidden_from_local_player(world, entity) {
+        return None;
+    }
+    let unit = world.get::<Unit>(entity)?;
+    let health = world.get::<Health>(entity)?;
+    (health.current > 0).then(|| UnitStats {
+        kind: unit.kind,
+        team: unit.team,
+        health: health.current,
+        max_health: health.max,
+        damage: unit_spec(unit.kind)
+            .combat
+            .map_or(0, |combat| combat.damage),
+    })
 }
 
 fn combat_event_dict(event: CombatEvent) -> VarDictionary {
@@ -2841,6 +2848,15 @@ fn wave_snapshot_dict(world: &World) -> VarDictionary {
         .map(|zone| wave_zone_dict(zone, zone.anchor()))
         .collect();
     let live_aliens = live_alien_ids(world, TeamId(2)).len();
+    let next_roster: Array<VarDictionary> = next_wave_roster(world)
+        .into_iter()
+        .map(|(kind, count)| {
+            let mut dict = VarDictionary::new();
+            dict.set("kind", &kind_name(kind));
+            dict.set("count", i64::try_from(count).unwrap_or(i64::MAX));
+            dict
+        })
+        .collect();
 
     let mut dict = VarDictionary::new();
     dict.set(
@@ -2864,6 +2880,7 @@ fn wave_snapshot_dict(world: &World) -> VarDictionary {
     };
     dict.set("timer_total_seconds", f64::from(timer_total_seconds));
     dict.set("incoming_zones", &incoming_zones);
+    dict.set("next_roster", &next_roster);
     dict.set(
         "live_aliens",
         i64::try_from(live_aliens).unwrap_or(i64::MAX),
@@ -4009,6 +4026,66 @@ mod tests {
         assert!(max > 0);
         world.get_mut::<Health>(rc).unwrap().current -= 1;
         assert_eq!(building_health(&world, rc), (max - 1, max));
+    }
+
+    /// Stats come from the live `Health` component (crowded waves raise it per
+    /// spawn) and only for units the local player can see.
+    #[test]
+    fn unit_stats_reads_live_health_and_hides_fogged_or_dead_units() {
+        let fixture = MapFixture::battlefield();
+        let mut map = fixture.map.clone();
+        let mut world = World::new();
+        seed_skirmish(&mut world, &mut map, &fixture);
+        world.insert_resource(map.clone());
+        world.insert_resource(VisibilityMap::default());
+        refresh_visibility(&mut world, &map);
+
+        assert_eq!(
+            unit_stats(&world, 1),
+            Some(UnitStats {
+                kind: UnitKind::Worker,
+                team: TeamId(1),
+                health: 50,
+                max_health: 50,
+                damage: 0,
+            })
+        );
+
+        let alien_cell = EntryZone::East.anchor();
+        let alien = spawn_unit(
+            &mut world,
+            UnitId(5),
+            TeamId(2),
+            map.cell_center(alien_cell),
+            UnitKind::Swarmer,
+            unit_spec(UnitKind::Swarmer).speed,
+        );
+        world.entity_mut(alien).insert(Health {
+            current: 90,
+            max: 120,
+        });
+        assert_eq!(unit_stats(&world, 5), None, "fog hides the alien");
+
+        let scout = world.resource::<UnitIndex>().entity(UnitId(1)).unwrap();
+        world
+            .entity_mut(scout)
+            .insert(SimPosition::new(map.cell_center(alien_cell)));
+        refresh_visibility(&mut world, &map);
+        assert_eq!(
+            unit_stats(&world, 5),
+            Some(UnitStats {
+                kind: UnitKind::Swarmer,
+                team: TeamId(2),
+                health: 90,
+                max_health: 120,
+                damage: 6,
+            })
+        );
+
+        world.get_mut::<Health>(alien).unwrap().current = 0;
+        assert_eq!(unit_stats(&world, 5), None, "dead");
+        assert_eq!(unit_stats(&world, 999), None, "missing");
+        assert_eq!(unit_stats(&world, -1), None, "negative id");
     }
 
     /// The enemy branch of the building fog gate: with the Team-2 base gone,
@@ -5402,51 +5479,54 @@ mod tests {
         }
     }
 
-    /// The one benefit line a completed room renders in the panel: each
-    /// effect named straight off the catalogue row, with the geothermal
-    /// depth bonus (base at `min_level`, +per-level deeper) computed here
-    /// so GDScript holds no room-effects table.
+    /// Every room kind's shown output straight off the catalogue row, with
+    /// the geothermal depth bonus at the level asked for.
     #[test]
-    fn room_benefit_message_names_each_catalogue_effect() {
-        assert_eq!(
-            room_benefit_message(RoomKind::Shelter, 1).to_string(),
-            "+10 pop"
-        );
-        assert_eq!(
-            room_benefit_message(RoomKind::Greenhouse, 1).to_string(),
-            "+0.5 Food/s"
-        );
-        assert_eq!(
-            room_benefit_message(RoomKind::CoalVein, 2).to_string(),
-            "+0.4 Coal/s"
-        );
-        assert_eq!(
-            room_benefit_message(RoomKind::DeepMine, 4).to_string(),
-            "+0.4 Scrap/s"
-        );
-        assert_eq!(
-            room_benefit_message(RoomKind::Lab, 3).to_string(),
-            "+1.35 rp/s"
-        );
-        assert_eq!(
-            room_benefit_message(RoomKind::GeothermalTap, 3).to_string(),
-            "+15 heat"
-        );
-        assert_eq!(
-            room_benefit_message(RoomKind::GeothermalTap, 4).to_string(),
-            "+20 heat"
-        );
-        assert_eq!(
-            room_benefit_message(RoomKind::GeothermalTap, 7).to_string(),
-            "+35 heat"
-        );
-        // The shared saturating helper, not a bridge-local copy: an absurd
-        // depth renders its saturated supply instead of panicking or
-        // wrapping.
-        assert_eq!(
-            room_benefit_message(RoomKind::GeothermalTap, u32::MAX).to_string(),
-            "+4294967295 heat"
-        );
+    fn room_effect_reports_each_catalogue_output() {
+        for (kind, level, name, amount) in [
+            (RoomKind::Shelter, 1, "Population", 10.0),
+            (RoomKind::Greenhouse, 1, "Food", 0.5),
+            (RoomKind::CoalVein, 2, "Coal", 0.4),
+            (RoomKind::DeepMine, 4, "Scrap", 0.4),
+            (RoomKind::Lab, 3, "Research", 1.35),
+            (RoomKind::GeothermalTap, 3, "Heat", 15.0),
+            (RoomKind::GeothermalTap, 4, "Heat", 20.0),
+            (RoomKind::GeothermalTap, 7, "Heat", 35.0),
+            // The shared saturating helper: an absurd depth saturates
+            // instead of panicking or wrapping.
+            (
+                RoomKind::GeothermalTap,
+                u32::MAX,
+                "Heat",
+                f64::from(u32::MAX),
+            ),
+        ] {
+            assert_eq!(
+                room_effect(&room_spec(kind), level),
+                Some((name.to_string(), amount)),
+                "{kind:?} at L{level}"
+            );
+        }
+    }
+
+    /// A slot reports its output at its own level, while still building too.
+    #[test]
+    fn underground_view_reads_tap_heat_at_each_slot_level() {
+        let mut underground = Underground::default();
+        underground.levels.resize_with(7, UndergroundLevel::default);
+        for level in [3, 4, 7] {
+            underground.levels[level - 1].slots[0] = Some(Room::new(RoomKind::GeothermalTap));
+        }
+        let mut world = World::new();
+        world.insert_resource(underground);
+
+        let view = underground_view(&world);
+
+        for (level, heat) in [(3, 15.0), (4, 20.0), (7, 35.0)] {
+            let tap = &view.levels[level - 1].slots[0];
+            assert!(!tap.complete);
+            assert_eq!(tap.output, Some(("Heat".to_string(), heat)), "L{level}");
+        }
     }
 
     /// The engine-free read behind `underground_snapshot` before any
@@ -5484,9 +5564,9 @@ mod tests {
     }
 
     /// The read mid-journey: an active dig reports target/progress/
-    /// remaining against its own catalogue duration, a building room reports
-    /// progress and a blank benefit, a complete room reports its benefit,
-    /// and an empty slot reports no kind.
+    /// remaining against its own catalogue duration, building and complete
+    /// rooms both report their output, and an empty slot reports neither kind
+    /// nor output.
     #[test]
     fn underground_view_tracks_dig_and_room_progress() {
         let fixture = MapFixture::battlefield();
@@ -5539,13 +5619,14 @@ mod tests {
         assert!(!shelter.complete);
         assert!((shelter.progress - 0.5).abs() < 1e-6);
         assert!((shelter.remaining - 7.5).abs() < 1e-6);
-        assert_eq!(shelter.benefit.to_string(), "");
+        assert_eq!(shelter.output, Some(("Population".to_string(), 10.0)));
         let lab = &view.levels[2].slots[3];
         assert!(lab.complete);
         assert_eq!(lab.progress, 1.0);
         assert_eq!(lab.remaining, 0.0);
-        assert_eq!(lab.benefit.to_string(), "+1.35 rp/s");
+        assert_eq!(lab.output, Some(("Research".to_string(), 1.35)));
         assert_eq!(level.slots[1].kind, None);
+        assert_eq!(level.slots[1].output, None);
         assert_eq!(level.slots[2].kind, None);
         assert_eq!(level.slots[3].kind, None);
 
