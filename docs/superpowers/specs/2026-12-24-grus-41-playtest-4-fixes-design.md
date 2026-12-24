@@ -31,7 +31,7 @@ The existing split stays. `grus-sim` owns every gameplay rule, `grus-godot` adds
 `LostGates` is already the list of cells to rebuild, and `apply_place_building` already validates, charges, claims the cell and calls workers. The rebuild connects the two.
 
 - **When.** On the existing whole-second sweep, each lost cell is tried once, after construction has advanced and before idle workers are assigned. If an attempt fails, the cell stays on the list and is tried again a second later. This order keeps the rule that a newly assigned worker makes no progress until a later tick.
-- **Tick shape.** The sweep moves out of the construction step and becomes its own call right after it in `step_tick`. Only the sweep then needs a mutable map, and `step_construction` keeps its signature.
+- **Tick shape.** The sweep moves out of the construction step and becomes its own call right after it in `step_tick`. Only the sweep then needs a mutable map, and `step_construction` keeps its signature. The sweep checks for itself that the match is still being played, because combat earlier in the same tick can end it. After Defeat it spends nothing, clears no mark and assigns nobody.
 - **Conditions.**
   - No unit of either team stands on the cell. This checks real positions. Ordinary placement ignores enemies hidden by fog and pushes them aside, which a rebuild must not do.
   - The normal placement checks pass, including the 30 Scrap price.
@@ -50,7 +50,9 @@ The rebuild has no cooldown and no toast. The painted Gate appearing is the feed
 
 - It also reads the kind of a live deposit, and skips that deposit as a candidate.
 - When a worker can't get back to its deposit, it tries to move on first, whatever the reason. This applies after a drop-off, and when a worker was pushed off its cell.
-- If nothing qualifies, the reason decides. `Crowded` idles the worker silently, and the idle counter shows it. `Unreachable` keeps the red message, because that worker is really cut off.
+- If nothing qualifies, the reason decides. The picker reports why the other deposits failed, using the existing reject values, because a used-up deposit always answers `Unreachable` and says nothing about the rest.
+  - If its own deposit or any other known one is only full, the worker idles silently and the idle counter shows it.
+  - If no deposit is merely full, the red message stays, because that worker is cut off or has nowhere left to go.
 - Workers released by a finished building or repair use the same rule in `return_worker_to_source`, which is already silent. It keeps using the reservations of its own batch, so two workers released together can't pick the same cell.
 - Direct Gather orders are untouched, so their refusal still shows.
 
@@ -74,9 +76,10 @@ The `North` strip moves to the top edge and takes the same 130 px depth as the o
 - **What counts as resting.** The goal of a soldier on the move, otherwise the cell it stands on. The cell a soldier is just walking through does not push others two cells away. Soldiers in the same order don't block each other with the cells they are about to leave, unless a soldier's order is refused and it stays put. The one-cell rule against sharing a cell stays as it is.
 - **Why two cells.** A figure is 1.9 units tall on screen, and two rows are about 1.6 units apart at the camera's 54° pitch. Only the feet of the row behind are covered, so each body can be seen and clicked.
 - **Where.** Player Move, Attack-move and rally orders share one slot picker. Rally matters because the pile in the playtest came from rallied soldiers. Rally shares `assign_move_toward` with combat today, so it gets its own path to the picker. Combat's pursuit and return keep today's one-cell rule, or a Guard could stop out of reach of its target.
-- **City wall.** Spacing makes a group take four times the area. A spaced cell must therefore be on the same side of the city wall as the ordered cell, or soldiers sent just inside a Gate would end up outside it. An order inside stays inside, an order outside stays outside, and an order on the wall ring itself, such as on a Gate, uses the ring and the inside.
-- **Tight places.** The picker looks for spaced cells within 12 cells of the target, then falls back to today's picker unchanged. No order is refused because of spacing.
-- **Search cost.** The 12-cell area holds up to 625 cells. The picker reuses the reachability cache that Attack-move already has, across the whole order, so an unreachable target doesn't start a path search per cell and soldier.
+- **City wall.** Spacing makes a group take four times the area. A spaced cell must therefore be on the same side of the city wall as the ordered cell, or soldiers sent just inside a Gate would end up outside it. An order inside stays inside, an order outside stays outside, and an order on the wall ring itself uses the ring and the inside.
+- **Orders on a Gate.** Today a standing Gate can't be a destination: Move and Attack-move refuse it, and a rally on it leaves new soldiers at the Barracks. For soldiers, a Gate now works as the centre of the search. They stop on free cells near it, never in the opening. Walls and workers keep today's refusal.
+- **Tight places.** The picker looks for spaced cells within 12 cells of the target, then falls back to today's cells in today's order. No order is refused because of spacing.
+- **Search cost.** The 12-cell area holds up to 625 cells. The picker reuses the reachability cache that Attack-move already has, across the whole order and for both passes, the 12-cell search and the fallback. Move does not use the cache today and searches up to 120 cells for each of 30 soldiers, so without this an unreachable target would cost thousands of failed searches.
 - A single soldier still goes exactly where ordered when no other soldier rests nearby.
 
 ## Balance: two values change

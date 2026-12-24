@@ -10,7 +10,7 @@ One draft PR, with one commit per section. Sections A to C need no assets. Secti
 
 ## A. Gates come back (`grus-sim`)
 
-- [ ] Move the whole-second sweep out of the construction step into its own call right after it, with no change in behaviour.
+- [ ] Move the whole-second sweep out of the construction step into its own call right after it, with no change in behaviour. It keeps its own check that the match is being played.
 - [ ] Add the rebuild pass at the start of the sweep. Share one private placement function with the player's command, so the marker is on the site before it calls workers.
 - [ ] Confine automatic builders of marked sites to the city interior, next to the repair rule. While a site has no builder, call idle workers and then gatherers, up to four. Gatherers keep their remembered deposit.
 - [ ] Record a destroyed Team 1 Gate as lost if it was finished or marked.
@@ -23,6 +23,7 @@ One draft PR, with one commit per section. Sections A to C need no assets. Secti
   - a site placed while every worker is outside gets a builder once one is inside;
   - builders never leave the interior, also when an outside worker is nearest on the tick the site is placed;
   - a worker standing beside the site makes no progress on that tick;
+  - when the Research Center falls on a tick where the sweep is due, a clear lost Gate stays lost, no Scrap is spent and idle workers stay idle;
   - an inner Gate is rebuilt and a Gate outside the city is not;
   - another building on the cell cancels the rebuild, and a player's unfinished Gate still leaves no mark.
 
@@ -30,11 +31,12 @@ One draft PR, with one commit per section. Sections A to C need no assets. Secti
 
 - [ ] Let the "next deposit" pick start from a live deposit, and skip that deposit.
 - [ ] Use it for every failed return to a deposit. Released builders pick with their batch's own reservations.
-- [ ] Idle silently when the reason is `Crowded`, and keep the message for `Unreachable`.
+- [ ] Let the pick report why the other deposits failed. Idle silently if any known deposit is only full, and keep the message otherwise.
 - [ ] Tests:
   - a crowded deposit sends the worker to the nearest one with room;
   - two builders released on the same tick get different cells;
   - all deposits full means idle with no message;
+  - after the last load from a used-up deposit, a full second deposit means the load is credited and the worker idles with no message, and a second deposit with room but cut off keeps the message;
   - a cut-off worker still reports;
   - a direct Gather order on a full deposit is still refused.
 
@@ -42,14 +44,18 @@ One draft PR, with one commit per section. Sections A to C need no assets. Secti
 
 - [ ] Add one spaced slot picker, backed by the reachability cache, and use it for the player's soldiers in Move, Attack-move and rally. Workers, aliens and combat pathing keep the current one.
 - [ ] Measure spacing against resting cells only, and leave out the old cells of soldiers in the same order.
-- [ ] Keep resting cells on the ordered side of the city wall, with the 12-cell search and the fallback to today's picker.
+- [ ] Keep resting cells on the ordered side of the city wall, with the 12-cell search and the fallback to today's cells. Both passes share the cache.
+- [ ] Accept a standing Gate as the centre of a soldier order, with walkable stopping cells around it.
 - [ ] Tests:
   - 30 soldiers rest at least two cells apart after a Move, an Attack-move and a rally;
   - two separate orders to neighbouring cells also stay apart;
-  - a group sent just inside a Gate, or onto the Gate, does not end up outside;
+  - a group sent just inside a Gate arrives and stays inside;
+  - a group that starts away from a standing Gate and is sent onto it is accepted by Move and Attack-move, and every soldier arrives near it on the inside;
+  - a soldier rallied onto a Gate leaves its spawn cell and arrives near it;
+  - a Wall is still refused, and so is a Gate for workers;
   - a soldier walking past does not push a resting cell away;
   - two Guards still reach the same enemy;
-  - 30 soldiers sent to an unreachable place stay within a small, fixed number of path searches;
+  - 30 soldiers in one area, sent by Move to a place behind a full barrier with at least 120 free cells and nothing reachable within 12 cells, are refused, keep their old orders, and use a small, fixed number of path searches across both passes;
   - a tight pocket falls back without refusing anyone;
   - a mixed group leaves its workers on today's spacing.
 
