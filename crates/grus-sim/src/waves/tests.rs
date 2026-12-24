@@ -3,7 +3,9 @@ use bevy::prelude::World;
 
 use super::*;
 use crate::buildings::ConstructionState;
-use crate::catalog::{BuildingKind, MAX_LIVE_ALIENS, building_spec, unit_spec};
+use crate::catalog::{
+    BuildingKind, MAX_LIVE_ALIENS, RESEARCH_TARGET_POINTS, building_spec, unit_spec,
+};
 use crate::combat::{CombatOrder, CombatTarget, Health, destroy_building, step_combat};
 use crate::commands::{UnitIndex, spawn_unit};
 use crate::fixture::{
@@ -482,13 +484,16 @@ fn boosted_budget(wave: u64) -> u64 {
 }
 
 /// The launch budget reads live research against the catalogue-derived
-/// 26,250-point mark: a missing `ResearchState` and any total strictly
+/// wave-boost mark: a missing `ResearchState` and any total strictly
 /// below spend `wave_budget(wave)` unchanged; exactly at the threshold —
 /// and anywhere above — spends floor(base × 3 / 2).
 #[test]
 fn launch_budget_flips_exactly_at_75_percent_research() {
     let threshold = unlock_points(RESEARCH_WAVE_BOOST_PERCENT);
-    assert_eq!(threshold, 26_250);
+    assert_eq!(
+        threshold,
+        RESEARCH_TARGET_POINTS * RESEARCH_WAVE_BOOST_PERCENT / 100
+    );
 
     // The neutral missing-resource read is zero — never boosted.
     let mut world = World::new();

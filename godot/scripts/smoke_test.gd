@@ -8504,11 +8504,11 @@ func _run() -> void:
 	if target_points <= 0 or int(analyze_cost.get("crystals", 0)) <= 0 or analyze_gain <= 0:
 		_fail("catalogue research block is incomplete: %s" % [research_catalogue])
 		return
-	# The wave-growth marker is the Rust `unlock_points(75%)` milestone:
-	# 26,250 of the 35,000-point victory target, past the two tower
-	# unlocks.
+	# The wave-growth marker is the Rust `unlock_points(75%)` milestone,
+	# derived from the catalogue victory target past the two tower unlocks.
 	var wave_growth_points := int(research_catalogue.get("wave_growth_points", 0))
-	if wave_growth_points != 26250:
+	@warning_ignore("integer_division")
+	if wave_growth_points != target_points * 75 / 100:
 		_fail("catalogue wave_growth_points is not the Rust wave-boost milestone: %s" % [research_catalogue])
 		return
 	if str(research_track.get("price").get("text")) != str(int(analyze_cost.get("crystals", -1))):

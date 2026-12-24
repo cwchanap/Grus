@@ -5711,7 +5711,8 @@ fn idle_sweep_makes_no_path_searches_for_full_or_unavailable_work() {
     }
     let idle = spawn_test_worker(&mut world, 6, Vec2::new(20.5, 20.5), WorkerTask::Idle);
     let base = map.path_call_count();
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(
         map.path_call_count(),
         base,
@@ -5730,7 +5731,8 @@ fn idle_sweep_makes_no_path_searches_for_full_or_unavailable_work() {
     for cell in Footprint::new(GridPos::new(30, 30), 1, 1).perimeter_cells() {
         map.set_blocked(cell, true);
     }
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(
         map.path_call_count(),
         base,
@@ -5753,7 +5755,8 @@ fn idle_sweep_makes_no_path_searches_for_full_or_unavailable_work() {
         .unwrap()
         .construction
         .complete = true;
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(map.path_call_count(), base);
 
     // No eligible idle worker.
@@ -5778,7 +5781,8 @@ fn idle_sweep_makes_no_path_searches_for_full_or_unavailable_work() {
             source: ResourceId(9),
         });
     }
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(
         map.path_call_count(),
         base,
@@ -5797,8 +5801,7 @@ fn idle_sweep_makes_no_path_searches_for_full_or_unavailable_work() {
     );
 }
 
-/// The isolated public step never sweeps; the internal tick honours its
-/// explicit `sweep_due` flag.
+/// The isolated public step never sweeps; `step_worker_sweep` assigns the idle worker.
 #[test]
 fn isolated_step_construction_never_sweeps_and_the_tick_honours_sweep_due() {
     let (mut world, mut map, worker) = setup_build_test();
@@ -5820,20 +5823,22 @@ fn isolated_step_construction_never_sweeps_and_the_tick_honours_sweep_due() {
     );
     assert_eq!(map.path_call_count(), base);
 
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, false);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
     assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert!(
         matches!(
             world.get::<WorkerTask>(worker),
             Some(WorkerTask::ToConstruction { building, .. }) if *building == BuildingId(50)
         ),
-        "an explicit sweep_due assigns the idle worker"
+        "step_worker_sweep assigns the idle worker"
     );
 }
 
-/// Paused and settled Result freeze the sweep; reset despawns the site and
-/// workers, drops the wave clock and leaves nothing to sweep.
+/// Paused and settled Result freeze the sweep and lost-Gate rebuild; reset
+/// despawns the site and workers, drops the wave clock and leaves nothing to
+/// sweep.
 #[test]
 fn idle_sweep_is_frozen_outside_playing_and_after_reset() {
     let (mut world, mut map, worker) = setup_build_test();
@@ -5844,25 +5849,48 @@ fn idle_sweep_is_frozen_outside_playing_and_after_reset() {
         BuildingKind::Wall,
         GridPos::new(40, 40),
     );
+    let lost_cell = starting_wall_gates()[0];
+    world.insert_resource(LostGates(vec![lost_cell]));
+    world
+        .resource_mut::<TeamEconomy>()
+        .0
+        .get_mut(&TeamId(1))
+        .unwrap()
+        .stockpile
+        .scrap = 100;
     for phase in [
         MatchPhase::Paused,
         MatchPhase::Result(crate::session::MatchResult(TeamId(2))),
     ] {
         world.insert_resource(MatchSession { phase });
         let base = map.path_call_count();
-        step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+        step_construction(&mut world, &map, SIM_STEP_SECONDS);
+        step_worker_sweep(&mut world, &mut map);
         assert_eq!(
             map.path_call_count(),
             base,
             "{phase:?} must freeze the sweep"
         );
         assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+        assert_eq!(
+            world.resource::<LostGates>().0,
+            vec![lost_cell],
+            "{phase:?} must freeze lost-Gate rebuilds"
+        );
+        assert_eq!(
+            world.resource::<TeamEconomy>().0[&TeamId(1)]
+                .stockpile
+                .scrap,
+            100
+        );
     }
 
+    world.remove_resource::<LostGates>();
     world.insert_resource(MatchSession {
         phase: MatchPhase::Playing,
     });
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert!(
         matches!(
             world.get::<WorkerTask>(worker),
@@ -5880,7 +5908,8 @@ fn idle_sweep_is_frozen_outside_playing_and_after_reset() {
         world.get_resource::<WaveState>().is_none(),
         "reset drops the wave clock that owns the sweep cadence"
     );
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
 }
 
 /// A site's freed slot is backfilled by another idle worker: after a builder
@@ -5919,7 +5948,8 @@ fn idle_sweep_backfills_a_slot_freed_by_a_dead_or_transferred_builder() {
     assert_eq!(assigned_builders(&world, BuildingId(50)).len(), 4);
 
     destroy_unit(&mut world, builder);
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(
         assigned_builders(&world, BuildingId(50)),
         vec![UnitId(2), UnitId(3), UnitId(4), UnitId(5)],
@@ -5954,7 +5984,8 @@ fn idle_sweep_backfills_a_slot_freed_by_a_dead_or_transferred_builder() {
         })
     );
     spawn_test_worker(&mut world, 6, Vec2::new(22.5, 22.5), WorkerTask::Idle);
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(
         assigned_builders(&world, BuildingId(50)),
         vec![UnitId(3), UnitId(4), UnitId(5), UnitId(6)],
@@ -5983,7 +6014,8 @@ fn idle_sweep_orders_sites_by_id_and_workers_by_distance() {
         BuildingKind::Wall,
         GridPos::new(14, 10),
     );
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(assigned_builders(&world, BuildingId(50)), vec![UnitId(1)]);
     assert!(assigned_builders(&world, BuildingId(51)).is_empty());
 
@@ -5999,7 +6031,8 @@ fn idle_sweep_orders_sites_by_id_and_workers_by_distance() {
     );
     leave_one_approach_cell(&mut map, GridPos::new(40, 40));
     let near = spawn_test_worker(&mut world, 2, Vec2::new(38.5, 40.5), WorkerTask::Idle);
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(
         assigned_builders(&world, BuildingId(50)),
         vec![UnitId(2)],
@@ -6035,7 +6068,8 @@ fn idle_sweep_never_steals_gatherers_or_explicit_moves() {
     });
 
     let base = map.path_call_count();
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(map.path_call_count(), base);
     assert_eq!(
         world.get::<WorkerTask>(worker),
@@ -6100,7 +6134,8 @@ fn idle_sweep_sealed_site_costs_one_component_search_and_staffs_when_it_opens() 
     );
 
     let base = map.path_call_count();
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     let first_sweep = map.path_call_count() - base;
     assert_eq!(
         first_sweep, 2,
@@ -6114,14 +6149,15 @@ fn idle_sweep_sealed_site_costs_one_component_search_and_staffs_when_it_opens() 
     );
 
     for _ in 0..19 {
-        step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, false);
+        step_construction(&mut world, &map, SIM_STEP_SECONDS);
     }
     assert_eq!(
         map.path_call_count(),
         base + first_sweep,
         "no search between whole-second boundaries"
     );
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     let second_sweep = map.path_call_count() - base - first_sweep;
     assert_eq!(
         second_sweep, 2,
@@ -6131,7 +6167,8 @@ fn idle_sweep_sealed_site_costs_one_component_search_and_staffs_when_it_opens() 
     for cell in sealed {
         map.set_blocked(cell, false);
     }
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(
         assigned_builders(&world, BuildingId(50)),
         vec![UnitId(1), UnitId(2), UnitId(3), UnitId(4)],
@@ -6183,7 +6220,8 @@ fn idle_sweep_one_slot_sealed_site_bounds_searches_and_staffs_when_it_opens() {
 
     let base = map.path_call_count();
     let nodes_base = map.path_node_count();
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(
         map.path_call_count() - base,
         2,
@@ -6201,14 +6239,15 @@ fn idle_sweep_one_slot_sealed_site_bounds_searches_and_staffs_when_it_opens() {
     );
 
     for _ in 0..19 {
-        step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, false);
+        step_construction(&mut world, &map, SIM_STEP_SECONDS);
     }
     assert_eq!(
         map.path_call_count(),
         base + 2,
         "no search between whole-second boundaries"
     );
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(
         map.path_call_count() - base,
         4,
@@ -6216,7 +6255,8 @@ fn idle_sweep_one_slot_sealed_site_bounds_searches_and_staffs_when_it_opens() {
     );
 
     map.set_blocked(gate_cell, false);
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(
         assigned_builders(&world, BuildingId(50)).len(),
         1,
@@ -6660,7 +6700,7 @@ fn drive_confined_repair(
 }
 
 fn run_ring_repair_case(site_cell: GridPos) {
-    let (mut world, map) = survival_ring_world();
+    let (mut world, mut map) = survival_ring_world();
     let idle_workers = world
         .resource::<UnitIndex>()
         .iter()
@@ -6671,7 +6711,8 @@ fn run_ring_repair_case(site_cell: GridPos) {
     let max = world.get::<Health>(entity).unwrap().max;
     damage_building(&mut world, entity, max - 20);
     let interior = starting_wall_interior();
-    step_construction_tick(&mut world, &map, 0.0, true);
+    step_construction(&mut world, &map, 0.0);
+    step_worker_sweep(&mut world, &mut map);
     assert!(
         !assigned_builders(&world, site).is_empty(),
         "repair site {site:?} at {site_cell:?} was not staffed"
@@ -6720,7 +6761,8 @@ fn breach_adjacent_wall_repair_builders_stay_inside_the_city_interior() {
     let max = world.get::<Health>(wall_entity).unwrap().max;
     damage_building(&mut world, wall_entity, max - 20);
     let interior = starting_wall_interior();
-    step_construction_tick(&mut world, &map, 0.0, true);
+    step_construction(&mut world, &map, 0.0);
+    step_worker_sweep(&mut world, &mut map);
     assert!(
         !assigned_builders(&world, wall).is_empty(),
         "the wall beside the breach was not staffed"
@@ -6742,7 +6784,8 @@ fn repair_replan_mid_walk_stays_inside_the_city_interior() {
     let max = world.get::<Health>(site_entity).unwrap().max;
     damage_building(&mut world, site_entity, max - 40);
     let interior = starting_wall_interior();
-    step_construction_tick(&mut world, &map, 0.0, true);
+    step_construction(&mut world, &map, 0.0);
+    step_worker_sweep(&mut world, &mut map);
     assert!(!assigned_builders(&world, site).is_empty());
 
     for _ in 0..10 {
@@ -6867,7 +6910,8 @@ fn repair_site_with_no_free_interior_slot_is_skipped_and_worker_keeps_task() {
         .insert(WorkerTask::Gathering { source });
     let health_before = world.get::<Health>(entity).unwrap().current;
 
-    step_construction_tick(&mut world, &map, SIM_STEP_SECONDS, true);
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    step_worker_sweep(&mut world, &mut map);
 
     assert!(
         assigned_builders(&world, site).is_empty(),
@@ -6887,7 +6931,7 @@ fn repair_site_with_no_free_interior_slot_is_skipped_and_worker_keeps_task() {
 
 #[test]
 fn repair_candidates_must_stand_inside_the_city_interior() {
-    let (mut world, map) = survival_ring_world();
+    let (mut world, mut map) = survival_ring_world();
     let interior = starting_wall_interior();
     let gate_cell = starting_wall_gates()[0];
     let (gate, entity) = building_at_cell(&world, gate_cell);
@@ -6905,7 +6949,8 @@ fn repair_candidates_must_stand_inside_the_city_interior() {
         .entity_mut(outsider)
         .insert(SimPosition::new(map.cell_center(outside)));
 
-    step_construction_tick(&mut world, &map, 0.0, true);
+    step_construction(&mut world, &map, 0.0);
+    step_worker_sweep(&mut world, &mut map);
 
     assert_eq!(
         world.get::<WorkerTask>(outsider),
@@ -6943,7 +6988,8 @@ fn repair_staffing_takes_only_idle_workers_not_nearer_gatherers() {
     );
     let idle = spawn_test_worker(&mut world, 2, map.cell_center(far), WorkerTask::Idle);
 
-    step_construction_tick(&mut world, &map, 0.0, true);
+    step_construction(&mut world, &map, 0.0);
+    step_worker_sweep(&mut world, &mut map);
 
     assert_eq!(
         assigned_builders(&world, wall),
@@ -7010,7 +7056,8 @@ fn an_idle_repair_builder_heals_fully_and_returns_to_idle() {
         WorkerTask::Idle,
     );
 
-    step_construction_tick(&mut world, &map, 0.0, true);
+    step_construction(&mut world, &map, 0.0);
+    step_worker_sweep(&mut world, &mut map);
     assert!(
         matches!(
             world.get::<WorkerTask>(worker),
@@ -7070,7 +7117,8 @@ fn a_repair_site_takes_at_most_four_builders() {
         ));
     }
 
-    step_construction_tick(&mut world, &map, 0.0, true);
+    step_construction(&mut world, &map, 0.0);
+    step_worker_sweep(&mut world, &mut map);
 
     assert_eq!(
         assigned_builders(&world, gate).len(),
@@ -7365,7 +7413,8 @@ fn a_broke_team_never_staffs_a_repair_site_until_scrap_exists() {
         WorkerTask::Idle,
     );
 
-    step_construction_tick(&mut world, &map, 0.0, true);
+    step_construction(&mut world, &map, 0.0);
+    step_worker_sweep(&mut world, &mut map);
 
     assert!(
         assigned_builders(&world, wall).is_empty(),
@@ -7380,7 +7429,8 @@ fn a_broke_team_never_staffs_a_repair_site_until_scrap_exists() {
         .unwrap()
         .stockpile
         .scrap = 5;
-    step_construction_tick(&mut world, &map, 0.0, true);
+    step_construction(&mut world, &map, 0.0);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(
         assigned_builders(&world, wall),
         vec![UnitId(1)],
@@ -7517,7 +7567,8 @@ fn non_repairable_construction_sites_and_team_two_are_never_repair_sites() {
         map.cell_center(GridPos::new(wall_cell.x, wall_cell.y + 4)),
         WorkerTask::Idle,
     );
-    step_construction_tick(&mut world, &map, 0.0, true);
+    step_construction(&mut world, &map, 0.0);
+    step_worker_sweep(&mut world, &mut map);
     assert_eq!(assigned_builders(&world, wall), vec![UnitId(1)]);
     assert!(assigned_builders(&world, bunkhouse).is_empty());
     assert!(assigned_builders(&world, BuildingId(1000)).is_empty());
@@ -7628,4 +7679,522 @@ fn destroying_a_building_mid_repair_releases_its_builders() {
         }
         other => panic!("destroyed repair site must release its builder to source: {other:?}"),
     }
+}
+
+// ---- Automatic Gate rebuilding -------------------------------------------
+
+fn lose_city_gate(world: &mut World, map: &mut GridMap, gate_cell: GridPos) -> BuildingId {
+    let (id, entity) = building_at_cell(world, gate_cell);
+    destroy_building(world, map, entity);
+    assert!(
+        world.resource::<LostGates>().0.contains(&gate_cell),
+        "destroyed completed Gate must be recorded in LostGates"
+    );
+    id
+}
+
+#[test]
+fn lost_gate_rebuilds_for_30_scrap_with_idle_worker_and_no_same_tick_progress() {
+    let (mut world, mut map) = survival_ring_world();
+    world
+        .resource_mut::<TeamEconomy>()
+        .0
+        .get_mut(&TeamId(1))
+        .unwrap()
+        .stockpile
+        .scrap = 30;
+    let gate_cell = starting_wall_gates()[0];
+    let interior = starting_wall_interior();
+    let beside = Footprint::new(gate_cell, 1, 1)
+        .perimeter_cells()
+        .into_iter()
+        .find(|cell| interior.contains(*cell) && map.is_walkable(*cell))
+        .expect("interior perimeter cell beside north gate");
+    // Reposition existing worker 1 right beside the gate and make others busy.
+    let worker = world
+        .resource::<UnitIndex>()
+        .iter()
+        .find_map(|(_, entity)| {
+            world
+                .get::<Unit>(*entity)
+                .is_some_and(|u| u.id == UnitId(1))
+                .then_some(*entity)
+        })
+        .unwrap();
+    world
+        .entity_mut(worker)
+        .insert(SimPosition::new(map.cell_center(beside)));
+    let others: Vec<Entity> = world
+        .resource::<UnitIndex>()
+        .iter()
+        .filter_map(|(id, entity)| (*id != UnitId(1)).then_some(*entity))
+        .collect();
+    for entity in others {
+        world.entity_mut(entity).insert(WorkerTask::Gathering {
+            source: ResourceId(1),
+        });
+    }
+    let old_id = lose_city_gate(&mut world, &mut map, gate_cell);
+
+    // Whole-second sweep runs after construction in step_tick.
+    world.insert_resource(WaveState {
+        elapsed: 0.99,
+        ..WaveState::default()
+    });
+    step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap,
+        0,
+        "rebuild must charge 30 Scrap"
+    );
+    assert!(
+        world.resource::<LostGates>().0.is_empty(),
+        "placing the rebuilt Gate clears LostGates"
+    );
+    let (rebuilt_id, rebuilt_entity) = building_at_cell(&world, gate_cell);
+    assert_ne!(rebuilt_id, old_id);
+    assert!(world.get::<RebuiltGate>(rebuilt_entity).is_some());
+    let building = world.get::<Building>(rebuilt_entity).unwrap();
+    assert!(!building.construction.complete);
+    assert_eq!(
+        building.construction.progress_seconds, 0.0,
+        "worker standing beside the newly placed Gate makes zero progress on the sweep tick"
+    );
+    assert!(matches!(
+        world.get::<WorkerTask>(worker),
+        Some(WorkerTask::ToConstruction { building, .. }) if *building == rebuilt_id
+    ));
+
+    // The very next tick transitions the adjacent builder to Constructing and advances progress.
+    step_construction(&mut world, &map, SIM_STEP_SECONDS);
+    assert!(
+        world
+            .get::<Building>(rebuilt_entity)
+            .unwrap()
+            .construction
+            .progress_seconds
+            > 0.0
+    );
+}
+
+#[test]
+fn lost_gate_rebuilds_with_gatherers_only_and_remembers_deposit() {
+    let (mut world, mut map) = survival_ring_world();
+    world
+        .resource_mut::<TeamEconomy>()
+        .0
+        .get_mut(&TeamId(1))
+        .unwrap()
+        .stockpile
+        .scrap = 30;
+    let gate_cell = starting_wall_gates()[0];
+    let interior = starting_wall_interior();
+    let workers: Vec<Entity> = world
+        .resource::<UnitIndex>()
+        .iter()
+        .filter_map(|(_, entity)| {
+            world
+                .get::<Unit>(*entity)
+                .is_some_and(|u| u.team == TeamId(1) && u.kind == UnitKind::Worker)
+                .then_some(*entity)
+        })
+        .collect();
+    let source = ResourceId(1);
+    for worker in &workers {
+        world
+            .entity_mut(*worker)
+            .insert(WorkerTask::Gathering { source });
+    }
+    lose_city_gate(&mut world, &mut map, gate_cell);
+
+    step_worker_sweep(&mut world, &mut map);
+
+    let (rebuilt_id, rebuilt_entity) = building_at_cell(&world, gate_cell);
+    let assigned: Vec<Entity> = workers
+        .iter()
+        .copied()
+        .filter(|worker| {
+            matches!(
+                world.get::<WorkerTask>(*worker),
+                Some(WorkerTask::ToConstruction {
+                    building,
+                    resume: Some(res),
+                    ..
+                }) if *building == rebuilt_id && *res == source
+            )
+        })
+        .collect();
+    assert!(
+        !assigned.is_empty(),
+        "gatherers must be called to rebuild a lost Gate while remembering their deposit"
+    );
+    for worker in &assigned {
+        let order = world.get::<MoveOrder>(*worker).expect("builder move order");
+        assert_eq!(order.confine, Some(interior));
+    }
+    // Move one builder straight to its slot and finish construction.
+    let first = assigned[0];
+    let slot = match world.get::<WorkerTask>(first).unwrap() {
+        WorkerTask::ToConstruction { slot, .. } => *slot,
+        other => panic!("unexpected task {other:?}"),
+    };
+    world
+        .entity_mut(first)
+        .insert(SimPosition::new(map.cell_center(slot)));
+    let build_seconds = building_spec(BuildingKind::Gate).build_seconds as f32;
+    step_construction(&mut world, &map, build_seconds);
+
+    assert!(
+        world
+            .get::<Building>(rebuilt_entity)
+            .unwrap()
+            .construction
+            .complete
+    );
+    assert!(
+        world.get::<RebuiltGate>(rebuilt_entity).is_none(),
+        "completed rebuilt Gate drops its marker"
+    );
+    assert!(matches!(
+        world.get::<WorkerTask>(first),
+        Some(WorkerTask::ToSource { source: resumed, .. }) if *resumed == source
+    ));
+}
+
+#[test]
+fn lost_gate_waits_for_scrap_and_for_a_unit_including_fog_hidden_enemy() {
+    let (mut world, mut map) = survival_ring_world();
+    world.insert_resource(VisibilityMap::default());
+    let gate_cell = starting_wall_gates()[0];
+    lose_city_gate(&mut world, &mut map, gate_cell);
+
+    // Not enough Scrap: waits.
+    world
+        .resource_mut::<TeamEconomy>()
+        .0
+        .get_mut(&TeamId(1))
+        .unwrap()
+        .stockpile
+        .scrap = 29;
+    step_worker_sweep(&mut world, &mut map);
+    assert!(map.is_walkable(gate_cell));
+    assert_eq!(world.resource::<LostGates>().0, vec![gate_cell]);
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap,
+        29
+    );
+
+    // Enough Scrap, but a fog-hidden enemy stands on the cell: waits without displacing.
+    world
+        .resource_mut::<TeamEconomy>()
+        .0
+        .get_mut(&TeamId(1))
+        .unwrap()
+        .stockpile
+        .scrap = 60;
+    // Place an enemy on a lost inner Gate outside current Team-1 vision.
+    let inner_cell = GridPos::new(
+        starting_wall_interior().anchor.x + 2,
+        starting_wall_interior().anchor.y + 2,
+    );
+    let inner_gate = spawn_completed_building(
+        &mut world,
+        &mut map,
+        TeamId(1),
+        BuildingKind::Gate,
+        inner_cell,
+    );
+    let inner_entity = world
+        .resource::<BuildingIndex>()
+        .entity(inner_gate)
+        .unwrap();
+    destroy_building(&mut world, &mut map, inner_entity);
+    world.remove_resource::<VisibilityMap>();
+    world.insert_resource(VisibilityMap::default()); // nothing visible to Team 1
+    refresh_visibility(&mut world, &map);
+    // Keep only the inner gate on LostGates for this assertion; put enemy on it.
+    world.insert_resource(LostGates(vec![inner_cell]));
+    // Clear visibility again after checking: confirm cell is not visible if away from units/wall.
+    let hidden_cell = {
+        let interior = starting_wall_interior();
+        let mut chosen = None;
+        for y in (interior.anchor.y + 20)..(interior.anchor.y + 30) {
+            for x in (interior.anchor.x + 20)..(interior.anchor.x + 30) {
+                let c = GridPos::new(x, y);
+                if map.is_walkable(c) && !visible_to(&world, TeamId(1), Footprint::new(c, 1, 1)) {
+                    chosen = Some(c);
+                    break;
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+        chosen.expect("unseen walkable cell inside city")
+    };
+    let hidden_gate = spawn_completed_building(
+        &mut world,
+        &mut map,
+        TeamId(1),
+        BuildingKind::Gate,
+        hidden_cell,
+    );
+    // Rebuild VisibilityMap without the wall's vision or re-check using an explicit empty map.
+    let hidden_entity = world
+        .resource::<BuildingIndex>()
+        .entity(hidden_gate)
+        .unwrap();
+    destroy_building(&mut world, &mut map, hidden_entity);
+    world.insert_resource(LostGates(vec![hidden_cell]));
+    // Force `hidden_cell` explored-but-not-visible by inserting a fresh VisibilityMap
+    // and marking only `hidden_cell` explored (no vision refresh).
+    world.insert_resource(VisibilityMap::default());
+    crate::visibility::explore_area(
+        &mut world,
+        &map,
+        TeamId(1),
+        Footprint::new(hidden_cell, 1, 1),
+    );
+    assert!(!visible_to(
+        &world,
+        TeamId(1),
+        Footprint::new(hidden_cell, 1, 1)
+    ));
+    let alien = spawn_unit(
+        &mut world,
+        UnitId(900),
+        TeamId(2),
+        map.cell_center(hidden_cell),
+        UnitKind::Swarmer,
+        unit_spec(UnitKind::Swarmer).speed,
+    );
+    step_worker_sweep(&mut world, &mut map);
+    assert!(map.is_walkable(hidden_cell), "hidden alien blocks rebuild");
+    assert_eq!(
+        map.world_to_cell(world.get::<SimPosition>(alien).unwrap().current),
+        hidden_cell,
+        "rebuild must never displace a hidden enemy"
+    );
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap,
+        60
+    );
+    assert_eq!(world.resource::<LostGates>().0, vec![hidden_cell]);
+
+    // Move alien off the cell: rebuild proceeds immediately on the next sweep.
+    world.entity_mut(alien).insert(SimPosition::new(
+        map.cell_center(GridPos::new(hidden_cell.x + 2, hidden_cell.y)),
+    ));
+    step_worker_sweep(&mut world, &mut map);
+    assert!(!map.is_walkable(hidden_cell));
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap,
+        30
+    );
+    assert!(world.resource::<LostGates>().0.is_empty());
+}
+
+#[test]
+fn rebuilt_gate_destroyed_half_built_is_recorded_and_retried() {
+    let (mut world, mut map) = survival_ring_world();
+    world
+        .resource_mut::<TeamEconomy>()
+        .0
+        .get_mut(&TeamId(1))
+        .unwrap()
+        .stockpile
+        .scrap = 100;
+    let gate_cell = starting_wall_gates()[0];
+    lose_city_gate(&mut world, &mut map, gate_cell);
+
+    step_worker_sweep(&mut world, &mut map);
+    let (first_id, first_entity) = building_at_cell(&world, gate_cell);
+    assert!(world.get::<RebuiltGate>(first_entity).is_some());
+    assert!(
+        !world
+            .get::<Building>(first_entity)
+            .unwrap()
+            .construction
+            .complete
+    );
+
+    destroy_building(&mut world, &mut map, first_entity);
+    assert_eq!(
+        world.resource::<LostGates>().0,
+        vec![gate_cell],
+        "destroying a half-built RebuiltGate must re-record its cell"
+    );
+
+    step_worker_sweep(&mut world, &mut map);
+    let (second_id, second_entity) = building_at_cell(&world, gate_cell);
+    assert_ne!(second_id, first_id);
+    assert!(world.get::<RebuiltGate>(second_entity).is_some());
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap,
+        40
+    );
+}
+
+#[test]
+fn rebuilt_gate_placed_while_workers_outside_staffs_later_and_stays_confined() {
+    let (mut world, mut map) = survival_ring_world();
+    world
+        .resource_mut::<TeamEconomy>()
+        .0
+        .get_mut(&TeamId(1))
+        .unwrap()
+        .stockpile
+        .scrap = 60;
+    let gate_cell = starting_wall_gates()[0];
+    let interior = starting_wall_interior();
+    let outside_near = GridPos::new(gate_cell.x, gate_cell.y - 1);
+    let inside_far = GridPos::new(gate_cell.x, gate_cell.y + 12);
+    assert!(!interior.contains(outside_near));
+    assert!(interior.contains(inside_far));
+
+    let workers: Vec<Entity> = world
+        .resource::<UnitIndex>()
+        .iter()
+        .filter_map(|(_, entity)| {
+            world
+                .get::<Unit>(*entity)
+                .is_some_and(|u| u.team == TeamId(1) && u.kind == UnitKind::Worker)
+                .then_some(*entity)
+        })
+        .collect();
+    for worker in &workers {
+        world
+            .entity_mut(*worker)
+            .insert(SimPosition::new(map.cell_center(outside_near)));
+        world.entity_mut(*worker).insert(WorkerTask::Gathering {
+            source: ResourceId(1),
+        });
+    }
+    lose_city_gate(&mut world, &mut map, gate_cell);
+
+    // Every worker is outside: site is placed, nobody is assigned, outside workers stay put.
+    step_worker_sweep(&mut world, &mut map);
+    let (rebuilt_id, _) = building_at_cell(&world, gate_cell);
+    assert!(assigned_builders(&world, rebuilt_id).is_empty());
+
+    // Place one gatherer inside (far) and leave another idle outside (near).
+    let inside_gatherer = workers[0];
+    let outside_idle = workers[1];
+    world
+        .entity_mut(inside_gatherer)
+        .insert(SimPosition::new(map.cell_center(inside_far)));
+    world.entity_mut(outside_idle).insert(WorkerTask::Idle);
+    step_worker_sweep(&mut world, &mut map);
+
+    assert_eq!(
+        world.get::<WorkerTask>(outside_idle),
+        Some(&WorkerTask::Idle),
+        "outside worker must never be pulled for automatic Gate rebuild"
+    );
+    match world.get::<WorkerTask>(inside_gatherer) {
+        Some(WorkerTask::ToConstruction {
+            building,
+            slot,
+            resume,
+        }) => {
+            assert_eq!(*building, rebuilt_id);
+            assert!(interior.contains(*slot));
+            assert_eq!(*resume, Some(ResourceId(1)));
+        }
+        other => panic!("expected inside gatherer to staff unstaffed rebuilt Gate, got {other:?}"),
+    }
+    assert_eq!(
+        world.get::<MoveOrder>(inside_gatherer).unwrap().confine,
+        Some(interior)
+    );
+
+    // Manual ResumeConstruction on the same rebuilt Gate is NOT confined.
+    let outside_id = world.get::<Unit>(outside_idle).unwrap().id;
+    let manual = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::ResumeConstruction {
+            issuer: TeamId(1),
+            workers: vec![outside_id],
+            building: rebuilt_id,
+        },
+    );
+    assert_eq!(manual.accepted_units, vec![outside_id]);
+    assert_eq!(
+        world.get::<MoveOrder>(outside_idle).unwrap().confine,
+        None,
+        "manual ResumeConstruction on a rebuilt Gate remains unconfined"
+    );
+}
+
+#[test]
+fn inner_city_gate_rebuilds_and_outside_city_gate_does_not() {
+    let (mut world, mut map) = survival_ring_world();
+    world
+        .resource_mut::<TeamEconomy>()
+        .0
+        .get_mut(&TeamId(1))
+        .unwrap()
+        .stockpile
+        .scrap = 100;
+    let inner_cell = open_interior_site(&map);
+    let city = starting_city_area();
+    let outside_cell = GridPos::new(city.anchor.x - 5, city.anchor.y - 5);
+    assert!(city.contains(inner_cell));
+    assert!(!city.contains(outside_cell));
+    assert!(map.is_walkable(outside_cell));
+
+    let inner_gate = spawn_completed_building(
+        &mut world,
+        &mut map,
+        TeamId(1),
+        BuildingKind::Gate,
+        inner_cell,
+    );
+    let outside_gate = spawn_completed_building(
+        &mut world,
+        &mut map,
+        TeamId(1),
+        BuildingKind::Gate,
+        outside_cell,
+    );
+    let inner_entity = world
+        .resource::<BuildingIndex>()
+        .entity(inner_gate)
+        .unwrap();
+    let outside_entity = world
+        .resource::<BuildingIndex>()
+        .entity(outside_gate)
+        .unwrap();
+    destroy_building(&mut world, &mut map, inner_entity);
+    destroy_building(&mut world, &mut map, outside_entity);
+
+    step_worker_sweep(&mut world, &mut map);
+
+    assert!(
+        !map.is_walkable(inner_cell),
+        "inner city Gate must be rebuilt"
+    );
+    assert!(
+        map.is_walkable(outside_cell),
+        "outside-city Gate must not be rebuilt"
+    );
+    assert_eq!(world.resource::<LostGates>().0, vec![outside_cell]);
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap,
+        70
+    );
 }

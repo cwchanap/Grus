@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use bevy::math::Vec2;
 use bevy::prelude::{Component, Entity, Resource, World};
 
-use crate::buildings::{Building, BuildingIndex};
+use crate::buildings::{Building, BuildingIndex, RebuiltGate};
 use crate::catalog::{ATTACK_MOVE_RADIUS, BuildingKind, CombatSpec, building_spec, unit_spec};
 use crate::commands::{
     UnitIndex, approach_slots, assign_move_toward, destination_slots, reserve_slot,
@@ -1148,14 +1148,15 @@ pub(crate) fn destroy_building(world: &mut World, map: &mut GridMap, entity: Ent
             building.construction.complete,
         )
     });
+    let rebuilt_gate = world.get::<RebuiltGate>(entity).is_some();
     let building_id = building.map(|(id, _, _, _)| id);
     if building.is_some_and(|(_, kind, team, complete)| {
-        team == TeamId(1) && kind == BuildingKind::Gate && complete
+        team == TeamId(1) && kind == BuildingKind::Gate && (complete || rebuilt_gate)
     }) {
-        world
-            .get_resource_or_insert_with(LostGates::default)
-            .0
-            .push(footprint.anchor);
+        let mut lost = world.get_resource_or_insert_with(LostGates::default);
+        if !lost.0.contains(&footprint.anchor) {
+            lost.0.push(footprint.anchor);
+        }
     }
 
     for cell in footprint.cells() {

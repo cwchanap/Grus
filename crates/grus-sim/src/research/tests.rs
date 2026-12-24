@@ -223,15 +223,14 @@ fn passive_step_crossing_the_target_resolves_victory() {
 }
 
 /// Thresholds derive from `RESEARCH_TARGET_POINTS × percent / 100` in the
-/// one helper — 25% → 8,750, 50% → 17,500, 75% → 26,250, 100% → 35,000 — and
-/// every catalogue kind is always-available except the advanced towers:
-/// FlameTower at 25%, CrystalLance at 50%.
+/// one helper, and every catalogue kind is always-available except the
+/// advanced towers: FlameTower at 25%, CrystalLance at 50%.
 #[test]
 fn unlock_thresholds_derive_from_the_catalogue_percent() {
     assert_eq!(unlock_points(0), 0);
-    assert_eq!(unlock_points(25), 8_750);
-    assert_eq!(unlock_points(50), 17_500);
-    assert_eq!(unlock_points(75), 26_250);
+    assert_eq!(unlock_points(25), RESEARCH_TARGET_POINTS * 25 / 100);
+    assert_eq!(unlock_points(50), RESEARCH_TARGET_POINTS * 50 / 100);
+    assert_eq!(unlock_points(75), RESEARCH_TARGET_POINTS * 75 / 100);
     assert_eq!(unlock_points(100), RESEARCH_TARGET_POINTS);
 
     let (world, _map) = battlefield();

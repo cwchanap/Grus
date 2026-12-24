@@ -239,7 +239,7 @@ pub const MIN_SURFACE_EFFICIENCY: f32 = 0.25;
 /// cooldowns.
 pub const RESEARCH_BASE_PER_SECOND: f64 = 2.0;
 /// The research point total that resolves Team-1 Victory.
-pub const RESEARCH_TARGET_POINTS: u32 = 35_000;
+pub const RESEARCH_TARGET_POINTS: u32 = 33_500;
 /// One Analyze conversion on the Research Center: 10 Crystals from the
 /// shared Team-1 stockpile. A `Cost` const must list every field —
 /// `Default` cannot initialize a const.
@@ -402,7 +402,7 @@ pub fn building_spec(kind: BuildingKind) -> BuildingSpec {
             width: 4,
             height: 4,
             population_capacity: 10,
-            max_health: 3_000,
+            max_health: 7_000,
             combat: None,
             heat_supply: 15,
             heat_demand: 10,

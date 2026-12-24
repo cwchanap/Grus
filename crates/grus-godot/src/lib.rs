@@ -5204,8 +5204,8 @@ mod tests {
         );
         for kind in BuildingKind::ALL {
             let expected = match kind {
-                BuildingKind::FlameTower => 8_750,
-                BuildingKind::CrystalLance => 17_500,
+                BuildingKind::FlameTower => RESEARCH_TARGET_POINTS * 25 / 100,
+                BuildingKind::CrystalLance => RESEARCH_TARGET_POINTS * 50 / 100,
                 _ => 0,
             };
             assert_eq!(
@@ -5217,16 +5217,17 @@ mod tests {
     }
 
     /// The engine-free triple behind `research_snapshot`: a fresh fixture
-    /// reads zero banked points at the full warm rate — ETA 35,000/2 = 17,500
-    /// simulated seconds — and a live heat deficit slows the rate and
-    /// stretches the ETA by the same `surface_efficiency` the advancement
-    /// step consumes, so HUD estimate and progression can never diverge.
+    /// reads zero banked points at the full warm rate — ETA target / base
+    /// rate — and a live heat deficit slows the rate and stretches the ETA by
+    /// the same `surface_efficiency` the advancement step consumes, so HUD
+    /// estimate and progression can never diverge.
     #[test]
     fn research_snapshot_fields_track_points_rate_and_live_eta() {
         let fixture = MapFixture::battlefield();
         let mut map = fixture.map.clone();
         let mut world = World::new();
         seed_skirmish(&mut world, &mut map, &fixture);
+        let target = f64::from(RESEARCH_TARGET_POINTS);
 
         // Exercise the missing-resource default for real: drop the
         // `ResearchState` the seed inserted so the read below is the
@@ -5236,7 +5237,7 @@ mod tests {
         let (points, rate, eta) = research_fields(&world);
         assert_eq!(points, 0.0);
         assert_eq!(rate, RESEARCH_BASE_PER_SECOND);
-        assert_eq!(eta, 17_500.0);
+        assert_eq!(eta, target / RESEARCH_BASE_PER_SECOND);
 
         // Banked progress shortens the ETA by the same live rate the tick
         // advances.
@@ -5244,7 +5245,7 @@ mod tests {
         let (points, rate, eta) = research_fields(&world);
         assert_eq!(points, 100.0);
         assert_eq!(rate, RESEARCH_BASE_PER_SECOND);
-        assert_eq!(eta, (35_000.0 - 100.0) / RESEARCH_BASE_PER_SECOND);
+        assert_eq!(eta, (target - 100.0) / RESEARCH_BASE_PER_SECOND);
 
         // A 15/16 heat deficit scales the rate and the ETA identically.
         world.insert_resource(HeatState {
@@ -5259,7 +5260,7 @@ mod tests {
             "cold surface must scale the reported rate, got {rate}"
         );
         assert!(
-            (eta - 34_900.0 / expected_rate).abs() < 1e-9,
+            (eta - (target - 100.0) / expected_rate).abs() < 1e-9,
             "the ETA must stretch with the same rate, got {eta}"
         );
     }
@@ -5271,6 +5272,7 @@ mod tests {
     #[test]
     fn research_snapshot_fields_stay_numeric_across_phases_and_zero_at_target() {
         let mut world = World::new();
+        let target = f64::from(RESEARCH_TARGET_POINTS);
         for phase in [
             MatchPhase::Start,
             MatchPhase::Paused,
@@ -5279,7 +5281,7 @@ mod tests {
             world.insert_resource(MatchSession { phase });
             let (points, rate, eta) = research_fields(&world);
             assert!(
-                points == 0.0 && rate > 0.0 && eta == 17_500.0,
+                points == 0.0 && rate > 0.0 && eta == target / RESEARCH_BASE_PER_SECOND,
                 "{phase:?} must still read numeric/stable fields, got ({points}, {rate}, {eta})"
             );
         }
@@ -5287,9 +5289,9 @@ mod tests {
         world.insert_resource(MatchSession {
             phase: MatchPhase::Playing,
         });
-        add_research(&mut world, 35_000.0);
+        add_research(&mut world, target);
         let (points, _, eta) = research_fields(&world);
-        assert_eq!(points, 35_000.0);
+        assert_eq!(points, target);
         assert_eq!(eta, 0.0, "a finished match reports ETA 0");
     }
 
