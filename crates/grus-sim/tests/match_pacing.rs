@@ -19,9 +19,9 @@ use grus_sim::catalog::{
 use grus_sim::{
     Building, BuildingId, BuildingIndex, BuildingKind, Carry, CombatEvents, CombatTarget, Cost,
     Footprint, GridMap, GridPos, Health, LostGates, MapFixture, MatchPhase, MatchResult,
-    MatchSession, MoveOrder, PlayerCommand, ProductionQueue, RESEARCH_TARGET_POINTS, RejectReason,
-    ResourceId, ResourceIndex, ResourceKind, ResourceSource, ResourceStockpile, RoomKind,
-    SIM_STEP_SECONDS, SimPosition, TeamEconomy, TeamId, Underground, Unit, UnitCommand,
+    MatchSession, MoveOrder, PlayerCommand, ProductionQueue, RESEARCH_TARGET_POINTS, RebuiltGate,
+    RejectReason, ResourceId, ResourceIndex, ResourceKind, ResourceSource, ResourceStockpile,
+    RoomKind, SIM_STEP_SECONDS, SimPosition, TeamEconomy, TeamId, Underground, Unit, UnitCommand,
     UnitCommandKind, UnitId, UnitIndex, UnitKind, VisibilityMap, WaveState, WorkerTask,
     active_phase, apply_player_command, building_unlocked, explore_area, population_cap,
     research_points, seed_survival, sorted_unit_ids, start_match, starting_city_area, step_tick,
@@ -99,7 +99,7 @@ struct ScriptedRun {
     worker_target: u32,
     workers_committed: u32,
     assigned_workers: HashSet<UnitId>,
-    gates: Vec<(BuildingId, GridPos)>,
+    gates: Vec<GridPos>,
     pending_initial_turrets: VecDeque<usize>,
     next_defense_gate: usize,
     scheduled_defense_purchases: u32,
@@ -153,6 +153,7 @@ impl ScriptedRun {
             }
         }
         gates.sort_by_key(|(id, _)| *id);
+        let gates: Vec<GridPos> = gates.into_iter().map(|(_, cell)| cell).collect();
         assert_eq!(gates.len(), 4, "the survival ring has four Gates");
 
         let workers = sorted_unit_ids(&world, TEAM, |unit| unit.kind == UnitKind::Worker);
@@ -595,7 +596,7 @@ impl ScriptedRun {
             if !stockpile.can_afford(cost) || stockpile.scrap < cost.scrap + reserve {
                 break;
             }
-            let gate_cell = self.gates[gate_index].1;
+            let gate_cell = self.gates[gate_index];
             let anchor = self.tower_anchor(gate_cell, BuildingKind::GunTurret);
             self.purchase(
                 PlayerCommand::PlaceBuilding {
@@ -695,7 +696,7 @@ impl ScriptedRun {
     fn scheduled_defense_purchase(&mut self) {
         let gate_index = self.next_defense_gate % self.gates.len();
         self.next_defense_gate += 1;
-        let gate_cell = self.gates[gate_index].1;
+        let gate_cell = self.gates[gate_index];
         let stockpile = self.stockpile();
         let kind = if building_unlocked(&self.world, BuildingKind::CrystalLance)
             && stockpile.can_afford(building_spec(BuildingKind::CrystalLance).cost)
@@ -743,7 +744,10 @@ impl ScriptedRun {
             let Some(building) = self.world.get::<Building>(*entity) else {
                 continue;
             };
-            if building.team != TEAM || !repairable(building.kind) {
+            if building.team != TEAM
+                || !building.construction.complete
+                || !repairable(building.kind)
+            {
                 continue;
             }
             let Some(state) = self.world.get::<Health>(*entity) else {
@@ -864,7 +868,10 @@ impl ScriptedRun {
             .get_resource::<BuildingIndex>()?
             .entity(building)?;
         let state = self.world.get::<Building>(building_entity)?;
-        (state.construction.complete && repairable(state.kind)).then_some(state.kind)
+        let confined = (state.construction.complete && repairable(state.kind))
+            || (!state.construction.complete
+                && self.world.get::<RebuiltGate>(building_entity).is_some());
+        confined.then_some(state.kind)
     }
 
     fn repair_builder_ids(&self) -> Vec<UnitId> {
@@ -1001,12 +1008,21 @@ impl ScriptedRun {
         let gate_hp: Vec<String> = self
             .gates
             .iter()
-            .map(|(id, cell)| {
+            .map(|cell| {
                 let health = self
                     .world
                     .get_resource::<BuildingIndex>()
-                    .and_then(|index| index.entity(*id))
-                    .and_then(|entity| self.world.get::<Health>(entity));
+                    .and_then(|index| {
+                        index.iter().find_map(|(_, entity)| {
+                            let building = self.world.get::<Building>(*entity)?;
+                            let footprint = self.world.get::<Footprint>(*entity)?;
+                            (building.team == TEAM
+                                && building.kind == BuildingKind::Gate
+                                && footprint.anchor == *cell)
+                                .then(|| self.world.get::<Health>(*entity))
+                                .flatten()
+                        })
+                    });
                 match health {
                     Some(health) => {
                         format!("({},{})={}/{}", cell.x, cell.y, health.current, health.max)

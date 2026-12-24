@@ -18,16 +18,17 @@ use grus_sim::catalog::{ANALYZE_COST, building_spec, unit_spec};
 use grus_sim::{
     AttackCooldown, Building, BuildingId, BuildingIndex, BuildingKind, Carry, CombatEvents,
     CombatOrder, CombatTarget, ConstructionState, Dropoff, EntryZone, Footprint, GatherProgress,
-    GridMap, GridPos, Health, HeatState, MIN_SURFACE_EFFICIENCY, MapFixture, MatchPhase,
+    GridMap, GridPos, Health, HeatState, LostGates, MIN_SURFACE_EFFICIENCY, MapFixture, MatchPhase,
     MatchResult, MatchSession, MoveOrder, PlayerCommand, ProductionJob, ProductionKind,
     ProductionQueue, RESEARCH_BASE_PER_SECOND, RESEARCH_TARGET_POINTS,
     RESEARCH_WAVE_BOOST_DENOMINATOR, RESEARCH_WAVE_BOOST_NUMERATOR, RESEARCH_WAVE_BOOST_PERCENT,
     RESOURCES, ResearchState, ResourceId, ResourceKind, Room, RoomKind, SIM_STEP_SECONDS,
-    SimPosition, TeamEconomy, TeamId, Underground, UndergroundLevel, UnitCommand, UnitCommandKind,
-    UnitId, UnitIndex, UnitKind, VisibilityMap, WaveState, WorkerTask, apply_player_command,
-    explored_by, live_alien_ids, plan_roster, population_used, refresh_visibility, research_rate,
-    room_spec, seed_skirmish, seed_survival, spawn_unit, step_combat, step_construction,
-    step_production, step_tick, step_waves, unlock_points, visible_to, wave_budget,
+    SimPosition, TeamEconomy, TeamId, Underground, UndergroundLevel, Unit, UnitCommand,
+    UnitCommandKind, UnitId, UnitIndex, UnitKind, VisibilityMap, WaveState, WorkerTask,
+    apply_player_command, explored_by, live_alien_ids, plan_roster, population_used,
+    refresh_visibility, research_rate, room_spec, seed_skirmish, seed_survival, spawn_unit,
+    starting_city_area, step_combat, step_construction, step_production, step_tick, step_waves,
+    unlock_points, visible_to, wave_budget,
 };
 
 const TEAM: TeamId = TeamId(1);
@@ -653,6 +654,134 @@ fn lethal_combat_wins_the_same_tick_tie_over_lab_boosted_research() {
         f64::from(RESEARCH_TARGET_POINTS) - 0.02,
         "the settled Result froze the accumulator before the Lab-boosted gain"
     );
+}
+
+/// A lethal hit on the Research Center during a whole-second crossing settles
+/// Defeat in combat, so the extracted `step_worker_sweep` must check
+/// `gameplay_active` itself and spend no Scrap, clear no lost Gate mark and
+/// assign no idle worker even though `sweep_due` is true.
+#[test]
+fn lethal_combat_freezes_the_same_tick_worker_sweep_and_gate_rebuild() {
+    let fixture = MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    seed_survival(&mut world, &mut map, &fixture);
+    world.insert_resource(MatchSession {
+        phase: MatchPhase::Playing,
+    });
+    world.insert_resource(WaveState {
+        elapsed: 0.99,
+        ..WaveState::default()
+    });
+    let lost_cell = {
+        let city = starting_city_area();
+        let rc = world
+            .resource::<BuildingIndex>()
+            .entity(RESEARCH_CENTER)
+            .unwrap();
+        let rc_footprint = *world.get::<Footprint>(rc).unwrap();
+        let (gate_id, gate_entity, gate_cell) = world
+            .resource::<BuildingIndex>()
+            .iter()
+            .find_map(|(id, entity)| {
+                let building = world.get::<Building>(*entity)?;
+                let footprint = world.get::<Footprint>(*entity)?;
+                let p = footprint.anchor;
+                let inside_city = p.x >= city.anchor.x
+                    && p.x < city.anchor.x + i32::from(city.width)
+                    && p.y >= city.anchor.y
+                    && p.y < city.anchor.y + i32::from(city.height);
+                (building.kind == BuildingKind::Gate && inside_city && p != rc_footprint.anchor)
+                    .then_some((*id, *entity, p))
+            })
+            .expect("survival ring provides a city Gate");
+        world.get_mut::<Health>(gate_entity).unwrap().current = 1;
+        let gate_attacker_cell =
+            free_perimeter_cell(&world, &map, *world.get::<Footprint>(gate_entity).unwrap());
+        let gate_attacker = spawn_unit(
+            &mut world,
+            UnitId(99),
+            TeamId(2),
+            map.cell_center(gate_attacker_cell),
+            UnitKind::Guard,
+            unit_spec(UnitKind::Guard).speed,
+        );
+        world.entity_mut(gate_attacker).insert(CombatOrder::Attack {
+            target: CombatTarget::Building(gate_id),
+            last_target_cell: None,
+        });
+        step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
+        gate_cell
+    };
+    assert_eq!(world.resource::<LostGates>().0, vec![lost_cell]);
+    world
+        .resource_mut::<TeamEconomy>()
+        .0
+        .get_mut(&TEAM)
+        .unwrap()
+        .stockpile
+        .scrap = 100;
+    let scrap_before = world.resource::<TeamEconomy>().0[&TEAM].stockpile.scrap;
+    let worker_entities: Vec<Entity> = world
+        .resource::<UnitIndex>()
+        .iter()
+        .filter_map(|(_, entity)| {
+            world
+                .get::<Unit>(*entity)
+                .is_some_and(|u| u.team == TEAM && u.kind == UnitKind::Worker)
+                .then_some(*entity)
+        })
+        .collect();
+    assert!(!worker_entities.is_empty());
+
+    let research_center = world
+        .resource::<BuildingIndex>()
+        .entity(RESEARCH_CENTER)
+        .unwrap();
+    world.get_mut::<Health>(research_center).unwrap().current = 10;
+    let raider_cell = free_perimeter_cell(
+        &world,
+        &map,
+        *world.get::<Footprint>(research_center).unwrap(),
+    );
+    let raider = spawn_unit(
+        &mut world,
+        UnitId(100),
+        TeamId(2),
+        map.cell_center(raider_cell),
+        UnitKind::Guard,
+        unit_spec(UnitKind::Guard).speed,
+    );
+    world.entity_mut(raider).insert(CombatOrder::Attack {
+        target: CombatTarget::Building(RESEARCH_CENTER),
+        last_target_cell: None,
+    });
+
+    // Crosses 1.0 s (0.99 + 0.05 = 1.04), so `step_waves_tick` returns sweep_due = true.
+    step_tick(&mut world, &mut map, SIM_STEP_SECONDS);
+
+    assert_eq!(
+        world.resource::<MatchSession>().phase,
+        MatchPhase::Result(MatchResult(TeamId(2)))
+    );
+    assert_eq!(
+        world.resource::<LostGates>().0,
+        vec![lost_cell],
+        "Defeat must leave the lost Gate mark untouched"
+    );
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TEAM].stockpile.scrap,
+        scrap_before,
+        "Defeat must spend no Scrap on a rebuild"
+    );
+    for worker in worker_entities {
+        assert_eq!(
+            world.get::<WorkerTask>(worker),
+            Some(&WorkerTask::Idle),
+            "Defeat must assign no idle worker during the sweep"
+        );
+    }
+    assert!(map.is_walkable(lost_cell), "lost cell must remain unbuilt");
 }
 
 /// Directly seeds a completed Team-1 building, blocking its footprint and

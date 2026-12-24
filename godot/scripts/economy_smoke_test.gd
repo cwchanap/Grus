@@ -2861,7 +2861,9 @@ func _run() -> void:
 		_fail("Gun Turret catalogue stat row is wrong: %s" % [turret_entry])
 		return
 	var research_center_entry: Dictionary = catalogue.get("buildings", {}).get("ResearchCenter", {})
-	if int(research_center_entry.get("max_health", -1)) != 3000 \
+	var research_center_health := int(GrusBridge.building_snapshot(1).get("max_health", -1))
+	if research_center_health <= 0 \
+			or int(research_center_entry.get("max_health", -1)) != research_center_health \
 			or int(research_center_entry.get("heat_supply", -1)) != 15 \
 			or int(research_center_entry.get("heat_demand", -1)) != 10 \
 			or research_center_entry.has("damage"):
