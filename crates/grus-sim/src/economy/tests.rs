@@ -2198,3 +2198,356 @@ fn source_return_wrapper_skips_the_cache_fill_flood() {
         "routing mutates nothing; the caller keeps its cleanup policy"
     );
 }
+
+// ---- Crowded deposits move on --------------------------------------------
+
+/// Occupies every immediate-perimeter cell of a 1x1 source with idle workers.
+fn fill_source_perimeter(world: &mut World, map: &GridMap, cell: GridPos, next_unit_id: &mut u32) {
+    for slot in Footprint::new(cell, 1, 1).perimeter_cells() {
+        if map.is_walkable(slot) {
+            spawn_worker(world, UnitId(*next_unit_id), map.cell_center(slot));
+            *next_unit_id += 1;
+        }
+    }
+}
+
+#[test]
+fn crowded_deposit_after_dropoff_and_displacement_moves_worker_to_nearest_open_same_kind() {
+    let mut world = World::new();
+    let mut map = GridMap::new(32, 32);
+    test_economy(&mut world);
+    let dropoff = BuildingId(1);
+    return_depot(&mut world, &mut map, dropoff, GridPos::new(10, 10));
+    let crowded_cell = GridPos::new(4, 10);
+    let crowded = ResourceId(1);
+    let near_open = ResourceId(2);
+    let far_open = ResourceId(3);
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        crowded,
+        ResourceKind::Food,
+        crowded_cell,
+        500,
+    );
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        near_open,
+        ResourceKind::Food,
+        GridPos::new(16, 10),
+        500,
+    );
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        far_open,
+        ResourceKind::Food,
+        GridPos::new(26, 10),
+        500,
+    );
+    let mut next_id = 10;
+    fill_source_perimeter(&mut world, &map, crowded_cell, &mut next_id);
+
+    // Case 1: deposit arrival when original live source is full.
+    let worker = spawn_worker(&mut world, UnitId(1), map.cell_center(GridPos::new(9, 10)));
+    world.entity_mut(worker).insert((
+        WorkerTask::ToDropoff {
+            source: crowded,
+            dropoff,
+            slot: GridPos::new(9, 10),
+        },
+        carrying(ResourceKind::Food, 10),
+    ));
+    let food_before = world.resource::<TeamEconomy>().0[&TeamId(1)].stockpile.food;
+    step_economy(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TeamId(1)].stockpile.food,
+        food_before + 10
+    );
+    match world.get::<WorkerTask>(worker) {
+        Some(WorkerTask::ToSource { source, .. }) => assert_eq!(*source, near_open),
+        other => panic!("expected move-on to nearest open deposit, got {other:?}"),
+    }
+    assert!(world.get_resource::<LastRouteReject>().is_none());
+
+    // Case 2: pushed off cell while gathering at a crowded source.
+    let displaced = spawn_worker(&mut world, UnitId(2), map.cell_center(GridPos::new(12, 12)));
+    world.entity_mut(displaced).insert((
+        WorkerTask::Gathering { source: crowded },
+        Carry::Empty,
+        GatherProgress(0.5),
+    ));
+    step_economy(&mut world, &mut map, SIM_STEP_SECONDS);
+    match world.get::<WorkerTask>(displaced) {
+        Some(WorkerTask::ToSource { source, .. }) => assert_eq!(*source, near_open),
+        other => panic!("expected displaced worker to move on, got {other:?}"),
+    }
+    assert!(world.get_resource::<LastRouteReject>().is_none());
+}
+
+#[test]
+fn two_builders_released_from_crowded_live_source_pick_distinct_next_slots() {
+    let mut world = World::new();
+    let mut map = GridMap::new(32, 32);
+    test_economy(&mut world);
+    let crowded_cell = GridPos::new(4, 10);
+    let crowded = ResourceId(1);
+    let alt = ResourceId(2);
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        crowded,
+        ResourceKind::Scrap,
+        crowded_cell,
+        500,
+    );
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        alt,
+        ResourceKind::Scrap,
+        GridPos::new(16, 10),
+        500,
+    );
+    let mut next_id = 10;
+    fill_source_perimeter(&mut world, &map, crowded_cell, &mut next_id);
+
+    let first = spawn_worker(&mut world, UnitId(1), map.cell_center(GridPos::new(10, 10)));
+    let second = spawn_worker(&mut world, UnitId(2), map.cell_center(GridPos::new(10, 11)));
+    let mut used = seed_assignment_reservations(&world, &map, TeamId(1), &[]);
+
+    assert!(return_worker_to_source(
+        &mut world, &map, first, crowded, &mut used
+    ));
+    assert!(return_worker_to_source(
+        &mut world, &map, second, crowded, &mut used
+    ));
+
+    let (source_a, slot_a) = match world.get::<WorkerTask>(first).unwrap() {
+        WorkerTask::ToSource { source, slot } => (*source, *slot),
+        other => panic!("expected ToSource for first, got {other:?}"),
+    };
+    let (source_b, slot_b) = match world.get::<WorkerTask>(second).unwrap() {
+        WorkerTask::ToSource { source, slot } => (*source, *slot),
+        other => panic!("expected ToSource for second, got {other:?}"),
+    };
+    assert_eq!(source_a, alt);
+    assert_eq!(source_b, alt);
+    assert_ne!(slot_a, slot_b, "shared batch reservations prevent overlap");
+}
+
+#[test]
+fn all_deposits_full_idles_silently_without_route_reject() {
+    let mut world = World::new();
+    let mut map = GridMap::new(32, 32);
+    test_economy(&mut world);
+    let dropoff = BuildingId(1);
+    return_depot(&mut world, &mut map, dropoff, GridPos::new(10, 10));
+    let cell_a = GridPos::new(4, 10);
+    let cell_b = GridPos::new(20, 10);
+    let src_a = ResourceId(1);
+    spawn_resource_source(&mut world, &mut map, src_a, ResourceKind::Coal, cell_a, 500);
+    spawn_resource_source(
+        &mut world,
+        &mut map,
+        ResourceId(2),
+        ResourceKind::Coal,
+        cell_b,
+        500,
+    );
+    let mut next_id = 10;
+    fill_source_perimeter(&mut world, &map, cell_a, &mut next_id);
+    fill_source_perimeter(&mut world, &map, cell_b, &mut next_id);
+
+    let worker = spawn_worker(&mut world, UnitId(1), map.cell_center(GridPos::new(9, 10)));
+    world.entity_mut(worker).insert((
+        WorkerTask::ToDropoff {
+            source: src_a,
+            dropoff,
+            slot: GridPos::new(9, 10),
+        },
+        carrying(ResourceKind::Coal, 10),
+    ));
+    step_economy(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    assert!(
+        world.get_resource::<LastRouteReject>().is_none(),
+        "all deposits full must idle silently"
+    );
+}
+
+#[test]
+fn last_load_from_depleted_deposit_distinguishes_full_vs_cut_off_second_deposit() {
+    // Subcase A: B is full -> load credited, idle silently, no LastRouteReject.
+    {
+        let mut world = World::new();
+        let mut map = GridMap::new(32, 32);
+        test_economy(&mut world);
+        let dropoff = BuildingId(1);
+        return_depot(&mut world, &mut map, dropoff, GridPos::new(10, 10));
+        let src_a = ResourceId(1);
+        let a_entity = spawn_resource_source(
+            &mut world,
+            &mut map,
+            src_a,
+            ResourceKind::Scrap,
+            GridPos::new(4, 10),
+            1,
+        );
+        deplete_source(&mut world, &mut map, a_entity);
+        let cell_b = GridPos::new(20, 10);
+        spawn_resource_source(
+            &mut world,
+            &mut map,
+            ResourceId(2),
+            ResourceKind::Scrap,
+            cell_b,
+            500,
+        );
+        let mut next_id = 10;
+        fill_source_perimeter(&mut world, &map, cell_b, &mut next_id);
+
+        let worker = spawn_worker(&mut world, UnitId(1), map.cell_center(GridPos::new(9, 10)));
+        world.entity_mut(worker).insert((
+            WorkerTask::ToDropoff {
+                source: src_a,
+                dropoff,
+                slot: GridPos::new(9, 10),
+            },
+            carrying(ResourceKind::Scrap, 7),
+        ));
+        let scrap_before = world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap;
+        step_economy(&mut world, &mut map, SIM_STEP_SECONDS);
+        assert_eq!(
+            world.resource::<TeamEconomy>().0[&TeamId(1)]
+                .stockpile
+                .scrap,
+            scrap_before + 7
+        );
+        assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+        assert!(
+            world.get_resource::<LastRouteReject>().is_none(),
+            "full second deposit after depletion must idle silently"
+        );
+    }
+
+    // Subcase B: B has free slots but is walled off -> load credited, LastRouteReject::Unreachable.
+    {
+        let mut world = World::new();
+        let mut map = GridMap::new(32, 32);
+        test_economy(&mut world);
+        let dropoff = BuildingId(1);
+        return_depot(&mut world, &mut map, dropoff, GridPos::new(10, 10));
+        let src_a = ResourceId(1);
+        let a_entity = spawn_resource_source(
+            &mut world,
+            &mut map,
+            src_a,
+            ResourceKind::Scrap,
+            GridPos::new(4, 10),
+            1,
+        );
+        deplete_source(&mut world, &mut map, a_entity);
+        let cell_b = GridPos::new(20, 10);
+        spawn_resource_source(
+            &mut world,
+            &mut map,
+            ResourceId(2),
+            ResourceKind::Scrap,
+            cell_b,
+            500,
+        );
+        // Wall off B at radius 2 so perimeter cells stay free/walkable but unreachable.
+        for x in 18..=22 {
+            map.set_blocked(GridPos::new(x, 8), true);
+            map.set_blocked(GridPos::new(x, 12), true);
+        }
+        for y in 8..=12 {
+            map.set_blocked(GridPos::new(18, y), true);
+            map.set_blocked(GridPos::new(22, y), true);
+        }
+
+        let worker = spawn_worker(&mut world, UnitId(1), map.cell_center(GridPos::new(9, 10)));
+        world.entity_mut(worker).insert((
+            WorkerTask::ToDropoff {
+                source: src_a,
+                dropoff,
+                slot: GridPos::new(9, 10),
+            },
+            carrying(ResourceKind::Scrap, 7),
+        ));
+        let scrap_before = world.resource::<TeamEconomy>().0[&TeamId(1)]
+            .stockpile
+            .scrap;
+        step_economy(&mut world, &mut map, SIM_STEP_SECONDS);
+        assert_eq!(
+            world.resource::<TeamEconomy>().0[&TeamId(1)]
+                .stockpile
+                .scrap,
+            scrap_before + 7
+        );
+        assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+        assert_eq!(
+            world.resource::<LastRouteReject>().0.get(&TeamId(1)),
+            Some(&RejectReason::Unreachable),
+            "cut-off second deposit after depletion must keep the warning"
+        );
+    }
+}
+
+#[test]
+fn cut_off_worker_without_full_alternative_still_reports_unreachable() {
+    let mut world = World::new();
+    let mut map = GridMap::new(32, 32);
+    test_economy(&mut world);
+    let dropoff = BuildingId(1);
+    return_depot(&mut world, &mut map, dropoff, GridPos::new(10, 10));
+    let src_a = ResourceId(1);
+    let cell_a = GridPos::new(20, 10);
+    spawn_resource_source(&mut world, &mut map, src_a, ResourceKind::Food, cell_a, 500);
+    for x in 18..=22 {
+        map.set_blocked(GridPos::new(x, 8), true);
+        map.set_blocked(GridPos::new(x, 12), true);
+    }
+    for y in 8..=12 {
+        map.set_blocked(GridPos::new(18, y), true);
+        map.set_blocked(GridPos::new(22, y), true);
+    }
+    let worker = spawn_worker(&mut world, UnitId(1), map.cell_center(GridPos::new(9, 10)));
+    world.entity_mut(worker).insert((
+        WorkerTask::ToDropoff {
+            source: src_a,
+            dropoff,
+            slot: GridPos::new(9, 10),
+        },
+        carrying(ResourceKind::Food, 5),
+    ));
+    step_economy(&mut world, &mut map, SIM_STEP_SECONDS);
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    assert_eq!(
+        world.resource::<LastRouteReject>().0.get(&TeamId(1)),
+        Some(&RejectReason::Unreachable)
+    );
+}
+
+#[test]
+fn direct_gather_on_full_deposit_still_refuses_crowded() {
+    let mut world = World::new();
+    let mut map = GridMap::new(32, 32);
+    test_economy(&mut world);
+    let cell = GridPos::new(10, 10);
+    let src = ResourceId(1);
+    spawn_resource_source(&mut world, &mut map, src, ResourceKind::Food, cell, 500);
+    let mut next_id = 10;
+    fill_source_perimeter(&mut world, &map, cell, &mut next_id);
+    let worker = spawn_worker(&mut world, UnitId(1), map.cell_center(GridPos::new(2, 2)));
+    let result = apply_gather(&mut world, &mut map, TeamId(1), vec![UnitId(1)], src);
+    assert_eq!(
+        result.rejected_units,
+        vec![(UnitId(1), RejectReason::Crowded)]
+    );
+    assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+}
