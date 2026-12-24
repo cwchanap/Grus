@@ -790,44 +790,14 @@ pub fn step_economy(world: &mut World, map: &mut GridMap, seconds: f32) {
             world
                 .entity_mut(entity)
                 .insert(WorkerTask::Gathering { source });
-        } else if !move_on_to_next_source(world, map, entity, source) {
+        } else if move_on_to_next_source(world, map, entity, source).is_err() {
             world.entity_mut(entity).insert(WorkerTask::Idle);
         }
     }
 
     for (entity, source) in dropoff_arrivals {
         deposit_carry(world, entity);
-        match route_back_to_source(world, map, entity, source) {
-            Ok((slot, route)) => {
-                world
-                    .entity_mut(entity)
-                    .insert(WorkerTask::ToSource { source, slot });
-                // Drop the deposit route before the conditional re-route: an
-                // empty replacement must not leave the old order walking.
-                world.entity_mut(entity).remove::<MoveOrder>();
-                if !route.is_empty() {
-                    world.entity_mut(entity).insert(MoveOrder {
-                        waypoints: route,
-                        next: 0,
-                        goal: slot,
-                        map_revision: map.revision(),
-                        last_failed_replan: None,
-                        confine: None,
-                    });
-                }
-            }
-            Err(reason) => {
-                // A source that ran dry sends the worker to the next one;
-                // any other impossible route is a full cleanup with typed
-                // feedback instead of idling raw and retrying every tick.
-                let source_gone = world
-                    .get_resource::<ResourceIndex>()
-                    .is_some_and(|index| index.entity(source).is_none());
-                if !(source_gone && move_on_to_next_source(world, map, entity, source)) {
-                    idle_worker_on_route_failure(world, entity, reason);
-                }
-            }
-        }
+        route_or_move_on_to_source(world, map, entity, source);
     }
 
     let mut gatherers: Vec<(Entity, ResourceId, Carry)> = Vec::new();
@@ -863,27 +833,7 @@ pub fn step_economy(world: &mut World, map: &mut GridMap, seconds: f32) {
         };
         if !adjacent(world) {
             world.entity_mut(entity).insert(GatherProgress::default());
-            match route_back_to_source(world, map, entity, source) {
-                Ok((slot, route)) => {
-                    world
-                        .entity_mut(entity)
-                        .insert(WorkerTask::ToSource { source, slot });
-                    world.entity_mut(entity).remove::<MoveOrder>();
-                    if !route.is_empty() {
-                        world.entity_mut(entity).insert(MoveOrder {
-                            waypoints: route,
-                            next: 0,
-                            goal: slot,
-                            map_revision: map.revision(),
-                            last_failed_replan: None,
-                            confine: None,
-                        });
-                    }
-                }
-                Err(reason) => {
-                    idle_worker_on_route_failure(world, entity, reason);
-                }
-            }
+            route_or_move_on_to_source(world, map, entity, source);
             continue;
         }
 
@@ -961,7 +911,7 @@ fn leave_gathering(
     world.entity_mut(worker).insert(GatherProgress::default());
     if carry.amount_or_zero() == 0 {
         world.entity_mut(worker).remove::<MoveOrder>();
-        if !move_on_to_next_source(world, map, worker, source) {
+        if move_on_to_next_source(world, map, worker, source).is_err() {
             world.entity_mut(worker).insert(WorkerTask::Idle);
         }
         return;
@@ -969,79 +919,123 @@ fn leave_gathering(
     reroute_dropoff_worker(world, map, worker, source);
 }
 
-/// A worker whose source ran dry walks on to the nearest explored source of
-/// the same kind that it can reach, instead of idling. Runs once per decision
-/// point (deposit after depletion, arrival at a vanished source, an
-/// empty-handed gatherer losing its source) — never per tick. Returns false,
-/// changing nothing, when the depleted kind is unknown or no other source
-/// qualifies; the caller then idles the worker as before.
+/// Routes a returning or displaced worker back to `source`, or moves it on to
+/// the nearest explored reachable deposit of the same kind with room. When
+/// nothing qualifies, a merely full deposit (its own or any explored
+/// alternative) idles silently without `LastRouteReject`; otherwise the
+/// existing route-failure warning is recorded.
+fn route_or_move_on_to_source(
+    world: &mut World,
+    map: &GridMap,
+    worker: Entity,
+    source: ResourceId,
+) {
+    match route_back_to_source(world, map, worker, source) {
+        Ok((slot, route)) => {
+            install_source_task(world, map, worker, source, slot, &route);
+        }
+        Err(primary_reason) => match move_on_to_next_source(world, map, worker, source) {
+            Ok(()) => {}
+            Err(fallback_reason) => {
+                if primary_reason == RejectReason::Crowded
+                    || fallback_reason == RejectReason::Crowded
+                {
+                    cancel_unit_activity(world, worker);
+                } else {
+                    idle_worker_on_route_failure(world, worker, primary_reason);
+                }
+            }
+        },
+    }
+}
+
+/// A worker whose source ran dry or cannot be re-entered walks on to the
+/// nearest explored source of the same kind with a free slot that it can
+/// reach, instead of idling. Runs once per decision point — never per tick.
+/// Returns `Err(Crowded)` when at least one eligible alternative was only
+/// full, or `Err(Unreachable)` otherwise.
 fn move_on_to_next_source(
     world: &mut World,
     map: &GridMap,
     worker: Entity,
-    depleted: ResourceId,
-) -> bool {
+    current: ResourceId,
+) -> Result<(), RejectReason> {
     let used = seed_used_excluding(world, map, worker);
-    let Some((source, slot, route)) = pick_next_source(world, map, worker, depleted, &used) else {
-        return false;
-    };
+    let (source, slot, route) = pick_next_source(world, map, worker, current, &used)?;
     install_source_task(world, map, worker, source, slot, &route);
-    true
+    Ok(())
 }
 
-/// Nearest explored source of the depleted source's kind that the worker can
+/// Nearest explored source (other than `current`) of `current`'s kind — read
+/// from either the live deposit or its depletion record — that the worker can
 /// reach, with a free immediate-perimeter slot under the supplied
-/// reservations. Exact distance ties break on `ResourceId`.
+/// reservations. Exact distance ties break on `ResourceId`. Reports
+/// `Err(Crowded)` when any eligible alternative was only full, and
+/// `Err(Unreachable)` otherwise.
 fn pick_next_source(
     world: &World,
     map: &GridMap,
     worker: Entity,
-    depleted: ResourceId,
+    current: ResourceId,
     used: &HashMap<GridPos, usize>,
-) -> Option<(ResourceId, GridPos, Vec<Vec2>)> {
-    let kind = world
-        .get_resource::<ResourceIndex>()?
-        .depleted_kind(depleted)?;
-    let team = world.get::<Unit>(worker).map(|unit| unit.team)?;
+) -> Result<(ResourceId, GridPos, Vec<Vec2>), RejectReason> {
+    let index = world
+        .get_resource::<ResourceIndex>()
+        .ok_or(RejectReason::Unreachable)?;
+    let kind = index
+        .entity(current)
+        .and_then(|entity| world.get::<ResourceSource>(entity))
+        .map(|source| source.kind)
+        .or_else(|| index.depleted_kind(current))
+        .ok_or(RejectReason::Unreachable)?;
+    let team = world
+        .get::<Unit>(worker)
+        .map(|unit| unit.team)
+        .ok_or(RejectReason::UnknownUnit)?;
     let position = world
         .get::<SimPosition>(worker)
-        .map(|state| state.current)?;
+        .map(|state| state.current)
+        .ok_or(RejectReason::UnknownUnit)?;
     let start = map.world_to_cell(position);
 
     let mut candidates: Vec<(f32, ResourceId, Footprint)> = Vec::new();
-    if let Some(index) = world.get_resource::<ResourceIndex>() {
-        for (id, entity) in index.iter() {
-            let (Some(source), Some(footprint)) = (
-                world.get::<ResourceSource>(*entity),
-                world.get::<Footprint>(*entity).copied(),
-            ) else {
-                continue;
-            };
-            if source.kind != kind || source.remaining == 0 || !explored_by(world, team, footprint)
-            {
-                continue;
-            }
-            let Some(&cell) = footprint.cells().first() else {
-                continue;
-            };
-            let distance = map.cell_center(cell).distance_squared(position);
-            candidates.push((distance, *id, footprint));
+    for (id, entity) in index.iter() {
+        if *id == current {
+            continue;
         }
+        let (Some(source), Some(footprint)) = (
+            world.get::<ResourceSource>(*entity),
+            world.get::<Footprint>(*entity).copied(),
+        ) else {
+            continue;
+        };
+        if source.kind != kind || source.remaining == 0 || !explored_by(world, team, footprint) {
+            continue;
+        }
+        let Some(&cell) = footprint.cells().first() else {
+            continue;
+        };
+        let distance = map.cell_center(cell).distance_squared(position);
+        candidates.push((distance, *id, footprint));
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
     let keys: HashSet<GridPos> = used.keys().copied().collect();
     let mut reachability = ReachabilityCache::default();
+    let mut saw_crowded = false;
     for (_, source, footprint) in candidates {
         let slots = approach_slots(map, footprint, &keys, footprint.perimeter_cells().len());
-        let Ok((slot, route)) =
-            pick_reachable_slot_memoized(map, team, start, &slots, &mut reachability)
-        else {
-            continue;
-        };
-        return Some((source, slot, route));
+        match pick_reachable_slot_memoized(map, team, start, &slots, &mut reachability) {
+            Ok((slot, route)) => return Ok((source, slot, route)),
+            Err(RejectReason::Crowded) => saw_crowded = true,
+            Err(_) => {}
+        }
     }
-    None
+    Err(if saw_crowded {
+        RejectReason::Crowded
+    } else {
+        RejectReason::Unreachable
+    })
 }
 
 /// Installs a `ToSource` task and its route, resetting partial gather
@@ -1165,8 +1159,13 @@ pub(crate) fn return_worker_to_source(
                 })
         } else {
             route_to_source(world, map, worker, source, used)
-                .ok()
                 .map(|(slot, route)| (WorkerTask::ToSource { source, slot }, slot, route))
+                .or_else(|_| {
+                    pick_next_source(world, map, worker, source, used).map(|(next, slot, route)| {
+                        (WorkerTask::ToSource { source: next, slot }, slot, route)
+                    })
+                })
+                .ok()
         }
     } else if depleted_kind.is_some() {
         if carrying {
@@ -1186,9 +1185,11 @@ pub(crate) fn return_worker_to_source(
                     )
                 })
         } else {
-            pick_next_source(world, map, worker, source, used).map(|(next, slot, route)| {
-                (WorkerTask::ToSource { source: next, slot }, slot, route)
-            })
+            pick_next_source(world, map, worker, source, used)
+                .ok()
+                .map(|(next, slot, route)| {
+                    (WorkerTask::ToSource { source: next, slot }, slot, route)
+                })
         }
     } else {
         // A source the index never knew has no remembered kind to fall back to.
