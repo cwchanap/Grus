@@ -4,14 +4,14 @@
 
 One draft PR, with one commit per section. Sections A to C are Rust only and need no assets. Section D and the Godot checks need `dvc pull` first.
 
-**Before section A:** read the owner's balance choice on the PR or the ticket. The plan assumes the recommended one, which is Research Center health 7,000 and research target 33,500. If the owner leaves Gate rebuilding out, skip section A.
+**Balance values:** the owner chose Research Center health 7,000 (now 3,000) and research target 33,500 (now 35,000) on 2026-12-24. The design has the reasons.
 
 ## A. Gates come back (`grus-sim`)
 
 - [ ] Record every destroyed Team 1 Gate as lost, finished or not.
 - [ ] Add the rebuild pass to the whole-second sweep, ahead of the construction step, through the existing placement path.
 - [ ] Mark rebuilt sites. Confine their builders to the city interior, and let the sweep call gatherers while a site has none. Gatherers keep their remembered deposit.
-- [ ] Set the two balance values and update the tests that pin them.
+- [ ] Set the two balance values in `catalog` and update the tests that pin them.
 - [ ] In `match_pacing`, include rebuild builders in the "never leaves the city" check, and follow Gates by cell instead of by ID.
 - [ ] Tests:
   - a lost Gate returns for 30 Scrap with idle workers, and with gatherers only;

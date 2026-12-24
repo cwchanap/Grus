@@ -76,7 +76,7 @@ The `North` strip moves to the top edge and takes the same 130 px depth as the o
 - **Tight places.** The picker looks for spaced cells within 12 cells of the target, then falls back to today's one-cell spacing. No order is refused because of spacing.
 - A single soldier still goes exactly where ordered when no other soldier rests nearby.
 
-## Balance: needs the owner's choice
+## Balance: two values change
 
 The ticket asks that the two slow balance test files keep their limits, and that the owner is asked if they fail. A throwaway version of parts 1 and 2 was run against them on 2026-12-24.
 
@@ -91,7 +91,7 @@ The ticket asks that the two slow balance test files keep their limits, and that
 - **Research Center health alone** is not enough. The research-focused player still loses with 9,000.
 - **Cause.** Not proven. Making the rebuild free and idle-only won the research test at 38:25, so the Scrap and the workers it uses are a likely part of it.
 
-**Recommended:** raise `ResearchCenter.max_health` from 3,000 to 7,000 and lower `RESEARCH_TARGET_POINTS` from 35,000 to 33,500. Every test limit stays as it is. The Flame Tower, Crystal Lance and stronger-wave thresholds are percentages, so they come about 4% earlier in points.
+**Decided by the owner on 2026-12-24:** raise `ResearchCenter.max_health` from 3,000 to 7,000 and lower `RESEARCH_TARGET_POINTS` from 35,000 to 33,500. Every test limit stays as it is. The Flame Tower, Crystal Lance and stronger-wave thresholds are percentages, so they come about 4% earlier in points.
 
 The scripted players train no soldiers, so part 5 does not affect these numbers.
 
