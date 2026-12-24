@@ -2295,6 +2295,41 @@ func _run() -> void:
 			return true,
 			15.0, "Guards never staged inside the North Gate"):
 		return
+	# GRUS-41: the three staged Guards rest apart, so clicking each body
+	# selects that Guard alone at the normal camera framing.
+	var click_march := Engine.time_scale
+	if not GrusBridge.set_sim_speed(1.0):
+		_fail("failed to slow the sim for staged Guard body clicks")
+		return
+	SmokeHelpers.push_mouse_click(get_tree(),
+		_minimap.call("cell_to_global", defender_prep), MOUSE_BUTTON_LEFT)
+	if not await SmokeHelpers.camera_settled(get_tree(), _main.camera):
+		_fail("minimap jump to staged Guards never settled")
+		return
+	for guard_id in guard_ids:
+		_main.set("selected_ids", [])
+		_main.set("selected_building_id", -1)
+		_main.set("selected_enemy_id", -1)
+		await get_tree().process_frame
+		var guard_view := _find_view("unit_views", "unit_id", int(guard_id))
+		if guard_view == null:
+			_fail("staged Guard %d view vanished before body click" % int(guard_id))
+			return
+		var body_point: Vector3 = guard_view.global_position + Vector3(0.0, 0.9, 0.0)
+		var body_screen: Vector2 = _main.camera.unproject_position(body_point)
+		if SmokeHelpers.default_view_clearance(_main.camera, _main.get_node("HUD"), body_point) < 0.0:
+			_fail("staged Guard %d body at %s is covered by HUD" % [int(guard_id), body_screen])
+			return
+		SmokeHelpers.push_mouse_click(get_tree(), body_screen, MOUSE_BUTTON_LEFT)
+		if not await _wait_until(func():
+				var sel: Array = _main.get("selected_ids")
+				return sel.size() == 1 and int(sel[0]) == int(guard_id),
+				5.0, "clicking staged Guard %d body did not select only that Guard (selected=%s)" % [
+					int(guard_id), str(_main.get("selected_ids"))]):
+			return
+	if not GrusBridge.set_sim_speed(click_march):
+		_fail("failed to restore the sim speed after staged Guard body clicks")
+		return
 
 	# Wait for the real 30-second warning, then use its fixture-authored North
 	# anchor to position a scout and the defenders. No entry coordinate is
@@ -2925,6 +2960,41 @@ func _run() -> void:
 	if not GrusBridge.attack_units(live_guard_ids, "unit", int((second_box["view"] as Node3D).get_meta("unit_id", -1))):
 		_fail("bridge rejected the post-observer Guard attack command")
 		return
+	# GRUS-41: spend Scrap below the 30-Scrap Gate rebuild price through
+	# normal placement (now that the scout reveal and Guard attack checks are
+	# complete) so the lost North Gate stays lost on the Defeat screen.
+	var spend_rc := _building_view(1)
+	if spend_rc == null:
+		_fail("Research Center view vanished before Scrap-spend placements")
+		return
+	for _attempt in range(20):
+		var snap: Dictionary = GrusBridge.economy_snapshot()
+		var scrap_now := int(snap.get("scrap", 0))
+		if scrap_now < 30:
+			break
+		var demand_now := int(snap.get("heat_demand", 0))
+		var supply_now := int(snap.get("heat_supply", 0))
+		var spend_kind := "Depot" if scrap_now >= 75 and demand_now + 1 <= supply_now else "Wall"
+		var spend_anchor := SmokeHelpers.ring_anchor(spend_kind, spend_rc)
+		if spend_anchor.x < 0:
+			_fail("no valid %s anchor to spend Scrap below Gate rebuild cost" % spend_kind)
+			return
+		var before_spend := SmokeHelpers.building_ids(get_tree())
+		if not GrusBridge.place_building(spend_kind, spend_anchor.x, spend_anchor.y):
+			_fail("could not place %s to spend Scrap below Gate rebuild cost" % spend_kind)
+			return
+		var spend_id := await SmokeHelpers.wait_new_building_id(get_tree(),
+			before_spend, spend_kind, spend_anchor, 1200, 20.0)
+		if spend_id < 0:
+			_fail("%s placed to spend Scrap never appeared" % spend_kind)
+			return
+	var econ_after_spend: Dictionary = GrusBridge.economy_snapshot()
+	if int(econ_after_spend.get("scrap", 999)) >= 30:
+		_fail("expected Scrap below 30 after spending placements, got %s" % [econ_after_spend])
+		return
+	if int(econ_after_spend.get("heat_demand", 999)) > int(econ_after_spend.get("heat_supply", 0)):
+		_fail("spending placements cooled the base unexpectedly: %s" % [econ_after_spend])
+		return
 
 	# Pause and Resume keep the open build tab.
 	await _click_control(_button("HUD/CityHud/BuildTray/DefenseTab"))
@@ -3178,10 +3248,23 @@ func _run() -> void:
 	if rc_view == null:
 		_fail("the Research Center view was removed during the armed-Result camera settle")
 		return
-	var ghost_anchor := SmokeHelpers.ring_anchor("Bunkhouse", rc_view,
-		_main.camera, _main.get_node("HUD"))
+	var ghost_anchor := Vector2i(-1, -1)
+	var rc_anchor_for_ghost := SmokeHelpers.footprint_anchor(rc_view)
+	for offset in range(3, 14):
+		for direction in [Vector2i.RIGHT, Vector2i.LEFT, Vector2i.DOWN, Vector2i.UP]:
+			var candidate: Vector2i = rc_anchor_for_ghost + (direction as Vector2i) * offset
+			var preview: Dictionary = GrusBridge.placement_preview("Bunkhouse", candidate.x, candidate.y)
+			if not bool(preview.get("valid", false)) \
+					and int(preview.get("reject_code", -1)) != REJECT_INSUFFICIENT_RESOURCES:
+				continue
+			var point := Vector3(candidate.x + 0.25, 0.0, candidate.y + 0.25)
+			if SmokeHelpers.default_view_clearance(_main.camera, _main.get_node("HUD"), point) >= 0.0:
+				ghost_anchor = candidate
+				break
+		if ghost_anchor.x >= 0:
+			break
 	if ghost_anchor.x < 0:
-		_fail("no valid visible Bunkhouse cell outside the HUD for the armed-Result probe")
+		_fail("no visible Bunkhouse cell outside the HUD for the armed-Result probe")
 		return
 	var ghost_hover := InputEventMouseMotion.new()
 	ghost_hover.position = _main.camera.unproject_position(

@@ -8,6 +8,12 @@ pub enum ResourceKind {
     Coal,
 }
 
+impl ResourceKind {
+    /// Every gatherable resource kind accepted at drop-off buildings.
+    pub const ALL: [ResourceKind; 3] =
+        [ResourceKind::Food, ResourceKind::Scrap, ResourceKind::Coal];
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum UnitKind {
     Worker,
@@ -86,6 +92,11 @@ impl BuildingKind {
         BuildingKind::FlameTower,
         BuildingKind::CrystalLance,
     ];
+}
+
+/// True for building kinds that receive gathered resource deposits on completion.
+pub const fn is_dropoff(kind: BuildingKind) -> bool {
+    matches!(kind, BuildingKind::Depot | BuildingKind::ResearchCenter)
 }
 
 /// One price in the four team currencies. `crystals` is stockpile-and-cost

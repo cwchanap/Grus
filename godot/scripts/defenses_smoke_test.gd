@@ -534,8 +534,107 @@ func _run() -> void:
 	if elapsed > 60.0:
 		_fail("defense journey exceeded its post-wave time budget: %.1fs" % elapsed)
 		return
+	# GRUS-41: clean post-restart leg proving a destroyed inner Gate rebuilds
+	# automatically without any player placement or resume order.
+	if not GrusBridge.restart_match():
+		_fail("restart_match rejected before inner Gate rebuild leg")
+		return
+	if not await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Start",
+			5.0, "session did not return to Start for inner Gate rebuild leg"):
+		return
+	if not GrusBridge.set_sim_speed(20.0):
+		_fail("could not accelerate inner Gate rebuild leg")
+		return
+	if not await SmokeHelpers.fixture_views_settled(get_tree(), 600, 20.0):
+		_fail("survival fixture did not settle for inner Gate rebuild leg")
+		return
+	if not GrusBridge.start_match():
+		_fail("start_match rejected for inner Gate rebuild leg")
+		return
+	if not await _wait_until(func(): return str(GrusBridge.session_snapshot().get("phase", "")) == "Playing",
+			5.0, "session did not enter Playing for inner Gate rebuild leg"):
+		return
+	var outer_north_gate := _north_gate_view()
+	if outer_north_gate == null:
+		_fail("North Gate view is missing for inner Gate rebuild leg")
+		return
+	var north_gate_anchor := SmokeHelpers.footprint_anchor(outer_north_gate)
+	var inner_gate_cell := Vector2i(north_gate_anchor.x, north_gate_anchor.y + 4)
+	var post_worker := _find_view("unit_views", "unit_id", 1)
+	if post_worker == null:
+		_fail("Worker 1 view is missing for inner Gate rebuild leg")
+		return
+	var post_scrap := _scrap_source_view(post_worker)
+	if post_scrap == null:
+		_fail("visible Scrap source is missing for inner Gate rebuild leg")
+		return
+	var post_scrap_id := int(post_scrap.get_meta("resource_id", -1))
+	if not GrusBridge.gather(PackedInt32Array([1, 2, 3, 4]), post_scrap_id):
+		_fail("could not assign all four workers to gather Scrap for inner Gate rebuild leg")
+		return
+	var before_inner := SmokeHelpers.building_ids(get_tree())
+	if not GrusBridge.place_building("Gate", inner_gate_cell.x, inner_gate_cell.y):
+		_fail("could not place inner Gate at %s for rebuild leg" % [inner_gate_cell])
+		return
+	var inner_gate_id := await SmokeHelpers.wait_new_building_id(get_tree(),
+		before_inner, "Gate", inner_gate_cell, 1200, 20.0)
+	if inner_gate_id < 0:
+		_fail("inner Gate view at %s never appeared" % [inner_gate_cell])
+		return
+	var turret_anchors := [
+		Vector2i(north_gate_anchor.x - 4, north_gate_anchor.y + 12),
+		Vector2i(north_gate_anchor.x - 1, north_gate_anchor.y + 12),
+		Vector2i(north_gate_anchor.x + 2, north_gate_anchor.y + 12),
+	]
+	var post_turret_ids: Array[int] = []
+	for t_index in turret_anchors.size():
+		if t_index == 2:
+			if not await _wait_until(func(): return int(GrusBridge.economy_snapshot().get("scrap", 0)) >= 100,
+					30.0, "workers did not gather 100 Scrap for the third flanking turret"):
+				return
+		var t_anchor: Vector2i = turret_anchors[t_index]
+		var before_turret := SmokeHelpers.building_ids(get_tree())
+		if not GrusBridge.place_building("GunTurret", t_anchor.x, t_anchor.y):
+			_fail("could not place flanking GunTurret %d at %s" % [t_index, t_anchor])
+			return
+		var t_id := await SmokeHelpers.wait_new_building_id(get_tree(),
+			before_turret, "GunTurret", t_anchor, 1200, 20.0)
+		if t_id < 0:
+			_fail("flanking GunTurret %d view at %s never appeared" % [t_index, t_anchor])
+			return
+		post_turret_ids.append(t_id)
+	if not await _wait_until(_building_complete.bind(inner_gate_id),
+			30.0, "inner Gate %d at %s never completed" % [inner_gate_id, inner_gate_cell]):
+		return
+	for t_id in post_turret_ids:
+		if not await _wait_until(_building_complete.bind(t_id),
+				30.0, "flanking GunTurret %d never completed" % t_id):
+			return
+	var idle_after_build: PackedInt32Array = GrusBridge.economy_snapshot().get("idle_worker_ids", PackedInt32Array())
+	if not idle_after_build.is_empty():
+		if not GrusBridge.gather(idle_after_build, post_scrap_id):
+			_fail("could not resume idle workers on Scrap before Wave 1")
+			return
+	if not await _wait_until(func(): return GrusBridge.building_snapshot(inner_gate_id).is_empty(),
+			45.0, "aliens never destroyed inner Gate %d at %s" % [inner_gate_id, inner_gate_cell]):
+		return
+	var rebuilt_box := {"id": -1}
+	if not await _wait_until(func():
+			for node in get_tree().get_nodes_in_group("building_views"):
+				var id := int(node.get_meta("building_id", -1))
+				if id != inner_gate_id and str(node.get_meta("building_kind", "")) == "Gate" \
+						and SmokeHelpers.footprint_anchor(node as Node3D) == inner_gate_cell:
+					rebuilt_box["id"] = id
+					return true
+			return false,
+			30.0, "destroyed inner Gate at %s did not start rebuilding without an order" % [inner_gate_cell]):
+		return
+	var rebuilt_gate_id := int(rebuilt_box["id"])
+	if not await _wait_until(_building_complete.bind(rebuilt_gate_id),
+			30.0, "rebuilt inner Gate %d at %s never completed" % [rebuilt_gate_id, inner_gate_cell]):
+		return
 	GrusBridge.set_sim_speed(1.0)
-	print("GRUS_DEFENSE_SMOKE_OK wall_ring=%d concurrent_gatherer=%d builder=%d gather_source=%d gate_human_traversal=true alien_ring_breach=true post_breach_structure_damage=true turret_crystal_kill=true turret_tracer_origin=building_view fog=hidden_distant_fallback=true defense_models=representation_aware setup_s=%.1f post_wave_s=%.1f" % [ring_cells.size(), gatherer_id, builder_id, scrap_source_id, float(first_launch_msec - journey_start_msec) / 1000.0, elapsed])
+	print("GRUS_DEFENSE_SMOKE_OK wall_ring=%d concurrent_gatherer=%d builder=%d gather_source=%d gate_human_traversal=true alien_ring_breach=true post_breach_structure_damage=true turret_crystal_kill=true turret_tracer_origin=building_view fog=hidden_distant_fallback=true defense_models=representation_aware inner_gate_rebuilt=%d setup_s=%.1f post_wave_s=%.1f" % [ring_cells.size(), gatherer_id, builder_id, scrap_source_id, rebuilt_gate_id, float(first_launch_msec - journey_start_msec) / 1000.0, elapsed])
 	var quit_controller = get_node("Main")
 	await quit_controller.request_quit()
 

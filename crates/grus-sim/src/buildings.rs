@@ -9,7 +9,7 @@ use bevy::prelude::{Component, Entity, Resource, World};
 
 use crate::catalog::{
     BuildingKind, Cost, MAX_BUILDERS_PER_SITE, REPAIR_HP_PER_BUILDER_SECOND, UnitKind,
-    building_spec, repair_hp_per_scrap, repairable,
+    building_spec, is_dropoff, repair_hp_per_scrap, repairable,
 };
 use crate::combat::{AttackCooldown, CombatOrder, Health, LostGates, with_destination};
 use crate::commands::{
@@ -1685,7 +1685,7 @@ pub(crate) fn worker_at_slot(position: &SimPosition, slot: GridPos) -> bool {
 }
 
 fn grant_completion(world: &mut World, entity: Entity, kind: BuildingKind, team: TeamId) {
-    if matches!(kind, BuildingKind::Depot | BuildingKind::ResearchCenter) {
+    if is_dropoff(kind) {
         world.entity_mut(entity).insert(Dropoff { team });
     }
     if building_spec(kind).combat.is_some() {

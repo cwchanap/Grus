@@ -751,3 +751,19 @@ fn very_deep_excavation_prices_saturate_instead_of_overflowing() {
         previous_scrap = cost.scrap;
     }
 }
+
+#[test]
+fn resource_kinds_and_dropoff_helper_match_catalogue() {
+    assert_eq!(
+        ResourceKind::ALL,
+        [ResourceKind::Food, ResourceKind::Scrap, ResourceKind::Coal]
+    );
+    for kind in BuildingKind::ALL {
+        let expected = matches!(kind, BuildingKind::Depot | BuildingKind::ResearchCenter);
+        assert_eq!(
+            is_dropoff(kind),
+            expected,
+            "unexpected is_dropoff for {kind:?}"
+        );
+    }
+}

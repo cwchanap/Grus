@@ -16,19 +16,20 @@ use grus_sim::catalog::{
 use grus_sim::{
     ANALYZE_COST, ANALYZE_RESEARCH_GAIN, BASE_GATHER_RATE, Building, BuildingId, BuildingIndex,
     BuildingKind, CARRY_LIMIT, Carry, CombatEvent, CombatEventTotal, CombatEvents, CombatTarget,
-    CommandResult, ConstructionState, EntryZone, Footprint, GridMap, GridPos, Health, HeatState,
-    LastRouteReject, LostGates, MAP_HEIGHT, MAP_WIDTH, MapFixture, MatchPhase, MatchSession,
-    MoveOrder, PlayerCommand, ProductionJob, ProductionKind, ProductionQueue,
-    RESEARCH_BASE_PER_SECOND, RESEARCH_TARGET_POINTS, RESEARCH_WAVE_BOOST_PERCENT, RESOURCES,
-    RUINS, RallyPoint, RejectReason, ResourceId, ResourceIndex, ResourceSource, SIM_STEP_SECONDS,
-    SimPosition, TeamEconomy, TeamId, Underground, Unit, UnitCommand, UnitCommandKind, UnitId,
-    UnitIndex, UnitKind, VisibilityMap, WAVE_INTERVAL_SECONDS, WAVE_PREPARATION_SECONDS, WaveState,
-    WorkerTask, active_phase, apply_player_command, benchmark_building_count, builder_counts,
-    clear_match_world, explore_area, explored_by, extend_with_benchmark_workload, gameplay_active,
-    idle_worker_ids, live_alien_ids, next_wave_roster, population_cap, population_used, produces,
-    refresh_visibility, research_points, research_rate, resolve_target, seed_skirmish,
-    seed_survival, set_paused, start_match, starting_city_area, step_tick, surface_efficiency,
-    survival_building_count, target_eligible, unlock_points, validate_placement, visible_to,
+    CommandResult, ConstructionState, EntryZone, FURNACE_COAL_PER_SECOND, Footprint, GridMap,
+    GridPos, Health, HeatState, LastRouteReject, LostGates, MAP_HEIGHT, MAP_WIDTH, MapFixture,
+    MatchPhase, MatchSession, MoveOrder, PlayerCommand, ProductionJob, ProductionKind,
+    ProductionQueue, RESEARCH_BASE_PER_SECOND, RESEARCH_TARGET_POINTS, RESEARCH_WAVE_BOOST_PERCENT,
+    RESOURCES, RUINS, RallyPoint, RejectReason, ResourceId, ResourceIndex, ResourceSource,
+    SIM_STEP_SECONDS, SimPosition, TeamEconomy, TeamId, Underground, Unit, UnitCommand,
+    UnitCommandKind, UnitId, UnitIndex, UnitKind, VisibilityMap, WAVE_INTERVAL_SECONDS,
+    WAVE_PREPARATION_SECONDS, WaveState, WorkerTask, active_phase, apply_player_command,
+    benchmark_building_count, builder_counts, clear_match_world, explore_area, explored_by,
+    extend_with_benchmark_workload, gameplay_active, idle_worker_ids, is_dropoff, live_alien_ids,
+    next_wave_roster, population_cap, population_used, produces, refresh_visibility,
+    research_points, research_rate, resolve_target, seed_skirmish, seed_survival, set_paused,
+    start_match, starting_city_area, step_tick, surface_efficiency, survival_building_count,
+    target_eligible, unlock_points, validate_placement, visible_to,
 };
 
 #[cfg(feature = "e2e")]
@@ -1252,6 +1253,16 @@ fn catalogue_snapshot_dict() -> VarDictionary {
         entry.set("max_health", i64::from(spec.max_health));
         entry.set("heat_supply", i64::from(spec.heat_supply));
         entry.set("heat_demand", i64::from(spec.heat_demand));
+        if kind == BuildingKind::CoalFurnace {
+            entry.set("coal_per_second", f64::from(FURNACE_COAL_PER_SECOND));
+        }
+        if is_dropoff(kind) {
+            let mut accepted: Array<GString> = Array::new();
+            for resource in ResourceKind::ALL {
+                accepted.push(&kind_name(resource));
+            }
+            entry.set("dropoff_resources", &accepted.to_variant());
+        }
         set_combat_fields(&mut entry, spec.combat);
         // The research-unlock threshold derives from the catalogue percent
         // through the sim's one `unlock_points` helper — no copied point

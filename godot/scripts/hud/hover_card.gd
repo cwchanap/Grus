@@ -6,6 +6,7 @@ extends Control
 const HudStyle := preload("res://scripts/hud/hud_style.gd")
 const HudHelpers := preload("res://scripts/hud_helpers.gd")
 const Facts := preload("res://scripts/hud/underground_facts.gd")
+const I18n := preload("res://scripts/i18n.gd")
 
 const ART := Rect2(-10, -14, 146, 166)
 ## A room's picture is a square icon that stays inside its panel.
@@ -13,12 +14,16 @@ const ROOM_ART := Rect2(2, 16, 124, 140)
 const COUNTER := Rect2(302, 52, 88, 96)
 const STAT_AT := Vector2(142, 52)
 const STAT_CELL := Vector2(74, 34)
+const DROPOFF_STAT_AT := Vector2(142, 54)
+const DROPOFF_STAT_STEP := 82.0
 
 var title := Label.new()
 ## The kind shown, "" while hidden.
 var kind := ""
 ## The numbers shown: {"health": "350", ...} in drawing order.
 var stats := {}
+## Accepted drop-off resource names for Depot/ResearchCenter cards.
+var dropoff_resources: Array[String] = []
 var counter := ""
 
 var _units: Dictionary = {}
@@ -47,7 +52,8 @@ func setup(catalogue: Dictionary) -> void:
 	_rooms = (catalogue.get("underground", {}) as Dictionary).get("rooms", {})
 	for stat in [["health", "status", "Health"], ["time", "status", "Time"],
 			["damage", "actions", "AttackMove"], ["range", "status", "Range"],
-			["heat", "resources", "Heat"], ["population", "status", "Population"],
+			["heat", "resources", "Heat"], ["coal_burn", "resources", "Coal"],
+			["gather", "actions", "Gather"], ["population", "status", "Population"],
 			["level", "underground", "Excavate"]]:
 		_icons[stat[0]] = HudStyle.icon(stat[1], stat[2])
 
@@ -60,6 +66,7 @@ func show_kind(shown: String) -> void:
 		_fill()
 
 func _fill() -> void:
+	dropoff_resources = []
 	var room := _rooms.has(kind)
 	var entry: Dictionary = _rooms[kind] if room else \
 			_units[kind] if _units.has(kind) else _buildings.get(kind, {})
@@ -80,6 +87,12 @@ func _fill() -> void:
 			stats["heat"] = "−%d" % int(entry["heat_demand"])
 		elif int(entry.get("heat_supply", 0)) > 0:
 			stats["heat"] = "+%d" % int(entry["heat_supply"])
+		if float(entry.get("coal_per_second", 0.0)) > 0.0:
+			var burn := str(snappedf(float(entry["coal_per_second"]), 0.001)).trim_suffix(".0")
+			stats["coal_burn"] = I18n.t("−%s/s") % burn
+		if entry.has("dropoff_resources"):
+			for resource in entry["dropoff_resources"]:
+				dropoff_resources.append(str(resource))
 		if int(entry.get("population", 0)) > 0:
 			stats["population"] = "+%d" % int(entry["population"])
 	counter = str(entry.get("counter_target", ""))
@@ -109,15 +122,41 @@ func _draw() -> void:
 			PackedFloat32Array(), true))
 	var room := _rooms.has(kind)
 	HudStyle.draw_art(item, _art, ROOM_ART if room else ART, true, 0.66 if room else 0.8, 5.0)
-	var index := 0
-	for stat: String in stats:
-		var at := STAT_AT + Vector2(index % 2, index / 2) * STAT_CELL
-		HudStyle.draw_art(item, _icons[stat], Rect2(at + Vector2(0, 1), Vector2(30, 32)), false,
-			0.0)
-		var value: String = stats[stat]
-		HudStyle.draw_text(item,
-			at + Vector2(37.0 + HudStyle.text_width(value, 22) * 0.5, 17), value, 22)
-		index += 1
+	if not dropoff_resources.is_empty():
+		var col := 0
+		for stat: String in stats:
+			var at := DROPOFF_STAT_AT + Vector2(col * DROPOFF_STAT_STEP, 0.0)
+			HudStyle.draw_art(item, _icons[stat], Rect2(at + Vector2(0, 1), Vector2(30, 32)),
+				false, 0.0)
+			var value: String = stats[stat]
+			HudStyle.draw_text(item,
+				at + Vector2(34.0 + HudStyle.text_width(value, 22) * 0.5, 17), value, 22)
+			col += 1
+		HudStyle.draw_art(item, _icons["gather"], Rect2(142, 102, 34, 34), false, 0.0)
+		var shift := Vector2(182, 109)
+		var shape := PackedVector2Array([
+			Vector2(2, 6) + shift, Vector2(11, 6) + shift, Vector2(11, 1) + shift,
+			Vector2(20, 10) + shift, Vector2(11, 19) + shift, Vector2(11, 14) + shift,
+			Vector2(2, 14) + shift,
+		])
+		draw_colored_polygon(shape, HudStyle.TEXT)
+		shape.append(shape[0])
+		draw_polyline(shape, Color("0a1016"), 1.5, true)
+		for i in dropoff_resources.size():
+			HudStyle.draw_art(item, Facts.output_icon(dropoff_resources[i]),
+				Rect2(210 + i * 40, 102, 34, 34), false, 0.0)
+	else:
+		var index := 0
+		for stat: String in stats:
+			var at := STAT_AT + Vector2(index % 2, index / 2) * STAT_CELL
+			if stat == "coal_burn" and index % 2 == 1:
+				at.x += 8.0
+			HudStyle.draw_art(item, _icons[stat], Rect2(at + Vector2(0, 1), Vector2(30, 32)), false,
+				0.0)
+			var value: String = stats[stat]
+			HudStyle.draw_text(item,
+				at + Vector2(37.0 + HudStyle.text_width(value, 22) * 0.5, 17), value, 22)
+			index += 1
 	if _counter_art == null:
 		return
 	_counter_box.draw(item, COUNTER)

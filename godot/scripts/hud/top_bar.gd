@@ -166,9 +166,22 @@ func _make_heat_tip() -> Control:
 	flow.name = "Flow"
 	flow.text = "%d / %d" % [_heat_supply, _heat_demand]
 	column.add_child(flow)
-	var tool_icon := IconView.new(HudHelpers.icon_for_kind("actions", "Gather"))
-	tool_icon.custom_minimum_size = Vector2(48, 56)
-	row.add_child(tool_icon)
+	var surface_icons := HBoxContainer.new()
+	surface_icons.name = "SurfaceIcons"
+	surface_icons.add_theme_constant_override("separation", 6)
+	surface_icons.alignment = BoxContainer.ALIGNMENT_CENTER
+	surface_icons.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	for entry in [
+		["BarracksIcon", HudStyle.kind_art("Barracks")],
+		["GunTurretIcon", HudStyle.kind_art("GunTurret")],
+		["ResearchIcon", HudHelpers.icon_for_kind("status", "research_progress")],
+	]:
+		var icon := IconView.new(entry[1])
+		icon.name = entry[0]
+		icon.custom_minimum_size = Vector2(38, 44)
+		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		surface_icons.add_child(icon)
+	row.add_child(surface_icons)
 	var rate := Gauge.line(30)
 	rate.name = "Surface"
 	rate.text = "%d%%" % _surface_percent()

@@ -153,6 +153,18 @@ func _walk_city() -> void:
 	await _wait(0.3)
 	await _screen("refused_resources", toast)
 	await _hover_screen("city_card", tray.get_node("BunkhouseButton"), hover_card)
+	await _hover_screen("coal_furnace_card", tray.get_node("CoalFurnaceButton"), hover_card)
+	await _hover_screen("depot_card", tray.get_node("DepotButton"), hover_card)
+	var furnace := _hud.get_node("TopBar/Furnace") as Control
+	await _move(furnace.get_global_rect().get_center())
+	await _wait(0.9)
+	var heat_tip := (furnace.get("make_tip") as Callable).call() as Control
+	_hud.add_child(heat_tip)
+	await _wait(0.1)
+	_check(heat_tip, "heat_tip", false)
+	await _shot("heat_tip")
+	heat_tip.queue_free()
+	await _move(Vector2(640, 300))
 
 	await _click(tray.get_node("BunkhouseButton"))
 	var center := SmokeHelpers.research_center()
