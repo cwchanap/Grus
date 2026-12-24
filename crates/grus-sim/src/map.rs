@@ -214,6 +214,10 @@ impl GridMap {
         self.in_bounds(pos) && !self.blocked.contains(&pos)
     }
 
+    pub fn is_gate(&self, pos: GridPos) -> bool {
+        self.gates.contains(&pos)
+    }
+
     pub fn is_traversable_for(&self, team: TeamId, pos: GridPos) -> bool {
         self.is_walkable(pos) || (team == TeamId(1) && self.gates.contains(&pos))
     }
