@@ -154,13 +154,44 @@ func _furnace_card_error(entry: Dictionary) -> String:
 	await get_tree().process_frame
 	var hover := get_node("Main/HUD/CityHud/HoverCard") as Control
 	var stats: Dictionary = hover.get("stats")
+	var stat_keys := stats.keys()
+	var heat_index := stat_keys.find("heat")
+	var burn_value := "−%s/s" % str(snappedf(float(entry.get("coal_per_second", 0.0)), 0.001)).trim_suffix(".0")
 	if not hover.is_visible_in_tree() or str(hover.get("kind")) != "CoalFurnace" \
 			or (hover.get("title") as Label).text != "Coal Furnace" \
 			or stats.get("health") != str(int(entry.get("max_health", 0))) \
 			or stats.get("time") != str(int(entry.get("seconds", 0))) \
-			or stats.get("heat") != "+%d" % int(entry.get("heat_supply", 0)):
+			or stats.get("heat") != "+%d" % int(entry.get("heat_supply", 0)) \
+			or stats.get("coal_burn") != burn_value \
+			or heat_index < 0 or heat_index + 1 >= stat_keys.size() \
+			or str(stat_keys[heat_index + 1]) != "coal_burn":
 		return "hover card does not show the catalogue Coal Furnace: kind=%s stats=%s" % [
 			hover.get("kind"), stats]
+	_mouse_motion(get_viewport().get_visible_rect().get_center())
+	return ""
+
+## Hovering the Depot card shows health, time, heat and the accepted drop-off
+## resources from the catalogue.
+func _depot_card_error(entry: Dictionary) -> String:
+	var card := _card("Depot")
+	_mouse_motion(card.get_global_rect().get_center())
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var hover := get_node("Main/HUD/CityHud/HoverCard") as Control
+	var stats: Dictionary = hover.get("stats")
+	var dropoff: Array = hover.get("dropoff_resources")
+	var expected: Array = entry.get("dropoff_resources", [])
+	var expected_strings: Array[String] = []
+	for item in expected:
+		expected_strings.append(str(item))
+	if not hover.is_visible_in_tree() or str(hover.get("kind")) != "Depot" \
+			or (hover.get("title") as Label).text != "Depot" \
+			or stats.get("health") != str(int(entry.get("max_health", 0))) \
+			or stats.get("time") != str(int(entry.get("seconds", 0))) \
+			or stats.get("heat") != "−%d" % int(entry.get("heat_demand", 0)) \
+			or dropoff != expected_strings:
+		return "hover card does not show the catalogue Depot: kind=%s stats=%s dropoff=%s expected=%s" % [
+			hover.get("kind"), stats, dropoff, expected_strings]
 	_mouse_motion(get_viewport().get_visible_rect().get_center())
 	return ""
 
@@ -777,8 +808,24 @@ func _heat_stage_ok(supply: int, demand: int, efficiency: float) -> bool:
 	var tip := (furnace.get("make_tip") as Callable).call() as Control
 	var flow := (tip.find_child("Flow", true, false) as Label).text
 	var rate := (tip.find_child("Surface", true, false) as Label).text
+	var surface_icons := tip.find_child("SurfaceIcons", true, false) as HBoxContainer
+	var expected_arts := [
+		HudStyle.kind_art("Barracks"),
+		HudStyle.kind_art("GunTurret"),
+		HudHelpers.icon_for_kind("status", "research_progress"),
+	]
+	var icons_ok := surface_icons != null and surface_icons.get_child_count() == 3
+	if icons_ok:
+		for i in 3:
+			var child := surface_icons.get_child(i)
+			if child.get("art") != expected_arts[i]:
+				icons_ok = false
+	var gather_tex := HudHelpers.icon_for_kind("actions", "Gather")
+	for node in tip.find_children("*", "Control", true, false):
+		if node.get("art") == gather_tex:
+			icons_ok = false
 	tip.free()
-	return flow == "%d / %d" % [supply, demand] and rate == "%d%%" % percent
+	return icons_ok and flow == "%d / %d" % [supply, demand] and rate == "%d%%" % percent
 
 ## Cold reads off the live representation (HPA-697/HPA-1108): every painted
 ## Sprite3D kind — Wall and Gate included — carries the script's shared icy
@@ -2872,11 +2919,28 @@ func _run() -> void:
 	# HPA-181: the Coal Furnace build button exists and reads its footprint
 	# and cost/build time from this same catalogue snapshot — no Godot
 	# balance literals.
-	var furnace_entry: Dictionary = catalogue.get("buildings", {}).get("CoalFurnace", {})
+	var buildings_catalogue: Dictionary = catalogue.get("buildings", {})
+	var furnace_entry: Dictionary = buildings_catalogue.get("CoalFurnace", {})
 	if int(furnace_entry.get("scrap", -1)) != 80 or int(furnace_entry.get("seconds", -1)) != 20 \
-			or int(furnace_entry.get("width", -1)) != 2 or int(furnace_entry.get("height", -1)) != 2:
-		_fail("catalogue snapshot is missing the 2x2 / 80-Scrap / 20 s Coal Furnace: %s" % [furnace_entry])
+			or int(furnace_entry.get("width", -1)) != 2 or int(furnace_entry.get("height", -1)) != 2 \
+			or absf(float(furnace_entry.get("coal_per_second", -1.0)) - 0.5) > 0.0001:
+		_fail("catalogue snapshot is missing the 2x2 / 80-Scrap / 20 s / 0.5 coal/s Coal Furnace: %s" % [furnace_entry])
 		return
+	var depot_entry: Dictionary = buildings_catalogue.get("Depot", {})
+	var expected_dropoff := ["Food", "Scrap", "Coal"]
+	if Array(depot_entry.get("dropoff_resources", [])) != expected_dropoff \
+			or Array(research_center_entry.get("dropoff_resources", [])) != expected_dropoff:
+		_fail("catalogue snapshot dropoff_resources mismatch: Depot=%s RC=%s" % [
+			depot_entry.get("dropoff_resources", []), research_center_entry.get("dropoff_resources", [])])
+		return
+	for kind_name: String in buildings_catalogue:
+		var row: Dictionary = buildings_catalogue[kind_name]
+		if kind_name != "CoalFurnace" and row.has("coal_per_second"):
+			_fail("non-furnace building %s unexpectedly exposes coal_per_second" % kind_name)
+			return
+		if kind_name != "Depot" and kind_name != "ResearchCenter" and row.has("dropoff_resources"):
+			_fail("non-dropoff building %s unexpectedly exposes dropoff_resources" % kind_name)
+			return
 	if catalogue.has("age_up"):
 		_fail("catalogue still advertises the deleted Age-up job")
 		return
@@ -2956,6 +3020,10 @@ func _run() -> void:
 	var furnace_error: String = await _furnace_card_error(furnace_entry)
 	if not furnace_error.is_empty():
 		_fail(furnace_error)
+		return
+	var depot_error: String = await _depot_card_error(depot_entry)
+	if not depot_error.is_empty():
+		_fail(depot_error)
 		return
 	# The premise legs below sample two physics frames apart: at 20x a slow
 	# windowed renderer stretches that into several simulated seconds, wide

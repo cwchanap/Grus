@@ -30,7 +30,7 @@ pub use catalog::{
     ROOM_SLOTS_PER_LEVEL, ResourceKind, RoomKind, RoomSpec, UnitKind, UnitSpec, WAVE_BUDGET_BASE,
     WAVE_BUDGET_PER_WAVE, WAVE_BUDGET_QUADRATIC_TENTHS, WAVE_INTERVAL_SECONDS,
     WAVE_PREPARATION_SECONDS, WAVE_THREE_ZONE_START, WAVE_TWO_ZONE_START, WAVE_WARNING_SECONDS,
-    excavation_cost_and_seconds, resource_amount, room_spec,
+    excavation_cost_and_seconds, is_dropoff, resource_amount, room_spec,
 };
 pub use combat::{
     AttackCooldown, CombatEvent, CombatEventTotal, CombatEvents, CombatOrder, CombatTarget, Health,

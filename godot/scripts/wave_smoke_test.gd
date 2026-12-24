@@ -167,6 +167,28 @@ func _run() -> void:
 	if _incoming_glow.mouse_filter != Control.MOUSE_FILTER_IGNORE:
 		_stage5_fail("incoming edge glow is interactive instead of mouse IGNORE")
 		return
+	var glow_specs := {
+		"North": [0.0, 0.0, 0.0, 130.0, true],
+		"South": [1.0, 1.0, -130.0, 0.0, true],
+		"West": [0.0, 0.0, 0.0, 130.0, false],
+		"East": [1.0, 1.0, -130.0, 0.0, false],
+	}
+	for edge_name: String in glow_specs:
+		var edge := _incoming_glow.get_node_or_null(edge_name) as Control
+		var spec: Array = glow_specs[edge_name]
+		if edge == null:
+			_stage5_fail("incoming glow edge %s is missing" % edge_name)
+			return
+		var vertical: bool = spec[4]
+		var a0: float = edge.anchor_top if vertical else edge.anchor_left
+		var a1: float = edge.anchor_bottom if vertical else edge.anchor_right
+		var o0: float = edge.offset_top if vertical else edge.offset_left
+		var o1: float = edge.offset_bottom if vertical else edge.offset_right
+		if not is_equal_approx(a0, spec[0]) or not is_equal_approx(a1, spec[1]) \
+				or not is_equal_approx(o0, spec[2]) or not is_equal_approx(o1, spec[3]):
+			_stage5_fail("incoming glow %s does not touch its edge at 130 px depth: anchors=(%.1f,%.1f) offsets=(%.1f,%.1f)" % [
+				edge_name, a0, a1, o0, o1])
+			return
 	# The medal must render a live bridge read, not an empty scene state.
 	for _frame in 8:
 		if _wave.medal.badge_text == str(int(GrusBridge.wave_snapshot().get("next_wave", -1))):
