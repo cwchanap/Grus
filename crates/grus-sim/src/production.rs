@@ -13,7 +13,9 @@ use crate::buildings::{
 use crate::catalog::{
     BuildingKind, Cost, MAX_POPULATION, UnitKind, building_spec, room_spec, unit_spec,
 };
-use crate::commands::{CommandResult, RejectReason, UnitIndex, assign_move_toward, spawn_unit};
+use crate::commands::{
+    CommandResult, RejectReason, UnitIndex, assign_rally_move_toward, spawn_unit,
+};
 use crate::economy::{Carry, GatherProgress, WorkerTask, try_spend};
 use crate::heat::surface_efficiency;
 use crate::ids::{BuildingId, IdAllocator, TeamId};
@@ -382,7 +384,7 @@ fn spawn_trained_unit(
     // reservation seeding), so a rallied unit cannot claim an already-reserved
     // goal. A failed route leaves the unit spawned and idle.
     if let Some(rally) = world.get::<RallyPoint>(entity).copied() {
-        assign_move_toward(world, map, spawned, slot, rally.0);
+        assign_rally_move_toward(world, map, spawned, slot, rally.0);
     }
 }
 

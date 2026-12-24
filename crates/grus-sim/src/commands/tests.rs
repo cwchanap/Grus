@@ -1,7 +1,7 @@
 use bevy::prelude::World;
 
 use super::*;
-use crate::combat::CombatOrder;
+use crate::combat::{CombatOrder, CombatTarget};
 use crate::economy::WorkerTask;
 use crate::movement::{SIM_STEP_SECONDS, step_movement};
 use crate::visibility::{VisibilityMap, refresh_visibility};
@@ -1326,5 +1326,589 @@ fn attack_move_accepts_a_candidate_on_the_unit_cell_without_a_flood() {
     assert!(
         nodes < 800,
         "own-cell accept must not pay a component flood: {nodes} nodes"
+    );
+}
+
+// ---- GRUS-41: Soldiers rest apart ----------------------------------------
+
+fn rest_cell(world: &World, map: &GridMap, entity: Entity) -> GridPos {
+    world
+        .get::<MoveOrder>(entity)
+        .map(|order| order.goal)
+        .unwrap_or_else(|| {
+            let pos = world.get::<SimPosition>(entity).expect("unit position");
+            map.world_to_cell(pos.current)
+        })
+}
+
+fn chebyshev(a: GridPos, b: GridPos) -> u32 {
+    a.x.abs_diff(b.x).max(a.y.abs_diff(b.y))
+}
+
+fn assert_all_spaced_two_cells(cells: &[GridPos], label: &str) {
+    for i in 0..cells.len() {
+        for j in (i + 1)..cells.len() {
+            assert!(
+                chebyshev(cells[i], cells[j]) >= 2,
+                "{label}: soldiers {i} ({:?}) and {j} ({:?}) are closer than 2 cells",
+                cells[i],
+                cells[j]
+            );
+        }
+    }
+}
+
+#[test]
+fn thirty_soldiers_rest_two_cells_apart_after_move_and_attack_move() {
+    // 30 Guards on Move.
+    {
+        let mut world = World::new();
+        let mut map = GridMap::new(64, 64);
+        let mut ids = Vec::new();
+        let mut entities = Vec::new();
+        for i in 0..30_u32 {
+            let id = UnitId(i + 1);
+            let cell = GridPos::new(5 + (i as i32 % 10), 5 + (i as i32 / 10));
+            entities.push(spawn_unit(
+                &mut world,
+                id,
+                TeamId(1),
+                map.cell_center(cell),
+                UnitKind::Guard,
+                6.0,
+            ));
+            ids.push(id);
+        }
+        let target = map.cell_center(GridPos::new(32, 32));
+        let outcome =
+            apply_player_command(&mut world, &mut map, move_command(TeamId(1), ids, target));
+        assert_eq!(outcome.accepted_units.len(), 30);
+        assert!(outcome.rejected_units.is_empty());
+        let cells: Vec<GridPos> = entities
+            .iter()
+            .map(|e| rest_cell(&world, &map, *e))
+            .collect();
+        assert_all_spaced_two_cells(&cells, "Move 30 Guards");
+    }
+
+    // 30 Riflemen on AttackMove.
+    {
+        let mut world = World::new();
+        let mut map = GridMap::new(64, 64);
+        let mut ids = Vec::new();
+        let mut entities = Vec::new();
+        for i in 0..30_u32 {
+            let id = UnitId(i + 1);
+            let cell = GridPos::new(5 + (i as i32 % 10), 5 + (i as i32 / 10));
+            entities.push(spawn_unit(
+                &mut world,
+                id,
+                TeamId(1),
+                map.cell_center(cell),
+                UnitKind::Rifleman,
+                6.0,
+            ));
+            ids.push(id);
+        }
+        let target = map.cell_center(GridPos::new(32, 32));
+        let outcome = apply_player_command(
+            &mut world,
+            &mut map,
+            PlayerCommand::Units(UnitCommand {
+                issuer: TeamId(1),
+                units: ids,
+                kind: UnitCommandKind::AttackMove { target },
+            }),
+        );
+        assert_eq!(outcome.accepted_units.len(), 30);
+        assert!(outcome.rejected_units.is_empty());
+        let cells: Vec<GridPos> = entities
+            .iter()
+            .map(|e| rest_cell(&world, &map, *e))
+            .collect();
+        assert_all_spaced_two_cells(&cells, "AttackMove 30 Riflemen");
+    }
+}
+
+#[test]
+fn two_separate_soldier_orders_to_neighbouring_cells_stay_spaced() {
+    let mut world = World::new();
+    let mut map = GridMap::new(32, 32);
+    let a = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        map.cell_center(GridPos::new(2, 2)),
+        UnitKind::Guard,
+        6.0,
+    );
+    let b = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(1),
+        map.cell_center(GridPos::new(2, 4)),
+        UnitKind::Rifleman,
+        6.0,
+    );
+    let t1 = map.cell_center(GridPos::new(15, 15));
+    let t2 = map.cell_center(GridPos::new(16, 15));
+    assert_eq!(
+        apply_player_command(
+            &mut world,
+            &mut map,
+            move_command(TeamId(1), vec![UnitId(1)], t1),
+        )
+        .accepted_units,
+        vec![UnitId(1)]
+    );
+    assert_eq!(
+        apply_player_command(
+            &mut world,
+            &mut map,
+            move_command(TeamId(1), vec![UnitId(2)], t2),
+        )
+        .accepted_units,
+        vec![UnitId(2)]
+    );
+    let cell_a = rest_cell(&world, &map, a);
+    let cell_b = rest_cell(&world, &map, b);
+    assert!(
+        chebyshev(cell_a, cell_b) >= 2,
+        "separate neighbouring orders must rest >= 2 apart: {cell_a:?} vs {cell_b:?}"
+    );
+}
+
+#[test]
+fn soldier_group_sent_just_inside_gate_stays_inside_wall() {
+    let fixture = crate::fixture::MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    crate::fixture::seed_survival(&mut world, &mut map, &fixture);
+    let interior = starting_wall_interior();
+    let north_gate = crate::fixture::starting_wall_gates()[0];
+    let target = GridPos::new(north_gate.x, north_gate.y + 1);
+    assert!(interior.contains(target));
+
+    let mut ids = Vec::new();
+    let mut entities = Vec::new();
+    for i in 0..16_u32 {
+        let id = UnitId(100 + i);
+        let cell = GridPos::new(
+            north_gate.x - 4 + (i as i32 % 8),
+            north_gate.y + 12 + (i as i32 / 8),
+        );
+        entities.push(spawn_unit(
+            &mut world,
+            id,
+            TeamId(1),
+            map.cell_center(cell),
+            UnitKind::Guard,
+            6.0,
+        ));
+        ids.push(id);
+    }
+    let target_pos = map.cell_center(target);
+    let outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        move_command(TeamId(1), ids, target_pos),
+    );
+    assert_eq!(outcome.accepted_units.len(), 16);
+    for entity in entities {
+        let goal = rest_cell(&world, &map, entity);
+        assert!(
+            interior.contains(goal),
+            "soldier ordered just inside Gate spilled outside interior: {goal:?}"
+        );
+    }
+}
+
+#[test]
+fn soldiers_starting_away_from_gate_accept_gate_target_and_arrive_inside() {
+    let fixture = crate::fixture::MapFixture::battlefield();
+    let north_gate = crate::fixture::starting_wall_gates()[0];
+    let city = starting_city_area();
+
+    for use_attack_move in [false, true] {
+        let mut map = fixture.map.clone();
+        let mut world = World::new();
+        crate::fixture::seed_survival(&mut world, &mut map, &fixture);
+        assert!(map.is_gate(north_gate));
+
+        let mut ids = Vec::new();
+        let mut entities = Vec::new();
+        for i in 0..6_u32 {
+            let id = UnitId(200 + i);
+            let cell = GridPos::new(
+                north_gate.x - 2 + (i as i32 % 3),
+                north_gate.y + 15 + (i as i32 / 3),
+            );
+            entities.push(spawn_unit(
+                &mut world,
+                id,
+                TeamId(1),
+                map.cell_center(cell),
+                UnitKind::Guard,
+                6.0,
+            ));
+            ids.push(id);
+        }
+        let cmd = if use_attack_move {
+            PlayerCommand::Units(UnitCommand {
+                issuer: TeamId(1),
+                units: ids.clone(),
+                kind: UnitCommandKind::AttackMove {
+                    target: map.cell_center(north_gate),
+                },
+            })
+        } else {
+            move_command(TeamId(1), ids.clone(), map.cell_center(north_gate))
+        };
+        let outcome = apply_player_command(&mut world, &mut map, cmd);
+        assert_eq!(outcome.accepted_units.len(), 6);
+        assert!(outcome.rejected_units.is_empty());
+
+        for entity in &entities {
+            let goal = rest_cell(&world, &map, *entity);
+            assert_ne!(
+                goal, north_gate,
+                "soldier must never stop inside Gate opening"
+            );
+            assert!(
+                city.contains(goal),
+                "soldier ordered onto outer Gate must rest on ring or inside: {goal:?}"
+            );
+            assert!(map.is_walkable(goal));
+        }
+
+        // Advance movement until all soldiers arrive.
+        for _ in 0..400 {
+            step_movement(&mut world, &map, SIM_STEP_SECONDS);
+        }
+        for entity in &entities {
+            let cell = map.world_to_cell(world.get::<SimPosition>(*entity).unwrap().current);
+            assert_ne!(cell, north_gate);
+            assert!(city.contains(cell), "arrived cell {cell:?} left the city");
+        }
+    }
+}
+
+#[test]
+fn wall_refused_for_soldiers_and_gate_refused_for_workers() {
+    let fixture = crate::fixture::MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    crate::fixture::seed_survival(&mut world, &mut map, &fixture);
+    let north_gate = crate::fixture::starting_wall_gates()[0];
+    let wall_cell = GridPos::new(north_gate.x + 1, north_gate.y);
+    assert!(!map.is_walkable(wall_cell) && !map.is_gate(wall_cell));
+
+    spawn_unit(
+        &mut world,
+        UnitId(100),
+        TeamId(1),
+        map.cell_center(GridPos::new(north_gate.x, north_gate.y + 8)),
+        UnitKind::Guard,
+        6.0,
+    );
+    spawn_unit(
+        &mut world,
+        UnitId(101),
+        TeamId(1),
+        map.cell_center(GridPos::new(north_gate.x + 1, north_gate.y + 8)),
+        UnitKind::Worker,
+        6.0,
+    );
+
+    let wall_pos = map.cell_center(wall_cell);
+    let gate_pos = map.cell_center(north_gate);
+    let wall_move = apply_player_command(
+        &mut world,
+        &mut map,
+        move_command(TeamId(1), vec![UnitId(100)], wall_pos),
+    );
+    assert_eq!(
+        wall_move.rejected_units,
+        vec![(UnitId(100), RejectReason::Unreachable)]
+    );
+
+    let wall_attack_move = apply_player_command(
+        &mut world,
+        &mut map,
+        attack_move(TeamId(1), UnitId(100), wall_pos),
+    );
+    assert_eq!(
+        wall_attack_move.rejected_units,
+        vec![(UnitId(100), RejectReason::Unreachable)]
+    );
+
+    let worker_gate = apply_player_command(
+        &mut world,
+        &mut map,
+        move_command(TeamId(1), vec![UnitId(101)], gate_pos),
+    );
+    assert_eq!(
+        worker_gate.rejected_units,
+        vec![(UnitId(101), RejectReason::Unreachable)]
+    );
+}
+
+#[test]
+fn walking_past_soldier_does_not_push_resting_cell_away() {
+    let mut world = World::new();
+    let mut map = GridMap::new(32, 32);
+    let passer = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        map.cell_center(GridPos::new(10, 10)),
+        UnitKind::Guard,
+        6.0,
+    );
+    world
+        .entity_mut(passer)
+        .insert(test_order(&map, map.cell_center(GridPos::new(25, 10))));
+
+    let arrived = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(1),
+        map.cell_center(GridPos::new(2, 2)),
+        UnitKind::Guard,
+        6.0,
+    );
+    // (11, 10) is adjacent to passer's current cell (10, 10) — only 1 cell away —
+    // but far from passer's resting goal (25, 10). Must be accepted exactly!
+    let target = map.cell_center(GridPos::new(11, 10));
+    let outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        move_command(TeamId(1), vec![UnitId(2)], target),
+    );
+    assert_eq!(outcome.accepted_units, vec![UnitId(2)]);
+    assert_eq!(rest_cell(&world, &map, arrived), GridPos::new(11, 10));
+}
+
+#[test]
+fn two_guards_attacking_same_enemy_both_reach_and_strike() {
+    let mut world = World::new();
+    let mut map = GridMap::new(24, 24);
+    let g1 = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        map.cell_center(GridPos::new(4, 10)),
+        UnitKind::Guard,
+        6.0,
+    );
+    let g2 = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(1),
+        map.cell_center(GridPos::new(4, 11)),
+        UnitKind::Guard,
+        6.0,
+    );
+    let enemy = spawn_unit(
+        &mut world,
+        UnitId(3),
+        TeamId(2),
+        map.cell_center(GridPos::new(12, 10)),
+        UnitKind::Swarmer,
+        0.0,
+    );
+    world.entity_mut(enemy).insert(Health {
+        current: 500,
+        max: 500,
+    });
+    // Wall off all perimeter cells except two adjacent ones so 2-cell spacing would fail if used.
+    let target_cell = GridPos::new(12, 10);
+    for slot in Footprint::new(target_cell, 1, 1).perimeter_cells() {
+        if slot != GridPos::new(11, 10) && slot != GridPos::new(11, 11) {
+            map.set_blocked(slot, true);
+        }
+    }
+    let outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        PlayerCommand::Attack {
+            issuer: TeamId(1),
+            units: vec![UnitId(1), UnitId(2)],
+            target: CombatTarget::Unit(UnitId(3)),
+        },
+    );
+    assert_eq!(outcome.accepted_units, vec![UnitId(1), UnitId(2)]);
+    for _ in 0..100 {
+        crate::combat::step_combat(&mut world, &mut map, SIM_STEP_SECONDS);
+        step_movement(&mut world, &map, SIM_STEP_SECONDS);
+    }
+    let pos1 = map.world_to_cell(world.get::<SimPosition>(g1).unwrap().current);
+    let pos2 = map.world_to_cell(world.get::<SimPosition>(g2).unwrap().current);
+    assert!(
+        chebyshev(pos1, target_cell) <= 1,
+        "guard 1 stuck at {pos1:?}"
+    );
+    assert!(
+        chebyshev(pos2, target_cell) <= 1,
+        "guard 2 stuck at {pos2:?}"
+    );
+    assert!(
+        world.get::<Health>(enemy).unwrap().current < 500,
+        "enemy must take damage from pursuing Guards"
+    );
+}
+
+#[test]
+fn thirty_soldiers_move_behind_full_barrier_rejects_preserving_orders_with_bounded_searches() {
+    let mut world = World::new();
+    let mut map = GridMap::new(64, 64);
+    // Full horizontal barrier at y = 20 splits the map. Behind it (y = 21..=63)
+    // has far more than 120 free cells. Target at (32, 40) has no reachable
+    // cell within 12 cells (min y = 28 > 20).
+    for x in 0..64 {
+        map.set_blocked(GridPos::new(x, 20), true);
+    }
+    let mut ids = Vec::new();
+    let mut entities = Vec::new();
+    for i in 0..30_u32 {
+        let id = UnitId(i + 1);
+        let cell = GridPos::new(5 + (i as i32 % 10), 5 + (i as i32 / 10));
+        let entity = spawn_unit(
+            &mut world,
+            id,
+            TeamId(1),
+            map.cell_center(cell),
+            UnitKind::Guard,
+            6.0,
+        );
+        let prior = test_order(&map, map.cell_center(GridPos::new(20 + (i as i32 % 5), 10)));
+        world.entity_mut(entity).insert(prior);
+        entities.push((entity, GridPos::new(20 + (i as i32 % 5), 10)));
+        ids.push(id);
+    }
+
+    let before_calls = map.path_call_count();
+    let target = map.cell_center(GridPos::new(32, 40));
+    let outcome = apply_player_command(&mut world, &mut map, move_command(TeamId(1), ids, target));
+    let calls = map.path_call_count() - before_calls;
+
+    assert!(outcome.accepted_units.is_empty());
+    assert_eq!(outcome.rejected_units.len(), 30);
+    for (_, reason) in &outcome.rejected_units {
+        assert_eq!(*reason, RejectReason::Unreachable);
+    }
+    for (entity, expected_goal) in entities {
+        assert_eq!(
+            world.get::<MoveOrder>(entity).map(|order| order.goal),
+            Some(expected_goal),
+            "rejected soldier must keep its prior order"
+        );
+    }
+    assert!(
+        calls <= 4,
+        "shared ReachabilityCache must keep 30-soldier barrier reject at O(1) searches, got {calls}"
+    );
+}
+
+#[test]
+fn tight_pocket_falls_back_without_refusing_any_soldier() {
+    let mut world = World::new();
+    let mut map = GridMap::new(16, 16);
+    // Walkable 3x3 pocket at x=6..=8, y=6..=8 (9 cells; only 4 can be 2-apart).
+    for y in 0..16 {
+        for x in 0..16 {
+            if !(6..=8).contains(&x) || !(6..=8).contains(&y) {
+                map.set_blocked(GridPos::new(x, y), true);
+            }
+        }
+    }
+    let mut ids = Vec::new();
+    let mut entities = Vec::new();
+    for i in 0..6_u32 {
+        let id = UnitId(i + 1);
+        let cell = GridPos::new(6 + (i as i32 % 3), 6 + (i as i32 / 3));
+        entities.push(spawn_unit(
+            &mut world,
+            id,
+            TeamId(1),
+            map.cell_center(cell),
+            UnitKind::Guard,
+            6.0,
+        ));
+        ids.push(id);
+    }
+    let target = map.cell_center(GridPos::new(7, 7));
+    let outcome = apply_player_command(&mut world, &mut map, move_command(TeamId(1), ids, target));
+    assert_eq!(outcome.accepted_units.len(), 6);
+    assert!(outcome.rejected_units.is_empty());
+    let goals: HashSet<GridPos> = entities
+        .iter()
+        .map(|entity| rest_cell(&world, &map, *entity))
+        .collect();
+    assert_eq!(
+        goals.len(),
+        6,
+        "fallback must keep all 6 soldiers on distinct cells"
+    );
+}
+
+#[test]
+fn mixed_move_group_keeps_soldiers_spaced_and_workers_one_cell_apart() {
+    let mut world = World::new();
+    let mut map = GridMap::new(32, 32);
+    let s1 = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        map.cell_center(GridPos::new(2, 2)),
+        UnitKind::Guard,
+        6.0,
+    );
+    let s2 = spawn_unit(
+        &mut world,
+        UnitId(2),
+        TeamId(1),
+        map.cell_center(GridPos::new(2, 4)),
+        UnitKind::Rifleman,
+        6.0,
+    );
+    let w1 = spawn_unit(
+        &mut world,
+        UnitId(3),
+        TeamId(1),
+        map.cell_center(GridPos::new(4, 2)),
+        UnitKind::Worker,
+        6.0,
+    );
+    let w2 = spawn_unit(
+        &mut world,
+        UnitId(4),
+        TeamId(1),
+        map.cell_center(GridPos::new(4, 4)),
+        UnitKind::Worker,
+        6.0,
+    );
+    let target = map.cell_center(GridPos::new(16, 16));
+    let outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        move_command(
+            TeamId(1),
+            vec![UnitId(1), UnitId(2), UnitId(3), UnitId(4)],
+            target,
+        ),
+    );
+    assert_eq!(outcome.accepted_units.len(), 4);
+    let sc1 = rest_cell(&world, &map, s1);
+    let sc2 = rest_cell(&world, &map, s2);
+    let wc1 = rest_cell(&world, &map, w1);
+    let wc2 = rest_cell(&world, &map, w2);
+    assert!(
+        chebyshev(sc1, sc2) >= 2,
+        "soldiers in mixed group stay 2 apart: {sc1:?} vs {sc2:?}"
+    );
+    assert!(
+        chebyshev(wc1, wc2) == 1,
+        "workers in mixed group keep 1-cell spacing: {wc1:?} vs {wc2:?}"
     );
 }

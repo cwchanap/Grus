@@ -1321,3 +1321,127 @@ fn population_cap_counts_completed_team1_shelters_and_clamps() {
         "a foreign team never counts Team-1 Shelters"
     );
 }
+
+#[test]
+fn thirty_rallied_soldiers_rest_two_cells_apart_and_rally_onto_gate_leaves_spawn() {
+    // 30 Guards rallied from a Barracks rest >= 2 cells apart (Chebyshev).
+    {
+        let (mut world, mut map) = open_world();
+        let barracks = complete_building(
+            &mut world,
+            &mut map,
+            BuildingId(1),
+            BuildingKind::Barracks,
+            GridPos::new(10, 10),
+            TEAM,
+        );
+        // 4 Bunkhouses -> 40 pop cap (no Research Center needed).
+        for i in 0..4 {
+            complete_building(
+                &mut world,
+                &mut map,
+                BuildingId(10 + i),
+                BuildingKind::Bunkhouse,
+                GridPos::new(2 + i as i32 * 4, 2),
+                TEAM,
+            );
+        }
+        let target = GridPos::new(35, 35);
+        world.entity_mut(barracks).insert(RallyPoint(target));
+        let mut spawned = Vec::new();
+        for _ in 0..30 {
+            let slot = spawn_slot(&world, &map, barracks).expect("open spawn slot");
+            spawn_trained_unit(&mut world, &mut map, barracks, TEAM, UnitKind::Guard, slot);
+            let latest = world
+                .resource::<UnitIndex>()
+                .iter()
+                .map(|(id, entity)| (*id, *entity))
+                .max_by_key(|(id, _)| *id)
+                .unwrap()
+                .1;
+            spawned.push(latest);
+            for _ in 0..20 {
+                crate::movement::step_movement(&mut world, &map, SIM_STEP_SECONDS);
+            }
+        }
+        for _ in 0..400 {
+            crate::movement::step_movement(&mut world, &map, SIM_STEP_SECONDS);
+        }
+        let cells: Vec<GridPos> = spawned
+            .iter()
+            .map(|entity| {
+                world
+                    .get::<MoveOrder>(*entity)
+                    .map(|order| order.goal)
+                    .unwrap_or_else(|| {
+                        map.world_to_cell(world.get::<SimPosition>(*entity).unwrap().current)
+                    })
+            })
+            .collect();
+        for i in 0..cells.len() {
+            for j in (i + 1)..cells.len() {
+                let dist = cells[i]
+                    .x
+                    .abs_diff(cells[j].x)
+                    .max(cells[i].y.abs_diff(cells[j].y));
+                assert!(
+                    dist >= 2,
+                    "rallied Guards {i} ({:?}) and {j} ({:?}) rested closer than 2 cells",
+                    cells[i],
+                    cells[j]
+                );
+            }
+        }
+    }
+
+    // A soldier rallied onto a standing Gate leaves its spawn cell and arrives inside.
+    {
+        let fixture = crate::fixture::MapFixture::battlefield();
+        let mut map = fixture.map.clone();
+        let mut world = World::new();
+        crate::fixture::seed_survival(&mut world, &mut map, &fixture);
+        let north_gate = crate::fixture::starting_wall_gates()[0];
+        let barracks_anchor = GridPos::new(north_gate.x - 1, north_gate.y + 10);
+        let barracks_id = crate::buildings::spawn_completed_building(
+            &mut world,
+            &mut map,
+            TEAM,
+            BuildingKind::Barracks,
+            barracks_anchor,
+        );
+        let barracks = world
+            .resource::<BuildingIndex>()
+            .entity(barracks_id)
+            .unwrap();
+        world.entity_mut(barracks).insert(RallyPoint(north_gate));
+        let slot = spawn_slot(&world, &map, barracks).expect("open spawn slot");
+        spawn_trained_unit(&mut world, &mut map, barracks, TEAM, UnitKind::Guard, slot);
+        let guard = world
+            .resource::<UnitIndex>()
+            .iter()
+            .max_by_key(|(id, _)| *id)
+            .map(|(_, entity)| *entity)
+            .unwrap();
+        let order = world
+            .get::<MoveOrder>(guard)
+            .expect("soldier rallied onto standing Gate must leave its spawn cell");
+        assert_ne!(order.goal, slot);
+        assert_ne!(order.goal, north_gate);
+        assert!(crate::fixture::starting_city_area().contains(order.goal));
+        for _ in 0..300 {
+            crate::movement::step_movement(&mut world, &map, SIM_STEP_SECONDS);
+        }
+        let arrived = map.world_to_cell(world.get::<SimPosition>(guard).unwrap().current);
+        assert_ne!(arrived, slot);
+        assert_ne!(arrived, north_gate);
+        assert!(crate::fixture::starting_city_area().contains(arrived));
+        let dist = arrived
+            .x
+            .abs_diff(north_gate.x)
+            .max(arrived.y.abs_diff(north_gate.y));
+        assert!(
+            dist <= 2,
+            "rallied Guard arrived too far from Gate: {arrived:?} vs {north_gate:?}"
+        );
+    }
+}
