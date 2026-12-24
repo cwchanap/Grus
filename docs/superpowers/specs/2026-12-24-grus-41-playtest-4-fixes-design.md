@@ -30,15 +30,16 @@ The existing split stays. `grus-sim` owns every gameplay rule, `grus-godot` adds
 
 `LostGates` is already the list of cells to rebuild, and `apply_place_building` already validates, charges, claims the cell and calls workers. The rebuild connects the two.
 
-- **When.** On the existing whole-second sweep, at the start of the construction step, each lost cell is tried once. If an attempt fails, the cell stays on the list and is tried again a second later.
+- **When.** On the existing whole-second sweep, each lost cell is tried once, after construction has advanced and before idle workers are assigned. If an attempt fails, the cell stays on the list and is tried again a second later. This order keeps the rule that a newly assigned worker makes no progress until a later tick.
+- **Tick shape.** The sweep moves out of the construction step and becomes its own call right after it in `step_tick`. Only the sweep then needs a mutable map, and `step_construction` keeps its signature.
 - **Conditions.**
   - No unit of either team stands on the cell. This checks real positions. Ordinary placement ignores enemies hidden by fog and pushes them aside, which a rebuild must not do.
   - The normal placement checks pass, including the 30 Scrap price.
-  - The cell touches the city interior. Workers may not leave the city for this, so a Gate placed outside it is not rebuilt.
-- **Marker.** A rebuilt site carries a small marker component. The marker does two things:
-  - Its builders use the confinement that repairs already use (`starting_wall_interior()`), for the worker, the approach cell and the route.
-  - While it has no assigned builder, the sweep may also call gatherers. A new site calls gatherers only once, when it is placed, so without this rule a site placed while everybody was outside would wait for an idle worker.
-- **Unfinished Gates.** `destroy_building` records every destroyed Team 1 Gate, finished or not. A brand-new Gate that dies half built is therefore also retried, which keeps one simple rule.
+  - The cell is inside `starting_city_area()`, which is the outer wall ring and everything within it, so inner Gates count too. Workers may not leave the city for this, so a Gate placed outside it is not rebuilt.
+- **Marker.** A rebuilt site carries a small marker component. It is attached before the site calls its first workers, because placement staffs the site at once. The player's command and the rebuild share one private placement function for this. The marker does two things:
+  - Its builders use the confinement that repairs already use (`starting_wall_interior()`), for the worker, the approach cell and the route. This covers every automatic assignment. A worker the player sends there by hand is not confined, as today.
+  - While it has no assigned builder, the sweep calls workers as a new placement does: idle ones first, then gatherers, up to the normal four. A new site calls gatherers only once, when it is placed, so without this rule a site placed while everybody was outside would wait for an idle worker.
+- **Unfinished Gates.** `destroy_building` records a destroyed Team 1 Gate if it was finished or carries the marker. A rebuild that dies half built is therefore tried again. A new Gate that the player placed and lost half built still leaves no mark, because `LostGates` also draws the broken gatehouse picture.
 - **Opting out.** Building anything else on the cell clears the mark, as today.
 
 The rebuild has no cooldown and no toast. The painted Gate appearing is the feedback.
@@ -47,10 +48,10 @@ The rebuild has no cooldown and no toast. The painted Gate appearing is the feed
 
 `move_on_to_next_source` already picks the nearest explored, reachable deposit of the same kind with a free cell. It only runs when a deposit is used up, because it reads the kind from the depletion record.
 
-- It also reads the kind of a live deposit.
+- It also reads the kind of a live deposit, and skips that deposit as a candidate.
 - When a worker can't get back to its deposit, it tries to move on first, whatever the reason. This applies after a drop-off, and when a worker was pushed off its cell.
 - If nothing qualifies, the reason decides. `Crowded` idles the worker silently, and the idle counter shows it. `Unreachable` keeps the red message, because that worker is really cut off.
-- Workers released by a finished building or repair use the same rule in `return_worker_to_source`, which is already silent.
+- Workers released by a finished building or repair use the same rule in `return_worker_to_source`, which is already silent. It keeps using the reservations of its own batch, so two workers released together can't pick the same cell.
 - Direct Gather orders are untouched, so their refusal still shows.
 
 ### 3. HUD facts (`grus-godot` catalogue, `hover_card.gd`, `top_bar.gd`)
@@ -60,7 +61,7 @@ The mockup is `playtest4-cards-mockup.png` on the ticket (HTML in the `.zip` nex
 - **Catalogue.** Building rows gain two optional facts, read from the simulation's own values: the coal burned per second (Coal Furnace) and the resources accepted at drop-off (Depot and Research Center). The simulation gets one shared "is a drop-off" helper, so the card and the game rule can't disagree.
 - **Heat popup.** The Gather picture is replaced by the Barracks, Gun Turret and research pictures in front of the percentage.
 - **Coal Furnace card.** Coal `−0.5/s` follows heat `+12`.
-- **Depot card.** Health, time and heat share the first row. The second row is the Gather picture, an arrow, and Food, Scrap and Coal.
+- **Depot card.** Health, time and heat share the first row. The second row is the Gather picture, an arrow, and Food, Scrap and Coal. The card draws two columns today, so it needs a layout of its own for this.
 - `−%s/s` is a new text and needs Japanese and Traditional Chinese rows. No red is used.
 
 ### 4. North glow (`main.tscn`)
@@ -69,11 +70,13 @@ The `North` strip moves to the top edge and takes the same 130 px depth as the o
 
 ### 5. Soldier spacing (`grus-sim`: `commands`)
 
-- **Rule.** A soldier's resting cell must be at least two cells from every other friendly soldier's resting cell, counting diagonals. Soldiers in the same order don't block each other with the cells they are about to leave.
+- **Rule.** A soldier's resting cell must be at least two cells from every other friendly soldier's resting cell, counting diagonals.
+- **What counts as resting.** The goal of a soldier on the move, otherwise the cell it stands on. The cell a soldier is just walking through does not push others two cells away. Soldiers in the same order don't block each other with the cells they are about to leave, unless a soldier's order is refused and it stays put. The one-cell rule against sharing a cell stays as it is.
 - **Why two cells.** A figure is 1.9 units tall on screen, and two rows are about 1.6 units apart at the camera's 54° pitch. Only the feet of the row behind are covered, so each body can be seen and clicked.
-- **Where.** Player Move, Attack-move and rally orders share one slot picker. Rally matters because the pile in the playtest came from rallied soldiers. Combat's own pursuit and return paths keep today's rule.
-- **City wall.** Spacing makes a group take four times the area. A resting cell must therefore be on the same side of the city wall as the ordered cell, or soldiers sent just inside a Gate would end up outside it.
-- **Tight places.** The picker looks for spaced cells within 12 cells of the target, then falls back to today's one-cell spacing. No order is refused because of spacing.
+- **Where.** Player Move, Attack-move and rally orders share one slot picker. Rally matters because the pile in the playtest came from rallied soldiers. Rally shares `assign_move_toward` with combat today, so it gets its own path to the picker. Combat's pursuit and return keep today's one-cell rule, or a Guard could stop out of reach of its target.
+- **City wall.** Spacing makes a group take four times the area. A spaced cell must therefore be on the same side of the city wall as the ordered cell, or soldiers sent just inside a Gate would end up outside it. An order inside stays inside, an order outside stays outside, and an order on the wall ring itself, such as on a Gate, uses the ring and the inside.
+- **Tight places.** The picker looks for spaced cells within 12 cells of the target, then falls back to today's picker unchanged. No order is refused because of spacing.
+- **Search cost.** The 12-cell area holds up to 625 cells. The picker reuses the reachability cache that Attack-move already has, across the whole order, so an unreachable target doesn't start a path search per cell and soldier.
 - A single soldier still goes exactly where ordered when no other soldier rests nearby.
 
 ## Balance: two values change
@@ -93,7 +96,7 @@ The ticket asks that the two slow balance test files keep their limits, and that
 
 **Decided by the owner on 2026-12-24:** raise `ResearchCenter.max_health` from 3,000 to 7,000 and lower `RESEARCH_TARGET_POINTS` from 35,000 to 33,500. Every test limit stays as it is. The Flame Tower, Crystal Lance and stronger-wave thresholds are percentages, so they come about 4% earlier in points.
 
-The scripted players train no soldiers, so part 5 does not affect these numbers.
+The scripted players train no soldiers, so part 5 does not affect these numbers. The trial came before the review settled the exact order of the sweep and which unfinished Gates count, so the first commit measures again.
 
 ## Key trade-offs
 
