@@ -174,7 +174,7 @@ func _make_heat_tip() -> Control:
 	for entry in [
 		["BarracksIcon", HudStyle.kind_art("Barracks")],
 		["GunTurretIcon", HudStyle.kind_art("GunTurret")],
-		["ResearchIcon", HudHelpers.icon_for_kind("status", "research_progress")],
+		["ResearchIcon", HudHelpers.icon_for_kind("status", "research_rate")],
 	]:
 		var icon := IconView.new(entry[1])
 		icon.name = entry[0]

@@ -812,7 +812,7 @@ func _heat_stage_ok(supply: int, demand: int, efficiency: float) -> bool:
 	var expected_arts := [
 		HudStyle.kind_art("Barracks"),
 		HudStyle.kind_art("GunTurret"),
-		HudHelpers.icon_for_kind("status", "research_progress"),
+		HudHelpers.icon_for_kind("status", "research_rate"),
 	]
 	var icons_ok := surface_icons != null and surface_icons.get_child_count() == 3
 	if icons_ok:
