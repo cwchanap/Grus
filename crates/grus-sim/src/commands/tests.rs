@@ -1595,6 +1595,66 @@ fn soldiers_starting_away_from_gate_accept_gate_target_and_arrive_inside() {
 }
 
 #[test]
+fn crowded_gate_fallback_keeps_orders_and_rally_inside() {
+    let [north, _, west, _] = crate::fixture::starting_wall_gates();
+    for gate in [north, west] {
+        let mut map = GridMap::new(160, 120);
+        let mut world = World::new();
+        let cell = |depth, offset| {
+            if gate == north {
+                GridPos::new(gate.x + offset, gate.y + depth)
+            } else {
+                GridPos::new(gate.x + depth, gate.y + offset)
+            }
+        };
+        // Every inside goal within the spacing radius borders the stationary Guard.
+        map.set_blocked_rect(cell(0, -12), cell(12, 12));
+        map.set_blocked(gate, false);
+        assert!(map.set_gate(gate));
+        for depth in 1..=2 {
+            for offset in -1..=1 {
+                map.set_blocked(cell(depth, offset), false);
+            }
+        }
+        let mut guard = |id, pos| {
+            spawn_unit(
+                &mut world,
+                UnitId(id),
+                TeamId(1),
+                map.cell_center(pos),
+                UnitKind::Guard,
+                6.0,
+            )
+        };
+        guard(1, cell(2, 0));
+        let a = guard(2, cell(-4, 0));
+        let b = guard(3, cell(-5, 0));
+        let c = guard(4, cell(-6, 0));
+        let target = map.cell_center(gate);
+        for kind in [
+            UnitCommandKind::Move { target },
+            UnitCommandKind::AttackMove { target },
+        ] {
+            let result = apply_player_command(
+                &mut world,
+                &mut map,
+                PlayerCommand::Units(UnitCommand {
+                    issuer: TeamId(1),
+                    units: vec![UnitId(2), UnitId(3)],
+                    kind,
+                }),
+            );
+            assert_eq!(result.accepted_units, [UnitId(2), UnitId(3)]);
+            for entity in [a, b] {
+                assert!(starting_wall_interior().contains(rest_cell(&world, &map, entity)));
+            }
+        }
+        let goal = assign_rally_move_toward(&mut world, &map, c, cell(-6, 0), gate).unwrap();
+        assert!(starting_wall_interior().contains(goal));
+    }
+}
+
+#[test]
 fn wall_refused_for_soldiers_and_gate_refused_for_workers() {
     let fixture = crate::fixture::MapFixture::battlefield();
     let mut map = fixture.map.clone();
