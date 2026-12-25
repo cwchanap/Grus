@@ -154,6 +154,7 @@ func _make_heat_tip() -> Control:
 	row.add_theme_constant_override("separation", 16)
 	var flame := IconView.new(HudHelpers.icon_for_kind("resources", "heat"))
 	flame.custom_minimum_size = Vector2(48, 56)
+	flame.set_hover_name(tr("Heat"))
 	row.add_child(flame)
 	var column := VBoxContainer.new()
 	column.add_theme_constant_override("separation", -2)
@@ -172,14 +173,14 @@ func _make_heat_tip() -> Control:
 	surface_icons.alignment = BoxContainer.ALIGNMENT_CENTER
 	surface_icons.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	for entry in [
-		["BarracksIcon", HudStyle.kind_art("Barracks")],
-		["GunTurretIcon", HudStyle.kind_art("GunTurret")],
-		["ResearchIcon", HudHelpers.icon_for_kind("status", "research_rate")],
+		["BarracksIcon", HudStyle.kind_art("Barracks"), HudHelpers.local_name("Barracks")],
+		["GunTurretIcon", HudStyle.kind_art("GunTurret"), HudHelpers.local_name("GunTurret")],
+		["ResearchIcon", HudHelpers.icon_for_kind("status", "research_rate"), tr("Research Rate")],
 	]:
 		var icon := IconView.new(entry[1])
 		icon.name = entry[0]
 		icon.custom_minimum_size = Vector2(38, 44)
-		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		icon.set_hover_name(entry[2])
 		surface_icons.add_child(icon)
 	row.add_child(surface_icons)
 	var rate := Gauge.line(30)
