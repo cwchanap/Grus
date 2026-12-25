@@ -1,7 +1,8 @@
 use bevy::prelude::World;
 
 use super::*;
-use crate::combat::{CombatOrder, CombatTarget};
+use crate::buildings::BuildingIndex;
+use crate::combat::{CombatOrder, CombatTarget, LostGates, destroy_building};
 use crate::economy::WorkerTask;
 use crate::movement::{SIM_STEP_SECONDS, step_movement};
 use crate::visibility::{VisibilityMap, refresh_visibility};
@@ -1988,5 +1989,191 @@ fn rejected_soldiers_old_resting_cells_still_space_batch_goals() {
             chebyshev(accepted_rest, preserved_goal) >= 2,
             "accepted resting cell stays spaced from a rejected soldier's preserved goal: {accepted_rest:?} vs {preserved_goal:?}"
         );
+    }
+}
+
+fn destroy_building_at_cell(world: &mut World, map: &mut GridMap, cell: GridPos) {
+    let entity = world
+        .resource::<BuildingIndex>()
+        .iter()
+        .find_map(|(_, entity)| {
+            world
+                .get::<Footprint>(*entity)
+                .is_some_and(|footprint| footprint.anchor == cell)
+                .then_some(*entity)
+        })
+        .unwrap_or_else(|| panic!("no building at {cell:?}"));
+    destroy_building(world, map, entity);
+}
+
+fn survival_world_with_lost_gate() -> (World, GridMap, GridPos) {
+    let fixture = crate::fixture::MapFixture::battlefield();
+    let mut map = fixture.map.clone();
+    let mut world = World::new();
+    crate::fixture::seed_survival(&mut world, &mut map, &fixture);
+    let gate = crate::fixture::starting_wall_gates()[0];
+    destroy_building_at_cell(&mut world, &mut map, gate);
+    assert!(map.is_walkable(gate));
+    assert!(world.resource::<LostGates>().0.contains(&gate));
+    (world, map, gate)
+}
+
+#[test]
+fn soldiers_ordered_to_lost_gate_rest_beside_opening() {
+    for use_attack_move in [false, true] {
+        let (mut world, mut map, gate) = survival_world_with_lost_gate();
+        let start = GridPos::new(gate.x, gate.y + 8);
+        let soldier = spawn_unit(
+            &mut world,
+            UnitId(200),
+            TeamId(1),
+            map.cell_center(start),
+            UnitKind::Guard,
+            6.0,
+        );
+        let target = map.cell_center(gate);
+        let kind = if use_attack_move {
+            UnitCommandKind::AttackMove { target }
+        } else {
+            UnitCommandKind::Move { target }
+        };
+        let outcome = apply_player_command(
+            &mut world,
+            &mut map,
+            PlayerCommand::Units(UnitCommand {
+                issuer: TeamId(1),
+                units: vec![UnitId(200)],
+                kind,
+            }),
+        );
+
+        assert_eq!(outcome.accepted_units, vec![UnitId(200)]);
+        let goal = rest_cell(&world, &map, soldier);
+        assert_ne!(goal, gate, "soldier must not rest in the lost Gate opening");
+        assert!(map.is_walkable(goal));
+        assert!(starting_city_area().contains(goal));
+    }
+
+    let (mut world, map, gate) = survival_world_with_lost_gate();
+    let start = GridPos::new(gate.x, gate.y + 8);
+    let soldier = spawn_unit(
+        &mut world,
+        UnitId(200),
+        TeamId(1),
+        map.cell_center(start),
+        UnitKind::Guard,
+        6.0,
+    );
+    let goal = assign_rally_move_toward(&mut world, &map, soldier, start, gate)
+        .expect("rally onto a lost Gate must find a cell beside the opening");
+    assert_ne!(
+        goal, gate,
+        "rallied soldier must not rest in the lost Gate opening"
+    );
+    assert!(map.is_walkable(goal));
+    assert!(starting_city_area().contains(goal));
+}
+
+#[test]
+fn lost_gate_cell_is_not_a_fallback_resting_cell() {
+    let mut world = World::new();
+    let mut map = GridMap::new(24, 24);
+    let gate = GridPos::new(11, 11);
+    for y in 9..=13 {
+        for x in 9..=13 {
+            if !(10..=12).contains(&x) || !(10..=12).contains(&y) {
+                map.set_blocked(GridPos::new(x, y), true);
+            }
+        }
+    }
+    world.insert_resource(LostGates(vec![gate]));
+    for (id, cell) in [
+        (UnitId(200), GridPos::new(11, 10)),
+        (UnitId(201), GridPos::new(11, 12)),
+    ] {
+        spawn_unit(
+            &mut world,
+            id,
+            TeamId(1),
+            map.cell_center(cell),
+            UnitKind::Guard,
+            6.0,
+        );
+    }
+    let moving = spawn_unit(
+        &mut world,
+        UnitId(202),
+        TeamId(1),
+        map.cell_center(gate),
+        UnitKind::Guard,
+        6.0,
+    );
+
+    let target = map.cell_center(gate);
+    let outcome = apply_player_command(
+        &mut world,
+        &mut map,
+        move_command(TeamId(1), vec![UnitId(202)], target),
+    );
+
+    assert_eq!(outcome.accepted_units, vec![UnitId(202)]);
+    assert_ne!(
+        rest_cell(&world, &map, moving),
+        gate,
+        "fallback spacing must not use the lost Gate opening"
+    );
+}
+
+#[test]
+fn soldier_batch_targeting_sealed_pocket_tries_spaced_cells_before_rejecting() {
+    for use_attack_move in [false, true] {
+        let mut world = World::new();
+        let mut map = GridMap::new(24, 24);
+        for y in 9..=13 {
+            for x in 9..=13 {
+                if !(10..=12).contains(&x) || !(10..=12).contains(&y) {
+                    map.set_blocked(GridPos::new(x, y), true);
+                }
+            }
+        }
+        let target_cell = GridPos::new(11, 11);
+        let ids = vec![UnitId(1), UnitId(2)];
+        let mut entities = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            entities.push(spawn_unit(
+                &mut world,
+                *id,
+                TeamId(1),
+                map.cell_center(GridPos::new(4, 4 + i as i32)),
+                UnitKind::Guard,
+                6.0,
+            ));
+        }
+        let target = map.cell_center(target_cell);
+        let kind = if use_attack_move {
+            UnitCommandKind::AttackMove { target }
+        } else {
+            UnitCommandKind::Move { target }
+        };
+        let outcome = apply_player_command(
+            &mut world,
+            &mut map,
+            PlayerCommand::Units(UnitCommand {
+                issuer: TeamId(1),
+                units: ids.clone(),
+                kind,
+            }),
+        );
+
+        assert_eq!(
+            outcome.accepted_units, ids,
+            "batch must use the same spaced search a lone soldier gets"
+        );
+        assert!(outcome.rejected_units.is_empty());
+        let cells: Vec<GridPos> = entities
+            .iter()
+            .map(|entity| rest_cell(&world, &map, *entity))
+            .collect();
+        assert_all_spaced_two_cells(&cells, "sealed-pocket soldier batch");
     }
 }

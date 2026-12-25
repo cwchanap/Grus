@@ -6,7 +6,7 @@ use bevy::prelude::{Entity, Resource, World};
 use crate::buildings::{apply_place_building, apply_resume_construction};
 use crate::catalog::{BuildingKind, RoomKind, UnitKind, unit_spec};
 use crate::combat::{
-    AttackCooldown, CombatOrder, CombatTarget, Health, resolve_target, target_eligible,
+    AttackCooldown, CombatOrder, CombatTarget, Health, LostGates, resolve_target, target_eligible,
 };
 use crate::economy::{apply_gather, cancel_unit_activity};
 use crate::fixture::{starting_city_area, starting_wall_interior};
@@ -358,6 +358,7 @@ fn apply_unit_command(
     units.dedup();
 
     let mut outcome = CommandResult::default();
+    let lost_gates = lost_gate_cells(world);
 
     match kind {
         UnitCommandKind::AttackMove { target } => {
@@ -470,6 +471,7 @@ fn apply_unit_command(
                         &fallback_slots,
                         &used_slots,
                         &soldier_rest,
+                        &lost_gates,
                         reachability,
                     );
                     if route.is_none() {
@@ -678,6 +680,7 @@ fn apply_unit_command(
                         &slots,
                         &used_slots,
                         &soldier_rest,
+                        &lost_gates,
                         reachability,
                     )
                 } else {
@@ -802,6 +805,7 @@ pub(crate) fn assign_rally_move_toward(
     release_slot(&mut used_slots, start);
     let soldier_rest = seed_soldier_rest_cells(world, map, &excluding);
     let fallback_slots = destination_slots(map, target, 1, &non_commanded_used);
+    let lost_gates = lost_gate_cells(world);
     let mut reachability = ReachabilityCache::default();
     let (goal, waypoints) = pick_soldier_slot(
         map,
@@ -811,6 +815,7 @@ pub(crate) fn assign_rally_move_toward(
         &fallback_slots,
         &used_slots,
         &soldier_rest,
+        &lost_gates,
         &mut reachability,
     )?;
     if !waypoints.is_empty() {
@@ -906,19 +911,21 @@ fn plan_soldier_batch(
         });
     }
 
+    let lost_gates = lost_gate_cells(world);
     for input in &inputs {
         release_slot(&mut used_slots, input.start);
         if let Some(goal) = input.old_goal {
             release_slot(&mut used_slots, goal);
         }
-        let candidates: Vec<GridPos> = fallback_slots
-            .iter()
-            .copied()
-            .filter(|slot| !slot_taken(&used_slots, slot))
-            .collect();
-        if let Some(route) =
-            pick_first_reachable_memoized(map, issuer, input.start, &candidates, reachability)
-        {
+        let candidates = soldier_fallback_candidates(fallback_slots, &used_slots, &lost_gates);
+        let mut route =
+            pick_first_reachable_memoized(map, issuer, input.start, &candidates, reachability);
+        if route.is_none() {
+            let spaced =
+                spaced_soldier_candidates(map, target, &used_slots, &soldier_rest, &lost_gates);
+            route = pick_first_reachable_memoized(map, issuer, input.start, &spaced, reachability);
+        }
+        if let Some(route) = route {
             reserve_slot(&mut used_slots, route.0);
             fallback_routes.insert(input.id, route);
         } else {
@@ -937,6 +944,13 @@ fn plan_soldier_batch(
         used_slots,
         soldier_rest,
     })
+}
+
+fn lost_gate_cells(world: &World) -> HashSet<GridPos> {
+    world
+        .get_resource::<LostGates>()
+        .map(|lost| lost.0.iter().copied().collect())
+        .unwrap_or_default()
 }
 
 fn soldier_target_allowed(map: &GridMap, target: GridPos) -> bool {
@@ -1048,6 +1062,7 @@ fn spaced_soldier_candidates(
     target: GridPos,
     used_slots: &HashMap<GridPos, usize>,
     soldier_rest: &HashMap<GridPos, usize>,
+    lost_gates: &HashSet<GridPos>,
 ) -> Vec<GridPos> {
     let mut candidates = Vec::new();
     let eligible = |cell: GridPos| {
@@ -1055,6 +1070,7 @@ fn spaced_soldier_candidates(
             && same_wall_side(target, cell)
             && !slot_taken(used_slots, &cell)
             && is_spaced_from_soldiers(cell, soldier_rest)
+            && !lost_gates.contains(&cell)
     };
     if eligible(target) {
         candidates.push(target);
@@ -1077,6 +1093,18 @@ fn spaced_soldier_candidates(
         }
     }
     candidates
+}
+
+fn soldier_fallback_candidates(
+    fallback_slots: &[GridPos],
+    used_slots: &HashMap<GridPos, usize>,
+    lost_gates: &HashSet<GridPos>,
+) -> Vec<GridPos> {
+    fallback_slots
+        .iter()
+        .copied()
+        .filter(|slot| !slot_taken(used_slots, slot) && !lost_gates.contains(slot))
+        .collect()
 }
 
 fn pick_first_reachable_memoized(
@@ -1138,17 +1166,14 @@ fn pick_soldier_slot(
     fallback_slots: &[GridPos],
     used_slots: &HashMap<GridPos, usize>,
     soldier_rest: &HashMap<GridPos, usize>,
+    lost_gates: &HashSet<GridPos>,
     reachability: &mut ReachabilityCache,
 ) -> Option<(GridPos, Vec<Vec2>)> {
-    let spaced = spaced_soldier_candidates(map, target, used_slots, soldier_rest);
+    let spaced = spaced_soldier_candidates(map, target, used_slots, soldier_rest, lost_gates);
     if let Some(found) = pick_first_reachable_memoized(map, team, start, &spaced, reachability) {
         return Some(found);
     }
-    let fallback: Vec<GridPos> = fallback_slots
-        .iter()
-        .copied()
-        .filter(|slot| !slot_taken(used_slots, slot))
-        .collect();
+    let fallback = soldier_fallback_candidates(fallback_slots, used_slots, lost_gates);
     pick_first_reachable_memoized(map, team, start, &fallback, reachability)
 }
 
