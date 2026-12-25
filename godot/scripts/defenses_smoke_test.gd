@@ -530,8 +530,10 @@ func _run() -> void:
 		_fail("real Swarmer combat did not trigger its death cue: %s" % [cue_counts])
 		return
 
+	# Automatic Gate rebuilds keep the outer ring sealed into later waves,
+	# extending the journey past the old 60s budget.
 	var elapsed := float(Time.get_ticks_msec() - first_launch_msec) / 1000.0
-	if elapsed > 60.0:
+	if elapsed > 120.0:
 		_fail("defense journey exceeded its post-wave time budget: %.1fs" % elapsed)
 		return
 	# GRUS-41: clean post-restart leg proving a destroyed inner Gate rebuilds

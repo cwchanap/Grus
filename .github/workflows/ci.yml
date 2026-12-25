@@ -288,10 +288,13 @@ jobs:
           fi
       - name: Run HPA-450 defense journey smoke
         # Drives the build UI against the real wave director, fog, Gate
-        # traversal/breach, turret combat, and building-origin tracer.
+        # traversal/breach, turret combat, and building-origin tracer, then
+        # restarts for the GRUS-41 automatic inner Gate rebuild leg. Rebuilt
+        # Gates keep the outer ring sealed into later waves, and both legs
+        # need margin on hosted runners; this takes the 240s bucket.
         run: |
           set -o pipefail
-          timeout 90s godot --headless --path godot res://scenes/defenses_smoke_test.tscn 2>&1 | tee defenses-smoke.log || rc=$?
+          timeout 240s godot --headless --path godot res://scenes/defenses_smoke_test.tscn 2>&1 | tee defenses-smoke.log || rc=$?
           rc=${rc:-0}
           grep -q "GRUS_DEFENSE_SMOKE_OK" defenses-smoke.log || exit 1
           if [ "$rc" -ne 0 ]; then
