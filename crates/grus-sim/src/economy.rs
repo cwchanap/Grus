@@ -966,6 +966,13 @@ fn move_on_to_next_source(
     Ok(())
 }
 
+fn has_walkable_perimeter(map: &GridMap, footprint: Footprint) -> bool {
+    footprint
+        .perimeter_cells()
+        .into_iter()
+        .any(|cell| map.is_walkable(cell))
+}
+
 /// Nearest explored source (other than `current`) of `current`'s kind — read
 /// from either the live deposit or its depletion record — that the worker can
 /// reach, with a free immediate-perimeter slot under the supplied
@@ -1024,10 +1031,11 @@ fn pick_next_source(
     let mut reachability = ReachabilityCache::default();
     let mut saw_crowded = false;
     for (_, source, footprint) in candidates {
+        let walkable_perimeter = has_walkable_perimeter(map, footprint);
         let slots = approach_slots(map, footprint, &keys, footprint.perimeter_cells().len());
         match pick_reachable_slot_memoized(map, team, start, &slots, &mut reachability) {
             Ok((slot, route)) => return Ok((source, slot, route)),
-            Err(RejectReason::Crowded) => saw_crowded = true,
+            Err(RejectReason::Crowded) if walkable_perimeter => saw_crowded = true,
             Err(_) => {}
         }
     }
@@ -1101,6 +1109,9 @@ fn route_to_source(
     let start = map.world_to_cell(position.current);
     let keys: HashSet<GridPos> = used.keys().copied().collect();
     let candidates = approach_slots(map, footprint, &keys, footprint.perimeter_cells().len());
+    if candidates.is_empty() && !has_walkable_perimeter(map, footprint) {
+        return Err(RejectReason::Unreachable);
+    }
     let team = world
         .get::<Unit>(worker)
         .map(|unit| unit.team)

@@ -161,7 +161,7 @@ func _walk_city() -> void:
 	var heat_tip := (furnace.get("make_tip") as Callable).call() as Control
 	_hud.add_child(heat_tip)
 	await _wait(0.1)
-	_check(heat_tip, "heat_tip", false)
+	_check(heat_tip, "heat_tip")
 	await _shot("heat_tip")
 	heat_tip.queue_free()
 	await _move(Vector2(640, 300))

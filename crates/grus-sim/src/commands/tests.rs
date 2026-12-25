@@ -1912,3 +1912,81 @@ fn mixed_move_group_keeps_soldiers_spaced_and_workers_one_cell_apart() {
         "workers in mixed group keep 1-cell spacing: {wc1:?} vs {wc2:?}"
     );
 }
+
+#[test]
+fn rally_target_on_spawn_cell_keeps_the_exact_cell() {
+    let mut world = World::new();
+    let map = GridMap::new(16, 16);
+    let cell = GridPos::new(9, 9);
+    let soldier = spawn_unit(
+        &mut world,
+        UnitId(1),
+        TeamId(1),
+        map.cell_center(cell),
+        UnitKind::Guard,
+        6.0,
+    );
+
+    let goal = assign_rally_move_toward(&mut world, &map, soldier, cell, cell);
+
+    assert_eq!(goal, Some(cell));
+}
+
+#[test]
+fn rejected_soldiers_old_resting_cells_still_space_batch_goals() {
+    for use_attack_move in [false, true] {
+        let mut world = World::new();
+        let mut map = GridMap::new(64, 64);
+        let a = spawn_unit(
+            &mut world,
+            UnitId(1),
+            TeamId(1),
+            map.cell_center(GridPos::new(30, 40)),
+            UnitKind::Guard,
+            6.0,
+        );
+        let b = spawn_unit(
+            &mut world,
+            UnitId(2),
+            TeamId(1),
+            map.cell_center(GridPos::new(6, 6)),
+            UnitKind::Guard,
+            6.0,
+        );
+        let preserved_goal = GridPos::new(33, 40);
+        world
+            .entity_mut(b)
+            .insert(test_order(&map, map.cell_center(preserved_goal)));
+        for x in 0..64 {
+            map.set_blocked(GridPos::new(x, 20), true);
+        }
+
+        let target = map.cell_center(GridPos::new(32, 40));
+        let kind = if use_attack_move {
+            UnitCommandKind::AttackMove { target }
+        } else {
+            UnitCommandKind::Move { target }
+        };
+        let outcome = apply_player_command(
+            &mut world,
+            &mut map,
+            PlayerCommand::Units(UnitCommand {
+                issuer: TeamId(1),
+                units: vec![UnitId(1), UnitId(2)],
+                kind,
+            }),
+        );
+
+        assert_eq!(outcome.accepted_units, vec![UnitId(1)]);
+        assert_eq!(
+            outcome.rejected_units,
+            vec![(UnitId(2), RejectReason::Unreachable)]
+        );
+        assert_eq!(rest_cell(&world, &map, b), preserved_goal);
+        let accepted_rest = rest_cell(&world, &map, a);
+        assert!(
+            chebyshev(accepted_rest, preserved_goal) >= 2,
+            "accepted resting cell stays spaced from a rejected soldier's preserved goal: {accepted_rest:?} vs {preserved_goal:?}"
+        );
+    }
+}

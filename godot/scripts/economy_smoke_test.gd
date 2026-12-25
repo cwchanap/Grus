@@ -814,11 +814,14 @@ func _heat_stage_ok(supply: int, demand: int, efficiency: float) -> bool:
 		HudStyle.kind_art("GunTurret"),
 		HudHelpers.icon_for_kind("status", "research_rate"),
 	]
+	var expected_names := ["Barracks", "Gun Turret", "Research Rate"]
 	var icons_ok := surface_icons != null and surface_icons.get_child_count() == 3
 	if icons_ok:
 		for i in 3:
-			var child := surface_icons.get_child(i)
-			if child.get("art") != expected_arts[i]:
+			var child := surface_icons.get_child(i) as Control
+			if child == null or child.get("art") != expected_arts[i] \
+					or child.tooltip_text != expected_names[i] \
+					or child.accessibility_name != expected_names[i]:
 				icons_ok = false
 	var gather_tex := HudHelpers.icon_for_kind("actions", "Gather")
 	for node in tip.find_children("*", "Control", true, false):

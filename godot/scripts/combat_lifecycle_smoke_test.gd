@@ -2307,10 +2307,6 @@ func _run() -> void:
 		_fail("minimap jump to staged Guards never settled")
 		return
 	for guard_id in guard_ids:
-		_main.set("selected_ids", [])
-		_main.set("selected_building_id", -1)
-		_main.set("selected_enemy_id", -1)
-		await get_tree().process_frame
 		var guard_view := _find_view("unit_views", "unit_id", int(guard_id))
 		if guard_view == null:
 			_fail("staged Guard %d view vanished before body click" % int(guard_id))

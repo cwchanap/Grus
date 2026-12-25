@@ -2551,3 +2551,94 @@ fn direct_gather_on_full_deposit_still_refuses_crowded() {
     );
     assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
 }
+
+#[test]
+fn blocked_source_perimeters_are_cut_off_not_crowded() {
+    // Original source: every approach cell is blocked, so the empty candidate
+    // list means cut off, not full.
+    {
+        let mut world = World::new();
+        let mut map = GridMap::new(32, 32);
+        test_economy(&mut world);
+        let dropoff = BuildingId(1);
+        return_depot(&mut world, &mut map, dropoff, GridPos::new(10, 10));
+        let source = ResourceId(1);
+        let cell = GridPos::new(20, 10);
+        spawn_resource_source(&mut world, &mut map, source, ResourceKind::Food, cell, 500);
+        for slot in Footprint::new(cell, 1, 1).perimeter_cells() {
+            map.set_blocked(slot, true);
+        }
+        let worker = spawn_worker(&mut world, UnitId(1), map.cell_center(GridPos::new(9, 10)));
+        world.entity_mut(worker).insert((
+            WorkerTask::ToDropoff {
+                source,
+                dropoff,
+                slot: GridPos::new(9, 10),
+            },
+            carrying(ResourceKind::Food, 5),
+        ));
+
+        step_economy(&mut world, &mut map, SIM_STEP_SECONDS);
+
+        assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+        assert_eq!(
+            world
+                .get_resource::<LastRouteReject>()
+                .and_then(|reject| reject.0.get(&TeamId(1))),
+            Some(&RejectReason::Unreachable),
+            "a physically blocked source perimeter is cut off, not crowded"
+        );
+    }
+
+    // Alternative source: a depleted original sends the picker to B, but B's
+    // blocked perimeter must not masquerade as a full one either.
+    {
+        let mut world = World::new();
+        let mut map = GridMap::new(32, 32);
+        test_economy(&mut world);
+        let dropoff = BuildingId(1);
+        return_depot(&mut world, &mut map, dropoff, GridPos::new(10, 10));
+        let source_a = ResourceId(1);
+        let a_entity = spawn_resource_source(
+            &mut world,
+            &mut map,
+            source_a,
+            ResourceKind::Scrap,
+            GridPos::new(4, 10),
+            1,
+        );
+        deplete_source(&mut world, &mut map, a_entity);
+        let cell_b = GridPos::new(20, 10);
+        spawn_resource_source(
+            &mut world,
+            &mut map,
+            ResourceId(2),
+            ResourceKind::Scrap,
+            cell_b,
+            500,
+        );
+        for slot in Footprint::new(cell_b, 1, 1).perimeter_cells() {
+            map.set_blocked(slot, true);
+        }
+        let worker = spawn_worker(&mut world, UnitId(1), map.cell_center(GridPos::new(9, 10)));
+        world.entity_mut(worker).insert((
+            WorkerTask::ToDropoff {
+                source: source_a,
+                dropoff,
+                slot: GridPos::new(9, 10),
+            },
+            carrying(ResourceKind::Scrap, 7),
+        ));
+
+        step_economy(&mut world, &mut map, SIM_STEP_SECONDS);
+
+        assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+        assert_eq!(
+            world
+                .get_resource::<LastRouteReject>()
+                .and_then(|reject| reject.0.get(&TeamId(1))),
+            Some(&RejectReason::Unreachable),
+            "a physically blocked alternative perimeter is cut off, not crowded"
+        );
+    }
+}
