@@ -358,7 +358,6 @@ fn apply_unit_command(
     units.dedup();
 
     let mut outcome = CommandResult::default();
-    let lost_gates = lost_gate_cells(world);
 
     match kind {
         UnitCommandKind::AttackMove { target } => {
@@ -375,44 +374,11 @@ fn apply_unit_command(
                 Some(cache) => cache,
                 None => &mut local_reachability,
             };
-            let command_units: HashSet<UnitId> = units.iter().copied().collect();
-            let (mut used_slots, mut soldier_rest, fallback_slots) = if issuer == TeamId(1) {
-                let (used, non_commanded) =
-                    seed_unit_command_reservations(world, map, issuer, &command_units);
-                let rest = seed_soldier_rest_cells(world, map, &command_units);
-                let fallback = if map.is_walkable(destination) || map.is_gate(destination) {
-                    destination_slots(map, destination, units.len(), &non_commanded)
-                } else {
-                    Vec::new()
-                };
-                (used, rest, fallback)
+            let mut state = if issuer == TeamId(1) {
+                plan_soldier_command(world, map, issuer, &units, destination, reachability)
             } else {
-                (HashMap::new(), HashMap::new(), Vec::new())
+                SoldierCommandState::default()
             };
-            let mut soldier_fallbacks = HashMap::new();
-            let mut soldier_rejected = HashSet::new();
-            if issuer == TeamId(1)
-                && let Some(plan) = plan_soldier_batch(
-                    world,
-                    map,
-                    issuer,
-                    &units,
-                    destination,
-                    &fallback_slots,
-                    reachability,
-                )
-            {
-                let SoldierBatchPlan {
-                    fallback_routes,
-                    rejected,
-                    used_slots: planned_used,
-                    soldier_rest: planned_rest,
-                } = plan;
-                soldier_fallbacks = fallback_routes;
-                soldier_rejected = rejected;
-                used_slots = planned_used;
-                soldier_rest = planned_rest;
-            }
             for id in units {
                 let entity = match owned_unit_entity(world, id, issuer) {
                     Ok(entity) => entity,
@@ -432,79 +398,26 @@ fn apply_unit_command(
                     continue;
                 }
                 if is_player_soldier(&unit) {
-                    if soldier_rejected.contains(&id) {
-                        outcome.rejected_units.push((id, RejectReason::Unreachable));
-                        continue;
-                    }
-                    if !soldier_target_allowed(map, destination) {
-                        if let Some(pos) = world.get::<SimPosition>(entity) {
-                            let old_rest = world
-                                .get::<MoveOrder>(entity)
-                                .map(|order| order.goal)
-                                .unwrap_or_else(|| map.world_to_cell(pos.current));
-                            reserve_slot(&mut soldier_rest, old_rest);
-                        }
-                        outcome.rejected_units.push((id, RejectReason::Unreachable));
-                        continue;
-                    }
-                    let Some(position) = world.get::<SimPosition>(entity).copied() else {
-                        outcome.rejected_units.push((id, RejectReason::UnknownUnit));
-                        continue;
-                    };
-                    let start = map.world_to_cell(position.current);
-                    let old_goal = world.get::<MoveOrder>(entity).map(|order| order.goal);
-                    let old_rest = old_goal.unwrap_or(start);
-                    let planned_fallback = soldier_fallbacks.get(&id).cloned();
-                    if let Some((placeholder, _)) = &planned_fallback {
-                        release_slot(&mut used_slots, *placeholder);
-                    } else {
-                        release_slot(&mut used_slots, start);
-                        if let Some(goal) = old_goal {
-                            release_slot(&mut used_slots, goal);
-                        }
-                    }
-                    let mut route = pick_soldier_slot(
+                    match assign_player_soldier_slot(
+                        world,
                         map,
                         issuer,
-                        start,
+                        entity,
+                        id,
                         destination,
-                        &fallback_slots,
-                        &used_slots,
-                        &soldier_rest,
-                        &lost_gates,
+                        &mut state,
                         reachability,
-                    );
-                    if route.is_none() {
-                        route = planned_fallback;
-                    }
-                    let Some((goal, waypoints)) = route else {
-                        reserve_slot(&mut used_slots, start);
-                        if let Some(goal) = old_goal {
-                            reserve_slot(&mut used_slots, goal);
+                    ) {
+                        Ok(goal) => {
+                            world.entity_mut(entity).insert(CombatOrder::AttackMove {
+                                destination: goal,
+                                target: None,
+                                last_target_cell: None,
+                            });
+                            outcome.accepted_units.push(id);
                         }
-                        reserve_slot(&mut soldier_rest, old_rest);
-                        outcome.rejected_units.push((id, RejectReason::Unreachable));
-                        continue;
-                    };
-                    reserve_slot(&mut used_slots, goal);
-                    reserve_slot(&mut soldier_rest, goal);
-                    cancel_unit_activity(world, entity);
-                    if !waypoints.is_empty() {
-                        world.entity_mut(entity).insert(MoveOrder {
-                            waypoints,
-                            next: 0,
-                            goal,
-                            map_revision: map.revision(),
-                            last_failed_replan: None,
-                            confine: None,
-                        });
+                        Err(reason) => outcome.rejected_units.push((id, reason)),
                     }
-                    world.entity_mut(entity).insert(CombatOrder::AttackMove {
-                        destination: goal,
-                        target: None,
-                        last_target_cell: None,
-                    });
-                    outcome.accepted_units.push(id);
                     continue;
                 }
                 if !map.is_walkable(destination) {
@@ -561,55 +474,16 @@ fn apply_unit_command(
         UnitCommandKind::Move { target } => {
             let target_cell = map.world_to_cell(target);
             let target_is_walkable = map.is_walkable(target_cell);
-            let target_is_gate = issuer == TeamId(1) && map.is_gate(target_cell);
-            let command_units: HashSet<UnitId> = units.iter().copied().collect();
+            let count = units.len();
             let mut local_reachability = ReachabilityCache::default();
             let reachability = match batch_reachability {
                 Some(cache) => cache,
                 None => &mut local_reachability,
             };
 
-            let (mut used_slots, non_commanded_used) =
-                seed_unit_command_reservations(world, map, issuer, &command_units);
-            let mut soldier_rest = if issuer == TeamId(1) {
-                seed_soldier_rest_cells(world, map, &command_units)
-            } else {
-                HashMap::new()
-            };
-            // Generate destination slots after seeding reservations so the cap
-            // counts only unreserved candidates. A fixed 4*units.len() list built
-            // before reservations would exhaust a one-unit command whose first
-            // few candidates are already occupied/targeted, rejecting the move
-            // even when a neighboring cell is open and pathable.
-            let slots = if target_is_walkable || target_is_gate {
-                destination_slots(map, target_cell, units.len(), &non_commanded_used)
-            } else {
-                Vec::new()
-            };
-            let mut soldier_fallbacks = HashMap::new();
-            let mut soldier_rejected = HashSet::new();
-            if issuer == TeamId(1)
-                && let Some(plan) = plan_soldier_batch(
-                    world,
-                    map,
-                    issuer,
-                    &units,
-                    target_cell,
-                    &slots,
-                    reachability,
-                )
-            {
-                let SoldierBatchPlan {
-                    fallback_routes,
-                    rejected,
-                    used_slots: planned_used,
-                    soldier_rest: planned_rest,
-                } = plan;
-                soldier_fallbacks = fallback_routes;
-                soldier_rejected = rejected;
-                used_slots = planned_used;
-                soldier_rest = planned_rest;
-            }
+            let mut state =
+                plan_soldier_command(world, map, issuer, &units, target_cell, reachability);
+            let mut ordinary_slots = None;
 
             for id in units {
                 let entity = match owned_unit_entity(world, id, issuer) {
@@ -624,22 +498,22 @@ fn apply_unit_command(
                 let soldier = world.get::<Unit>(entity).is_some_and(is_player_soldier);
 
                 if soldier {
-                    if soldier_rejected.contains(&id) {
-                        outcome.rejected_units.push((id, RejectReason::Unreachable));
-                        continue;
+                    match assign_player_soldier_slot(
+                        world,
+                        map,
+                        issuer,
+                        entity,
+                        id,
+                        target_cell,
+                        &mut state,
+                        reachability,
+                    ) {
+                        Ok(_) => outcome.accepted_units.push(id),
+                        Err(reason) => outcome.rejected_units.push((id, reason)),
                     }
-                    if !soldier_target_allowed(map, target_cell) {
-                        if let Some(pos) = world.get::<SimPosition>(entity) {
-                            let old_rest = world
-                                .get::<MoveOrder>(entity)
-                                .map(|order| order.goal)
-                                .unwrap_or_else(|| map.world_to_cell(pos.current));
-                            reserve_slot(&mut soldier_rest, old_rest);
-                        }
-                        outcome.rejected_units.push((id, RejectReason::Unreachable));
-                        continue;
-                    }
-                } else if !target_is_walkable {
+                    continue;
+                }
+                if !target_is_walkable {
                     outcome.rejected_units.push((id, RejectReason::Unreachable));
                     continue;
                 }
@@ -650,68 +524,33 @@ fn apply_unit_command(
                 };
                 let start = map.world_to_cell(position.current);
                 let old_goal = world.get::<MoveOrder>(entity).map(|order| order.goal);
-                let old_rest = old_goal.unwrap_or(start);
-
-                let planned_fallback = if soldier {
-                    soldier_fallbacks.get(&id).cloned()
-                } else {
-                    None
-                };
-                // A preflighted soldier already released its old reservations in
-                // the batch plan, so only its fallback placeholder comes out here.
-                // Everyone else tentatively releases its old reservations; if no
+                // Tentatively release this unit's old reservations; if no
                 // replacement slot is accepted below, restore them so a rejected
                 // unit keeps its place reserved against the rest of the command.
-                if let Some((placeholder, _)) = &planned_fallback {
-                    release_slot(&mut used_slots, *placeholder);
-                } else {
-                    release_slot(&mut used_slots, start);
-                    if let Some(goal) = old_goal {
-                        release_slot(&mut used_slots, goal);
-                    }
+                release_slot(&mut state.used_slots, start);
+                if let Some(goal) = old_goal {
+                    release_slot(&mut state.used_slots, goal);
                 }
-
-                let mut route = if soldier {
-                    pick_soldier_slot(
-                        map,
-                        issuer,
-                        start,
-                        target_cell,
-                        &slots,
-                        &used_slots,
-                        &soldier_rest,
-                        &lost_gates,
-                        reachability,
-                    )
-                } else {
-                    let candidates: Vec<GridPos> = slots
-                        .iter()
-                        .copied()
-                        .filter(|slot| !slot_taken(&used_slots, slot))
-                        .collect();
+                let slots = ordinary_slots.get_or_insert_with(|| {
+                    destination_slots(map, target_cell, count, &state.non_commanded_used)
+                });
+                let candidates: Vec<GridPos> = slots
+                    .iter()
+                    .copied()
+                    .filter(|slot| !slot_taken(&state.used_slots, slot))
+                    .collect();
+                let Some((slot, waypoints)) =
                     pick_first_reachable_memoized(map, issuer, start, &candidates, reachability)
-                };
-                if route.is_none() {
-                    route = planned_fallback;
-                }
-
-                let Some((slot, waypoints)) = route else {
-                    reserve_slot(&mut used_slots, start);
+                else {
+                    reserve_slot(&mut state.used_slots, start);
                     if let Some(goal) = old_goal {
-                        reserve_slot(&mut used_slots, goal);
-                    }
-                    if soldier {
-                        reserve_slot(&mut soldier_rest, old_rest);
+                        reserve_slot(&mut state.used_slots, goal);
                     }
                     outcome.rejected_units.push((id, RejectReason::Unreachable));
                     continue;
                 };
 
-                reserve_slot(&mut used_slots, slot);
-                if soldier {
-                    reserve_slot(&mut soldier_rest, slot);
-                }
-
+                reserve_slot(&mut state.used_slots, slot);
                 // Accepted replacement: cancel the unit's previous activity
                 // (which also drops its old order) before installing the new
                 // route. Rejected units above never reach this.
@@ -804,7 +643,7 @@ pub(crate) fn assign_rally_move_toward(
         seed_unit_command_reservations(world, map, unit.team, &excluding);
     release_slot(&mut used_slots, start);
     let soldier_rest = seed_soldier_rest_cells(world, map, &excluding);
-    let fallback_slots = destination_slots(map, target, 1, &non_commanded_used);
+    let fallback_slots = soldier_fallback_slots(map, target, 1, &non_commanded_used);
     let lost_gates = lost_gate_cells(world);
     let mut reachability = ReachabilityCache::default();
     let (goal, waypoints) = pick_soldier_slot(
@@ -837,11 +676,15 @@ fn is_player_soldier(unit: &Unit) -> bool {
     unit.team == TeamId(1) && matches!(unit.kind, UnitKind::Guard | UnitKind::Rifleman)
 }
 
-struct SoldierBatchPlan {
+#[derive(Default)]
+struct SoldierCommandState {
+    used_slots: HashMap<GridPos, usize>,
+    soldier_rest: HashSet<GridPos>,
+    non_commanded_used: HashSet<GridPos>,
+    fallback_slots: Vec<GridPos>,
+    lost_gates: HashSet<GridPos>,
     fallback_routes: HashMap<UnitId, (GridPos, Vec<Vec2>)>,
     rejected: HashSet<UnitId>,
-    used_slots: HashMap<GridPos, usize>,
-    soldier_rest: HashMap<GridPos, usize>,
 }
 
 struct SoldierPlanInput {
@@ -851,20 +694,28 @@ struct SoldierPlanInput {
     old_rest: GridPos,
 }
 
-/// Proves which player soldiers in a batch can reach a fallback cell before
-/// their final spaced goals are chosen. Rejected soldiers' old resting cells
-/// are put back into the spacing set up front; accepted soldiers keep their
-/// proven fallback cell reserved as a placeholder until their own turn, so a
-/// spaced goal cannot take the only cell a later sibling can use.
-fn plan_soldier_batch(
+/// Seeds reservations and resting cells once for a command, then preflights
+/// any multi-soldier batch so every soldier's fallback cell is proven
+/// reachable before final spaced goals are picked.
+fn plan_soldier_command(
     world: &World,
     map: &GridMap,
     issuer: TeamId,
     units: &[UnitId],
     target: GridPos,
-    fallback_slots: &[GridPos],
     reachability: &mut ReachabilityCache,
-) -> Option<SoldierBatchPlan> {
+) -> SoldierCommandState {
+    let command_units: HashSet<UnitId> = units.iter().copied().collect();
+    let (used_slots, non_commanded_used) =
+        seed_unit_command_reservations(world, map, issuer, &command_units);
+    let mut state = SoldierCommandState {
+        used_slots,
+        non_commanded_used,
+        ..Default::default()
+    };
+    if issuer != TeamId(1) {
+        return state;
+    }
     let mut inputs = Vec::new();
     for id in units {
         let Ok(entity) = owned_unit_entity(world, *id, issuer) else {
@@ -888,62 +739,127 @@ fn plan_soldier_batch(
             old_rest: old_goal.unwrap_or(start),
         });
     }
+    if inputs.is_empty() || !soldier_target_allowed(map, target) {
+        return state;
+    }
+    state.soldier_rest = seed_soldier_rest_cells(world, map, &command_units);
+    state.lost_gates = lost_gate_cells(world);
+    state.fallback_slots =
+        soldier_fallback_slots(map, target, units.len(), &state.non_commanded_used);
     // One soldier has no batch sibling whose refusal can invalidate its goal.
-    if inputs.len() < 2 {
-        return None;
+    if inputs.len() == 1 {
+        return state;
     }
 
-    let command_units: HashSet<UnitId> = units.iter().copied().collect();
-    let (mut used_slots, _) = seed_unit_command_reservations(world, map, issuer, &command_units);
-    let mut soldier_rest = seed_soldier_rest_cells(world, map, &command_units);
-    let mut fallback_routes = HashMap::new();
-    let mut rejected = HashSet::new();
-    if !soldier_target_allowed(map, target) {
-        for input in &inputs {
-            reserve_slot(&mut soldier_rest, input.old_rest);
-            rejected.insert(input.id);
-        }
-        return Some(SoldierBatchPlan {
-            fallback_routes,
-            rejected,
-            used_slots,
-            soldier_rest,
-        });
-    }
-
-    let lost_gates = lost_gate_cells(world);
+    // Hold each reachable fallback until its soldier's turn, and space around
+    // rejected soldiers' preserved goals before assigning any final slots.
     for input in &inputs {
-        release_slot(&mut used_slots, input.start);
+        release_slot(&mut state.used_slots, input.start);
         if let Some(goal) = input.old_goal {
-            release_slot(&mut used_slots, goal);
+            release_slot(&mut state.used_slots, goal);
         }
-        let candidates = soldier_fallback_candidates(fallback_slots, &used_slots, &lost_gates);
+        let candidates = soldier_fallback_candidates(
+            &state.fallback_slots,
+            &state.used_slots,
+            &state.lost_gates,
+        );
         let mut route =
             pick_first_reachable_memoized(map, issuer, input.start, &candidates, reachability);
         if route.is_none() {
-            let spaced =
-                spaced_soldier_candidates(map, target, &used_slots, &soldier_rest, &lost_gates);
+            let spaced = spaced_soldier_candidates(
+                map,
+                target,
+                &state.used_slots,
+                &state.soldier_rest,
+                &state.lost_gates,
+            );
             route = pick_first_reachable_memoized(map, issuer, input.start, &spaced, reachability);
         }
         if let Some(route) = route {
-            reserve_slot(&mut used_slots, route.0);
-            fallback_routes.insert(input.id, route);
+            reserve_slot(&mut state.used_slots, route.0);
+            state.fallback_routes.insert(input.id, route);
         } else {
-            reserve_slot(&mut used_slots, input.start);
+            reserve_slot(&mut state.used_slots, input.start);
             if let Some(goal) = input.old_goal {
-                reserve_slot(&mut used_slots, goal);
+                reserve_slot(&mut state.used_slots, goal);
             }
-            reserve_slot(&mut soldier_rest, input.old_rest);
-            rejected.insert(input.id);
+            state.soldier_rest.insert(input.old_rest);
+            state.rejected.insert(input.id);
         }
     }
+    state
+}
 
-    Some(SoldierBatchPlan {
-        fallback_routes,
-        rejected,
-        used_slots,
-        soldier_rest,
-    })
+#[allow(clippy::too_many_arguments)]
+fn assign_player_soldier_slot(
+    world: &mut World,
+    map: &GridMap,
+    issuer: TeamId,
+    entity: Entity,
+    id: UnitId,
+    target: GridPos,
+    state: &mut SoldierCommandState,
+    reachability: &mut ReachabilityCache,
+) -> Result<GridPos, RejectReason> {
+    if state.rejected.contains(&id) || !soldier_target_allowed(map, target) {
+        return Err(RejectReason::Unreachable);
+    }
+    let Some(position) = world.get::<SimPosition>(entity).copied() else {
+        return Err(RejectReason::UnknownUnit);
+    };
+    let start = map.world_to_cell(position.current);
+    let old_goal = world.get::<MoveOrder>(entity).map(|order| order.goal);
+    let old_rest = old_goal.unwrap_or(start);
+    let planned_fallback = state.fallback_routes.remove(&id);
+    // A preflighted soldier already released its old reservations in the
+    // batch plan, so only its fallback placeholder comes out here. Everyone
+    // else tentatively releases its old reservations; if no replacement slot
+    // is accepted below, restore them so a rejected unit keeps its place
+    // reserved against the rest of the command.
+    if let Some((placeholder, _)) = &planned_fallback {
+        release_slot(&mut state.used_slots, *placeholder);
+    } else {
+        release_slot(&mut state.used_slots, start);
+        if let Some(goal) = old_goal {
+            release_slot(&mut state.used_slots, goal);
+        }
+    }
+    let mut route = pick_soldier_slot(
+        map,
+        issuer,
+        start,
+        target,
+        &state.fallback_slots,
+        &state.used_slots,
+        &state.soldier_rest,
+        &state.lost_gates,
+        reachability,
+    );
+    if route.is_none() {
+        route = planned_fallback;
+    }
+    let Some((goal, waypoints)) = route else {
+        reserve_slot(&mut state.used_slots, start);
+        if let Some(goal) = old_goal {
+            reserve_slot(&mut state.used_slots, goal);
+        }
+        state.soldier_rest.insert(old_rest);
+        return Err(RejectReason::Unreachable);
+    };
+    reserve_slot(&mut state.used_slots, goal);
+    state.soldier_rest.insert(goal);
+    cancel_unit_activity(world, entity);
+    if !waypoints.is_empty() {
+        world.entity_mut(entity).insert(MoveOrder {
+            waypoints,
+            next: 0,
+            goal,
+            map_revision: map.revision(),
+            last_failed_replan: None,
+            confine: None,
+        });
+    }
+    Ok(goal)
 }
 
 fn lost_gate_cells(world: &World) -> HashSet<GridPos> {
@@ -970,10 +886,10 @@ fn same_wall_side(target: GridPos, candidate: GridPos) -> bool {
     }
 }
 
-fn is_spaced_from_soldiers(cell: GridPos, soldier_rest: &HashMap<GridPos, usize>) -> bool {
+fn is_spaced_from_soldiers(cell: GridPos, soldier_rest: &HashSet<GridPos>) -> bool {
     for dy in -1..=1 {
         for dx in -1..=1 {
-            if soldier_rest.contains_key(&GridPos::new(cell.x + dx, cell.y + dy)) {
+            if soldier_rest.contains(&GridPos::new(cell.x + dx, cell.y + dy)) {
                 return false;
             }
         }
@@ -1030,8 +946,8 @@ fn seed_soldier_rest_cells(
     world: &World,
     map: &GridMap,
     excluding: &HashSet<UnitId>,
-) -> HashMap<GridPos, usize> {
-    let mut rest = HashMap::new();
+) -> HashSet<GridPos> {
+    let mut rest = HashSet::new();
     let Some(index) = world.get_resource::<UnitIndex>() else {
         return rest;
     };
@@ -1051,7 +967,7 @@ fn seed_soldier_rest_cells(
                     .map(|pos| map.world_to_cell(pos.current))
             });
         if let Some(cell) = cell {
-            reserve_slot(&mut rest, cell);
+            rest.insert(cell);
         }
     }
     rest
@@ -1061,7 +977,7 @@ fn spaced_soldier_candidates(
     map: &GridMap,
     target: GridPos,
     used_slots: &HashMap<GridPos, usize>,
-    soldier_rest: &HashMap<GridPos, usize>,
+    soldier_rest: &HashSet<GridPos>,
     lost_gates: &HashSet<GridPos>,
 ) -> Vec<GridPos> {
     let mut candidates = Vec::new();
@@ -1165,7 +1081,7 @@ fn pick_soldier_slot(
     target: GridPos,
     fallback_slots: &[GridPos],
     used_slots: &HashMap<GridPos, usize>,
-    soldier_rest: &HashMap<GridPos, usize>,
+    soldier_rest: &HashSet<GridPos>,
     lost_gates: &HashSet<GridPos>,
     reachability: &mut ReachabilityCache,
 ) -> Option<(GridPos, Vec<Vec2>)> {
@@ -1331,9 +1247,31 @@ pub(crate) fn destination_slots(
     unit_count: usize,
     used_slots: &HashSet<GridPos>,
 ) -> Vec<GridPos> {
+    destination_slots_where(map, target, unit_count, used_slots, |_| true)
+}
+
+fn soldier_fallback_slots(
+    map: &GridMap,
+    target: GridPos,
+    unit_count: usize,
+    used_slots: &HashSet<GridPos>,
+) -> Vec<GridPos> {
+    // Wrong-side cells must not consume the four candidates per unit.
+    destination_slots_where(map, target, unit_count, used_slots, |cell| {
+        same_wall_side(target, cell)
+    })
+}
+
+fn destination_slots_where(
+    map: &GridMap,
+    target: GridPos,
+    unit_count: usize,
+    used_slots: &HashSet<GridPos>,
+    keep: impl Fn(GridPos) -> bool,
+) -> Vec<GridPos> {
     let desired = unit_count.max(1).saturating_mul(4);
     let mut slots = Vec::with_capacity(desired);
-    if map.is_walkable(target) && !used_slots.contains(&target) {
+    if map.is_walkable(target) && !used_slots.contains(&target) && keep(target) {
         slots.push(target);
     }
 
@@ -1350,7 +1288,7 @@ pub(crate) fn destination_slots(
                     continue;
                 }
                 let cell = GridPos::new(x, y);
-                if map.is_walkable(cell) && !used_slots.contains(&cell) {
+                if map.is_walkable(cell) && !used_slots.contains(&cell) && keep(cell) {
                     slots.push(cell);
                     if slots.len() >= desired {
                         return slots;

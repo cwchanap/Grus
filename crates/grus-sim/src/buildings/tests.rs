@@ -7897,29 +7897,6 @@ fn lost_gate_waits_for_scrap_and_for_a_unit_including_fog_hidden_enemy() {
         .unwrap()
         .stockpile
         .scrap = 60;
-    // Place an enemy on a lost inner Gate outside current Team-1 vision.
-    let inner_cell = GridPos::new(
-        starting_wall_interior().anchor.x + 2,
-        starting_wall_interior().anchor.y + 2,
-    );
-    let inner_gate = spawn_completed_building(
-        &mut world,
-        &mut map,
-        TeamId(1),
-        BuildingKind::Gate,
-        inner_cell,
-    );
-    let inner_entity = world
-        .resource::<BuildingIndex>()
-        .entity(inner_gate)
-        .unwrap();
-    destroy_building(&mut world, &mut map, inner_entity);
-    world.remove_resource::<VisibilityMap>();
-    world.insert_resource(VisibilityMap::default()); // nothing visible to Team 1
-    refresh_visibility(&mut world, &map);
-    // Keep only the inner gate on LostGates for this assertion; put enemy on it.
-    world.insert_resource(LostGates(vec![inner_cell]));
-    // Clear visibility again after checking: confirm cell is not visible if away from units/wall.
     let hidden_cell = {
         let interior = starting_wall_interior();
         let mut chosen = None;
