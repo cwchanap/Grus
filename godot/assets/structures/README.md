@@ -4,8 +4,7 @@ Every catalogue building kind renders a painted PNG sprite under `painted/`,
 including Wall and Gate, which choose directional sheets from the live wall
 shape; the shared `painted/construction_site.png` serves every unfinished
 building. Lost Gates render `painted/gate_destroyed.png` and ruins cycle the
-three `painted/ruin_*.png` props. No structure GLB remains; the remaining
-winter resource props live under `assets/winter/`.
+three `painted/ruin_*.png` props. No structure GLB remains.
 
 Naming contract: `building_view.gd` `painted_texture_path(kind, shape)` maps
 other catalogue kinds to `painted/<snake>.png` and Wall/Gate to

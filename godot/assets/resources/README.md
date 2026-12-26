@@ -5,8 +5,9 @@ deposits on the surface map. All three PNGs are tracked by DVC (`.png.dvc` files
 committed here; binaries ignored via `painted/.gitignore`); this README and the
 `.png.import` files are tracked in Git.
 
-Wiring these sprites into the game scene is a separate ticket — today the map
-still renders the winter GLBs under `assets/winter/`.
+These pictures are now in the game: `resource_view.gd` shows each deposit's
+painted sprite for its resource kind through the shared
+`BuildingView.layout_painted_sprite` layout (1.5 wide over a depth of 1).
 
 | File | Subject | Main colour | Canvas bounds (`512×512`) |
 | --- | --- | --- | --- |
