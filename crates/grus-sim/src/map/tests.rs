@@ -188,6 +188,27 @@ fn find_path_rejects_unwalkable_endpoints() {
 }
 
 #[test]
+fn failed_find_path_or_component_returns_the_whole_start_component() {
+    let mut map = GridMap::new(8, 8);
+    for y in 0..8 {
+        map.set_blocked(GridPos::new(4, y), true);
+    }
+    let start = GridPos::new(1, 1);
+
+    let Err(component) = map.find_path_or_component(TeamId(1), start, GridPos::new(6, 6)) else {
+        panic!("the barrier must make the goal unreachable")
+    };
+
+    let expected: HashSet<GridPos> = map
+        .reachable_from(TeamId(1), start)
+        .keys()
+        .copied()
+        .chain([start])
+        .collect();
+    assert_eq!(component, expected);
+}
+
+#[test]
 fn only_humans_can_start_on_or_cross_a_gate_and_no_team_can_target_it() {
     let mut map = GridMap::new(5, 3);
     let gate = GridPos::new(2, 1);
