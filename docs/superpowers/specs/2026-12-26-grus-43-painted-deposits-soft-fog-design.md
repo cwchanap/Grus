@@ -37,10 +37,22 @@ The target look is `grus-43-mockup.jpg` on the ticket (HTML in the `.zip` next t
 
 Today Rust sends one tile transform for every fogged cell, and Godot draws two layers of square tiles. Both layers are replaced by one map-sized plane with a small shader that reads a darkness texture.
 
-- **Darkness at cell corners.** The texture has one value for each grid corner, so it is 257×193 for the 256×192 map. A corner takes the darkest of the cells that touch it, inside the map only. The values are clear, explored (45% dark, as today) and unknown (fully dark).
+- **Darkness at cell corners.** The texture has one value for each grid corner, so it is 257×193 for the 256×192 map. A corner takes the darkest of the cells that touch it, inside the map only. The values are clear, explored (45% dark, as today) and unknown (fully dark). They are stored as opacity, not as states 0 to 2, so that blending between them is correct.
 - **Why this keeps hidden ground hidden.** All four corners of a hidden cell are at least as dark as the cell, so blending between them never lightens it. A clear cell next to it goes from dark at the shared border to clear at its far side. The fade is therefore one cell wide and always on the clearer side.
-- **Where it is computed.** In Rust, in the same pass that already builds the minimap bytes. The two transform arrays leave `visibility_snapshot()`, and one byte array of corner darkness replaces them. Godot uploads it as a texture when the visibility revision changes, as the minimap does. Rust then owns the darkness values, and Godot owns the colour and the plane's height.
+- **Where it is computed.** In Rust, in the same pass that already builds the minimap bytes. The two transform arrays leave `visibility_snapshot()`, and `fog_darkness` replaces them (contract below). Godot checks its size, then updates one reused texture when the visibility revision changes, as the minimap does.
+- **Who owns the 45%.** `EXPLORED_ALPHA` stays on `fog_of_war.gd` as the documented value, and Rust mirrors it, as it already does for the minimap colours. The smoke works out the expected byte from `EXPLORED_ALPHA`, so the two can't drift apart. The fog height is no longer needed in Rust.
 - **What stays.** The colour, which must still equal the background colour behind the map edge, the plane's height, the check that rejects a mismatched snapshot, and no fog when there is no visibility state.
+
+**Fixed contracts.** Most mistakes here would still compile and look almost right, so they are pinned.
+
+| Item | Contract |
+| --- | --- |
+| Payload | `fog_darkness: PackedByteArray`, row by row, `(width + 1) × (height + 1)` bytes, each 0 (clear), 115 (explored) or 255 (unknown) |
+| Texture | `FORMAT_R8`, no mipmaps, `filter_linear, repeat_disable`. It must not be marked `source_color`, or 45% would be decoded to about 17%. |
+| Sampling | `uv = (UV * (tex_size - 1.0) + 0.5) / tex_size`, so each grid corner lands on the middle of its texel. Plain `UV` drifts by up to half a cell towards the map edges and would lighten hidden ground. |
+| Colour | The fog colour uniform is `source_color`, so it matches the background |
+| Drawing | `unshaded, depth_draw_never, blend_mix, shadows_disabled`, `cast_shadow` off, `render_priority` 0. The placement footprint, ghost and range ring lie below or inside the fog and show through it only because they draw later, at priority 1. |
+| Plane | Faces up, `width × height`, centred at `(width / 2, FOG_Y, height / 2)`. It never moves, so it needs no physics interpolation setting. |
 
 ## What the trial showed
 
