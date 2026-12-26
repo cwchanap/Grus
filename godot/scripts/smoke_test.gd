@@ -755,16 +755,6 @@ func _selected_crew_matches(selected_ids: Array, crew: Array[int]) -> bool:
 		return false
 	return selected_ids.has(crew[0]) and selected_ids.has(crew[1])
 
-func _art_bounds(root: Node3D) -> AABB:
-	var bounds := AABB()
-	var first := true
-	for node in root.find_children("*", "MeshInstance3D", true, false):
-		var mesh := node as MeshInstance3D
-		var local_bounds: AABB = root.global_transform.affine_inverse() * mesh.global_transform * mesh.get_aabb()
-		bounds = local_bounds if first else bounds.merge(local_bounds)
-		first = false
-	return bounds
-
 ## Projected screen-space rectangle of a world-space AABB's eight corners.
 func _projected_world_aabb(camera: Camera3D, bounds: AABB) -> Rect2:
 	var rect := Rect2()
@@ -4508,21 +4498,49 @@ func _run() -> void:
 			terrain_w, terrain_h,
 			"missing" if ground_mesh == null else ground_mesh.size, ground.position])
 		return
-	var resource_models := {"Food": "ration_cache.glb", "Scrap": "scrap_ruin.glb", "Coal": "coal_seam.glb"}
-	for resource in get_tree().get_nodes_in_group("resource_views"):
+	var resource_art := {
+		"Food": "res://assets/resources/painted/food.png",
+		"Scrap": "res://assets/resources/painted/scrap.png",
+		"Coal": "res://assets/resources/painted/coal.png",
+	}
+	var resource_pitch := BuildingView.sprite_pitch_degrees(get_viewport())
+	var resource_imports_audited := {}
+	for resource_node in get_tree().get_nodes_in_group("resource_views"):
+		var resource := resource_node as Node3D
 		var model := resource.get_node_or_null("Model") as Node3D
 		var kind := str(resource.get_meta("resource_kind", ""))
-		if model == null or not model.scene_file_path.ends_with(resource_models.get(kind, "missing")):
-			_fail("resource %s has no matching imported art" % kind)
+		var expected_path := str(resource_art.get(kind, ""))
+		if model == null or expected_path.is_empty():
+			_fail("resource %s has no painted art for its kind" % kind)
+			return
+		var sprites := model.find_children("*", "Sprite3D", true, false)
+		if sprites.size() != 1:
+			_fail("resource %s carries %d Sprite3D nodes (expected one painted sprite)" % [kind, sprites.size()])
+			return
+		var sprite := sprites[0] as Sprite3D
+		if not resource_imports_audited.has(expected_path):
+			if not _assert_painted_import(expected_path):
+				return
+			resource_imports_audited[expected_path] = true
+		var art_error := SmokeHelpers.sprite_art_error(kind, resource, sprite, expected_path, true)
+		if not art_error.is_empty():
+			_fail("resource %s: %s" % [kind, art_error])
 			return
 		var foreign := _foreign_nodes(model)
 		if not foreign.is_empty():
 			_fail("resource %s art imported gameplay nodes: %s" % [kind, foreign])
 			return
-		var bounds := _art_bounds(model)
-		if bounds.size.length() < 0.1 or bounds.position.x < -0.5 or bounds.end.x > 0.5 \
-				or bounds.position.z < -0.5 or bounds.end.z > 0.5 or bounds.position.y < -0.01:
-			_fail("resource %s art extends outside its gather cell: %s" % [kind, bounds])
+		var tex_width := float(sprite.texture.get_width())
+		if sprite.centered \
+				or not sprite.offset.is_equal_approx(Vector2(-0.5 * tex_width, 0.0)) \
+				or not is_equal_approx(sprite.pixel_size, 1.5 / tex_width) \
+				or not sprite.position.is_equal_approx(Vector3(0.0, BuildingView.GROUND_LIFT, 0.5)) \
+				or not is_equal_approx(sprite.rotation_degrees.x, -resource_pitch) \
+				or not is_zero_approx(sprite.rotation_degrees.y) \
+				or not is_zero_approx(sprite.rotation_degrees.z):
+			_fail("resource %s painted sprite does not match the shared 1.5x1 layout: centered=%s offset=%s pixel_size=%.5f position=%s rotation=%s pitch=%.1f" % [
+				kind, str(sprite.centered), str(sprite.offset), sprite.pixel_size,
+				str(sprite.position), str(sprite.rotation_degrees), resource_pitch])
 			return
 
 	# HPA-291/HPA-697 catalogue structure imports: every painted kind's PNG
@@ -6319,9 +6337,101 @@ func _run() -> void:
 	if not gather_min_zoom or not is_equal_approx(camera.size, controller.MIN_CAMERA_SIZE):
 		_fail("wheel zoom never reached the minimum camera size: %s" % camera.size)
 		return
-	# Every Food/Scrap/Coal model kind needs at least one targeted pick —
-	# their imported bounds differ, so a silhouette that picks nothing or
-	# the wrong neighbour can no longer pass on a stale verdict.
+	# A worker standing beside a deposit stays selectable: a real left-click
+	# picks the worker, never the deposit under the cursor. Stage worker 1
+	# beside a visible safe source, click it, then return it to its pre-leg
+	# cell so later legs start from the same place.
+	var beside_worker_id := int(unit_one.get_meta("unit_id", -1))
+	var worker_home := Vector2(floorf(unit_one.global_position.x) + 0.5,
+		floorf(unit_one.global_position.z) + 0.5)
+	var beside_hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+	var beside_source: Node3D = null
+	var beside_cells: Array[Vector2] = []
+	for source_node in _visible_safe_sources():
+		var source := source_node as Node3D
+		var source_cell := SmokeHelpers.cell_of(source)
+		var cells: Array[Vector2] = []
+		for dy in [-1, 0, 1]:
+			for dx in [-1, 0, 1]:
+				if dx == 0 and dy == 0:
+					continue
+				var cell_center := Vector2(float(source_cell.x + dx) + 0.5,
+					float(source_cell.y + dy) + 0.5)
+				var cell_screen := camera.unproject_position(
+					Vector3(cell_center.x, 0.0, cell_center.y))
+				if Rect2(Vector2.ZERO, viewport_size).has_point(cell_screen) \
+						and not beside_hud_rects.any(
+							func(rect: Rect2) -> bool: return rect.has_point(cell_screen)):
+					cells.append(cell_center)
+		if not cells.is_empty():
+			beside_source = source
+			beside_cells = cells
+			break
+	if beside_source == null:
+		_fail("no visible safe source with a clickable adjacent cell for the beside-deposit worker click")
+		return
+	var beside_cell := await _hop_worker_to_first_cell(unit_one, beside_cells,
+		0.55, "beside-deposit worker")
+	if beside_cell == Vector2.INF:
+		return
+	for _settle in 3:
+		await get_tree().process_frame
+	var beside_source_cell := SmokeHelpers.cell_of(beside_source)
+	var beside_worker_cell := Vector2i(floori(beside_cell.x), floori(beside_cell.y))
+	if maxi(absi(beside_worker_cell.x - beside_source_cell.x),
+			absi(beside_worker_cell.y - beside_source_cell.y)) != 1:
+		_fail("worker %d did not stop beside deposit %d: worker cell %s deposit cell %s" % [
+			beside_worker_id, int(beside_source.get_meta("resource_id", -1)),
+			beside_worker_cell, beside_source_cell])
+		return
+	var beside_clear := _clear_click_point(viewport_size, controller)
+	if beside_clear == Vector2.INF:
+		_fail("no empty pixel exists to clear selection before the beside-deposit worker click")
+		return
+	_push_sync_mouse_click(beside_clear, MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	if not (controller.selected_ids as Array).is_empty() \
+			or int(controller.selected_building_id) != -1:
+		_fail("the beside-deposit probe's clear click left selection %s / building %d" % [
+			str(controller.selected_ids), int(controller.selected_building_id)])
+		return
+	var beside_selected := false
+	var beside_click := Vector2.ZERO
+	for offset in [Vector2.ZERO, Vector2(8.0, 0.0), Vector2(-8.0, 0.0),
+			Vector2(0.0, 8.0), Vector2(0.0, -8.0), Vector2(16.0, 0.0),
+			Vector2(-16.0, 0.0), Vector2(0.0, 16.0), Vector2(0.0, -16.0)]:
+		await get_tree().process_frame
+		beside_click = camera.unproject_position(unit_one.global_position) + offset
+		if not Rect2(Vector2.ZERO, viewport_size).has_point(beside_click) \
+				or beside_hud_rects.any(
+					func(rect: Rect2) -> bool: return rect.has_point(beside_click)):
+			continue
+		_push_sync_mouse_click(beside_click, MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+		if (controller.selected_ids as Array) == [beside_worker_id] \
+				and int(controller.selected_building_id) == -1:
+			beside_selected = true
+			break
+	if not beside_selected:
+		_fail("left-click on worker %d beside deposit %d selected %s instead of the worker (click %s)" % [
+			beside_worker_id, int(beside_source.get_meta("resource_id", -1)),
+			str(controller.selected_ids), str(beside_click)])
+		return
+	var beside_home_cells: Array[Vector2] = [worker_home]
+	for dy in [-1, 0, 1]:
+		for dx in [-1, 0, 1]:
+			if dx == 0 and dy == 0:
+				continue
+			beside_home_cells.append(worker_home + Vector2(float(dx), float(dy)))
+	if await _hop_worker_to_first_cell(unit_one, beside_home_cells, 0.55,
+			"beside-deposit worker return") == Vector2.INF:
+		return
+	for _settle in 3:
+		await get_tree().process_frame
+	# Every Food/Scrap/Coal deposit needs at least one targeted pick — the
+	# click lands on a painted sprite corner outside the centre pick radius,
+	# so a sprite that picks nothing or the wrong neighbour can no longer
+	# pass on a stale verdict.
 	var gathered := {}
 	var gathered_ids := {}
 	var alien_gather_probe_done := false
@@ -6347,24 +6457,42 @@ func _run() -> void:
 					int(resource.get_meta("resource_id", -1))]):
 			return
 		var center_px := camera.unproject_position(resource.global_position)
-		var art_bounds := _art_bounds(resource)
-		var farthest := Vector2.ZERO
-		var farthest_distance := -1.0
-		for x in [art_bounds.position.x, art_bounds.end.x]:
-			for y in [art_bounds.position.y, art_bounds.end.y]:
-				for z in [art_bounds.position.z, art_bounds.end.z]:
-					var point := camera.unproject_position(
-						resource.global_transform * Vector3(x, y, z))
-					var on_hud := hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(point))
-					var distance := center_px.distance_to(point)
-					if distance > farthest_distance and not on_hud \
-							and Rect2(Vector2.ZERO, viewport_size).has_point(point):
-						farthest = point
-						farthest_distance = distance
-		if farthest_distance < 0.0:
-			continue
 		var resource_id := int(resource.get_meta("resource_id", -1))
-		var click_at := center_px + (farthest - center_px) * 0.95
+		var model := resource.get_node_or_null("Model") as Node3D
+		var sprites := model.find_children("*", "Sprite3D", true, false) if model != null else []
+		if sprites.size() != 1 or sprites[0].texture == null:
+			_fail("resource %d has no single painted sprite for the corner gather pick" % resource_id)
+			return
+		var sprite := sprites[0] as Sprite3D
+		var tex_size := Vector2(float(sprite.texture.get_width()), float(sprite.texture.get_height()))
+		var inset := maxf(2.0, roundf(minf(tex_size.x, tex_size.y) * 0.03))
+		var pick_radius := float(controller.call("_resource_pick_radius"))
+		var click_at := Vector2.INF
+		var click_distance := -1.0
+		for corner_pixel in [
+				Vector2(inset, inset), Vector2(tex_size.x - inset, inset),
+				Vector2(inset, tex_size.y - inset),
+				Vector2(tex_size.x - inset, tex_size.y - inset)]:
+			var world_point: Vector3 = sprite.global_transform * BuildingView.sprite_local_from_pixel(sprite, corner_pixel)
+			if camera.is_position_behind(world_point):
+				continue
+			var corner := camera.unproject_position(world_point)
+			if not Rect2(Vector2.ZERO, viewport_size).has_point(corner) \
+					or hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(corner)):
+				continue
+			var distance := center_px.distance_to(corner)
+			if distance <= pick_radius or distance <= click_distance:
+				continue
+			click_at = corner
+			click_distance = distance
+		if click_at == Vector2.INF:
+			_fail("resource %d offers no HUD-clear sprite corner outside the %.1f px pick radius" % [
+				resource_id, pick_radius])
+			return
+		if (controller.call("_resource_at", click_at) as Node3D) != resource:
+			_fail("sprite corner %s on resource %d did not pick its own deposit" % [
+				str(click_at), resource_id])
+			return
 		if not await _await_feedback_mirror(controller, "the min-zoom gather pick's feedback never settled"):
 			return
 		var feedback_before := int(GrusBridge.command_feedback_revision())
@@ -6535,12 +6663,12 @@ func _run() -> void:
 					or int(GrusBridge.last_reject_code()) < 0:
 				_fail("an enemy in front of a resource did not take Attack over Gather: %s" % GrusBridge.command_feedback())
 				return
-	for kind in resource_models:
+	for kind in resource_art:
 		if not gathered.has(kind):
 			_fail("no %s resource art accepted a targeted gather pick" % kind)
 			return
 	var gather_report := PackedStringArray()
-	for kind in resource_models:
+	for kind in resource_art:
 		gather_report.append("%s=%s" % [kind, ",".join(gathered_ids[kind])])
 	print("SMOKE_MIN_ZOOM_GATHER %s" % " ".join(gather_report))
 	# Restore the pre-leg framing through real input plus the documented

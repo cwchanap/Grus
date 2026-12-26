@@ -2670,6 +2670,76 @@ func _run_population_blocked_leg(catalogue: Dictionary) -> bool:
 		return false
 	return true
 
+## The 1,000 Scrap safe source is used up by all four starting workers; the
+## bridge drops its view (and painted sprite) and Rust moves every worker on
+## to another Scrap deposit. The wait runs at 20x and is bounded.
+func _run_depleted_deposit_leg() -> bool:
+	if not GrusBridge.reset_fixture():
+		_fail("fixture reset before the depleted-deposit leg was rejected")
+		return false
+	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
+			"economy fixture did not settle before the depleted-deposit leg"):
+		return false
+	await _click_button(_session_screens().get("start_button") as Button)
+	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
+			"Start never reached Playing for the depleted-deposit leg"):
+		return false
+	if not GrusBridge.set_sim_speed(20.0):
+		_fail("could not speed up the depleted-deposit leg")
+		return false
+	var salvage := _resource_view(SALVAGE_ID)
+	if salvage == null or not salvage.is_visible_in_tree() \
+			or str(salvage.get_meta("resource_kind", "")) != "Scrap":
+		_fail("1,000 Scrap safe source %d is not a visible Scrap view" % SALVAGE_ID)
+		return false
+	var model := salvage.get_node_or_null("Model") as Node3D
+	var sprites := model.find_children("*", "Sprite3D", true, false) if model != null else []
+	if sprites.is_empty():
+		_fail("1,000 Scrap safe source %d has no painted sprite" % SALVAGE_ID)
+		return false
+	var captured_sprite := sprites[0] as Sprite3D
+	for worker_id in [1, 2, 3, 4]:
+		await _click_view(_unit_view(worker_id), MOUSE_BUTTON_LEFT)
+		await _click_view(salvage, MOUSE_BUTTON_RIGHT)
+	if not await _wait_until(func():
+			for worker_id in [1, 2, 3, 4]:
+				if int(GrusBridge.unit_task_snapshot(worker_id).get("source", -1)) != SALVAGE_ID:
+					return false
+			return true,
+			10.0, "all four starting workers did not take the 1,000 Scrap source %d" % SALVAGE_ID):
+		return false
+	if not await _wait_until(func(): return _resource_view(SALVAGE_ID) == null,
+			60.0, "the 1,000 Scrap safe source %d was never used up" % SALVAGE_ID,
+			func(): return _gather_wait_details(-1.0)):
+		return false
+	var sprite_gone := false
+	var sprite_deadline := Time.get_ticks_msec() + 2000
+	while Time.get_ticks_msec() < sprite_deadline:
+		if not is_instance_valid(captured_sprite) or not captured_sprite.is_inside_tree():
+			sprite_gone = true
+			break
+		await get_tree().physics_frame
+	if not sprite_gone:
+		_fail("the used-up Scrap deposit's painted sprite stayed in the tree")
+		return false
+	if not await _wait_until(func():
+			for worker_id in [1, 2, 3, 4]:
+				var source := int(GrusBridge.unit_task_snapshot(worker_id).get("source", -1))
+				if source <= 0 or source == SALVAGE_ID:
+					return false
+				var next := _resource_view(source)
+				if next == null or str(next.get_meta("resource_kind", "")) != "Scrap":
+					return false
+			return true,
+			30.0, "workers did not move on to another Scrap deposit after source %d was used up" % SALVAGE_ID,
+			func():
+				var tasks := PackedStringArray()
+				for worker_id in [1, 2, 3, 4]:
+					tasks.append("%d:%s" % [worker_id, str(GrusBridge.unit_task_snapshot(worker_id))])
+				return " | ".join(tasks)):
+		return false
+	return true
+
 func _run() -> void:
 	_start_ms = Time.get_ticks_msec()
 	get_tree().process_frame.connect(_note_worker_working)
@@ -4148,6 +4218,8 @@ func _run() -> void:
 	var end_units := get_tree().get_nodes_in_group("unit_views").size()
 	var end_buildings := get_tree().get_nodes_in_group("building_views").size()
 	if not await _run_population_blocked_leg(catalogue):
+		return
+	if not await _run_depleted_deposit_leg():
 		return
 	GrusBridge.set_sim_speed(1.0)
 	print("GRUS_ECONOMY_SMOKE_OK bunkhouse_model=site_to_sprite overlays=cold_warm_recovery zero_demand=wall_gate_furnace bounds=catalogue_grounded food=%d scrap=%d coal=%d cap=%d units=%d buildings=%d unaffordable_reject=%d elapsed_ms=%d" % [

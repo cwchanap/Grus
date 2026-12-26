@@ -590,7 +590,7 @@ static func fog_clear_color_error(fog: Node) -> String:
 ## sheet through `BuildingView.painted_texture_path(kind, view wall_shape)`.
 ## A missing view is an error, never a crash. Returns "" when the view matches
 ## its representation, else the failure message.
-static func _sprite_art_error(kind: String, view: Node3D, sprite: Sprite3D,
+static func sprite_art_error(kind: String, view: Node3D, sprite: Sprite3D,
 		expected_path: String, require_visible: bool) -> String:
 	# A matching texture under a hidden node is not rendered art: every
 	# ancestor through Model must be visible. The building root's own
@@ -651,10 +651,10 @@ static func building_model_error(view: Node3D, kind: String, complete: bool) -> 
 		var rise := model.get_node_or_null("RiseSprite") as Sprite3D
 		if site == null or rise == null:
 			return "%s unfinished Model is missing SiteSprite or RiseSprite" % kind
-		var error := _sprite_art_error(kind, view, site, expected_site, true)
+		var error := sprite_art_error(kind, view, site, expected_site, true)
 		if not error.is_empty():
 			return error
-		error = _sprite_art_error(kind, view, rise, expected_sprite, false)
+		error = sprite_art_error(kind, view, rise, expected_sprite, false)
 		if not error.is_empty():
 			return error
 		if not rise.region_enabled:
@@ -688,7 +688,7 @@ static func building_model_error(view: Node3D, kind: String, complete: bool) -> 
 	if sprites.size() != 1:
 		return "%s completed Model carries %d Sprite3D nodes (expected one finished Sprite3D)" % [kind, sprites.size()]
 	var sprite := sprites[0] as Sprite3D
-	var error := _sprite_art_error(kind, view, sprite, expected_sprite, true)
+	var error := sprite_art_error(kind, view, sprite, expected_sprite, true)
 	if not error.is_empty():
 		return error
 	if sprite.region_enabled:
