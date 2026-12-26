@@ -1149,10 +1149,10 @@ fn attack_move_falls_through_to_a_later_reachable_candidate() {
 #[test]
 fn attack_move_skips_an_unreachable_first_rest_candidate() {
     // (10,10) stays walkable but is enclosed, so it heads the rest list
-    // yet can never be reached; the flood must run to exhaustion and the
-    // first reachable candidate in destination order — (12,10) — wins
-    // through the component membership map, with exactly one canonical
-    // A* for the chosen slot.
+    // yet can never be reached; the failed head A* caches its exhausted
+    // component and the first reachable candidate in destination order —
+    // (12,10) — wins through component membership, with exactly one
+    // canonical A* for the chosen slot.
     let mut world = World::new();
     let mut map = enclosed_target_map();
     for cell in [GridPos::new(9, 10), GridPos::new(10, 9)] {
@@ -1182,16 +1182,15 @@ fn attack_move_skips_an_unreachable_first_rest_candidate() {
     );
     assert_eq!(
         map.path_call_count() - base_calls,
-        3,
-        "head A* + one bounded flood + one canonical A* — no per-slot probes"
+        2,
+        "head A* plus one canonical A* — the failed search supplies the component"
     );
 }
 
 #[test]
-fn attack_move_prefers_candidate_order_over_flood_distance() {
-    // From (22,2) the flood reaches (12,10) before (10,10), but destination
-    // order still picks (10,10) — reachability probing must not become
-    // nearest-first selection.
+fn attack_move_prefers_candidate_order_over_reachability_distance() {
+    // From (22,2) a nearest-first reachability scan reaches (12,10) before
+    // (10,10), but destination order still picks (10,10).
     let mut world = World::new();
     let mut map = enclosed_target_map();
     let guard = spawn_unit(
@@ -1220,7 +1219,7 @@ fn attack_move_prefers_candidate_order_over_flood_distance() {
 fn attack_move_routes_humans_through_gates_and_rejects_aliens() {
     // A wall column splits the map; the only crossing is the gate cell,
     // which is traversable for TeamId(1) but not TeamId(2). The target's
-    // own cell is enclosed so both teams must take the flood path.
+    // own cell is enclosed so both teams must probe past the head candidate.
     let mut map = open_map();
     for y in 0..24 {
         if y != 12 {
@@ -1284,10 +1283,10 @@ fn attack_move_routes_humans_through_gates_and_rejects_aliens() {
 }
 
 #[test]
-fn attack_move_accepts_a_candidate_on_the_unit_cell_without_a_flood() {
-    // The unit already stands on the first ring candidate: the flood's stop
-    // predicate fires on the seed pop, and the canonical probe accepts the
-    // cell with an empty route.
+fn attack_move_accepts_a_candidate_on_the_unit_cell() {
+    // The unit already stands on the first ring candidate: the failed head
+    // search caches a component containing that cell, and the canonical
+    // probe accepts it with an empty route.
     let mut world = World::new();
     let mut map = enclosed_target_map();
     let guard = spawn_unit(
@@ -1321,12 +1320,11 @@ fn attack_move_accepts_a_candidate_on_the_unit_cell_without_a_flood() {
         "an already-there destination installs no move order"
     );
     // The dominant cost is the head candidate's doomed A* (~the whole
-    // 24x24 component); a full-component flood would add ~570 more nodes.
-    // The seed-pop stop keeps the flood at ~1 expansion, so the total
-    // stays far below what reachable_from would cost here.
+    // 24x24 component). Accepting the unit's own cell must not add another
+    // component-scale search.
     assert!(
         nodes < 800,
-        "own-cell accept must not pay a component flood: {nodes} nodes"
+        "own-cell accept must not pay a second component search: {nodes} nodes"
     );
 }
 
@@ -1569,6 +1567,7 @@ fn soldiers_starting_away_from_gate_accept_gate_target_and_arrive_inside() {
         assert_eq!(outcome.accepted_units.len(), 6);
         assert!(outcome.rejected_units.is_empty());
 
+        let mut assigned_goals = Vec::new();
         for entity in &entities {
             let goal = rest_cell(&world, &map, *entity);
             assert_ne!(
@@ -1576,18 +1575,31 @@ fn soldiers_starting_away_from_gate_accept_gate_target_and_arrive_inside() {
                 "soldier must never stop inside Gate opening"
             );
             assert!(
+                chebyshev(goal, north_gate) <= 3,
+                "assigned goal {goal:?} is not near Gate {north_gate:?}"
+            );
+            assert!(
                 city.contains(goal),
                 "soldier ordered onto outer Gate must rest on ring or inside: {goal:?}"
             );
             assert!(map.is_walkable(goal));
+            assigned_goals.push(goal);
         }
 
         // Advance movement until all soldiers arrive.
         for _ in 0..400 {
             step_movement(&mut world, &map, SIM_STEP_SECONDS);
         }
-        for entity in &entities {
+        for (entity, assigned_goal) in entities.iter().zip(assigned_goals) {
+            assert!(
+                world.get::<MoveOrder>(*entity).is_none(),
+                "soldier still has a MoveOrder instead of reaching {assigned_goal:?}"
+            );
             let cell = map.world_to_cell(world.get::<SimPosition>(*entity).unwrap().current);
+            assert_eq!(
+                cell, assigned_goal,
+                "arrived cell does not match the assigned goal"
+            );
             assert_ne!(cell, north_gate);
             assert!(city.contains(cell), "arrived cell {cell:?} left the city");
         }
@@ -1868,6 +1880,54 @@ fn thirty_soldiers_move_behind_full_barrier_rejects_preserving_orders_with_bound
     assert!(
         calls <= 4,
         "shared ReachabilityCache must keep 30-soldier barrier reject at O(1) searches, got {calls}"
+    );
+}
+
+#[test]
+fn soldier_batch_caches_an_isolated_slot_near_a_reachable_target() {
+    let mut world = World::new();
+    let mut map = GridMap::new(256, 192);
+    let isolated = GridPos::new(124, 92);
+    for cell in [
+        GridPos::new(isolated.x - 1, isolated.y),
+        GridPos::new(isolated.x + 1, isolated.y),
+        GridPos::new(isolated.x, isolated.y - 1),
+        GridPos::new(isolated.x, isolated.y + 1),
+    ] {
+        map.set_blocked(cell, true);
+    }
+    let mut ids = Vec::new();
+    let mut entities = Vec::new();
+    for i in 0..30_u32 {
+        let id = UnitId(i + 1);
+        let cell = GridPos::new(100 + (i as i32 % 10), 90 + (i as i32 / 10));
+        entities.push(spawn_unit(
+            &mut world,
+            id,
+            TeamId(1),
+            map.cell_center(cell),
+            UnitKind::Guard,
+            6.0,
+        ));
+        ids.push(id);
+    }
+
+    let target = map.cell_center(GridPos::new(128, 96));
+    let before_nodes = map.path_node_count();
+    let outcome = apply_player_command(&mut world, &mut map, move_command(TeamId(1), ids, target));
+    let nodes = map.path_node_count() - before_nodes;
+
+    assert_eq!(outcome.accepted_units.len(), 30);
+    assert!(outcome.rejected_units.is_empty());
+    let cells: Vec<GridPos> = entities
+        .iter()
+        .map(|entity| rest_cell(&world, &map, *entity))
+        .collect();
+    assert!(!cells.contains(&isolated));
+    assert_all_spaced_two_cells(&cells, "reachable target beside an isolated slot");
+    assert!(
+        nodes < 75_000,
+        "one isolated slot must not repeat a full-map failure for every soldier: {nodes} nodes"
     );
 }
 

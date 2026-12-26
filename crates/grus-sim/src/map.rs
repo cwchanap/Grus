@@ -285,6 +285,34 @@ impl GridMap {
         goal: GridPos,
         area: Option<Footprint>,
     ) -> Option<Vec<GridPos>> {
+        self.find_path_within_impl(team, start, goal, area, None)
+    }
+
+    /// `find_path` which returns the exhausted start component on failure.
+    /// A* has no cost cutoff when the goal is unreachable, so the nodes it
+    /// expands before returning `None` are exactly every cell reachable from
+    /// `start` on this map revision.
+    pub(crate) fn find_path_or_component(
+        &self,
+        team: TeamId,
+        start: GridPos,
+        goal: GridPos,
+    ) -> Result<Vec<GridPos>, HashSet<GridPos>> {
+        let mut explored = Vec::new();
+        match self.find_path_within_impl(team, start, goal, None, Some(&mut explored)) {
+            Some(path) => Ok(path),
+            None => Err(explored.into_iter().collect()),
+        }
+    }
+
+    fn find_path_within_impl(
+        &self,
+        team: TeamId,
+        start: GridPos,
+        goal: GridPos,
+        area: Option<Footprint>,
+        mut explored: Option<&mut Vec<GridPos>>,
+    ) -> Option<Vec<GridPos>> {
         #[cfg(test)]
         self.path_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -304,6 +332,9 @@ impl GridMap {
                 #[cfg(test)]
                 self.path_nodes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(explored) = &mut explored {
+                    explored.push(*pos);
+                }
                 [
                     GridPos::new(pos.x + 1, pos.y),
                     GridPos::new(pos.x - 1, pos.y),
@@ -399,13 +430,13 @@ impl GridMap {
 }
 
 /// A batch's reachability-component memo. Movement is 4-directional and
-/// undirected, so a reachability flood that exhausted its component proves
-/// every later start inside that component is confined to the same cells: a
-/// candidate outside it is unreachable and can be skipped without a search.
-/// The full component is stored once a fallback flood exhausts, even when a
-/// later-ranked candidate in it was usable; a partial flood is never stored.
-/// The memo dies with the batch and is invalidated by team or map revision, so
-/// no persistent per-unit or per-tick cache appears.
+/// undirected, so a complete component proves every later start inside it is
+/// confined to the same cells: a candidate outside it is unreachable and can
+/// be skipped without a search.
+/// Only complete components are stored: either an exhausted flood's parents or
+/// the cells an unsuccessful A* proved reachable. The memo dies with the batch
+/// and is invalidated by team or map revision, so no persistent per-unit or
+/// per-tick cache appears.
 #[derive(Debug, Default)]
 pub(crate) struct ReachabilityCache {
     team: Option<TeamId>,
@@ -435,6 +466,17 @@ impl ReachabilityCache {
         start: GridPos,
         parents: &HashMap<GridPos, (GridPos, u32)>,
     ) {
+        let component = parents.keys().copied().collect();
+        self.store_component(map, team, start, component);
+    }
+
+    pub(crate) fn store_component(
+        &mut self,
+        map: &GridMap,
+        team: TeamId,
+        start: GridPos,
+        mut component: HashSet<GridPos>,
+    ) {
         if self.team != Some(team) || self.revision != map.revision() {
             self.team = Some(team);
             self.revision = map.revision();
@@ -447,7 +489,6 @@ impl ReachabilityCache {
         {
             return;
         }
-        let mut component: HashSet<GridPos> = parents.keys().copied().collect();
         component.insert(start);
         self.components.push(component);
     }

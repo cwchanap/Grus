@@ -1042,33 +1042,19 @@ fn pick_first_reachable_memoized(
         return Some((slot, route_waypoints(map, path)));
     }
     let (&first, rest) = candidates.split_first()?;
-    if let Some(path) = map.find_path(team, start, first) {
-        return Some((first, route_waypoints(map, path)));
-    }
-    // Cache the exhausted start component even when `rest` is empty so a
-    // second pass or later sibling answers in zero searches.
-    let Some(&first_rest) = rest.first() else {
-        let parents = map.reachable_until(team, start, |_| false);
-        reachability.store(map, team, start, &parents);
-        return None;
+    let component = match map.find_path_or_component(team, start, first) {
+        Ok(path) => return Some((first, route_waypoints(map, path))),
+        Err(component) => component,
     };
-    let mut first_rest_reachable = false;
-    let parents = map.reachable_until(team, start, |pos| {
-        if *pos == first_rest {
-            first_rest_reachable = true;
-        }
-        first_rest_reachable
-    });
-    if !first_rest_reachable {
-        reachability.store(map, team, start, &parents);
-    }
-    let slot = if first_rest_reachable {
-        first_rest
-    } else {
-        rest.iter()
-            .copied()
-            .find(|slot| *slot == start || parents.contains_key(slot))?
-    };
+    // A failed A* already paid for the whole start component. Cache it so
+    // later passes and siblings skip every disconnected candidate without
+    // repeating that search.
+    let slot = rest
+        .iter()
+        .copied()
+        .find(|slot| *slot == start || component.contains(slot));
+    reachability.store_component(map, team, start, component);
+    let slot = slot?;
     let path = map.find_path(team, start, slot)?;
     Some((slot, route_waypoints(map, path)))
 }
@@ -1140,58 +1126,7 @@ fn plan_move_route(
     }
     let reserved: HashSet<GridPos> = used_slots.keys().copied().collect();
     let candidates = destination_slots(map, target, 1, &reserved);
-    let candidates: Vec<GridPos> =
-        if let Some(component) = reachability.component_for(map, issuer, start) {
-            // A complete component from an earlier unit in this batch answers
-            // every candidate without searching. Keep destination order intact:
-            // this filters known-unreachable cells, it never reorders the rest.
-            candidates
-                .into_iter()
-                .filter(|slot| component.contains(slot))
-                .collect()
-        } else {
-            candidates
-        };
-    let (&first, rest) = candidates.split_first()?;
-    // The head candidate keeps the plain A* probe — a reachable
-    // destination, the common command, never pays for a reachability flood.
-    if let Some(path) = map.find_path(issuer, start, first) {
-        return Some((first, route_waypoints(map, path)));
-    }
-    // Destination order picks the winner, so only the FIRST remaining
-    // candidate can end the search early: a bounded flood that stops the
-    // moment it pops that cell proves it reachable — nothing earlier in
-    // the order can outrank it — and a unit already standing on it
-    // resolves on the seed pop. If the flood exhausts instead, that
-    // candidate is cut off and the returned parent map is the whole
-    // reachable component, so membership answers every remaining
-    // candidate at once; either way exactly one canonical A* rebuilds
-    // the chosen slot's route, identical to the per-slot probe.
-    let &first_rest = rest.first()?;
-    let mut first_rest_reachable = false;
-    let parents = map.reachable_until(issuer, start, |pos| {
-        if *pos == first_rest {
-            first_rest_reachable = true;
-        }
-        first_rest_reachable
-    });
-    if !first_rest_reachable {
-        // The only stop condition missed, so the flood exhausted the whole
-        // component. Later units starting inside it answer from membership.
-        reachability.store(map, issuer, start, &parents);
-    }
-    let slot = if first_rest_reachable {
-        first_rest
-    } else {
-        rest.iter()
-            .copied()
-            .find(|slot| *slot == start || parents.contains_key(slot))?
-    };
-    // Both branches proved `slot` reachable — the flood pop or the
-    // exhausted component map — so the canonical A* must succeed and
-    // yields the identical route the per-slot search installed.
-    let path = map.find_path(issuer, start, slot)?;
-    Some((slot, route_waypoints(map, path)))
+    pick_first_reachable_memoized(map, issuer, start, &candidates, reachability)
 }
 
 fn route_waypoints(map: &GridMap, path: Vec<GridPos>) -> Vec<Vec2> {
