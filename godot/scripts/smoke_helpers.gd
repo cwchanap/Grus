@@ -765,70 +765,98 @@ static func ring_anchor(kind: String, research_center: Node3D,
 			return candidate
 	return Vector2i(-1, -1)
 
-## Fog overlay contract: the two MultiMesh layers are discrete tiles
-## compacted in row-major order by state — Unexplored (opaque) and
-## Explored (translucent); Visible cells draw no tile. The buffers must
-## equal the snapshot exactly — instance count, packed per-tile transform
-## floats, layer visibility — and under the project's globally enabled
-## physics interpolation each layer must be explicitly non-interpolated:
-## a rebuild reassigns instance indices to different cells rather than
-## moving a mesh, so an interpolated tile is a wrong tile, and buffer
-## writes from _process trip the engine's outside-physics-transform
-## warning. Returns "" on success, else the failure message.
+## Fog overlay contract: one map-sized PlaneMesh faces up at (width/2,
+## FOG_Y, height/2) with shadows off and a ShaderMaterial at render_priority
+## 0. Its kept Image (FORMAT_R8, no mipmaps, (width+1) x (height+1)) holds the
+## corner darkness bytes and the plane's shader samples the kept
+## ImageTexture (same RID — never read back, because get_image() can still
+## return the first upload after an update). The image bytes must equal
+## corners recomputed from the snapshot's cell states and EXPLORED_ALPHA:
+## each corner takes the darkest touching in-map cell. Returns "" on
+## success, else the failure message.
 static func fog_overlay_error(where: String, fog: Node, snap: Dictionary) -> String:
-	var layers: Array[MultiMeshInstance3D] = [fog.get("_unexplored"), fog.get("_explored")]
-	if layers[0] == null or layers[1] == null:
-		return "%s: fog overlay layers are missing" % where
-	if not bool(ProjectSettings.get_setting("physics/common/physics_interpolation", false)):
-		return "%s: project physics interpolation is disabled — the non-interpolated overlay contract requires the global setting" % where
-	for layer in layers:
-		if layer.physics_interpolation_mode != Node.PHYSICS_INTERPOLATION_MODE_OFF:
-			return "%s: fog overlay layer is not explicitly non-interpolated (physics_interpolation_mode=%d)" % [where, layer.physics_interpolation_mode]
-		if layer.is_physics_interpolated_and_enabled():
-			return "%s: fog overlay layer is still physics-interpolated — compacted tiles would lerp between unrelated cells" % where
+	if fog == null:
+		return "%s: fog overlay is missing" % where
+	var plane := fog.get("_plane") as MeshInstance3D
+	if plane == null:
+		return "%s: fog overlay plane is missing" % where
 	var width := int(snap.get("width", 0))
+	var height := int(snap.get("height", 0))
 	var states: PackedInt32Array = snap.get("states", PackedInt32Array())
-	if width <= 0 or states.is_empty() or states.size() % width != 0:
+	if width <= 0 or height <= 0 or states.size() != width * height:
 		return "%s: malformed visibility snapshot for the overlay check: %s" % [where, snap.keys()]
-	for state in layers.size():
-		var layer := layers[state]
-		var multimesh := layer.multimesh
-		var expected := 0
-		for value in states:
-			if value == state:
-				expected += 1
-		if multimesh.instance_count != expected:
-			return "%s: fog layer %d drew %d tiles; snapshot has %d state-%d cells" % [where, state, multimesh.instance_count, expected, state]
-		if layer.visible != (expected > 0):
-			return "%s: fog layer %d visibility is %s; expected %s for %d tiles" % [where, state, layer.visible, expected > 0, expected]
-		if expected == 0:
-			continue
-		# Exact tile buffer: 12 floats per TRANSFORM_3D tile — identity
-		# basis (offsets 0/5/10) and the cell-center origin (offsets
-		# 3/7/11) in the same row-major compaction order the Rust payload writes.
-		# get_buffer round-trips through the stored multimesh data on every
-		# renderer, including the headless dummy driver.
-		var buffer: PackedFloat32Array = multimesh.get_buffer()
-		if buffer.size() != expected * 12:
-			return "%s: fog layer %d buffer is %d floats; expected %d for %d tiles" % [where, state, buffer.size(), expected * 12, expected]
-		var index := 0
-		var x := 0
-		var y := 0
-		for value in states:
-			if value == state:
-				var o := index * 12
-				var want_origin := Vector3(x + 0.5, float(fog.FOG_Y), y + 0.5)
-				var got_origin := Vector3(buffer[o + 3], buffer[o + 7], buffer[o + 11])
-				var basis_ok := is_equal_approx(buffer[o], 1.0) and is_zero_approx(buffer[o + 1]) \
-						and is_zero_approx(buffer[o + 2]) and is_zero_approx(buffer[o + 4]) \
-						and is_equal_approx(buffer[o + 5], 1.0) and is_zero_approx(buffer[o + 6]) \
-						and is_zero_approx(buffer[o + 8]) and is_zero_approx(buffer[o + 9]) \
-						and is_equal_approx(buffer[o + 10], 1.0)
-				if not basis_ok or not got_origin.is_equal_approx(want_origin):
-					return "%s: fog layer %d tile %d origin %s != cell (%d, %d) at %s" % [where, state, index, got_origin, x, y, want_origin]
-				index += 1
-			x += 1
-			if x >= width:
-				x = 0
-				y += 1
+	var mesh := plane.mesh as PlaneMesh
+	if mesh == null:
+		return "%s: fog overlay plane is not a PlaneMesh" % where
+	var expected_size := Vector2(float(width), float(height))
+	if not mesh.size.is_equal_approx(expected_size):
+		return "%s: fog overlay PlaneMesh size %s != %s" % [where, mesh.size, expected_size]
+	if mesh.orientation != PlaneMesh.FACE_Y or not plane.global_basis.y.is_equal_approx(Vector3.UP):
+		return "%s: fog overlay plane does not face up (orientation=%d)" % [where, mesh.orientation]
+	var expected_position := Vector3(float(width) * 0.5, float(fog.FOG_Y), float(height) * 0.5)
+	if not plane.global_position.is_equal_approx(expected_position):
+		return "%s: fog overlay plane position %s != %s" % [where, plane.global_position, expected_position]
+	if plane.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+		return "%s: fog overlay plane cast_shadow=%d (expected SHADOW_CASTING_SETTING_OFF)" % [
+			where, plane.cast_shadow]
+	var snapshot_revision := int(snap.get("revision", -1))
+	var expect_visible := snapshot_revision >= 0
+	if plane.visible != expect_visible:
+		return "%s: fog overlay plane visible=%s (expected %s for snapshot revision %d)" % [
+			where, str(plane.visible), str(expect_visible), snapshot_revision]
+	var material := plane.get_active_material(0) as ShaderMaterial
+	if material == null:
+		return "%s: fog overlay plane has no ShaderMaterial" % where
+	if material.render_priority != 0:
+		return "%s: fog overlay material render_priority=%d (expected 0)" % [
+			where, material.render_priority]
+	var image := fog.get("_image") as Image
+	if image == null:
+		return "%s: fog overlay kept Image is missing" % where
+	if image.get_format() != Image.FORMAT_R8:
+		return "%s: fog overlay Image format=%d (expected FORMAT_R8)" % [where, image.get_format()]
+	if image.get_width() != width + 1 or image.get_height() != height + 1:
+		return "%s: fog overlay Image is %dx%d (expected %dx%d)" % [
+			where, image.get_width(), image.get_height(), width + 1, height + 1]
+	if image.has_mipmaps():
+		return "%s: fog overlay Image has mipmaps" % where
+	var explored_byte := roundi(float(fog.EXPLORED_ALPHA) * 255.0)
+	var expected := PackedByteArray()
+	expected.resize((width + 1) * (height + 1))
+	for corner_y in height + 1:
+		for corner_x in width + 1:
+			var darkest := 0
+			for dy in 2:
+				var y := corner_y + dy - 1
+				if y < 0 or y >= height:
+					continue
+				for dx in 2:
+					var x := corner_x + dx - 1
+					if x < 0 or x >= width:
+						continue
+					var state := states[y * width + x]
+					var opacity := 0
+					if state == 0:
+						opacity = 255
+					elif state == 1:
+						opacity = explored_byte
+					darkest = maxi(darkest, opacity)
+			expected[corner_y * (width + 1) + corner_x] = darkest
+	var actual := image.get_data()
+	if actual != expected:
+		for index in min(actual.size(), expected.size()):
+			if actual[index] != expected[index]:
+				return "%s: fog overlay darkness byte %d is %d (expected %d at corner %d,%d)" % [
+					where, index, actual[index], expected[index],
+					index % (width + 1), index / (width + 1)]
+		return "%s: fog overlay darkness has %d bytes (expected %d)" % [
+			where, actual.size(), expected.size()]
+	var texture := fog.get("_texture") as ImageTexture
+	if texture == null:
+		return "%s: fog overlay kept ImageTexture is missing" % where
+	var parameter: Variant = material.get_shader_parameter("darkness")
+	if not (parameter is Texture2D):
+		return "%s: fog overlay shader has no darkness texture" % where
+	if (parameter as Texture2D).get_rid() != texture.get_rid():
+		return "%s: fog overlay shader darkness texture RID does not match the kept texture" % where
 	return ""

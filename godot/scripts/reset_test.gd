@@ -108,15 +108,11 @@ func _assert_runtime_visibility(where: String) -> bool:
 		_fail("%s: fresh setup is not pre-wave: %s" % [where, wave])
 		return false
 
-	# The discrete tile overlay must mirror the same states exactly —
-	# compacted row-major instance transforms, visible only while non-empty
-	# — and stay explicitly non-interpolated: setup/reset/reveal/hide
-	# rebuilds all run in _process while the project enables physics
-	# interpolation globally, so inherited interpolation would lerp
-	# reassigned tile indices and warn on the outside-physics writes. All
-	# three visibility consumers — fog, ruins and minimap — must have
-	# consumed the live revision, each recording `_revision` only after
-	# validating and applying the payload.
+	# The fog plane's corner-darkness texture must mirror the same states
+	# exactly (see SmokeHelpers.fog_overlay_error). All three visibility
+	# consumers — fog, ruins and minimap — must have consumed the live
+	# revision, each recording `_revision` only after validating and
+	# applying the payload.
 	var fog := get_node("Main/Battlefield/FogOfWar")
 	var ruins := get_node("Main/Battlefield/Ruins")
 	var minimap := get_node("Main/HUD/Minimap")

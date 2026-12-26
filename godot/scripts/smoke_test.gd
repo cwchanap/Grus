@@ -1655,8 +1655,8 @@ func _settled_fog_snapshot(where: String) -> Dictionary:
 	_fail("%s: visibility snapshot never matched the consumed fog revision" % where)
 	return {}
 
-## Asserts the fog overlay's packed buffers mirror a settled snapshot
-## exactly. The buffer-layout contract itself lives in
+## Asserts the fog overlay's plane and corner-darkness texture mirror a
+## settled snapshot exactly. The presentation contract itself lives in
 ## SmokeHelpers.fog_overlay_error — shared with reset_test.
 func _assert_fog_overlay(where: String, snap: Dictionary) -> bool:
 	var error := SmokeHelpers.fog_overlay_error(where, get_node("Main/Battlefield/FogOfWar"), snap)
@@ -7470,9 +7470,8 @@ func _run() -> void:
 		_fail("minimap lost friendly markers")
 		return
 
-	# The discrete tile overlay itself: buffers must mirror the fog states
-	# exactly and stay explicitly non-interpolated under the project's
-	# global physics interpolation — see _assert_fog_overlay.
+	# The fog overlay itself: the plane's texture bytes must mirror the fog
+	# states exactly — see _assert_fog_overlay.
 	var fog_snap_pre := await _settled_fog_snapshot("pre-scout")
 	if fog_snap_pre.is_empty() or not _assert_fog_overlay("pre-scout", fog_snap_pre):
 		return
@@ -7484,8 +7483,8 @@ func _run() -> void:
 			"scout never revealed the exterior salvage"):
 		return
 
-	# Reveal transition: the compacted buffers must track the live states
-	# with no lerped tiles; the check samples the overlay's settled revision.
+	# Reveal transition: the corner-darkness texture must track the live
+	# states; the check samples the overlay's settled revision.
 	var fog_snap_revealed := await _settled_fog_snapshot("revealed")
 	if fog_snap_revealed.is_empty() or not _assert_fog_overlay("revealed", fog_snap_revealed):
 		return
@@ -7648,8 +7647,8 @@ func _run() -> void:
 		_mouse_click(clear_after_crossing, MOUSE_BUTTON_LEFT)
 		await get_tree().process_frame
 
-	# Hide transition: exploration persists as state 1 tiles — same exact
-	# buffer contract on the other side of the reveal.
+	# Hide transition: exploration persists as state 1 cells — same exact
+	# darkness-byte contract on the other side of the reveal.
 	var fog_snap_hidden := await _settled_fog_snapshot("hidden")
 	if fog_snap_hidden.is_empty() or not _assert_fog_overlay("hidden", fog_snap_hidden):
 		return
