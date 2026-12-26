@@ -7402,7 +7402,7 @@ func _run() -> void:
 		return
 
 	# A human scout — worker 4, untouched by the choreography above — reveals
-	# an expansion resource, then leaves its vision. Fog tiles and explored
+	# an expansion resource, then leaves its vision. Fog overlay and explored
 	# resources follow the scout, while no aliens or enemy markers exist
 	# before wave 1. Alien visibility is covered by the dedicated wave smoke.
 	if not GrusBridge.set_sim_speed(20.0):
