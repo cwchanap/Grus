@@ -2,8 +2,7 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 use godot::builtin::{
-    Color as GodotColor, GString, PackedByteArray, PackedFloat32Array, PackedInt32Array,
-    VarDictionary, Vector2,
+    Color as GodotColor, GString, PackedByteArray, PackedInt32Array, VarDictionary, Vector2,
 };
 use godot::classes::{Engine, INode, Node, Node3D, SceneTree};
 use godot::prelude::*;
@@ -730,19 +729,16 @@ impl GrusBridgeNode {
                 return VarDictionary::new();
             };
             let states = visibility.packed_cell_states(TeamId(1), map.width(), map.height());
-            let (unexplored_transforms, explored_transforms, minimap_rgb) =
-                visibility_presentation_payload(&states, map.width());
+            let (fog_darkness, minimap_rgb) = visibility_presentation_payload(&states, map.width());
             let states = PackedInt32Array::from_iter(states.into_iter().map(i32::from));
-            let unexplored_transforms = PackedFloat32Array::from(unexplored_transforms);
-            let explored_transforms = PackedFloat32Array::from(explored_transforms);
+            let fog_darkness = PackedByteArray::from(fog_darkness);
             let minimap_rgb = PackedByteArray::from(minimap_rgb);
             let mut dict = VarDictionary::new();
             dict.set("width", i64::from(map.width()));
             dict.set("height", i64::from(map.height()));
             dict.set("revision", revision);
             dict.set("states", &states);
-            dict.set("unexplored_transforms", &unexplored_transforms);
-            dict.set("explored_transforms", &explored_transforms);
+            dict.set("fog_darkness", &fog_darkness);
             dict.set("minimap_rgb", &minimap_rgb);
             self.visibility_cache = Some((revision, dict.clone()));
             dict
@@ -1337,43 +1333,59 @@ fn catalogue_snapshot_dict() -> VarDictionary {
     catalogue
 }
 
-/// Fog MultiMesh instances are one identity X/Z transform per 12 floats.
-/// `FOG_Y` and the minimap colors intentionally mirror the GDScript visual
-/// contract; the smokes compare the emitted arrays against those constants.
-const FOG_TRANSFORM_STRIDE: usize = 12;
-const FOG_Y: f32 = 0.15;
+/// One byte per grid corner (width + 1 by height + 1), row-major, as
+/// opacity: 255 unknown, 115 explored (mirrors `EXPLORED_ALPHA` in
+/// `godot/scripts/fog_of_war.gd`: round(0.45 * 255) = 115) and 0 clear.
+/// The corner dark values and minimap colors intentionally mirror the
+/// GDScript visual contract; the smokes compare the shipped payload against
+/// those constants.
+const FOG_DARKNESS_EXPLORED: u8 = 115;
+const FOG_DARKNESS_UNKNOWN: u8 = 255;
 const MINIMAP_UNEXPLORED: GodotColor = GodotColor::from_rgb(0.05, 0.06, 0.09);
 const MINIMAP_EXPLORED: GodotColor = GodotColor::from_rgb(0.17, 0.2, 0.27);
 const MINIMAP_VISIBLE: GodotColor = GodotColor::from_rgb(0.5, 0.57, 0.64);
 
-/// Builds the two fog MultiMesh transform buffers and the RGB8 minimap
-/// pixels for one row-major packed Team-1 visibility payload. Keeping these
-/// loops in Rust avoids tens of thousands of per-cell GDScript calls on every
-/// legitimate human-vision redraw while preserving the exact binary layouts
-/// the scripts hand to Godot.
-fn visibility_presentation_payload(states: &[u8], width: i32) -> (Vec<f32>, Vec<f32>, Vec<u8>) {
+/// Builds the row-major fog corner-darkness bytes and the RGB8 minimap
+/// pixels for one row-major packed Team-1 visibility payload. Each corner
+/// takes the darkest of its up to four touching in-map cells, so a hidden
+/// cell's own corners are never lighter than it while a clear cell next to
+/// fog fades across that one cell. Keeping these loops in Rust avoids tens of
+/// thousands of per-cell GDScript calls on every legitimate human-vision
+/// redraw while preserving the exact binary layouts the scripts hand to Godot.
+fn visibility_presentation_payload(states: &[u8], width: i32) -> (Vec<u8>, Vec<u8>) {
+    if width <= 0 {
+        return (Vec::new(), Vec::new());
+    }
     let width = width as usize;
-    let unexplored_count = states.iter().filter(|state| **state == 0).count();
-    let explored_count = states.iter().filter(|state| **state == 1).count();
-    let mut unexplored = Vec::with_capacity(unexplored_count * FOG_TRANSFORM_STRIDE);
-    let mut explored = Vec::with_capacity(explored_count * FOG_TRANSFORM_STRIDE);
-    let mut minimap_rgb = Vec::with_capacity(states.len() * 3);
-
-    for (index, state) in states.iter().enumerate() {
-        let x = (index % width) as f32 + 0.5;
-        let y = (index / width) as f32 + 0.5;
-        let target = match state {
-            0 => Some(&mut unexplored),
-            1 => Some(&mut explored),
-            _ => None,
-        };
-        if let Some(target) = target {
-            target.extend_from_slice(&[
-                1.0, 0.0, 0.0, x, // X basis + origin x
-                0.0, 1.0, 0.0, FOG_Y, // Y basis + origin y
-                0.0, 0.0, 1.0, y, // Z basis + origin z
-            ]);
+    let height = states.len() / width;
+    let mut darkness = Vec::with_capacity((width + 1) * (height + 1));
+    for corner_y in 0..=height {
+        for corner_x in 0..=width {
+            let mut darkest = 0;
+            for dy in [-1isize, 0] {
+                let y = corner_y as isize + dy;
+                if !(0..height as isize).contains(&y) {
+                    continue;
+                }
+                for dx in [-1isize, 0] {
+                    let x = corner_x as isize + dx;
+                    if !(0..width as isize).contains(&x) {
+                        continue;
+                    }
+                    let state = states[y as usize * width + x as usize];
+                    let opacity = match state {
+                        0 => FOG_DARKNESS_UNKNOWN,
+                        1 => FOG_DARKNESS_EXPLORED,
+                        _ => 0,
+                    };
+                    darkest = darkest.max(opacity);
+                }
+            }
+            darkness.push(darkest);
         }
+    }
+    let mut minimap_rgb = Vec::with_capacity(states.len() * 3);
+    for state in states {
         let color = match state {
             0 => MINIMAP_UNEXPLORED,
             1 => MINIMAP_EXPLORED,
@@ -1382,7 +1394,7 @@ fn visibility_presentation_payload(states: &[u8], width: i32) -> (Vec<f32>, Vec<
         minimap_rgb.extend_from_slice(&[color.r8(), color.g8(), color.b8()]);
     }
 
-    (unexplored, explored, minimap_rgb)
+    (darkness, minimap_rgb)
 }
 
 /// One room slot of the dynamic underground read.
@@ -3047,21 +3059,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn visibility_presentation_payload_packs_fog_transforms_and_minimap_rgb() {
-        let (unexplored, explored, minimap_rgb) = visibility_presentation_payload(&[0, 2, 1, 0], 2);
+    fn fog_corners_never_lighten_a_hidden_cell() {
+        // 3x3 all Visible except the centre Unexplored: the hidden cell's
+        // four corners stay fully dark while the map edges stay clear.
+        let (darkness, _) = visibility_presentation_payload(&[2, 2, 2, 2, 0, 2, 2, 2, 2], 3);
+        assert_eq!(
+            darkness,
+            vec![
+                0, 0, 0, 0, //
+                0, 255, 255, 0, //
+                0, 255, 255, 0, //
+                0, 0, 0, 0,
+            ]
+        );
+    }
 
-        assert_eq!(unexplored.len(), 24);
-        assert_eq!(explored.len(), 12);
-        assert_eq!(unexplored[0], 1.0);
-        assert_eq!(unexplored[3], 0.5);
-        assert_eq!(unexplored[7], FOG_Y);
-        assert_eq!(unexplored[11], 0.5);
-        assert_eq!(unexplored[15], 1.5);
-        assert_eq!(unexplored[19], FOG_Y);
-        assert_eq!(unexplored[23], 1.5);
-        assert_eq!(explored[3], 0.5);
-        assert_eq!(explored[7], FOG_Y);
-        assert_eq!(explored[11], 1.5);
+    #[test]
+    fn fog_corners_are_clear_away_from_fog_and_use_only_in_map_cells() {
+        // Hidden (0,0), every other cell clear: only the four corners
+        // touching the hidden cell darken, including the map edge ones.
+        let (darkness, _) = visibility_presentation_payload(&[0, 2, 2, 2, 2, 2, 2, 2, 2], 3);
+        assert_eq!(
+            darkness,
+            vec![
+                255, 255, 0, 0, //
+                255, 255, 0, 0, //
+                0, 0, 0, 0, //
+                0, 0, 0, 0,
+            ]
+        );
+        // A 1x1 visible map's edge corners look at its one in-map cell only.
+        let (edge_darkness, _) = visibility_presentation_payload(&[2], 1);
+        assert_eq!(edge_darkness, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn fog_corners_take_the_darkest_neighbour_and_keep_minimap_rgb() {
+        let (darkness, minimap_rgb) = visibility_presentation_payload(&[0, 2, 1, 0], 2);
+        // All three states meet at the centre corner: unknown 255 wins over
+        // explored 115 and visible 0; the lone explored-bottom-left corner
+        // stays 115 and the lone visible corner 0.
+        assert_eq!(darkness, vec![255, 255, 0, 255, 255, 255, 115, 255, 255]);
         assert_eq!(
             minimap_rgb,
             vec![13, 15, 23, 128, 145, 163, 43, 51, 69, 13, 15, 23]
