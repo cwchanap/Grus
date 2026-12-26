@@ -1,9 +1,10 @@
 extends Node3D
 
-const MODELS := {
-	"Food": preload("res://assets/winter/ration_cache.glb"),
-	"Scrap": preload("res://assets/winter/scrap_ruin.glb"),
-	"Coal": preload("res://assets/winter/coal_seam.glb"),
+const BuildingView := preload("res://scripts/building_view.gd")
+const TEXTURES := {
+	"Food": preload("res://assets/resources/painted/food.png"),
+	"Scrap": preload("res://assets/resources/painted/scrap.png"),
+	"Coal": preload("res://assets/resources/painted/coal.png"),
 }
 
 var _styled_kind := ""
@@ -25,24 +26,20 @@ func _process(_delta: float) -> void:
 	if previous != null:
 		remove_child(previous)
 		previous.queue_free()
-	if MODELS.has(kind):
-		var model: Node3D = MODELS[kind].instantiate()
-		model.name = "Model"
-		add_child(model)
+	var texture: Texture2D = TEXTURES.get(kind)
+	if texture == null:
+		push_error("resource_view: no painted sprite for resource_kind '%s'" % kind)
 		return
-	# An unmapped kind must still render and be debuggable — an invisible
-	# resource would stay silently gatherable on an empty cell.
-	push_warning("resource_view: no model for resource_kind '%s', using placeholder" % kind)
-	var fallback := MeshInstance3D.new()
-	var mesh := CylinderMesh.new()
-	mesh.top_radius = 0.35
-	mesh.bottom_radius = 0.4
-	mesh.height = 0.55
-	fallback.mesh = mesh
-	var material := StandardMaterial3D.new()
-	material.albedo_color = Color(0.5, 0.5, 0.5, 1.0)
-	material.roughness = 0.9
-	fallback.material_override = material
-	fallback.name = "Model"
-	fallback.position.y = 0.28
-	add_child(fallback)
+	var model := Node3D.new()
+	model.name = "Model"
+	var sprite := Sprite3D.new()
+	sprite.name = "Sprite"
+	sprite.texture = texture
+	sprite.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+	sprite.shaded = false
+	sprite.alpha_cut = SpriteBase3D.ALPHA_CUT_OPAQUE_PREPASS
+	sprite.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	BuildingView.layout_painted_sprite(sprite, 1.5, 1.0,
+		BuildingView.sprite_pitch_degrees(get_viewport()))
+	model.add_child(sprite)
+	add_child(model)
