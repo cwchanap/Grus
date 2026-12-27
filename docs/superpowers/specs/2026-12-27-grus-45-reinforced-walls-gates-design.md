@@ -30,7 +30,7 @@ The target look is `grus-45-mockup.jpg` on the ticket (HTML in the `.zip` next t
 | 3 (last) | 5,000 Scrap | 7,200 | 1,800 |
 
 - **One upgrade for the whole city.** A step applies at once to every Team 1 Wall and Gate, finished or not, wherever it stands. Later ones are placed or rebuilt with the same health.
-- **Damage keeps its share.** A Wall at half health stays at half health, so health bars don't jump and a step is not a free repair.
+- **Damage keeps its share.** A Wall at half health stays at half health, so health bars don't jump and a step is not a free repair. The new health is `current × new max ÷ old max` in whole numbers, rounded down, so only an undamaged piece ends up full.
 - **Repair doesn't change.** Workers restore 25 health a second each, and one Scrap still restores 240 health on a Wall and 20 on a Gate. A full repair at step 3 therefore costs up to three times the build price (30 Scrap for a Wall, 90 for a Gate), for three times the health. This drops the old rule that a repair never costs more than building.
 - **Refusals cost nothing.** Too little Scrap answers `InsufficientResources`. A step past the last, or any team but Team 1, answers `Locked`. Outside play, the existing `SessionLocked` applies. All of these codes exist, so the numeric reject codes don't change.
 - **A new match starts at step 0.** Restart and both fixture resets clear it.
@@ -39,7 +39,7 @@ The target look is `grus-45-mockup.jpg` on the ticket (HTML in the `.zip` next t
 
 ### 1. Simulation (`grus-sim`)
 
-- `catalog` owns the step table (price and health factor) and one function that gives a kind's health at a step. Nothing else holds these numbers.
+- `catalog` owns the step table and one function that gives a kind's health at a step. Nothing else holds these numbers. Health factors are whole-number fractions (3/2, 2/1, 3/1), like the wave boost, and `repairable(kind)` decides which kinds they apply to.
 - A new small module, `reinforcement`, holds the state (one step number as a resource) and applies the command. It follows the shape of Analyze: check, pay once, apply immediately. A missing resource reads as step 0, so the benchmark and the pure simulation tests are unchanged.
 - Every building is created in one place, `spawn_building` in `buildings`. It asks the catalogue for health at the current step, which covers placed Walls and rebuilt Gates. Nothing else in `buildings` changes.
 - `step_tick` and its order don't change, because nothing here runs over time.
@@ -60,10 +60,12 @@ The target look is `grus-45-mockup.jpg` on the ticket (HTML in the `.zip` next t
 
 ### 3. HUD (`godot/`)
 
-- **Button.** A round Wall button with a price chip sits above the left end of the Defense tray, and shows only while the Defense tab is open. It reuses `RoundButton` and `Chip`, as Analyze does. The ring fills by a third for each step, and the badge shows the step number. The green arrow is drawn in code, like the arrow on the hover card.
-- **States.** Grey with a red price when Scrap is short, and still clickable, so the refusal shows what is missing. After the last step the ring is full and green, the price is gone and the button does nothing.
-- **Hover card.** It shows Wall and Gate health now and after the step, and only the current health after the last one. The Wall and Gate build cards also show the current health, not the one from step 0. The card updates at once after a purchase, because the pointer is still on the button.
-- **Clicks.** The button joins the tray's double-click guard, so a double-click never buys two steps. The controller issues the command; the view only emits a signal.
+- **Data.** The controller reads `reinforcement_snapshot()` when the tick or phase changes, like the underground snapshot. The HUD facade passes it to the tray and the hover card.
+- **Button.** A round Wall button with a price chip sits above the left end of the Defense tray, and shows only while the Defense tab is open. It reuses `RoundButton` and `Chip`, as Analyze does. The ring fills by a third for each step, and the badge shows the step number. The green arrow is a small drawn child, like the growth warning on the research track, so `RoundButton` needs no change.
+- **Position.** On the 1280×720 canvas the button is 60 px wide at (784, 496). With its ring and badge it spans x 775 to 854, which clears the hover card at x 862 and matches the mockup. The tray's `left_edge()` stays as it is.
+- **States.** Grey with a red price when Scrap is short, and still clickable, so the refusal shows what is missing. After the last step the ring is full and green, the price is gone, and the button becomes `passive`, as the Research Center medallion is. `disabled` would grey out the finished button.
+- **Hover card.** It shows Wall and Gate health now and after the step, and only the current health after the last one. It replaces Godot's plain tooltip through the button's existing `make_tip`. The Wall and Gate build cards also show the current health, not the one from step 0. An open card redraws when the snapshot changes, because the pointer is still on the button after a purchase.
+- **Clicks.** The button joins the tray's double-click guard, so a double-click never buys two steps. The tray's covered area includes the button and its price chip, so the placement hint is never drawn over them. The controller issues the command; the view only emits a signal.
 - **Text.** One new row in all three languages: "Reinforce Walls and Gates", 「城壁と城門を強化」, 「強化城牆與城門」.
 
 ## What the trial showed
