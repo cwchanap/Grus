@@ -1,0 +1,87 @@
+# GRUS-45 — Reinforced Walls and Gates design
+
+[Plane ticket GRUS-45: Reinforced Walls and Gates](https://app.plane.so/cwchanap/browse/GRUS-45/) · [Implementation plan](../plans/2026-12-27-grus-45-reinforced-walls-gates.md)
+
+## Goal and scope
+
+Two problems from playtest 5 have one answer: let the player pay Scrap to make the city's Walls and Gates tougher.
+
+| Problem today | After this PR |
+| --- | --- |
+| Scrap peaks between 9,500 and 15,700 in every match, with nothing worth buying. | Three steps cost 9,500 Scrap in total. |
+| After minute 30, half of the rebuilt Gates fall again within 30 seconds. | A rebuilt Gate comes back with the toughness already paid for. |
+
+The target look is `grus-45-mockup.jpg` on the ticket (HTML in the `.zip` next to it).
+
+**Non-goals**
+
+- Rebuilding lost Walls automatically.
+- Upgrades for turrets or any other building.
+- New art, a new sound, or a different look for a reinforced Wall.
+- A build time or workers for a step, undoing a step, and refunds.
+
+## Rules
+
+| Step | Price | Wall health | Gate health |
+| --- | --- | --- | --- |
+| 0 (start) | | 2,400 | 600 |
+| 1 | 1,500 Scrap | 3,600 | 900 |
+| 2 | 3,000 Scrap | 4,800 | 1,200 |
+| 3 (last) | 5,000 Scrap | 7,200 | 1,800 |
+
+- **One upgrade for the whole city.** A step applies at once to every Team 1 Wall and Gate, finished or not, wherever it stands. Later ones are placed or rebuilt with the same health.
+- **Damage keeps its share.** A Wall at half health stays at half health, so health bars don't jump and a step is not a free repair.
+- **Repair price stays.** A full repair never costs more Scrap than building the piece, as today. One Scrap restores more health at a higher step. Repair speed stays at 25 health a second for each worker, so a reinforced Wall takes longer to repair fully.
+- **Refusals cost nothing.** Too little Scrap answers `InsufficientResources`. A step past the last, or any team but Team 1, answers `Locked`. Outside play, the existing `SessionLocked` applies. All of these codes exist, so the numeric reject codes don't change.
+- **A new match starts at step 0.** Restart and both fixture resets clear it.
+
+## Architecture
+
+### 1. Simulation (`grus-sim`)
+
+- `catalog` owns the step table (price and health factor) and one function that gives a kind's health at a step. Nothing else holds these numbers.
+- A new small module, `reinforcement`, holds the state (one step number as a resource) and applies the command. It follows the shape of Analyze: check, pay once, apply immediately. A missing resource reads as step 0, so the benchmark and the pure simulation tests are unchanged.
+- Placing or rebuilding a Wall or Gate and repairing one both ask the catalogue for health at the current step. Those are the only two places in `buildings` that change.
+- `step_tick` and its order don't change, because nothing here runs over time.
+- `clear_match_world` removes the state with the rest of the match.
+
+### 2. Bridge (`grus-godot`)
+
+- One new call, `reinforce()`, queues the command like `excavate()`.
+- One new snapshot, `reinforcement_snapshot()`:
+
+| Key | Value |
+| --- | --- |
+| `level`, `max_level` | The step bought, and the last one |
+| `cost` | The next step's price as a normal cost row. Empty after the last step |
+| `health` | `{Wall: {now, next}, Gate: {now, next}}`. `next` is left out after the last step |
+
+`catalogue_snapshot()` keeps the health at step 0, because it is read once.
+
+### 3. HUD (`godot/`)
+
+- **Button.** A round Wall button with a price chip sits above the left end of the Defense tray, and shows only while the Defense tab is open. It reuses `RoundButton` and `Chip`, as Analyze does. The ring fills by a third for each step, and the badge shows the step number. The green arrow is drawn in code, like the arrow on the hover card.
+- **States.** Grey with a red price when Scrap is short, and still clickable, so the refusal shows what is missing. After the last step the ring is full and green, the price is gone and the button does nothing.
+- **Hover card.** It shows Wall and Gate health now and after the step, and only the current health after the last one. The Wall and Gate build cards also show the current health, not the one from step 0.
+- **Clicks.** The button joins the tray's double-click guard, so a double-click never buys two steps. The controller issues the command; the view only emits a signal.
+- **Text.** One new row in all three languages: "Reinforce Walls and Gates", 「城壁と城門を強化」, 「強化城牆與城門」.
+
+## What the trial showed
+
+Measured on 2026-12-27 with a throwaway version of these rules on main `8751925`. A scripted player bought each step as soon as it had 1,000 Scrap more than the price. Each row is one match, and match times vary by a few minutes between runs.
+
+| Prices and health factors | Research-focused | Casual | Late Gates that fell within 30 s (casual) | Scrap peak (casual) |
+| --- | --- | --- | --- | --- |
+| No reinforcement | Win 34:50 | Loss 44:00 | 31 of 49 | 15,700 |
+| **1,500 / 3,000 / 5,000 and ×1.5 / ×2 / ×3 (chosen)** | Win 36:44 | Win 46:02 | 5 of 41 | 6,700 |
+| 1,000 / 2,000 / 4,000 and ×2 / ×3 / ×4 | Win 33:27 | Win 46:16 | 6 of 31 | 8,500 |
+| 2,000 / 4,000 / 6,000 and ×1.5 / ×2 / ×2.5 | Win 33:44 | Loss 49:17, at 94% research | 32 of 73 | 6,900 |
+| 2,000 / 4,000 / 6,000 and ×1.25 / ×1.5 / ×2 | Win 34:30 | Win 47:28 | 24 of 59 | 6,900 |
+
+With the chosen values, both `match_pacing` tests also pass with their current limits. The research-focused run there never has 1,500 Scrap to spare, so it wins at 38:26 exactly as before.
+
+## Key trade-offs
+
+- **A casual player can now win.** Without reinforcement the casual match was lost at 43 to 44 minutes. With all three steps it was won at 46. That rewards spending the Scrap, but it does make the game easier. If it should stay a loss, 2,000 / 4,000 / 6,000 with ×1.5 / ×2 / ×2.5 is the closest tried, but Gates then keep falling almost as quickly as today.
+- **Instant, not built.** A step that needs workers would be more realistic, but it would add a job type, progress and a way to cancel. Paying is enough for the choice we want.
+- **One number for the city.** Upgrading single Walls would need selection, a state for each Wall and many clicks on a wall of 392 pieces.
