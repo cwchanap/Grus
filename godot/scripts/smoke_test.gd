@@ -6311,7 +6311,7 @@ func _run() -> void:
 		return
 
 	# Resource gathering through real input only: at maximum zoom, a
-	# right-click on the farthest-projected art corner of every visible
+	# right-click on the farthest-projected opaque art pixel of every visible
 	# resource must queue a gather — the pick target scales with the cell,
 	# not with a fixed pixel radius.
 	var controller := get_node("Main")
@@ -6429,12 +6429,13 @@ func _run() -> void:
 	for _settle in 3:
 		await get_tree().process_frame
 	# Every Food/Scrap/Coal deposit needs at least one targeted pick — the
-	# click lands on a painted sprite corner outside the centre pick radius,
+	# click lands on an opaque sprite pixel outside the centre pick radius,
 	# so a sprite that picks nothing or the wrong neighbour can no longer
-	# pass on a stale verdict.
+	# pass on a stale verdict. Transparent corners must pick nothing.
 	var gathered := {}
 	var gathered_ids := {}
 	var alien_gather_probe_done := false
+	var site_probe_done := false
 	# Click points must reach _unhandled_input: skip any spot a HUD Control
 	# would consume (top bar, minimap, panels, buttons).
 	var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
@@ -6461,7 +6462,7 @@ func _run() -> void:
 		var model := resource.get_node_or_null("Model") as Node3D
 		var sprites := model.find_children("*", "Sprite3D", true, false) if model != null else []
 		if sprites.size() != 1 or sprites[0].texture == null:
-			_fail("resource %d has no single painted sprite for the corner gather pick" % resource_id)
+			_fail("resource %d has no single painted sprite for the art gather pick" % resource_id)
 			return
 		var sprite := sprites[0] as Sprite3D
 		var tex_size := Vector2(float(sprite.texture.get_width()), float(sprite.texture.get_height()))
@@ -6469,30 +6470,69 @@ func _run() -> void:
 		var pick_radius := float(controller.call("_resource_pick_radius"))
 		var click_at := Vector2.INF
 		var click_distance := -1.0
-		for corner_pixel in [
-				Vector2(inset, inset), Vector2(tex_size.x - inset, inset),
-				Vector2(inset, tex_size.y - inset),
-				Vector2(tex_size.x - inset, tex_size.y - inset)]:
-			var world_point: Vector3 = sprite.global_transform * BuildingView.sprite_local_from_pixel(sprite, corner_pixel)
+		var clear_corners := 0
+		var probe_pixels: Array[Vector2] = [
+			Vector2(inset, inset), Vector2(tex_size.x - inset, inset),
+			Vector2(inset, tex_size.y - inset),
+			Vector2(tex_size.x - inset, tex_size.y - inset)]
+		var corner_count := probe_pixels.size()
+		for row in range(8, int(tex_size.y), 16):
+			for col in range(8, int(tex_size.x), 16):
+				# Texel centres: an edge would round into a transparent neighbour.
+				probe_pixels.append(Vector2(col + 0.5, row + 0.5))
+		for i in probe_pixels.size():
+			var pixel := probe_pixels[i]
+			var opaque: bool = BuildingView.pixel_opaque(sprite.texture, pixel)
+			if opaque == (i < corner_count):
+				continue
+			var world_point: Vector3 = sprite.global_transform * BuildingView.sprite_local_from_pixel(sprite, pixel)
 			if camera.is_position_behind(world_point):
 				continue
-			var corner := camera.unproject_position(world_point)
-			if not Rect2(Vector2.ZERO, viewport_size).has_point(corner) \
-					or hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(corner)):
+			var point := camera.unproject_position(world_point)
+			if not Rect2(Vector2.ZERO, viewport_size).has_point(point) \
+					or hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(point)):
 				continue
-			var distance := center_px.distance_to(corner)
-			if distance <= pick_radius or distance <= click_distance:
+			var distance := center_px.distance_to(point)
+			if distance <= pick_radius:
 				continue
-			click_at = corner
-			click_distance = distance
-		if click_at == Vector2.INF:
-			_fail("resource %d offers no HUD-clear sprite corner outside the %.1f px pick radius" % [
-				resource_id, pick_radius])
+			if not opaque:
+				clear_corners += 1
+				if (controller.call("_resource_at", point) as Node3D) == resource:
+					_fail("transparent sprite corner %s picked resource %d" % [str(point), resource_id])
+					return
+			elif distance > click_distance:
+				click_at = point
+				click_distance = distance
+		if click_at == Vector2.INF or clear_corners == 0:
+			_fail("resource %d offers no HUD-clear opaque pixel (%s) or transparent corner (%d) outside the %.1f px pick radius" % [
+				resource_id, str(click_at), clear_corners, pick_radius])
 			return
 		if (controller.call("_resource_at", click_at) as Node3D) != resource:
-			_fail("sprite corner %s on resource %d did not pick its own deposit" % [
+			_fail("opaque sprite pixel %s on resource %d did not pick its own deposit" % [
 				str(click_at), resource_id])
 			return
+		# A site in the cell behind a deposit keeps the clicks that pass over
+		# the deposit's transparent margin. Food's art is clear at this point.
+		if not site_probe_done and str(resource.get_meta("resource_kind", "")) == "Food":
+			site_probe_done = true
+			var probe_site := ProbeView.new()
+			probe_site.set_meta("team_id", 1)
+			probe_site.set_meta("building_id", 9105)
+			var probe_site_model := Node3D.new()
+			probe_site_model.name = "Model"
+			var probe_site_mesh := MeshInstance3D.new()
+			probe_site_mesh.mesh = BoxMesh.new()
+			probe_site_model.add_child(probe_site_mesh)
+			probe_site.add_child(probe_site_model)
+			add_child(probe_site)
+			probe_site.global_position = resource.global_position + Vector3(0.0, 0.0, -1.0)
+			probe_site.add_to_group("building_views")
+			var probe_site_scan: Dictionary = controller.call("_scan_context_click",
+				camera.unproject_position(probe_site.global_position + Vector3(-0.25, 0.0, 0.0)))
+			probe_site.free()
+			if int(probe_site_scan.get("resource_id", 0)) != -1 or int(probe_site_scan.get("site_id", -1)) != 9105:
+				_fail("a click on the site behind resource %d went to the deposit: %s" % [resource_id, probe_site_scan])
+				return
 		if not await _await_feedback_mirror(controller, "the min-zoom gather pick's feedback never settled"):
 			return
 		var feedback_before := int(GrusBridge.command_feedback_revision())
@@ -6663,6 +6703,9 @@ func _run() -> void:
 					or int(GrusBridge.last_reject_code()) < 0:
 				_fail("an enemy in front of a resource did not take Attack over Gather: %s" % GrusBridge.command_feedback())
 				return
+	if not site_probe_done:
+		_fail("the gather leg never probed a site behind a Food deposit")
+		return
 	for kind in resource_art:
 		if not gathered.has(kind):
 			_fail("no %s resource art accepted a targeted gather pick" % kind)
