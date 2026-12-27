@@ -16,21 +16,24 @@ One draft PR, with one commit per section. Section A needs no assets. The Godot 
   - repair on a reinforced Wall restores the same health per Scrap as today and ends exactly at full health;
   - under the same attack, a step 3 Gate stands at least 2.5 times as long as a step 0 Gate;
   - too little Scrap, a step past the last, a Team 2 order and an order while paused are refused with the right code, and change nothing;
-  - restart and both resets go back to step 0.
+  - clearing the match goes back to step 0.
 - [ ] In `match_pacing`, let the casual player buy steps from spare Scrap. It must keep enough for its next scheduled tower, or that purchase is refused and the test stops. Print each step's time and assert that it bought at least one. Keep all limits.
 
 ## B. The button (`grus-godot`, `godot/`)
 
-- [ ] Add `reinforce()` and `reinforcement_snapshot()` to the bridge, as the design pins them.
+- [ ] Add `reinforce()` and `reinforcement_snapshot()` to the bridge, as the design pins them. Split the snapshot like the underground one: a plain Rust read that needs no engine, and a dictionary conversion with no logic of its own.
+- [ ] Test that read at all four levels for both kinds. Level 2 offers 5,000 Scrap. Level 3 shows 7,200 and 1,800 health and offers nothing. Both resets (fixture and benchmark) go from a bought step back to step 0.
 - [ ] Add the button and its price chip to the build tray, visible only with the Defense tab, at the position the design pins. Add the button to the double-click guard, and both the button and the chip to the tray's covered area. The chip gets the hover name "Scrap". The controller issues the command and passes the price to the refusal message.
 - [ ] Add the reinforcement page to the hover card, and show live health on the Wall and Gate cards. The open card must refresh when the snapshot changes, because today it only redraws when the pointer reaches another card. Its health values go into the card's `stats`, which is what the i18n smoke reads.
 - [ ] Add the text in all three languages.
 - [ ] Extend two existing smokes. No smoke match can earn the 9,500 Scrap for all steps, so only the first step is bought for real:
   - economy, in the used-up deposit leg, which starts at 300 Scrap and already gathers 1,300 at 20x speed:
     1. Before the workers leave, a click on the button shows the missing Scrap, and the stock and step stay the same.
-    2. At the end, wait for 1,500 Scrap and send a real double-click. It must cost 1,500 Scrap and buy one step, and a standing Gate must show 900 health. The open hover card must show the next step.
-    3. The same double-click must raise `command_feedback_revision()` by exactly 1, with `last_reject_code()` at -1 and no refusal on screen. The second step is not affordable then, so the stock alone would not catch a second order. The reject code matters most: the revision rises once per tick, so two orders in one tick would also count as 1.
-    4. A fixture reset shows step 0 again. Raise the 120 s limit in CI only if the measured time needs it.
+    2. Once 1,500 Scrap is banked, go back to 1x speed, stop all four workers with the smoke's `_stop_unit` and wait until they are idle. A delivery would change the stock, and so would a repair, which idle workers start by themselves.
+    3. Read the stock and the feedback revision again. Then send a click and a second click flagged as a double-click. Together they must cost exactly 1,500 Scrap and buy one step, and a standing Gate must show 900 maximum health.
+    4. The feedback revision must rise by exactly 1, with `last_reject_code()` at -1 and no refusal on screen. The second step is not affordable then, so the stock alone would not catch a second order. The reject code matters most: the revision rises once per tick, so two orders in one tick would also count as 1.
+    5. Without moving the pointer, the open hover card must show the next step. Then hover the Wall and Gate build cards: they must show 3,600 and 900 health.
+    6. A fixture reset shows step 0 again. Raise the 120 s limit in CI only if the measured time needs it.
   - i18n, with staged snapshots like its late-game screen: the button at each step and its hover card in each language, not cut off, with a hover name. After the last step the price is gone and the button is passive.
 
 ## C. Docs
