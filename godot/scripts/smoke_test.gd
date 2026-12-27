@@ -3620,6 +3620,391 @@ func _assert_enemy_selection(main: Node, camera: Camera3D) -> bool:
 		return false
 	return true
 
+func _select_worker_beside_deposit(unit_one: Node3D, camera: Camera3D,
+		controller: Node, viewport_size: Vector2) -> bool:
+	# A worker standing beside a deposit stays selectable: a real left-click
+	# picks the worker, never the deposit under the cursor. Stage worker 1
+	# beside a visible safe source, click it, then return it to its pre-leg
+	# cell so later legs start from the same place.
+	var beside_worker_id := int(unit_one.get_meta("unit_id", -1))
+	var worker_home := Vector2(floorf(unit_one.global_position.x) + 0.5,
+		floorf(unit_one.global_position.z) + 0.5)
+	var beside_hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+	var beside_source: Node3D = null
+	var beside_cells: Array[Vector2] = []
+	for source_node in _visible_safe_sources():
+		var source := source_node as Node3D
+		var source_cell := SmokeHelpers.cell_of(source)
+		var cells: Array[Vector2] = []
+		for dy in [-1, 0, 1]:
+			for dx in [-1, 0, 1]:
+				if dx == 0 and dy == 0:
+					continue
+				var cell_center := Vector2(float(source_cell.x + dx) + 0.5,
+					float(source_cell.y + dy) + 0.5)
+				var cell_screen := camera.unproject_position(
+					Vector3(cell_center.x, 0.0, cell_center.y))
+				if Rect2(Vector2.ZERO, viewport_size).has_point(cell_screen) \
+						and not beside_hud_rects.any(
+							func(rect: Rect2) -> bool: return rect.has_point(cell_screen)):
+					cells.append(cell_center)
+		if not cells.is_empty():
+			beside_source = source
+			beside_cells = cells
+			break
+	if beside_source == null:
+		_fail("no visible safe source with a clickable adjacent cell for the beside-deposit worker click")
+		return false
+	var beside_cell := await _hop_worker_to_first_cell(unit_one, beside_cells,
+		0.55, "beside-deposit worker")
+	if beside_cell == Vector2.INF:
+		return false
+	for _settle in 3:
+		await get_tree().process_frame
+	var beside_source_cell := SmokeHelpers.cell_of(beside_source)
+	var beside_worker_cell := Vector2i(floori(beside_cell.x), floori(beside_cell.y))
+	if maxi(absi(beside_worker_cell.x - beside_source_cell.x),
+			absi(beside_worker_cell.y - beside_source_cell.y)) != 1:
+		_fail("worker %d did not stop beside deposit %d: worker cell %s deposit cell %s" % [
+			beside_worker_id, int(beside_source.get_meta("resource_id", -1)),
+			beside_worker_cell, beside_source_cell])
+		return false
+	var beside_clear := _clear_click_point(viewport_size, controller)
+	if beside_clear == Vector2.INF:
+		_fail("no empty pixel exists to clear selection before the beside-deposit worker click")
+		return false
+	_push_sync_mouse_click(beside_clear, MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	if not (controller.selected_ids as Array).is_empty() \
+			or int(controller.selected_building_id) != -1:
+		_fail("the beside-deposit probe's clear click left selection %s / building %d" % [
+			str(controller.selected_ids), int(controller.selected_building_id)])
+		return false
+	var beside_selected := false
+	var beside_click := Vector2.ZERO
+	for offset in [Vector2.ZERO, Vector2(8.0, 0.0), Vector2(-8.0, 0.0),
+			Vector2(0.0, 8.0), Vector2(0.0, -8.0), Vector2(16.0, 0.0),
+			Vector2(-16.0, 0.0), Vector2(0.0, 16.0), Vector2(0.0, -16.0)]:
+		await get_tree().process_frame
+		beside_click = camera.unproject_position(unit_one.global_position) + offset
+		if not Rect2(Vector2.ZERO, viewport_size).has_point(beside_click) \
+				or beside_hud_rects.any(
+					func(rect: Rect2) -> bool: return rect.has_point(beside_click)):
+			continue
+		_push_sync_mouse_click(beside_click, MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+		if (controller.selected_ids as Array) == [beside_worker_id] \
+				and int(controller.selected_building_id) == -1:
+			beside_selected = true
+			break
+	if not beside_selected:
+		_fail("left-click on worker %d beside deposit %d selected %s instead of the worker (click %s)" % [
+			beside_worker_id, int(beside_source.get_meta("resource_id", -1)),
+			str(controller.selected_ids), str(beside_click)])
+		return false
+	var beside_home_cells: Array[Vector2] = [worker_home]
+	for dy in [-1, 0, 1]:
+		for dx in [-1, 0, 1]:
+			if dx == 0 and dy == 0:
+				continue
+			beside_home_cells.append(worker_home + Vector2(float(dx), float(dy)))
+	if await _hop_worker_to_first_cell(unit_one, beside_home_cells, 0.55,
+			"beside-deposit worker return") == Vector2.INF:
+		return false
+	for _settle in 3:
+		await get_tree().process_frame
+	return true
+
+func _run_min_zoom_gather_picks(gather_resources: Array[Node3D], resource_art: Dictionary,
+		camera: Camera3D, controller: Node, viewport_size: Vector2) -> bool:
+	# Every Food/Scrap/Coal deposit needs at least one targeted pick — the
+	# click lands on an opaque sprite pixel outside the centre pick radius,
+	# so a sprite that picks nothing or the wrong neighbour can no longer
+	# pass on a stale verdict. Transparent corners must pick nothing.
+	var gathered := {}
+	var gathered_ids := {}
+	var alien_gather_probe_done := false
+	var site_probe_done := false
+	# Click points must reach _unhandled_input: skip any spot a HUD Control
+	# would consume (top bar, minimap, panels, buttons).
+	var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
+	var gather_minimap := get_node("Main/HUD/Minimap") as Control
+	for resource in gather_resources:
+		# At the 18.0 minimum a visible resource can sit wholly behind the
+		# bottom HUD or off-frame; recenter on it through the real minimap
+		# click path before projecting art corners, then wait until the view
+		# has settled on it.
+		SmokeHelpers.push_mouse_click(get_tree(),
+			_minimap_click_point(gather_minimap,
+				Vector2(resource.global_position.x, resource.global_position.z)),
+			MOUSE_BUTTON_LEFT)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		if not await _wait_until(func():
+				return camera.unproject_position(resource.global_position) \
+					.distance_to(viewport_size * 0.5) <= 60.0,
+				5.0, "the minimap recenter never centered resource %d for the gather pick" % [
+					int(resource.get_meta("resource_id", -1))]):
+			return false
+		var center_px := camera.unproject_position(resource.global_position)
+		var resource_id := int(resource.get_meta("resource_id", -1))
+		var model := resource.get_node_or_null("Model") as Node3D
+		var sprites := model.find_children("*", "Sprite3D", true, false) if model != null else []
+		if sprites.size() != 1 or sprites[0].texture == null:
+			_fail("resource %d has no single painted sprite for the art gather pick" % resource_id)
+			return false
+		var sprite := sprites[0] as Sprite3D
+		var tex_size := Vector2(float(sprite.texture.get_width()), float(sprite.texture.get_height()))
+		var inset := maxf(2.0, roundf(minf(tex_size.x, tex_size.y) * 0.03))
+		var pick_radius := float(controller.call("_resource_pick_radius"))
+		var click_at := Vector2.INF
+		var click_distance := -1.0
+		var clear_corners := 0
+		var probe_pixels: Array[Vector2] = [
+			Vector2(inset, inset), Vector2(tex_size.x - inset, inset),
+			Vector2(inset, tex_size.y - inset),
+			Vector2(tex_size.x - inset, tex_size.y - inset)]
+		var corner_count := probe_pixels.size()
+		for row in range(8, int(tex_size.y), 16):
+			for col in range(8, int(tex_size.x), 16):
+				# Texel centres: an edge would round into a transparent neighbour.
+				probe_pixels.append(Vector2(col + 0.5, row + 0.5))
+		for i in probe_pixels.size():
+			var pixel := probe_pixels[i]
+			var opaque: bool = BuildingView.pixel_opaque(sprite.texture, pixel)
+			if opaque == (i < corner_count):
+				continue
+			var world_point: Vector3 = sprite.global_transform * BuildingView.sprite_local_from_pixel(sprite, pixel)
+			if camera.is_position_behind(world_point):
+				continue
+			var point := camera.unproject_position(world_point)
+			if not Rect2(Vector2.ZERO, viewport_size).has_point(point) \
+					or hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(point)):
+				continue
+			var distance := center_px.distance_to(point)
+			if distance <= pick_radius:
+				continue
+			if not opaque:
+				clear_corners += 1
+				if (controller.call("_resource_at", point) as Node3D) == resource:
+					_fail("transparent sprite corner %s picked resource %d" % [str(point), resource_id])
+					return false
+			elif distance > click_distance:
+				click_at = point
+				click_distance = distance
+		if click_at == Vector2.INF or clear_corners == 0:
+			_fail("resource %d offers no HUD-clear opaque pixel (%s) or transparent corner (%d) outside the %.1f px pick radius" % [
+				resource_id, str(click_at), clear_corners, pick_radius])
+			return false
+		if (controller.call("_resource_at", click_at) as Node3D) != resource:
+			_fail("opaque sprite pixel %s on resource %d did not pick its own deposit" % [
+				str(click_at), resource_id])
+			return false
+		# A site in the cell behind a deposit keeps the clicks that pass over
+		# the deposit's transparent margin. Food's art is clear at this point.
+		if not site_probe_done and str(resource.get_meta("resource_kind", "")) == "Food":
+			site_probe_done = true
+			var probe_site := ProbeView.new()
+			probe_site.set_meta("team_id", 1)
+			probe_site.set_meta("building_id", 9105)
+			var probe_site_model := Node3D.new()
+			probe_site_model.name = "Model"
+			var probe_site_mesh := MeshInstance3D.new()
+			probe_site_mesh.mesh = BoxMesh.new()
+			probe_site_model.add_child(probe_site_mesh)
+			probe_site.add_child(probe_site_model)
+			add_child(probe_site)
+			probe_site.global_position = resource.global_position + Vector3(0.0, 0.0, -1.0)
+			probe_site.add_to_group("building_views")
+			var probe_site_scan: Dictionary = controller.call("_scan_context_click",
+				camera.unproject_position(probe_site.global_position + Vector3(-0.25, 0.0, 0.0)))
+			probe_site.free()
+			if int(probe_site_scan.get("resource_id", 0)) != -1 or int(probe_site_scan.get("site_id", -1)) != 9105:
+				_fail("a click on the site behind resource %d went to the deposit: %s" % [resource_id, probe_site_scan])
+				return false
+		if not await _await_feedback_mirror(controller, "the min-zoom gather pick's feedback never settled"):
+			return false
+		var feedback_before := int(GrusBridge.command_feedback_revision())
+		# A pick miss would be a ground move: the task source below tells them apart.
+		var gather_press := InputEventMouseButton.new()
+		gather_press.button_index = MOUSE_BUTTON_RIGHT
+		gather_press.position = click_at
+		gather_press.pressed = true
+		get_tree().root.push_input(gather_press)
+		var gather_release := InputEventMouseButton.new()
+		gather_release.button_index = MOUSE_BUTTON_RIGHT
+		gather_release.position = click_at
+		gather_release.pressed = false
+		get_tree().root.push_input(gather_release)
+		# Queued is not accepted, and a gather accepted for any resource is
+		# not this one: the feedback revision must advance past the click's
+		# baseline with an accept, then every commanded worker's task must
+		# name this resource's own id.
+		if not await _wait_until(_accepted_since.bind(feedback_before), 10.0,
+				"gather queued on resource %d was not accepted by the sim" % resource_id):
+			return false
+		for worker_id in controller.selected_ids:
+			var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
+			if int(task.get("source", -1)) != resource_id:
+				_fail("right-click on resource %d tasked worker %d with %s" % [
+					resource_id, worker_id, task])
+				return false
+		var gathered_kind := str(resource.get_meta("resource_kind", "?"))
+		gathered[gathered_kind] = resource_id
+		if not gathered_ids.has(gathered_kind):
+			gathered_ids[gathered_kind] = PackedStringArray()
+		gathered_ids[gathered_kind].append(str(resource_id))
+		# A neighbouring enemy must not swallow a worker's gather click:
+		# park a synthetic team-2 unit ~12 px from this click — inside the
+		# 20 px fallback radius but carrying no Model the pick ray could
+		# hit — so only the radius fallback can ever nominate it. A
+		# regression that lets a fallback pick consume the click queues a
+		# rejected attack instead of an accepted gather.
+		if not alien_gather_probe_done:
+			alien_gather_probe_done = true
+			var alien := ProbeView.new()
+			alien.set_meta("team_id", 2)
+			alien.set_meta("unit_id", 9301)
+			alien.add_to_group("unit_views")
+			add_child(alien)
+			var alien_ground = controller.call("_ground_target", click_at + Vector2(12.0, 0.0))
+			if alien_ground == null:
+				alien.free()
+				_fail("the alien fallback probe found no ground point beside the resource click")
+				return false
+			alien.global_position = Vector3(alien_ground.x, 0.0, alien_ground.y)
+			# The press scan always computes an enemy candidate now, but the
+			# dispatch weighs it only when a combatant is selected. A hidden
+			# staged Guard joins the selection so
+			# the fallback alien competes with the gather target on the real
+			# dispatch path — invisible, it can never join the pick itself.
+			var probe_guard := _cover_probe_unit(9212, 1, "Guard")
+			probe_guard.visible = false
+			controller.call("_index_views")
+			var workers_only: Array[int] = controller.selected_ids.duplicate()
+			controller.selected_ids.append(9212)
+			var staged_pick: Dictionary = controller.call("_enemy_pick_at", click_at)
+			if (staged_pick.get("view") as Node3D) != alien \
+					or bool(staged_pick.get("direct", true)):
+				alien.free()
+				probe_guard.free()
+				controller.selected_ids = workers_only
+				_fail("the staged alien did not read as a fallback-only enemy pick beside the resource click: %s" % staged_pick)
+				return false
+			if not await _await_feedback_mirror(controller, "the alien-adjacent gather probe's feedback mirror never settled"):
+				return false
+			var alien_feedback := int(GrusBridge.command_feedback_revision())
+			var alien_press := InputEventMouseButton.new()
+			alien_press.button_index = MOUSE_BUTTON_RIGHT
+			alien_press.position = click_at
+			alien_press.pressed = true
+			get_tree().root.push_input(alien_press)
+			var alien_release := InputEventMouseButton.new()
+			alien_release.button_index = MOUSE_BUTTON_RIGHT
+			alien_release.position = click_at
+			alien_release.pressed = false
+			get_tree().root.push_input(alien_release)
+			alien.free()
+			probe_guard.free()
+			controller.selected_ids = workers_only
+			if not await _wait_until(_accepted_since.bind(alien_feedback), 10.0,
+					"the alien-adjacent gather click was not accepted by the sim"):
+				return false
+			for probe_worker_id in controller.selected_ids:
+				var probe_task: Dictionary = GrusBridge.unit_task_snapshot(probe_worker_id)
+				if int(probe_task.get("source", -1)) != resource_id:
+					_fail("the alien-adjacent gather click tasked worker %d with %s" % [probe_worker_id, probe_task])
+					return false
+			# Mixed-selection depth arbitration against a direct enemy mesh:
+			# find a HUD-clear point hitting this resource's mesh, then test
+			# both depth orders with Worker + Guard selected.
+			var res_mesh_click := Vector2.INF
+			var res_depth := -1.0
+			for dy in range(-24, 25, 4):
+				for dx in range(-24, 25, 4):
+					var cand := center_px + Vector2(float(dx), float(dy))
+					if not Rect2(Vector2.ZERO, viewport_size).has_point(cand) \
+							or hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(cand)):
+						continue
+					var d := float(controller.call("_model_ray_hit_depth", resource,
+							camera.project_ray_origin(cand), camera.project_ray_normal(cand)))
+					if d >= 0.0:
+						res_mesh_click = cand
+						res_depth = d
+						break
+				if res_mesh_click != Vector2.INF:
+					break
+			if res_mesh_click == Vector2.INF:
+				_fail("no HUD-clear ray hit the resource mesh for the depth-arbitration gather probe")
+				return false
+			var res_origin := camera.project_ray_origin(res_mesh_click)
+			var res_dir := camera.project_ray_normal(res_mesh_click)
+			var depth_alien := _cover_probe_unit(9302, 2, "")
+			var depth_guard := _cover_probe_unit(9213, 1, "Guard")
+			depth_guard.visible = false
+			controller.call("_index_views")
+			var depth_workers_only: Array[int] = controller.selected_ids.duplicate()
+			controller.selected_ids.append(9213)
+			# Behind resource: resource_depth < enemy_depth -> Gather wins.
+			depth_alien.global_position = res_origin + res_dir * (res_depth + 1.5)
+			var behind_pick: Dictionary = controller.call("_enemy_pick_at", res_mesh_click)
+			if (behind_pick.get("view") as Node3D) != depth_alien or not bool(behind_pick.get("direct", false)):
+				depth_alien.free()
+				depth_guard.free()
+				controller.selected_ids = depth_workers_only
+				_fail("behind-resource alien was not a direct enemy pick: %s" % behind_pick)
+				return false
+			if not await _await_feedback_mirror(controller, "the behind-resource depth probe's feedback mirror never settled"):
+				return false
+			var behind_feedback := int(GrusBridge.command_feedback_revision())
+			SmokeHelpers.push_mouse_click(get_tree(), res_mesh_click, MOUSE_BUTTON_RIGHT)
+			if not await _wait_until(_accepted_since.bind(behind_feedback), 10.0,
+					"the resource-ahead-of-enemy gather click was not accepted by the sim"):
+				depth_alien.free()
+				depth_guard.free()
+				controller.selected_ids = depth_workers_only
+				return false
+			# A gather verdict counts only the workers; an attack also sends the
+			# Guard and could not have been accepted.
+			if str(GrusBridge.command_feedback()) != "Command accepted for %d unit(s)" % depth_workers_only.size():
+				depth_alien.free()
+				depth_guard.free()
+				controller.selected_ids = depth_workers_only
+				_fail("an enemy behind a visible resource stole a mixed-selection gather click: %s" % GrusBridge.command_feedback())
+				return false
+			# In front of resource: enemy_depth < resource_depth -> Attack wins.
+			depth_alien.global_position = res_origin + res_dir * maxf(1.0, res_depth - 1.5)
+			if not await _await_feedback_mirror(controller, "the in-front-of-resource depth probe's feedback never settled"):
+				return false
+			var front_revision := int(GrusBridge.command_feedback_revision())
+			SmokeHelpers.push_mouse_click(get_tree(), res_mesh_click, MOUSE_BUTTON_RIGHT)
+			var front_judged := await _wait_until(func():
+					return int(GrusBridge.command_feedback_revision()) > front_revision,
+					10.0, "the in-front-of-resource click produced no verdict")
+			depth_alien.free()
+			depth_guard.free()
+			controller.selected_ids = depth_workers_only
+			if not front_judged:
+				return false
+			# The staged alien and Guard are unknown to the sim and workers cannot
+			# fight, so an Attack is refused outright where a Gather would not be.
+			if str(GrusBridge.command_feedback()).begins_with("Command accepted") \
+					or int(GrusBridge.last_reject_code()) < 0:
+				_fail("an enemy in front of a resource did not take Attack over Gather: %s" % GrusBridge.command_feedback())
+				return false
+	if not site_probe_done:
+		_fail("the gather leg never probed a site behind a Food deposit")
+		return false
+	for kind in resource_art:
+		if not gathered.has(kind):
+			_fail("no %s resource art accepted a targeted gather pick" % kind)
+			return false
+	var gather_report := PackedStringArray()
+	for kind in resource_art:
+		gather_report.append("%s=%s" % [kind, ",".join(gathered_ids[kind])])
+	print("SMOKE_MIN_ZOOM_GATHER %s" % " ".join(gather_report))
+	return true
+
 func _run() -> void:
 	var camera := get_node("Main/Camera3D") as Camera3D
 	var default_camera_transform := camera.global_transform
@@ -6337,383 +6722,11 @@ func _run() -> void:
 	if not gather_min_zoom or not is_equal_approx(camera.size, controller.MIN_CAMERA_SIZE):
 		_fail("wheel zoom never reached the minimum camera size: %s" % camera.size)
 		return
-	# A worker standing beside a deposit stays selectable: a real left-click
-	# picks the worker, never the deposit under the cursor. Stage worker 1
-	# beside a visible safe source, click it, then return it to its pre-leg
-	# cell so later legs start from the same place.
-	var beside_worker_id := int(unit_one.get_meta("unit_id", -1))
-	var worker_home := Vector2(floorf(unit_one.global_position.x) + 0.5,
-		floorf(unit_one.global_position.z) + 0.5)
-	var beside_hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
-	var beside_source: Node3D = null
-	var beside_cells: Array[Vector2] = []
-	for source_node in _visible_safe_sources():
-		var source := source_node as Node3D
-		var source_cell := SmokeHelpers.cell_of(source)
-		var cells: Array[Vector2] = []
-		for dy in [-1, 0, 1]:
-			for dx in [-1, 0, 1]:
-				if dx == 0 and dy == 0:
-					continue
-				var cell_center := Vector2(float(source_cell.x + dx) + 0.5,
-					float(source_cell.y + dy) + 0.5)
-				var cell_screen := camera.unproject_position(
-					Vector3(cell_center.x, 0.0, cell_center.y))
-				if Rect2(Vector2.ZERO, viewport_size).has_point(cell_screen) \
-						and not beside_hud_rects.any(
-							func(rect: Rect2) -> bool: return rect.has_point(cell_screen)):
-					cells.append(cell_center)
-		if not cells.is_empty():
-			beside_source = source
-			beside_cells = cells
-			break
-	if beside_source == null:
-		_fail("no visible safe source with a clickable adjacent cell for the beside-deposit worker click")
+	if not await _select_worker_beside_deposit(unit_one, camera, controller, viewport_size):
 		return
-	var beside_cell := await _hop_worker_to_first_cell(unit_one, beside_cells,
-		0.55, "beside-deposit worker")
-	if beside_cell == Vector2.INF:
+	if not await _run_min_zoom_gather_picks(gather_resources, resource_art, camera, controller, viewport_size):
 		return
-	for _settle in 3:
-		await get_tree().process_frame
-	var beside_source_cell := SmokeHelpers.cell_of(beside_source)
-	var beside_worker_cell := Vector2i(floori(beside_cell.x), floori(beside_cell.y))
-	if maxi(absi(beside_worker_cell.x - beside_source_cell.x),
-			absi(beside_worker_cell.y - beside_source_cell.y)) != 1:
-		_fail("worker %d did not stop beside deposit %d: worker cell %s deposit cell %s" % [
-			beside_worker_id, int(beside_source.get_meta("resource_id", -1)),
-			beside_worker_cell, beside_source_cell])
-		return
-	var beside_clear := _clear_click_point(viewport_size, controller)
-	if beside_clear == Vector2.INF:
-		_fail("no empty pixel exists to clear selection before the beside-deposit worker click")
-		return
-	_push_sync_mouse_click(beside_clear, MOUSE_BUTTON_LEFT)
-	await get_tree().process_frame
-	if not (controller.selected_ids as Array).is_empty() \
-			or int(controller.selected_building_id) != -1:
-		_fail("the beside-deposit probe's clear click left selection %s / building %d" % [
-			str(controller.selected_ids), int(controller.selected_building_id)])
-		return
-	var beside_selected := false
-	var beside_click := Vector2.ZERO
-	for offset in [Vector2.ZERO, Vector2(8.0, 0.0), Vector2(-8.0, 0.0),
-			Vector2(0.0, 8.0), Vector2(0.0, -8.0), Vector2(16.0, 0.0),
-			Vector2(-16.0, 0.0), Vector2(0.0, 16.0), Vector2(0.0, -16.0)]:
-		await get_tree().process_frame
-		beside_click = camera.unproject_position(unit_one.global_position) + offset
-		if not Rect2(Vector2.ZERO, viewport_size).has_point(beside_click) \
-				or beside_hud_rects.any(
-					func(rect: Rect2) -> bool: return rect.has_point(beside_click)):
-			continue
-		_push_sync_mouse_click(beside_click, MOUSE_BUTTON_LEFT)
-		await get_tree().process_frame
-		if (controller.selected_ids as Array) == [beside_worker_id] \
-				and int(controller.selected_building_id) == -1:
-			beside_selected = true
-			break
-	if not beside_selected:
-		_fail("left-click on worker %d beside deposit %d selected %s instead of the worker (click %s)" % [
-			beside_worker_id, int(beside_source.get_meta("resource_id", -1)),
-			str(controller.selected_ids), str(beside_click)])
-		return
-	var beside_home_cells: Array[Vector2] = [worker_home]
-	for dy in [-1, 0, 1]:
-		for dx in [-1, 0, 1]:
-			if dx == 0 and dy == 0:
-				continue
-			beside_home_cells.append(worker_home + Vector2(float(dx), float(dy)))
-	if await _hop_worker_to_first_cell(unit_one, beside_home_cells, 0.55,
-			"beside-deposit worker return") == Vector2.INF:
-		return
-	for _settle in 3:
-		await get_tree().process_frame
-	# Every Food/Scrap/Coal deposit needs at least one targeted pick — the
-	# click lands on an opaque sprite pixel outside the centre pick radius,
-	# so a sprite that picks nothing or the wrong neighbour can no longer
-	# pass on a stale verdict. Transparent corners must pick nothing.
-	var gathered := {}
-	var gathered_ids := {}
-	var alien_gather_probe_done := false
-	var site_probe_done := false
-	# Click points must reach _unhandled_input: skip any spot a HUD Control
-	# would consume (top bar, minimap, panels, buttons).
-	var hud_rects := SmokeHelpers.hud_rects(get_node("Main/HUD"))
-	var gather_minimap := get_node("Main/HUD/Minimap") as Control
-	for resource in gather_resources:
-		# At the 18.0 minimum a visible resource can sit wholly behind the
-		# bottom HUD or off-frame; recenter on it through the real minimap
-		# click path before projecting art corners, then wait until the view
-		# has settled on it.
-		SmokeHelpers.push_mouse_click(get_tree(),
-			_minimap_click_point(gather_minimap,
-				Vector2(resource.global_position.x, resource.global_position.z)),
-			MOUSE_BUTTON_LEFT)
-		await get_tree().process_frame
-		await get_tree().process_frame
-		if not await _wait_until(func():
-				return camera.unproject_position(resource.global_position) \
-					.distance_to(viewport_size * 0.5) <= 60.0,
-				5.0, "the minimap recenter never centered resource %d for the gather pick" % [
-					int(resource.get_meta("resource_id", -1))]):
-			return
-		var center_px := camera.unproject_position(resource.global_position)
-		var resource_id := int(resource.get_meta("resource_id", -1))
-		var model := resource.get_node_or_null("Model") as Node3D
-		var sprites := model.find_children("*", "Sprite3D", true, false) if model != null else []
-		if sprites.size() != 1 or sprites[0].texture == null:
-			_fail("resource %d has no single painted sprite for the art gather pick" % resource_id)
-			return
-		var sprite := sprites[0] as Sprite3D
-		var tex_size := Vector2(float(sprite.texture.get_width()), float(sprite.texture.get_height()))
-		var inset := maxf(2.0, roundf(minf(tex_size.x, tex_size.y) * 0.03))
-		var pick_radius := float(controller.call("_resource_pick_radius"))
-		var click_at := Vector2.INF
-		var click_distance := -1.0
-		var clear_corners := 0
-		var probe_pixels: Array[Vector2] = [
-			Vector2(inset, inset), Vector2(tex_size.x - inset, inset),
-			Vector2(inset, tex_size.y - inset),
-			Vector2(tex_size.x - inset, tex_size.y - inset)]
-		var corner_count := probe_pixels.size()
-		for row in range(8, int(tex_size.y), 16):
-			for col in range(8, int(tex_size.x), 16):
-				# Texel centres: an edge would round into a transparent neighbour.
-				probe_pixels.append(Vector2(col + 0.5, row + 0.5))
-		for i in probe_pixels.size():
-			var pixel := probe_pixels[i]
-			var opaque: bool = BuildingView.pixel_opaque(sprite.texture, pixel)
-			if opaque == (i < corner_count):
-				continue
-			var world_point: Vector3 = sprite.global_transform * BuildingView.sprite_local_from_pixel(sprite, pixel)
-			if camera.is_position_behind(world_point):
-				continue
-			var point := camera.unproject_position(world_point)
-			if not Rect2(Vector2.ZERO, viewport_size).has_point(point) \
-					or hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(point)):
-				continue
-			var distance := center_px.distance_to(point)
-			if distance <= pick_radius:
-				continue
-			if not opaque:
-				clear_corners += 1
-				if (controller.call("_resource_at", point) as Node3D) == resource:
-					_fail("transparent sprite corner %s picked resource %d" % [str(point), resource_id])
-					return
-			elif distance > click_distance:
-				click_at = point
-				click_distance = distance
-		if click_at == Vector2.INF or clear_corners == 0:
-			_fail("resource %d offers no HUD-clear opaque pixel (%s) or transparent corner (%d) outside the %.1f px pick radius" % [
-				resource_id, str(click_at), clear_corners, pick_radius])
-			return
-		if (controller.call("_resource_at", click_at) as Node3D) != resource:
-			_fail("opaque sprite pixel %s on resource %d did not pick its own deposit" % [
-				str(click_at), resource_id])
-			return
-		# A site in the cell behind a deposit keeps the clicks that pass over
-		# the deposit's transparent margin. Food's art is clear at this point.
-		if not site_probe_done and str(resource.get_meta("resource_kind", "")) == "Food":
-			site_probe_done = true
-			var probe_site := ProbeView.new()
-			probe_site.set_meta("team_id", 1)
-			probe_site.set_meta("building_id", 9105)
-			var probe_site_model := Node3D.new()
-			probe_site_model.name = "Model"
-			var probe_site_mesh := MeshInstance3D.new()
-			probe_site_mesh.mesh = BoxMesh.new()
-			probe_site_model.add_child(probe_site_mesh)
-			probe_site.add_child(probe_site_model)
-			add_child(probe_site)
-			probe_site.global_position = resource.global_position + Vector3(0.0, 0.0, -1.0)
-			probe_site.add_to_group("building_views")
-			var probe_site_scan: Dictionary = controller.call("_scan_context_click",
-				camera.unproject_position(probe_site.global_position + Vector3(-0.25, 0.0, 0.0)))
-			probe_site.free()
-			if int(probe_site_scan.get("resource_id", 0)) != -1 or int(probe_site_scan.get("site_id", -1)) != 9105:
-				_fail("a click on the site behind resource %d went to the deposit: %s" % [resource_id, probe_site_scan])
-				return
-		if not await _await_feedback_mirror(controller, "the min-zoom gather pick's feedback never settled"):
-			return
-		var feedback_before := int(GrusBridge.command_feedback_revision())
-		# A pick miss would be a ground move: the task source below tells them apart.
-		var gather_press := InputEventMouseButton.new()
-		gather_press.button_index = MOUSE_BUTTON_RIGHT
-		gather_press.position = click_at
-		gather_press.pressed = true
-		get_tree().root.push_input(gather_press)
-		var gather_release := InputEventMouseButton.new()
-		gather_release.button_index = MOUSE_BUTTON_RIGHT
-		gather_release.position = click_at
-		gather_release.pressed = false
-		get_tree().root.push_input(gather_release)
-		# Queued is not accepted, and a gather accepted for any resource is
-		# not this one: the feedback revision must advance past the click's
-		# baseline with an accept, then every commanded worker's task must
-		# name this resource's own id.
-		if not await _wait_until(_accepted_since.bind(feedback_before), 10.0,
-				"gather queued on resource %d was not accepted by the sim" % resource_id):
-			return
-		for worker_id in controller.selected_ids:
-			var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
-			if int(task.get("source", -1)) != resource_id:
-				_fail("right-click on resource %d tasked worker %d with %s" % [
-					resource_id, worker_id, task])
-				return
-		var gathered_kind := str(resource.get_meta("resource_kind", "?"))
-		gathered[gathered_kind] = resource_id
-		if not gathered_ids.has(gathered_kind):
-			gathered_ids[gathered_kind] = PackedStringArray()
-		gathered_ids[gathered_kind].append(str(resource_id))
-		# A neighbouring enemy must not swallow a worker's gather click:
-		# park a synthetic team-2 unit ~12 px from this click — inside the
-		# 20 px fallback radius but carrying no Model the pick ray could
-		# hit — so only the radius fallback can ever nominate it. A
-		# regression that lets a fallback pick consume the click queues a
-		# rejected attack instead of an accepted gather.
-		if not alien_gather_probe_done:
-			alien_gather_probe_done = true
-			var alien := ProbeView.new()
-			alien.set_meta("team_id", 2)
-			alien.set_meta("unit_id", 9301)
-			alien.add_to_group("unit_views")
-			add_child(alien)
-			var alien_ground = controller.call("_ground_target", click_at + Vector2(12.0, 0.0))
-			if alien_ground == null:
-				alien.free()
-				_fail("the alien fallback probe found no ground point beside the resource click")
-				return
-			alien.global_position = Vector3(alien_ground.x, 0.0, alien_ground.y)
-			# The press scan always computes an enemy candidate now, but the
-			# dispatch weighs it only when a combatant is selected. A hidden
-			# staged Guard joins the selection so
-			# the fallback alien competes with the gather target on the real
-			# dispatch path — invisible, it can never join the pick itself.
-			var probe_guard := _cover_probe_unit(9212, 1, "Guard")
-			probe_guard.visible = false
-			controller.call("_index_views")
-			var workers_only: Array[int] = controller.selected_ids.duplicate()
-			controller.selected_ids.append(9212)
-			var staged_pick: Dictionary = controller.call("_enemy_pick_at", click_at)
-			if (staged_pick.get("view") as Node3D) != alien \
-					or bool(staged_pick.get("direct", true)):
-				alien.free()
-				probe_guard.free()
-				controller.selected_ids = workers_only
-				_fail("the staged alien did not read as a fallback-only enemy pick beside the resource click: %s" % staged_pick)
-				return
-			if not await _await_feedback_mirror(controller, "the alien-adjacent gather probe's feedback mirror never settled"):
-				return
-			var alien_feedback := int(GrusBridge.command_feedback_revision())
-			var alien_press := InputEventMouseButton.new()
-			alien_press.button_index = MOUSE_BUTTON_RIGHT
-			alien_press.position = click_at
-			alien_press.pressed = true
-			get_tree().root.push_input(alien_press)
-			var alien_release := InputEventMouseButton.new()
-			alien_release.button_index = MOUSE_BUTTON_RIGHT
-			alien_release.position = click_at
-			alien_release.pressed = false
-			get_tree().root.push_input(alien_release)
-			alien.free()
-			probe_guard.free()
-			controller.selected_ids = workers_only
-			if not await _wait_until(_accepted_since.bind(alien_feedback), 10.0,
-					"the alien-adjacent gather click was not accepted by the sim"):
-				return
-			for probe_worker_id in controller.selected_ids:
-				var probe_task: Dictionary = GrusBridge.unit_task_snapshot(probe_worker_id)
-				if int(probe_task.get("source", -1)) != resource_id:
-					_fail("the alien-adjacent gather click tasked worker %d with %s" % [probe_worker_id, probe_task])
-					return
-			# Mixed-selection depth arbitration against a direct enemy mesh:
-			# find a HUD-clear point hitting this resource's mesh, then test
-			# both depth orders with Worker + Guard selected.
-			var res_mesh_click := Vector2.INF
-			var res_depth := -1.0
-			for dy in range(-24, 25, 4):
-				for dx in range(-24, 25, 4):
-					var cand := center_px + Vector2(float(dx), float(dy))
-					if not Rect2(Vector2.ZERO, viewport_size).has_point(cand) \
-							or hud_rects.any(func(rect: Rect2) -> bool: return rect.has_point(cand)):
-						continue
-					var d := float(controller.call("_model_ray_hit_depth", resource,
-							camera.project_ray_origin(cand), camera.project_ray_normal(cand)))
-					if d >= 0.0:
-						res_mesh_click = cand
-						res_depth = d
-						break
-				if res_mesh_click != Vector2.INF:
-					break
-			if res_mesh_click == Vector2.INF:
-				_fail("no HUD-clear ray hit the resource mesh for the depth-arbitration gather probe")
-				return
-			var res_origin := camera.project_ray_origin(res_mesh_click)
-			var res_dir := camera.project_ray_normal(res_mesh_click)
-			var depth_alien := _cover_probe_unit(9302, 2, "")
-			var depth_guard := _cover_probe_unit(9213, 1, "Guard")
-			depth_guard.visible = false
-			controller.call("_index_views")
-			var depth_workers_only: Array[int] = controller.selected_ids.duplicate()
-			controller.selected_ids.append(9213)
-			# Behind resource: resource_depth < enemy_depth -> Gather wins.
-			depth_alien.global_position = res_origin + res_dir * (res_depth + 1.5)
-			var behind_pick: Dictionary = controller.call("_enemy_pick_at", res_mesh_click)
-			if (behind_pick.get("view") as Node3D) != depth_alien or not bool(behind_pick.get("direct", false)):
-				depth_alien.free()
-				depth_guard.free()
-				controller.selected_ids = depth_workers_only
-				_fail("behind-resource alien was not a direct enemy pick: %s" % behind_pick)
-				return
-			if not await _await_feedback_mirror(controller, "the behind-resource depth probe's feedback mirror never settled"):
-				return
-			var behind_feedback := int(GrusBridge.command_feedback_revision())
-			SmokeHelpers.push_mouse_click(get_tree(), res_mesh_click, MOUSE_BUTTON_RIGHT)
-			if not await _wait_until(_accepted_since.bind(behind_feedback), 10.0,
-					"the resource-ahead-of-enemy gather click was not accepted by the sim"):
-				depth_alien.free()
-				depth_guard.free()
-				controller.selected_ids = depth_workers_only
-				return
-			# A gather verdict counts only the workers; an attack also sends the
-			# Guard and could not have been accepted.
-			if str(GrusBridge.command_feedback()) != "Command accepted for %d unit(s)" % depth_workers_only.size():
-				depth_alien.free()
-				depth_guard.free()
-				controller.selected_ids = depth_workers_only
-				_fail("an enemy behind a visible resource stole a mixed-selection gather click: %s" % GrusBridge.command_feedback())
-				return
-			# In front of resource: enemy_depth < resource_depth -> Attack wins.
-			depth_alien.global_position = res_origin + res_dir * maxf(1.0, res_depth - 1.5)
-			if not await _await_feedback_mirror(controller, "the in-front-of-resource depth probe's feedback never settled"):
-				return
-			var front_revision := int(GrusBridge.command_feedback_revision())
-			SmokeHelpers.push_mouse_click(get_tree(), res_mesh_click, MOUSE_BUTTON_RIGHT)
-			var front_judged := await _wait_until(func():
-					return int(GrusBridge.command_feedback_revision()) > front_revision,
-					10.0, "the in-front-of-resource click produced no verdict")
-			depth_alien.free()
-			depth_guard.free()
-			controller.selected_ids = depth_workers_only
-			if not front_judged:
-				return
-			# The staged alien and Guard are unknown to the sim and workers cannot
-			# fight, so an Attack is refused outright where a Gather would not be.
-			if str(GrusBridge.command_feedback()).begins_with("Command accepted") \
-					or int(GrusBridge.last_reject_code()) < 0:
-				_fail("an enemy in front of a resource did not take Attack over Gather: %s" % GrusBridge.command_feedback())
-				return
-	if not site_probe_done:
-		_fail("the gather leg never probed a site behind a Food deposit")
-		return
-	for kind in resource_art:
-		if not gathered.has(kind):
-			_fail("no %s resource art accepted a targeted gather pick" % kind)
-			return
-	var gather_report := PackedStringArray()
-	for kind in resource_art:
-		gather_report.append("%s=%s" % [kind, ",".join(gathered_ids[kind])])
-	print("SMOKE_MIN_ZOOM_GATHER %s" % " ".join(gather_report))
+
 	# Restore the pre-leg framing through real input plus the documented
 	# presentation-only position restore: later legs unproject targets that
 	# only land inside the viewport at this camera size and position.
