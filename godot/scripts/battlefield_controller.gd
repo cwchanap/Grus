@@ -1641,11 +1641,13 @@ func _selected_soldier_ids() -> PackedInt32Array:
 			soldiers.append(id)
 	return soldiers
 
-## A resource is gathered by clicking anywhere on its projected art bounds
-## — the silhouette itself, including height, at any window size or zoom —
-## or inside the projected-cell radius floor that keeps zoomed-out picking
-## forgiving. Nearest center wins on overlap, like _nearest_view.
+## A resource is gathered by clicking an opaque pixel of its art, or inside
+## the projected-cell radius floor that keeps zoomed-out picking forgiving.
+## Its transparent margin leaves the click to whatever is behind it. Nearest
+## center wins on overlap, like _nearest_view.
 func _resource_at(screen_position: Vector2) -> Node3D:
+	var ray_origin := camera.project_ray_origin(screen_position)
+	var ray_direction := camera.project_ray_normal(screen_position)
 	var nearest: Node3D = null
 	var nearest_distance := INF
 	for node in get_tree().get_nodes_in_group("resource_views"):
@@ -1656,7 +1658,8 @@ func _resource_at(screen_position: Vector2) -> Node3D:
 		var center_px := camera.unproject_position(view.global_position)
 		var distance := center_px.distance_to(screen_position)
 		var hit := distance <= _resource_pick_radius() \
-				or _projected_art_rect(view).has_point(screen_position)
+				or (_projected_art_rect(view).has_point(screen_position)
+					and _model_ray_hit_depth(view, ray_origin, ray_direction) >= 0.0)
 		if hit and distance < nearest_distance:
 			nearest = view
 			nearest_distance = distance

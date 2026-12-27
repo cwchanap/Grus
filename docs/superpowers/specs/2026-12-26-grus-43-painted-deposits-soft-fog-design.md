@@ -15,7 +15,7 @@ The target look is `grus-43-mockup.jpg` on the ticket (HTML in the `.zip` next t
 
 **Non-goals**
 
-- Vision rules, deposit positions, amounts, gathering and click rules.
+- Vision rules, deposit positions, amounts and gathering.
 - The minimap, which keeps one flat pixel per cell.
 - Dimming buildings, ruins or deposits that stand on explored ground. They stay at full brightness, as today.
 - The hard line where the map itself ends.
@@ -29,7 +29,7 @@ The target look is `grus-43-mockup.jpg` on the ticket (HTML in the `.zip` next t
 
 - The view shows one painted sprite, picked by the resource kind it already receives. It uses the shared layout that ruins and buildings use (`BuildingView.layout_painted_sprite`), with a width of 1.5 and a depth of 1. The picture is centred on its cell, with its bottom edge on the cell's camera side.
 - The bridge still owns the view's position, when it shows and when it is removed, so fog reveal and used-up deposits work as they do now.
-- Click code stays as it is. Gathering already accepts a click anywhere in the rectangle around a deposit's art, and sprites count as art. Selecting a worker never looks at deposits.
+- A right-click gathers on an opaque pixel of the picture or inside the existing radius around the deposit's centre. It uses the same opaque-pixel test as building clicks. Selecting a worker never looks at deposits.
 - The grey placeholder for an unknown kind goes away. There are three kinds and all have art, so an unknown kind is an error.
 - The three block models, their import script and `scripts/build_winter_assets.py` are deleted. `snow_albedo.png` stays where it is.
 
@@ -72,4 +72,4 @@ A second fade was tried that measures the distance to the nearest darker cell. I
 
 - **The fade costs the player a little clear ground.** Up to one cell at the edge of sight looks dimmer than it is. A clear cell with darker cells at all four corners looks fully dark. Enemies there are still drawn at full brightness, so nothing that matters is lost.
 - **A small shader instead of tiles.** It is new code of about ten lines, but it removes the tile layers, their transform payload and the rules that kept them from sliding between cells. The payload shrinks from up to 2.4 MB to 50 KB for each change.
-- **Rectangle clicks stay.** A right-click in a transparent corner of the picture still gathers. This is forgiving, matches today, and needs no code.
+- **Only the visible picture takes clicks.** The picture is 1.5 cells wide, so accepting its whole rectangle took clicks meant for a site or ground behind it. A transparent corner now passes the click on. Visible art that covers the cell behind, such as the top of a Coal pile, still gathers.
