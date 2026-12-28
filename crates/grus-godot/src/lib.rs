@@ -9,8 +9,9 @@ use godot::prelude::*;
 use godot_bevy::BevyApp;
 use godot_bevy::prelude::*;
 use grus_sim::catalog::{
-    CombatSpec, Cost, MAX_BUILDERS_PER_SITE, ROOM_SLOTS_PER_LEVEL, ResourceKind, RoomKind,
-    RoomSpec, building_spec, excavation_cost_and_seconds, room_spec, unit_spec,
+    CombatSpec, Cost, MAX_BUILDERS_PER_SITE, REINFORCEMENT_MAX_STEP, ROOM_SLOTS_PER_LEVEL,
+    ResourceKind, RoomKind, RoomSpec, building_spec, excavation_cost_and_seconds, health_at_step,
+    reinforcement_cost, room_spec, unit_spec,
 };
 use grus_sim::{
     ANALYZE_COST, ANALYZE_RESEARCH_GAIN, BASE_GATHER_RATE, Building, BuildingId, BuildingIndex,
@@ -26,9 +27,9 @@ use grus_sim::{
     benchmark_building_count, builder_counts, clear_match_world, explore_area, explored_by,
     extend_with_benchmark_workload, gameplay_active, idle_worker_ids, is_dropoff, live_alien_ids,
     next_wave_roster, population_cap, population_used, produces, refresh_visibility,
-    research_points, research_rate, resolve_target, seed_skirmish, seed_survival, set_paused,
-    start_match, starting_city_area, step_tick, surface_efficiency, survival_building_count,
-    target_eligible, unlock_points, validate_placement, visible_to,
+    reinforcement_step, research_points, research_rate, resolve_target, seed_skirmish,
+    seed_survival, set_paused, start_match, starting_city_area, step_tick, surface_efficiency,
+    survival_building_count, target_eligible, unlock_points, validate_placement, visible_to,
 };
 
 #[cfg(feature = "e2e")]
@@ -398,6 +399,16 @@ impl GrusBridgeNode {
         queue_command(PlayerCommand::Excavate { issuer: TeamId(1) }, None)
     }
 
+    /// Queue one city-wide Wall/Gate reinforcement purchase — the global
+    /// panel action with no argument: the sim's validation owns the Team-1
+    /// gate, the past-the-last gate and affordability, and rejections
+    /// surface through the shared feedback revision/text like every other
+    /// order.
+    #[func]
+    fn reinforce(&self) -> bool {
+        queue_command(PlayerCommand::Reinforce { issuer: TeamId(1) }, None)
+    }
+
     /// Queue one room placement in a completed level's slot. The kind name
     /// parses from the same catalogue wire names `RoomKind::ALL` defines;
     /// negative level/slot reject at the bridge, every remaining rule
@@ -501,6 +512,16 @@ impl GrusBridgeNode {
     #[func]
     fn underground_snapshot(&self) -> VarDictionary {
         with_app(|app| underground_snapshot_dict(app.world())).unwrap_or_default()
+    }
+
+    /// Read-only reinforcement state for the Defense-tray button and its
+    /// hover card, safe in every session phase and before any fixture
+    /// exists: the bought step and the last one, the next step's price
+    /// (empty after the last), and each repairable kind's health now and
+    /// after the next step (no `next` after the last).
+    #[func]
+    fn reinforcement_snapshot(&self) -> VarDictionary {
+        with_app(|app| reinforcement_snapshot_dict(app.world())).unwrap_or_default()
     }
 
     /// Explicit Start -> Playing. Gameplay commands and the fixed steps stay
@@ -1572,6 +1593,69 @@ fn underground_snapshot_dict(world: &World) -> VarDictionary {
         levels.push(&level_dict);
     }
     dict.set("levels", &levels.to_variant());
+    dict
+}
+
+/// Everything the reinforcement button and its hover card need in one
+/// pass — the bought step, the last one, the next step's price (`None`
+/// after the last, serialized as an empty dict) and each repairable kind's
+/// health now and after the next step (`None` after the last) — so
+/// GDScript holds no step table or price math.
+#[derive(Clone, Debug, PartialEq)]
+struct ReinforcementView {
+    level: u32,
+    max_level: u32,
+    /// The next step's price, or `None` once nothing is offered.
+    cost: Option<Cost>,
+    wall_now: u32,
+    wall_next: Option<u32>,
+    gate_now: u32,
+    gate_next: Option<u32>,
+}
+
+/// The read itself. A world without `Reinforcement` reads step 0 through
+/// the one neutral-default accessor; the health and price values come from
+/// the catalogue derivations, never copied here.
+fn reinforcement_view(world: &World) -> ReinforcementView {
+    let level = reinforcement_step(world);
+    let next = (level < REINFORCEMENT_MAX_STEP).then(|| level + 1);
+    ReinforcementView {
+        level,
+        max_level: REINFORCEMENT_MAX_STEP,
+        cost: next.map(reinforcement_cost),
+        wall_now: health_at_step(BuildingKind::Wall, level),
+        wall_next: next.map(|step| health_at_step(BuildingKind::Wall, step)),
+        gate_now: health_at_step(BuildingKind::Gate, level),
+        gate_next: next.map(|step| health_at_step(BuildingKind::Gate, step)),
+    }
+}
+
+/// Godot serialization of the view — one flat field per button/hover-card
+/// read, the building-kind wire names `catalogue_snapshot()` already uses,
+/// `next` left out after the last step.
+fn reinforcement_snapshot_dict(world: &World) -> VarDictionary {
+    let view = reinforcement_view(world);
+    let mut dict = VarDictionary::new();
+    dict.set("level", i64::from(view.level));
+    dict.set("max_level", i64::from(view.max_level));
+    let cost = match view.cost {
+        Some(cost) => cost_dict(cost),
+        None => VarDictionary::new(),
+    };
+    dict.set("cost", &cost.to_variant());
+    let mut health = VarDictionary::new();
+    for (kind, now, next) in [
+        (BuildingKind::Wall, view.wall_now, view.wall_next),
+        (BuildingKind::Gate, view.gate_now, view.gate_next),
+    ] {
+        let mut entry = VarDictionary::new();
+        entry.set("now", i64::from(now));
+        if let Some(next) = next {
+            entry.set("next", i64::from(next));
+        }
+        health.set(&kind_name(kind), &entry.to_variant());
+    }
+    dict.set("health", &health.to_variant());
     dict
 }
 
@@ -3052,8 +3136,8 @@ mod tests {
     use grus_sim::step_heat;
     use grus_sim::{
         AttackCooldown, CombatEvent, CombatTarget, ConstructionState, Excavation, IdAllocator,
-        MatchResult, MoveOrder, RESEARCH_BASE_PER_SECOND, ResearchState, Room, UndergroundLevel,
-        WorkerTask, add_research, sorted_unit_ids, spawn_unit,
+        MatchResult, MoveOrder, RESEARCH_BASE_PER_SECOND, Reinforcement, ResearchState, Room,
+        UndergroundLevel, WorkerTask, add_research, sorted_unit_ids, spawn_unit,
     };
 
     use super::*;
@@ -5775,5 +5859,91 @@ mod tests {
             (200, 100),
             "exactly the L1 price left the ledger"
         );
+    }
+
+    /// The snapshot read is exact at all four steps for both kinds: the
+    /// numbers below pin the spec table (never re-derived in the test),
+    /// and the last step offers nothing — zero cost, no `next` health.
+    #[test]
+    fn reinforcement_view_reads_every_step_for_both_kinds() {
+        let mut world = World::new();
+        for (step, scrap, wall_now, wall_next, gate_now, gate_next) in [
+            (0, 1_500, 2_400, Some(3_600), 600, Some(900)),
+            (1, 3_000, 3_600, Some(4_800), 900, Some(1_200)),
+            (2, 5_000, 4_800, Some(7_200), 1_200, Some(1_800)),
+        ] {
+            world.insert_resource(Reinforcement { step });
+            let view = reinforcement_view(&world);
+            assert_eq!((view.level, view.max_level), (step, 3));
+            assert_eq!(view.cost.unwrap().scrap, scrap);
+            assert_eq!((view.wall_now, view.wall_next), (wall_now, wall_next));
+            assert_eq!((view.gate_now, view.gate_next), (gate_now, gate_next));
+        }
+
+        world.insert_resource(Reinforcement { step: 3 });
+        let view = reinforcement_view(&world);
+        assert_eq!(view.level, 3);
+        assert_eq!(view.cost, None, "the last step offers nothing");
+        assert_eq!(view.wall_now, 7_200);
+        assert_eq!(view.wall_next, None);
+        assert_eq!(view.gate_now, 1_800);
+        assert_eq!(view.gate_next, None);
+    }
+
+    /// The queued-command path the Defense button drives: with the seeded
+    /// 300 Scrap topped up, an accepted Reinforce banks exactly one step
+    /// and debits exactly the step-1 price, and reports through the shared
+    /// feedback channel as a clean bare accept.
+    #[test]
+    fn reinforce_dispatch_through_the_shared_queue_buys_one_step() {
+        let mut world = World::new();
+        setup_fixture(&mut world);
+        start_match(&mut world);
+        if let Some(mut economy) = world.get_resource_mut::<TeamEconomy>()
+            && let Some(state) = economy.0.get_mut(&TeamId(1))
+        {
+            state.stockpile.scrap = 2_000;
+        }
+        world.insert_resource(PendingCommands::default());
+        world.insert_resource(CommandFeedback::default());
+        world
+            .resource_mut::<PendingCommands>()
+            .0
+            .push(PendingCommand {
+                command: PlayerCommand::Reinforce { issuer: TeamId(1) },
+                placement_request_id: None,
+            });
+
+        apply_pending_commands(&mut world);
+
+        let feedback = world.resource::<CommandFeedback>();
+        assert_eq!(feedback.message.to_string(), "Command accepted");
+        assert_eq!(feedback.last_reject_code, None);
+        assert_eq!(feedback.revision, 1);
+        assert_eq!(reinforcement_step(&world), 1);
+        assert_eq!(
+            world.resource::<TeamEconomy>().0[&TeamId(1)]
+                .stockpile
+                .scrap,
+            500,
+            "exactly the step-1 price left the ledger"
+        );
+    }
+
+    /// A bought step is match state: the fixture reset (restart path) and
+    /// the benchmark reset both return the city to step 0 — the seed's
+    /// inverse removes the resource with the rest of the match.
+    #[test]
+    fn both_resets_return_a_bought_step_to_zero() {
+        let mut world = World::new();
+        setup_fixture(&mut world);
+        world.insert_resource(Reinforcement { step: 2 });
+
+        reset_fixture_world(&mut world);
+        assert_eq!(reinforcement_step(&world), 0);
+
+        world.insert_resource(Reinforcement { step: 3 });
+        reset_benchmark_world(&mut world);
+        assert_eq!(reinforcement_step(&world), 0);
     }
 }
