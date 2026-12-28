@@ -14,6 +14,10 @@ const ROOM_ART := Rect2(2, 16, 124, 140)
 const COUNTER := Rect2(302, 52, 88, 96)
 const STAT_AT := Vector2(142, 52)
 const STAT_CELL := Vector2(74, 34)
+## The drawn stat rows' font size and the icon-to-text gap: one source for
+## `_draw` and the smokes' fit checks of custom-drawn text.
+const STAT_FONT_SIZE := 22
+const STAT_ROW_TEXT_INSET := 37.0
 const DROPOFF_STAT_AT := Vector2(142, 54)
 const DROPOFF_STAT_STEP := 82.0
 
@@ -173,7 +177,8 @@ func _draw() -> void:
 				Rect2(at + Vector2(0, 1), Vector2(30, 32)), false, 0.0)
 			var value: String = stats[stat]
 			HudStyle.draw_text(item,
-				at + Vector2(37.0 + HudStyle.text_width(value, 22) * 0.5, 17), value, 22)
+				at + Vector2(STAT_ROW_TEXT_INSET + HudStyle.text_width(value, STAT_FONT_SIZE) * 0.5, 17),
+				value, STAT_FONT_SIZE)
 			row += 1
 		return
 	if not dropoff_resources.is_empty():
@@ -184,7 +189,8 @@ func _draw() -> void:
 				false, 0.0)
 			var value: String = stats[stat]
 			HudStyle.draw_text(item,
-				at + Vector2(34.0 + HudStyle.text_width(value, 22) * 0.5, 17), value, 22)
+				at + Vector2(34.0 + HudStyle.text_width(value, STAT_FONT_SIZE) * 0.5, 17), value,
+				STAT_FONT_SIZE)
 			col += 1
 		HudStyle.draw_art(item, _icons["gather"], Rect2(142, 102, 34, 34), false, 0.0)
 		var shift := Vector2(182, 109)
@@ -209,7 +215,8 @@ func _draw() -> void:
 				0.0)
 			var value: String = stats[stat]
 			HudStyle.draw_text(item,
-				at + Vector2(37.0 + HudStyle.text_width(value, 22) * 0.5, 17), value, 22)
+				at + Vector2(STAT_ROW_TEXT_INSET + HudStyle.text_width(value, STAT_FONT_SIZE) * 0.5, 17),
+				value, STAT_FONT_SIZE)
 			index += 1
 	if _counter_art == null:
 		return

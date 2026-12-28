@@ -2843,7 +2843,13 @@ func _run_depleted_deposit_leg() -> bool:
 			or int(gate.get("health", -1)) != 900:
 		_fail("a standing Gate does not stand at 900 health after step 1: %s" % gate)
 		return false
-	# The pointer never moved: the open page already shows the next step.
+	# The pointer never moved: the page must still be open, and already show
+	# the next step.
+	if not hover_card.is_visible_in_tree() \
+			or str(hover_card.get("kind")) != HudHelpers.REINFORCE_KIND:
+		_fail("the reinforcement page closed after the purchase: kind=%s visible=%s" % [
+			hover_card.get("kind"), hover_card.is_visible_in_tree()])
+		return false
 	var stats: Dictionary = hover_card.get("stats")
 	if str(stats.get("Wall")) != "3600 \u2192 4800" or str(stats.get("Gate")) != "900 \u2192 1200":
 		_fail("the open reinforcement page does not show the next step: %s" % [stats])
@@ -2867,6 +2873,26 @@ func _run_depleted_deposit_leg() -> bool:
 		return false
 	if int(GrusBridge.reinforcement_snapshot().get("level", -1)) != 0:
 		_fail("the fixture reset did not return the reinforcement to step 0")
+		return false
+	# The reset *shows* step 0 again: back through the real Start screen and
+	# Defense tab, the tray must not keep the bought step's badge, ring or
+	# price. The read above is data only; this is the HUD guard.
+	await _click_button(_session_screens().get("start_button") as Button)
+	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
+			"Start never reached Playing after the reinforcement reset"):
+		return false
+	await _click_button(tray.get_node("DefenseTab") as Button)
+	var price_chip := tray.get_node("ReinforcePrice") as Control
+	if not await _wait_until(func():
+			return reinforce_button.is_visible_in_tree() \
+					and str(reinforce_button.get("badge_text")) == "0" \
+					and is_zero_approx(float(reinforce_button.get("ring_ratio"))) \
+					and price_chip.is_visible_in_tree() \
+					and str(price_chip.get("text")) == "1500",
+			5.0, "the reset did not show step 0 on the Defense tray",
+			func(): return "badge=%s ring=%s chip visible=%s text=%s" % [
+				reinforce_button.get("badge_text"), reinforce_button.get("ring_ratio"),
+				price_chip.is_visible_in_tree(), price_chip.get("text")]):
 		return false
 	return true
 
