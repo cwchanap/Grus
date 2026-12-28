@@ -8,12 +8,16 @@ signal train_pressed(kind: String)
 signal tab_pressed
 ## The card under the pointer, "" once it leaves.
 signal hovered(kind: String)
+## One city-wide Wall/Gate reinforcement intent; the controller commands the
+## bridge.
+signal reinforce_pressed
 
 const HudStyle := preload("res://scripts/hud/hud_style.gd")
 const HudLayout := preload("res://scripts/hud/hud_layout.gd")
 const HudHelpers := preload("res://scripts/hud_helpers.gd")
 const RoundButton := preload("res://scripts/hud/round_button.gd")
 const PictureCard := preload("res://scripts/hud/picture_card.gd")
+const Chip := preload("res://scripts/hud/chip.gd")
 
 const TABS := {
 	"city": {"kinds": ["Bunkhouse", "Depot", "Barracks", "CoalFurnace"],
@@ -32,6 +36,8 @@ var city_tab := Button.new()
 var defense_tab := Button.new()
 var city_button := RoundButton.new()
 var defense_button := RoundButton.new()
+var reinforce_button := RoundButton.new()
+var reinforce_price := Chip.new()
 var build_cards := {}
 var train_cards := {}
 
@@ -43,6 +49,12 @@ var _buildings: Dictionary = {}
 var _units: Dictionary = {}
 var _research_target := 1.0
 var _tab_styles := {}
+## The reinforcement read's step, last step and next price row (empty after
+## the last step, and until the first snapshot arrives).
+var _reinforce_level := 0
+var _reinforce_max := 3
+var _reinforce_cost := {}
+var _reinforce_arrow: Control
 
 func setup(catalogue: Dictionary) -> void:
 	_buildings = catalogue.get("buildings", {})
@@ -58,6 +70,7 @@ func setup(catalogue: Dictionary) -> void:
 	_build_round(city_button, "CityButton", "city", "Bunkhouse", HudStyle.Family.BROWN, 1112.0)
 	_build_round(defense_button, "DefenseButton", "defense", "GunTurret",
 		HudStyle.Family.RUST, 1194.0)
+	_build_reinforce()
 	for tab_name: String in TABS:
 		var row: Dictionary = TABS[tab_name]
 		var kinds: Array = row["kinds"]
@@ -143,18 +156,51 @@ func refresh(economy: Dictionary, research_points: float, placement_kind: String
 				else PictureCard.State.NORMAL
 	for kind: String in train_cards:
 		(train_cards[kind] as PictureCard).set_costs(_units[kind], economy)
+	# Short of the next step's Scrap: grey disc, red price, still clickable so
+	# the refusal names what is missing — the Analyze button's shape.
+	var affordable := int(economy.get("scrap", 0)) >= int(_reinforce_cost.get("scrap", 0))
+	reinforce_button.greyed = not affordable
+	reinforce_button.family = HudStyle.family_for_kind("Wall") if affordable \
+			else HudStyle.Family.OFF
+	reinforce_price.tone = Chip.Tone.NORMAL if affordable else Chip.Tone.SHORT
+
+## The controller's per-tick reinforcement read. The snapshot carries every
+## number: the ring fills by a third per step, the badge shows the step, and
+## after the last step the ring is full and green with no price — passive,
+## because `disabled` would grey out the finished button.
+func refresh_reinforcement(snapshot: Dictionary) -> void:
+	_reinforce_level = int(snapshot.get("level", 0))
+	_reinforce_max = maxi(int(snapshot.get("max_level", 3)), 1)
+	_reinforce_cost = snapshot.get("cost", {})
+	var last := _reinforce_cost.is_empty()
+	reinforce_button.ring_ratio = _reinforce_level / float(_reinforce_max)
+	reinforce_button.ring_color = HudStyle.GREEN if last else HudStyle.CYAN
+	reinforce_button.badge_text = str(_reinforce_level)
+	reinforce_button.passive = last
+	reinforce_price.text = str(int(_reinforce_cost.get("scrap", 0)))
+	_update_reinforce_visibility()
+
+## The button rides the Defense tab; its price chip and arrow ride the steps
+## that remain.
+func _update_reinforce_visibility() -> void:
+	reinforce_button.visible = showing() == "defense"
+	var open := reinforce_button.visible and not _reinforce_cost.is_empty()
+	reinforce_price.visible = open
+	_reinforce_arrow.visible = open
 
 ## A double-click's second press must not land on a row that just replaced the
 ## one under the pointer. Training cards are left out: more clicks queue more.
 func is_menu_click_target(at: Vector2) -> bool:
-	var targets: Array = [city_tab, defense_tab, city_button, defense_button]
+	var targets: Array = [city_tab, defense_tab, city_button, defense_button,
+		reinforce_button]
 	targets.append_array(build_cards.values())
 	return targets.any(func(control: Control) -> bool:
 		return control.is_visible_in_tree() and control.get_global_rect().has_point(at))
 
 ## Anywhere on the tray: its dock, tabs, buttons or cards.
 func covers(at: Vector2) -> bool:
-	return _dock.get_global_rect().has_point(at) or is_menu_click_target(at)
+	return _dock.get_global_rect().has_point(at) or is_menu_click_target(at) \
+			or (reinforce_price.visible and reinforce_price.get_global_rect().has_point(at))
 
 func _trainable() -> Array:
 	return train_cards.keys().filter(func(kind: String) -> bool:
@@ -198,6 +244,7 @@ func _layout() -> void:
 		if card.visible:
 			HudLayout.pin(card, HudLayout.BOTTOM_RIGHT,
 				Rect2(dock.position.x + 16.0 + trainable.find(kind) * 114.0, CARD_Y, 96, 118))
+	_update_reinforce_visibility()
 	# A card that vanished under the pointer never reports leaving.
 	hovered.emit("")
 
@@ -250,6 +297,49 @@ func _build_card(kind: String) -> PictureCard:
 	add_child(card)
 	return card
 
+## The city-wide reinforcement: a round Wall button above the Defense tab's
+## cards at its pinned mockup rect, with a Scrap price chip and a green arrow
+## while a step remains. The step table stays in Rust; the snapshot drives
+## every number.
+func _build_reinforce() -> void:
+	reinforce_button.name = "ReinforceButton"
+	reinforce_button.diameter = 60.0
+	reinforce_button.art = HudStyle.kind_art("Wall")
+	reinforce_button.art_scale = 0.66
+	reinforce_button.ring_ratio = 0.0
+	reinforce_button.badge_text = "0"
+	reinforce_button.make_tip = _no_tip
+	reinforce_button.pressed.connect(reinforce_pressed.emit)
+	reinforce_button.mouse_entered.connect(hovered.emit.bind(HudHelpers.REINFORCE_KIND))
+	reinforce_button.mouse_exited.connect(hovered.emit.bind(""))
+	add_child(reinforce_button)
+	HudLayout.pin(reinforce_button, HudLayout.BOTTOM_RIGHT, Rect2(784, 496, 60, 60))
+	reinforce_price.name = "ReinforcePrice"
+	reinforce_price.icon = HudHelpers.icon_for_kind("resources", "scrap")
+	reinforce_price.visible = false
+	add_child(reinforce_price)
+	HudLayout.pin(reinforce_price, HudLayout.BOTTOM_RIGHT, Rect2(780, 566, 70, 24))
+	# The next step's green arrow, drawn here like the research track's growth
+	# warning so RoundButton stays untouched.
+	_reinforce_arrow = Control.new()
+	_reinforce_arrow.name = "ReinforceArrow"
+	_reinforce_arrow.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_reinforce_arrow.draw.connect(func() -> void:
+		_reinforce_arrow.draw_colored_polygon(
+			PackedVector2Array([Vector2(8, 0), Vector2(16, 14), Vector2(0, 14)]),
+			HudStyle.GREEN))
+	_reinforce_arrow.visible = false
+	add_child(_reinforce_arrow)
+	HudLayout.pin(_reinforce_arrow, HudLayout.BOTTOM_RIGHT, Rect2(818, 530, 16, 14))
+
+## The reinforcement page lives on the hover card, which opens at once on the
+## pointer's arrival; a hidden control replaces the button's plain tooltip,
+## which would pop up beside it.
+func _no_tip() -> Control:
+	var tip := Control.new()
+	tip.visible = false
+	return tip
+
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_TRANSLATION_CHANGED and not build_cards.is_empty():
 		_retranslate()
@@ -264,3 +354,5 @@ func _retranslate() -> void:
 	for button: Button in [defense_tab, defense_button]:
 		button.tooltip_text = tr("Defense")
 		button.accessibility_name = button.tooltip_text
+	reinforce_button.set_hover_name(tr("Reinforce Walls and Gates"))
+	reinforce_price.set_hover_name(tr("Scrap"))

@@ -88,6 +88,12 @@ func refresh_underground(depth: int) -> void:
 func refresh_underground_view(underground: Dictionary, playing: bool) -> void:
 	_underground_view.refresh(underground, _economy, playing)
 
+## The reinforcement read: the Defense tray's button and the hover card's
+## page (and live Wall/Gate health) share it.
+func refresh_reinforcement(reinforcement: Dictionary) -> void:
+	build_tray.refresh_reinforcement(reinforcement)
+	hover_card.refresh_reinforcement(reinforcement)
+
 ## `selection` as SelectionView.show_selection takes it; `producer` is the
 ## selected, finished producer's kind or ""; `placing` is a building in hand.
 func refresh_selection(selection: Dictionary, producer: String, producer_id: int,

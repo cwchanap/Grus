@@ -26,6 +26,10 @@ var stats := {}
 var dropoff_resources: Array[String] = []
 var counter := ""
 
+## The controller's per-tick reinforcement read; it keeps the open page and
+## the Wall/Gate cards honest, because the catalogue's health is step 0.
+var _reinforcement := {}
+
 var _units: Dictionary = {}
 var _buildings: Dictionary = {}
 var _rooms: Dictionary = {}
@@ -65,8 +69,39 @@ func show_kind(shown: String) -> void:
 	if shown != "":
 		_fill()
 
+## The reinforcement read arrived: re-fill the page the pointer is resting on
+## (it stays open through the purchase click) and any open Wall/Gate card.
+func refresh_reinforcement(reinforcement: Dictionary) -> void:
+	_reinforcement = reinforcement
+	if kind == HudHelpers.REINFORCE_KIND or kind == "Wall" or kind == "Gate":
+		_fill()
+
+## "now → next" while a step remains, else the last step's health.
+func _health_span(entry: Dictionary) -> String:
+	var now := str(int(entry.get("now", 0)))
+	if not entry.has("next"):
+		return now
+	return "%s → %s" % [now, str(int(entry["next"]))]
+
 func _fill() -> void:
 	dropoff_resources = []
+	if kind == HudHelpers.REINFORCE_KIND:
+		var health: Dictionary = _reinforcement.get("health", {})
+		stats = {"Wall": _health_span(health.get("Wall", {})),
+			"Gate": _health_span(health.get("Gate", {}))}
+		_icons["Wall"] = HudStyle.kind_art("Wall")
+		_icons["Gate"] = HudStyle.kind_art("Gate")
+		_art = HudStyle.kind_art("Wall")
+		_counter_art = null
+		title.text = tr("Reinforce Walls and Gates")
+		# A long name shrinks to fit beside the picture, as kind names do.
+		var font_px := 27
+		while font_px > 18 and HudStyle.text_width(title.text, font_px) > 250.0:
+			font_px -= 1
+		title.add_theme_font_size_override("font_size", font_px)
+		title.size = Vector2(250, 36)
+		queue_redraw()
+		return
 	var room := _rooms.has(kind)
 	var entry: Dictionary = _rooms[kind] if room else \
 			_units[kind] if _units.has(kind) else _buildings.get(kind, {})
@@ -80,6 +115,12 @@ func _fill() -> void:
 	else:
 		stats = {"health": str(int(entry.get("max_health", 0))),
 			"time": str(int(entry.get("seconds", 0)))}
+		# The catalogue's health is step 0: a bought step has raised it.
+		if kind == "Wall" or kind == "Gate":
+			var live: Dictionary = (_reinforcement.get("health", {}) as Dictionary) \
+					.get(kind, {})
+			if live.has("now"):
+				stats["health"] = str(int(live["now"]))
 		if entry.has("damage"):
 			stats["damage"] = str(int(entry["damage"]))
 			stats["range"] = String.num(float(entry.get("range", 0.0)), 1).trim_suffix(".0")
@@ -122,6 +163,19 @@ func _draw() -> void:
 			PackedFloat32Array(), true))
 	var room := _rooms.has(kind)
 	HudStyle.draw_art(item, _art, ROOM_ART if room else ART, true, 0.66 if room else 0.8, 5.0)
+	if kind == HudHelpers.REINFORCE_KIND:
+		# One stacked row per kind: the "now → next" span never fits the
+		# two-column stat cells.
+		var row := 0
+		for stat: String in stats:
+			var at := STAT_AT + Vector2(0.0, row * STAT_CELL.y)
+			HudStyle.draw_art(item, _icons[stat],
+				Rect2(at + Vector2(0, 1), Vector2(30, 32)), false, 0.0)
+			var value: String = stats[stat]
+			HudStyle.draw_text(item,
+				at + Vector2(37.0 + HudStyle.text_width(value, 22) * 0.5, 17), value, 22)
+			row += 1
+		return
 	if not dropoff_resources.is_empty():
 		var col := 0
 		for stat: String in stats:
