@@ -4,12 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Each push to main gets its own group, so a later push never cancels or replaces its heavy tests.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
 
 jobs:
@@ -86,6 +88,8 @@ jobs:
         run: cargo test -p grus-sim --release --locked --test survival_balance --test match_pacing -- --ignored --nocapture
 
   e2e:
+    # Heavy: runs on every push to main and on manual runs, not on pull requests.
+    if: ${{ github.event_name != 'pull_request' }}
     needs: [rust-build-lint, unit-tests]
     runs-on: ubuntu-latest
     env:
