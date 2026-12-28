@@ -387,6 +387,29 @@ fn refusals_change_nothing() {
     assert_eq!(stockpile_of(&world), stockpile_before);
     assert_eq!(health_of(&world, gate_entity), gate_health);
 
+    // A Team-2 order. Issued while the step is still below the last and
+    // Team 2 can pay, so only the Team-1-only gate stands between this
+    // order and a spend — deleting that check must fail this test.
+    world.resource_mut::<TeamEconomy>().insert_team(
+        TeamId(2),
+        ResourceStockpile {
+            scrap: 1_500,
+            ..ResourceStockpile::default()
+        },
+    );
+    let team2_stockpile_before = world.resource::<TeamEconomy>().0[&TeamId(2)].stockpile;
+    let team1_stockpile_before = stockpile_of(&world);
+    let gate_health = health_of(&world, gate_entity);
+    let result = reinforce(&mut world, &mut map, TeamId(2));
+    assert_eq!(result.reject, Some(RejectReason::Locked));
+    assert_eq!(
+        world.resource::<TeamEconomy>().0[&TeamId(2)].stockpile,
+        team2_stockpile_before
+    );
+    assert_eq!(stockpile_of(&world), team1_stockpile_before);
+    assert_eq!(health_of(&world, gate_entity), gate_health);
+    assert_eq!(reinforcement_step(&world), 0);
+
     // A step past the last.
     team_scrap(&mut world, 100_000);
     world.insert_resource(Reinforcement {
@@ -401,12 +424,6 @@ fn refusals_change_nothing() {
     );
     assert_eq!(stockpile_of(&world), stockpile_before);
     assert_eq!(health_of(&world, gate_entity), gate_health);
-
-    // A Team-2 order.
-    let stockpile_before = stockpile_of(&world);
-    let result = reinforce(&mut world, &mut map, TeamId(2));
-    assert_eq!(result.reject, Some(RejectReason::Locked));
-    assert_eq!(stockpile_of(&world), stockpile_before);
 
     // Outside play.
     world.insert_resource(MatchSession {
