@@ -210,6 +210,7 @@ func _ready() -> void:
 	_underground.city_requested.connect(_close_underground)
 	_build_tray.build_pressed.connect(_on_build_pressed)
 	_build_tray.train_pressed.connect(_on_train_pressed)
+	_build_tray.reinforce_pressed.connect(_on_reinforce_requested)
 	# The armed card leaves the screen with its tab, so it is put down.
 	_build_tray.tab_pressed.connect(_cancel_placement)
 	_hud.bottom_bar.selection.order_pressed.connect(_on_order_pressed)
@@ -260,7 +261,7 @@ func _process(delta: float) -> void:
 		var phase := _wind_phase()
 		_fx.set_wind_phase(phase)
 		_fx.set_music(phase, _wave_number)
-	_refresh_underground()
+	_refresh_tick_snapshots()
 
 ## The ghost follows the pointer's ground point, which moves with the camera
 ## even when the pointer is still. The camera's projection only catches up on
@@ -1993,7 +1994,7 @@ func _open_underground() -> void:
 	_hud.set_underground_open(true)
 	_underground.open()
 	_ug_last_tick = -1
-	_refresh_underground()
+	_refresh_tick_snapshots()
 
 func _underground_open() -> bool:
 	return _underground.visible
@@ -2003,9 +2004,10 @@ func _close_underground() -> void:
 		_underground.close()
 		_hud.set_underground_open(false)
 
-## The underground snapshot only changes inside a fixed tick, and its buttons
-## with the phase; only the depth badge and the open screen read it.
-func _refresh_underground() -> void:
+## The underground and reinforcement snapshots only change inside a fixed
+## tick, and the underground's buttons with the phase; only the depth badge,
+## the open screen and the Defense tray read them.
+func _refresh_tick_snapshots() -> void:
 	var tick := int(GrusBridge.sim_tick())
 	if tick == _ug_last_tick and _session_phase == _ug_last_phase:
 		return
@@ -2015,6 +2017,7 @@ func _refresh_underground() -> void:
 	_hud.refresh_underground(int(snap.get("depth", 0)))
 	if _underground_open():
 		_hud.refresh_underground_view(snap, _playing())
+	_hud.refresh_reinforcement(GrusBridge.reinforcement_snapshot())
 
 ## One paid excavation intent; the sim owns the single-dig rule and
 ## affordability.
@@ -2023,6 +2026,14 @@ func _on_excavate_requested() -> void:
 		return
 	_pressed_cost = GrusBridge.underground_snapshot().get("next_cost", {})
 	GrusBridge.excavate()
+
+## One city-wide reinforcement intent; Rust owns affordability and the step
+## limit, and the refusal names what is missing.
+func _on_reinforce_requested() -> void:
+	if not _playing():
+		return
+	_pressed_cost = GrusBridge.reinforcement_snapshot().get("cost", {})
+	GrusBridge.reinforce()
 
 ## An eligible empty-slot intent carries the kind with its 1-based level and
 ## 0-based slot; Rust revalidates everything authoritatively.

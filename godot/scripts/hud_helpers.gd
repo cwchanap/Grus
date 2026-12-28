@@ -7,6 +7,10 @@ const I18n := preload("res://scripts/i18n.gd")
 
 const CURRENCIES := ["food", "scrap", "coal", "crystals"]
 
+## The Defense tray's reinforce button's hover-card page: not a catalogue
+## kind, so the tray emits this and the hover card renders its own page.
+const REINFORCE_KIND := "Reinforce"
+
 static var _icon_cache: Dictionary = {}
 
 ## The English name for a catalogue kind id ("GunTurret" -> "Gun Turret").
