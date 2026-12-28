@@ -208,11 +208,10 @@ func _walk_reinforcement() -> void:
 	var button := tray.get_node("ReinforceButton") as Control
 	var chip := tray.get_node("ReinforcePrice") as Chip
 	var prices := [1500, 3000, 5000]
-	var wall := [2400, 3600, 4800, 7200]
-	var gate := [600, 900, 1200, 1800]
 	_main.set_process(false)
 	for step in 4:
-		_hud.call("refresh_reinforcement", _reinforcement_rows(step))
+		var rows := _reinforcement_rows(step)
+		_hud.call("refresh_reinforcement", rows)
 		var last := step == 3
 		_expect(chip.is_visible_in_tree() == not last,
 			"%s: step %d price chip visibility is wrong" % [_language, step])
@@ -221,35 +220,36 @@ func _walk_reinforcement() -> void:
 		if not last:
 			_expect(str(chip.get("text")) == str(prices[step]),
 				"%s: step %d price shows %s" % [_language, step, chip.get("text")])
-		var wanted_wall := str(wall[step]) if last \
-				else "%d \u2192 %d" % [wall[step], wall[step + 1]]
-		var wanted_gate := str(gate[step]) if last \
-				else "%d \u2192 %d" % [gate[step], gate[step + 1]]
 		await _move(button.get_global_rect().get_center())
 		await _wait(0.2)
 		_expect(str(card.get("kind")) == HudHelpers.REINFORCE_KIND,
 			"%s: the reinforce page did not open: %s" % [_language, card.get("kind")])
+		# The card rebuilds each staged row as {"now", "next"} (no "next" after
+		# the last step): the read must match the staged table value for value.
 		var stats: Dictionary = card.get("stats")
-		_expect(str(stats.get("Wall")) == wanted_wall,
+		var health: Dictionary = rows["health"]
+		_expect(stats.get("Wall", {}) == health["Wall"],
 			"%s: step %d card shows Wall %s, wanted %s" % [
-				_language, step, stats.get("Wall"), wanted_wall])
-		_expect(str(stats.get("Gate")) == wanted_gate,
+				_language, step, stats.get("Wall"), health["Wall"]])
+		_expect(stats.get("Gate", {}) == health["Gate"],
 			"%s: step %d card shows Gate %s, wanted %s" % [
-				_language, step, stats.get("Gate"), wanted_gate])
+				_language, step, stats.get("Gate"), health["Gate"]])
 		# The page's rows are custom-drawn, so the walk's own fit check never
-		# sees them: measure the title against its label and every drawn value
-		# against the card's inner width, inside the drawn border.
+		# sees them: measure the title against its label and every composed row
+		# extent (now + gaps + drawn arrow + next, or now alone after the last
+		# step) against the card's inner width, inside the drawn border.
 		var page := card as HoverCard
 		var page_title: Label = page.title
 		_expect(_width(page_title, page_title.text) <= page_title.size.x,
 			"%s: step %d page title overflows its label: \"%s\"" % [
 				_language, step, page_title.text])
-		for value: String in page.stats.values():
-			_expect(HoverCard.STAT_AT.x + HoverCard.STAT_ROW_TEXT_INSET
-					+ HudStyle.text_width(value, HoverCard.STAT_FONT_SIZE)
+		for row_kind: String in ["Wall", "Gate"]:
+			var span: Dictionary = stats.get(row_kind, {})
+			var next := str(int(span["next"])) if span.has("next") else ""
+			_expect(HoverCard.STAT_AT.x + HoverCard.row_extent(str(int(span.get("now", 0))), next)
 					<= page.size.x - 2.0,
-				"%s: step %d reinforcement row overflows the card: \"%s\"" % [
-					_language, step, value])
+				"%s: step %d reinforcement row overflows the card: %s" % [
+					_language, step, span])
 		await _screen("reinforce_%d" % step, card)
 		await _move(Vector2(640, 300))
 	_main.set_process(true)
@@ -475,7 +475,17 @@ func _shown_text(control: Control) -> Array:
 		if value is String and not (control is Button and property == "text"):
 			shown.append(value)
 	if control is HoverCard:
-		shown.append_array((control as HoverCard).stats.values())
+		for value in (control as HoverCard).stats.values():
+			# A reinforcement row carries {"now", "next"} numbers; every other
+			# page's values are strings.
+			if value is Dictionary:
+				var span: Dictionary = value
+				var row := str(int(span.get("now", 0)))
+				if span.has("next"):
+					row += " %s" % int(span["next"])
+				shown.append(row)
+			else:
+				shown.append(value)
 	return shown.filter(func(text: String) -> bool: return not text.is_empty())
 
 func _check_english(text: String, where: String) -> void:

@@ -2851,7 +2851,10 @@ func _run_depleted_deposit_leg() -> bool:
 			hover_card.get("kind"), hover_card.is_visible_in_tree()])
 		return false
 	var stats: Dictionary = hover_card.get("stats")
-	if str(stats.get("Wall")) != "3600 \u2192 4800" or str(stats.get("Gate")) != "900 \u2192 1200":
+	var wall_span: Dictionary = stats.get("Wall", {})
+	var gate_span: Dictionary = stats.get("Gate", {})
+	if int(wall_span.get("now", -1)) != 3600 or int(wall_span.get("next", -1)) != 4800 \
+			or int(gate_span.get("now", -1)) != 900 or int(gate_span.get("next", -1)) != 1200:
 		_fail("the open reinforcement page does not show the next step: %s" % [stats])
 		return false
 	# The build cards now quote the live health, not step 0's.
