@@ -595,16 +595,62 @@ pub fn building_spec(kind: BuildingKind) -> BuildingSpec {
 }
 
 /// The only building kinds that automatic repair restores: Walls and Gates.
+/// The same flag also decides which kinds the city reinforcement (GRUS-45)
+/// scales: both upgrades ride the one Wall/Gate pair.
 pub fn repairable(kind: BuildingKind) -> bool {
     matches!(kind, BuildingKind::Wall | BuildingKind::Gate)
 }
 
 /// Hit points restored per 1 Scrap spent repairing `kind`:
-/// `max_health / cost.scrap`, so a full repair from zero never costs more
-/// than the kind's Scrap build price. Zero for kinds with no repair price.
+/// `max_health / cost.scrap`, derived from the step-0 spec health so a
+/// bought reinforcement step never moves the rate. Zero for kinds with no
+/// repair price.
 pub fn repair_hp_per_scrap(kind: BuildingKind) -> u32 {
     let spec = building_spec(kind);
     spec.max_health.checked_div(spec.cost.scrap).unwrap_or(0)
+}
+
+/// Reinforcement steps (GRUS-45): the whole-city Wall/Gate upgrade. Step n
+/// costs `REINFORCEMENT_STEP_SCRAP[n - 1]` Scrap and multiplies the step-0
+/// health of every repairable kind by `REINFORCEMENT_NUMERATORS[n - 1] ÷
+/// REINFORCEMENT_DENOMINATORS[n - 1]` — whole-number fractions like the
+/// wave boost, never post-multiplied onto per-entity stats. This table is
+/// the only price/health source; `health_at_step` and `reinforcement_cost`
+/// derive every value from it.
+pub const REINFORCEMENT_MAX_STEP: u32 = 3;
+pub const REINFORCEMENT_STEP_SCRAP: [u32; REINFORCEMENT_MAX_STEP as usize] = [1_500, 3_000, 5_000];
+pub const REINFORCEMENT_NUMERATORS: [u64; REINFORCEMENT_MAX_STEP as usize] = [3, 2, 3];
+pub const REINFORCEMENT_DENOMINATORS: [u64; REINFORCEMENT_MAX_STEP as usize] = [2, 1, 1];
+
+/// The Scrap price of buying reinforcement `step` (1-based). `step` past
+/// the last clamps to the last row — the command refuses first, so the
+/// clamp only keeps callers panic-free.
+pub fn reinforcement_cost(step: u32) -> Cost {
+    let index = usize::try_from(step)
+        .unwrap_or(0)
+        .saturating_sub(1)
+        .min(REINFORCEMENT_STEP_SCRAP.len() - 1);
+    Cost {
+        scrap: REINFORCEMENT_STEP_SCRAP[index],
+        ..Cost::default()
+    }
+}
+
+/// Max health of `kind` at reinforcement `step`: the step-0 spec health for
+/// non-`repairable` kinds, else the step's whole-number fraction of it
+/// (`u64` intermediate, floored). `step` past the last clamps to it. The
+/// one derivation shared by placement, rebuilt Gates, rescaling and the
+/// bridge snapshots — no copied step values anywhere else.
+pub fn health_at_step(kind: BuildingKind, step: u32) -> u32 {
+    let base = building_spec(kind).max_health;
+    if step == 0 || !repairable(kind) {
+        return base;
+    }
+    let index = usize::try_from(step)
+        .unwrap_or(0)
+        .saturating_sub(1)
+        .min(REINFORCEMENT_NUMERATORS.len() - 1);
+    (u64::from(base) * REINFORCEMENT_NUMERATORS[index] / REINFORCEMENT_DENOMINATORS[index]) as u32
 }
 
 /// The underground room table. Scrap costs and build times are provisional

@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use bevy::prelude::{Entity, World};
 use grus_sim::catalog::{
-    building_spec, excavation_cost_and_seconds, repair_hp_per_scrap, repairable, room_spec,
-    unit_spec,
+    REINFORCEMENT_MAX_STEP, building_spec, excavation_cost_and_seconds, reinforcement_cost,
+    repair_hp_per_scrap, repairable, room_spec, unit_spec,
 };
 use grus_sim::{
     Building, BuildingId, BuildingIndex, BuildingKind, Carry, CombatEvents, CombatTarget, Cost,
@@ -24,7 +24,8 @@ use grus_sim::{
     RoomKind, SIM_STEP_SECONDS, SimPosition, TeamEconomy, TeamId, Underground, Unit, UnitCommand,
     UnitCommandKind, UnitId, UnitIndex, UnitKind, VisibilityMap, WaveState, WorkerTask,
     active_phase, apply_player_command, building_unlocked, explore_area, population_cap,
-    research_points, seed_survival, sorted_unit_ids, start_match, starting_city_area, step_tick,
+    reinforcement_step, research_points, seed_survival, sorted_unit_ids, start_match,
+    starting_city_area, step_tick,
 };
 
 const TEAM: TeamId = TeamId(1);
@@ -105,6 +106,7 @@ struct ScriptedRun {
     scheduled_defense_purchases: u32,
     rebalanced: bool,
     idle_crew: Vec<UnitId>,
+    reinforcement_steps_bought: u32,
     // Timeline measurements.
     initial_scrap_remaining: u32,
     purchase_scrap_spent: u64,
@@ -212,6 +214,7 @@ impl ScriptedRun {
             scheduled_defense_purchases: 0,
             rebalanced: false,
             idle_crew: Vec::new(),
+            reinforcement_steps_bought: 0,
             initial_scrap_remaining,
             purchase_scrap_spent: 0,
             restored_hp: 0,
@@ -263,7 +266,8 @@ impl ScriptedRun {
             result.reject.is_none()
                 && result.rejected_units.is_empty()
                 && result.accepted_units.is_empty(),
-            "{what} rejected: {result:?}"
+            "t={:.1}s {what} rejected: {result:?}",
+            self.t
         );
         let after = self.stockpile();
         assert_eq!(
@@ -681,6 +685,42 @@ impl ScriptedRun {
         }
     }
 
+    /// GRUS-45: the casual policy spends spare Scrap on the city
+    /// reinforcement, but only what is left after the reserve its next
+    /// scheduled tower needs. The research-greedy policy never buys steps.
+    fn buy_reinforcement_step(&mut self) {
+        if self.policy != Policy::Casual
+            || reinforcement_step(&self.world) >= REINFORCEMENT_MAX_STEP
+        {
+            return;
+        }
+        let price = reinforcement_cost(reinforcement_step(&self.world) + 1);
+        let reserve = if self.completed_labs() >= 3 {
+            building_spec(BuildingKind::GunTurret).cost.scrap
+        } else {
+            0
+        };
+        let stockpile = self.stockpile();
+        if !stockpile.can_afford(price) || stockpile.scrap < price.scrap + reserve {
+            return;
+        }
+        let step = reinforcement_step(&self.world) + 1;
+        self.purchase(
+            PlayerCommand::Reinforce { issuer: TEAM },
+            price,
+            "Reinforce",
+        );
+        self.reinforcement_steps_bought += 1;
+        eprintln!(
+            "match-pacing[{:?}] reinforce step={step} t={:.1}s scrap={} food={} coal={}",
+            self.policy,
+            self.t,
+            self.stockpile().scrap,
+            self.stockpile().food,
+            self.stockpile().coal
+        );
+    }
+
     fn scripted_before_tick(&mut self) {
         self.train_workers();
         if self.completed_labs() > 0 {
@@ -691,6 +731,7 @@ impl ScriptedRun {
             }
         }
         self.underground_purchases();
+        self.buy_reinforcement_step();
     }
 
     fn scheduled_defense_purchase(&mut self) {
@@ -710,6 +751,13 @@ impl ScriptedRun {
             BuildingKind::GunTurret
         };
         let cost = building_spec(kind).cost;
+        // Reinforcement soaks the spare Scrap a reinforced-city pool used to
+        // keep, so the unguarded fallback can arrive on a stockpile repairs
+        // have already drained; skip the wave's tower instead of charging one
+        // the sim must refuse.
+        if !stockpile.can_afford(cost) {
+            return;
+        }
         let anchor = self.tower_anchor(gate_cell, kind);
         self.purchase(
             PlayerCommand::PlaceBuilding {
@@ -1154,6 +1202,11 @@ fn three_lab_casual_reaches_late_waves() {
     assert!(
         run.scheduled_defense_purchases > 0,
         "the casual journey must have scheduled defensive purchases after the three Labs"
+    );
+    assert!(
+        run.reinforcement_steps_bought >= 1,
+        "the casual journey must buy at least one reinforcement step, bought {}",
+        run.reinforcement_steps_bought
     );
     assert!(
         run.restored_hp > 0,

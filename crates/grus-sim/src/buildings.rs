@@ -9,7 +9,7 @@ use bevy::prelude::{Component, Entity, Resource, World};
 
 use crate::catalog::{
     BuildingKind, Cost, MAX_BUILDERS_PER_SITE, REPAIR_HP_PER_BUILDER_SECOND, UnitKind,
-    building_spec, is_dropoff, repair_hp_per_scrap, repairable,
+    building_spec, health_at_step, is_dropoff, repair_hp_per_scrap, repairable,
 };
 use crate::combat::{AttackCooldown, CombatOrder, Health, LostGates, with_destination};
 use crate::commands::{
@@ -26,6 +26,7 @@ use crate::ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};
 use crate::map::{Footprint, GridMap, GridPos, ReachabilityCache};
 use crate::movement::{MoveOrder, SimPosition, Unit};
 use crate::production::{ProductionQueue, is_producer};
+use crate::reinforcement::reinforcement_step;
 use crate::research::building_unlocked;
 use crate::session::gameplay_active;
 use crate::visibility::{explored_by, visible_to};
@@ -702,6 +703,15 @@ fn spawn_building(
     construction: ConstructionState,
 ) -> Entity {
     let spec = building_spec(kind);
+    // Reinforcement is live at creation: a Team 1 Wall or Gate placed or
+    // rebuilt at a bought step starts at that step's health. Fixture seeding
+    // runs before any purchase (the resource is absent → step 0), so it
+    // still seeds step-0 health.
+    let max = if team == TeamId(1) {
+        health_at_step(kind, reinforcement_step(world))
+    } else {
+        spec.max_health
+    };
     let entity = world
         .spawn((
             Building {
@@ -711,10 +721,7 @@ fn spawn_building(
                 construction,
             },
             footprint,
-            Health {
-                current: spec.max_health,
-                max: spec.max_health,
-            },
+            Health { current: max, max },
         ))
         .id();
     world

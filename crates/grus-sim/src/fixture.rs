@@ -17,6 +17,7 @@ use crate::heat::HeatState;
 use crate::ids::{BuildingId, IdAllocator, ResourceId, TeamId, UnitId};
 use crate::map::{Footprint, GridMap, GridPos};
 use crate::movement::{SIM_STEP_SECONDS, Unit};
+use crate::reinforcement::Reinforcement;
 use crate::research::ResearchState;
 use crate::session::MatchSession;
 use crate::underground::Underground;
@@ -505,6 +506,9 @@ pub fn clear_match_world(world: &mut World) {
     // The underground dies with the match the same way: absence reads depth
     // zero until the shared seed reseeds the empty default.
     world.remove_resource::<Underground>();
+    // The city reinforcement dies with the match the same way: absence
+    // reads step 0 until a new match buys its own.
+    world.remove_resource::<Reinforcement>();
     world.remove_resource::<MatchSession>();
 }
 

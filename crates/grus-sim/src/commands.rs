@@ -14,6 +14,7 @@ use crate::ids::{BuildingId, ResourceId, TeamId, UnitId};
 use crate::map::{Footprint, GridMap, GridPos, ReachabilityCache};
 use crate::movement::{MoveOrder, SimPosition, Unit};
 use crate::production::{apply_enqueue_unit, apply_set_rally};
+use crate::reinforcement::apply_reinforce;
 use crate::research::apply_analyze;
 use crate::session::gameplay_active;
 use crate::underground::{apply_build_room, apply_excavate};
@@ -87,6 +88,12 @@ pub enum PlayerCommand {
         level: u32,
         slot: u8,
         kind: RoomKind,
+    },
+    /// Buy the next city-wide Wall/Gate reinforcement step (GRUS-45) — the
+    /// global panel action, no building selection: every Team 1 Wall and
+    /// Gate toughens at once.
+    Reinforce {
+        issuer: TeamId,
     },
 }
 
@@ -275,6 +282,7 @@ fn apply_player_command_inner(
             slot,
             kind,
         } => apply_build_room(world, issuer, level, slot, kind),
+        PlayerCommand::Reinforce { issuer } => apply_reinforce(world, issuer),
     }
 }
 
