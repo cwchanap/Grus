@@ -236,6 +236,20 @@ func _walk_reinforcement() -> void:
 		_expect(str(stats.get("Gate")) == wanted_gate,
 			"%s: step %d card shows Gate %s, wanted %s" % [
 				_language, step, stats.get("Gate"), wanted_gate])
+		# The page's rows are custom-drawn, so the walk's own fit check never
+		# sees them: measure the title against its label and every drawn value
+		# against the card's inner width, inside the drawn border.
+		var page := card as HoverCard
+		var page_title: Label = page.title
+		_expect(_width(page_title, page_title.text) <= page_title.size.x,
+			"%s: step %d page title overflows its label: \"%s\"" % [
+				_language, step, page_title.text])
+		for value: String in page.stats.values():
+			_expect(HoverCard.STAT_AT.x + HoverCard.STAT_ROW_TEXT_INSET
+					+ HudStyle.text_width(value, HoverCard.STAT_FONT_SIZE)
+					<= page.size.x - 2.0,
+				"%s: step %d reinforcement row overflows the card: \"%s\"" % [
+					_language, step, value])
 		await _screen("reinforce_%d" % step, card)
 		await _move(Vector2(640, 300))
 	_main.set_process(true)
