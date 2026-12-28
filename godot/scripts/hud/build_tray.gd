@@ -157,17 +157,21 @@ func refresh(economy: Dictionary, research_points: float, placement_kind: String
 	for kind: String in train_cards:
 		(train_cards[kind] as PictureCard).set_costs(_units[kind], economy)
 	# Short of the next step's Scrap: grey disc, red price, still clickable so
-	# the refusal names what is missing — the Analyze button's shape.
+	# the refusal names what is missing — the Analyze button's shape. After the
+	# last step the whole button reads green: the mockup's GOOD disc, green
+	# badge border and ring, no price, no press.
+	var finished := _reinforce_cost.is_empty()
 	var affordable := int(economy.get("scrap", 0)) >= int(_reinforce_cost.get("scrap", 0))
 	reinforce_button.greyed = not affordable
-	reinforce_button.family = HudStyle.family_for_kind("Wall") if affordable \
-			else HudStyle.Family.OFF
+	reinforce_button.family = HudStyle.Family.GOOD if finished \
+			else HudStyle.family_for_kind("Wall") if affordable else HudStyle.Family.OFF
 	reinforce_price.tone = Chip.Tone.NORMAL if affordable else Chip.Tone.SHORT
 
 ## The controller's per-tick reinforcement read. The snapshot carries every
 ## number: the ring fills by a third per step, the badge shows the step, and
-## after the last step the ring is full and green with no price — passive,
-## because `disabled` would grey out the finished button.
+## after the last step the ring is full and green with the green disc and
+## badge border, no price — passive, because `disabled` would grey out the
+## finished button.
 func refresh_reinforcement(snapshot: Dictionary) -> void:
 	_reinforce_level = int(snapshot.get("level", 0))
 	_reinforce_max = maxi(int(snapshot.get("max_level", 3)), 1)
@@ -175,6 +179,7 @@ func refresh_reinforcement(snapshot: Dictionary) -> void:
 	var last := _reinforce_cost.is_empty()
 	reinforce_button.ring_ratio = _reinforce_level / float(_reinforce_max)
 	reinforce_button.ring_color = HudStyle.GREEN if last else HudStyle.CYAN
+	reinforce_button.badge_color = HudStyle.GREEN if last else HudStyle.CYAN
 	reinforce_button.badge_text = str(_reinforce_level)
 	reinforce_button.passive = last
 	reinforce_price.text = str(int(_reinforce_cost.get("scrap", 0)))
@@ -319,15 +324,21 @@ func _build_reinforce() -> void:
 	reinforce_price.visible = false
 	add_child(reinforce_price)
 	HudLayout.pin(reinforce_price, HudLayout.BOTTOM_RIGHT, Rect2(780, 566, 70, 24))
-	# The next step's green arrow, drawn here like the research track's growth
-	# warning so RoundButton stays untouched.
+	# The next step's arrow, drawn here like the research track's growth
+	# warning so RoundButton stays untouched: a black-outlined upward arrow
+	# with a stem, green while affordable, greyscale when Scrap is short.
 	_reinforce_arrow = Control.new()
 	_reinforce_arrow.name = "ReinforceArrow"
 	_reinforce_arrow.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_reinforce_arrow.draw.connect(func() -> void:
-		_reinforce_arrow.draw_colored_polygon(
-			PackedVector2Array([Vector2(8, 0), Vector2(16, 14), Vector2(0, 14)]),
-			HudStyle.GREEN))
+		var tint := HudStyle.GREEN
+		if reinforce_button.greyed:
+			tint.s = 0.0
+		var points := PackedVector2Array([Vector2(8, 0), Vector2(16, 7), Vector2(11.5, 7),
+			Vector2(11.5, 14), Vector2(4.5, 14), Vector2(4.5, 7), Vector2(0, 7)])
+		_reinforce_arrow.draw_colored_polygon(points, tint)
+		points.append(points[0])
+		_reinforce_arrow.draw_polyline(points, Color("06140b"), 1.5, true))
 	_reinforce_arrow.visible = false
 	add_child(_reinforce_arrow)
 	HudLayout.pin(_reinforce_arrow, HudLayout.BOTTOM_RIGHT, Rect2(818, 530, 16, 14))

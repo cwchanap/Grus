@@ -26,6 +26,8 @@ const EMBER_GLOW := Color("ff9a3cc0")
 const AMBER := Color("ffa12e")
 const GOLD := Color("ffc04a")
 const GREEN := Color("5fe08a")
+## The emphasized "next" number on the reinforcement hover rows (the mockup's).
+const GREEN_NEXT := Color("8df0ac")
 const RED := Color("ff5a40")
 const BORDER := Color("5b7084")
 const PLATE := Color("0c131b")
