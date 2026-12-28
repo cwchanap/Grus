@@ -712,6 +712,58 @@ fn excavation_prices_and_durations_match_the_design_table() {
 }
 
 #[test]
+fn reinforcement_steps_price_and_scale_walls_and_gates_only() {
+    assert_eq!(REINFORCEMENT_MAX_STEP, 3);
+    for (step, scrap) in [(1, 1_500), (2, 3_000), (3, 5_000)] {
+        assert_eq!(
+            reinforcement_cost(step),
+            Cost {
+                scrap,
+                ..Cost::default()
+            },
+            "step {step}"
+        );
+    }
+    assert_eq!(
+        reinforcement_cost(REINFORCEMENT_MAX_STEP + 1),
+        reinforcement_cost(REINFORCEMENT_MAX_STEP),
+        "the table clamps past the last step; the command refuses first"
+    );
+    let expected = [
+        (BuildingKind::Wall, 2_400, [3_600, 4_800, 7_200]),
+        (BuildingKind::Gate, 600, [900, 1_200, 1_800]),
+    ];
+    for (kind, step0, steps) in expected {
+        assert_eq!(health_at_step(kind, 0), step0, "{kind:?} step 0");
+        for (offset, at_step) in steps.iter().enumerate() {
+            assert_eq!(
+                health_at_step(kind, offset as u32 + 1),
+                *at_step,
+                "{kind:?} step {}",
+                offset + 1
+            );
+        }
+        assert_eq!(
+            health_at_step(kind, REINFORCEMENT_MAX_STEP + 99),
+            steps[steps.len() - 1],
+            "{kind:?} clamps past the last step"
+        );
+    }
+    for kind in BuildingKind::ALL {
+        if repairable(kind) {
+            continue;
+        }
+        for step in 0..=REINFORCEMENT_MAX_STEP + 1 {
+            assert_eq!(
+                health_at_step(kind, step),
+                building_spec(kind).max_health,
+                "{kind:?} never reinforces"
+            );
+        }
+    }
+}
+
+#[test]
 fn repair_tuning_is_catalogued_for_walls_and_gates_only() {
     assert_eq!(REPAIR_HP_PER_BUILDER_SECOND, 25.0);
     for kind in BuildingKind::ALL {

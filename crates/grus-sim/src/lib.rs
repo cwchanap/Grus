@@ -9,6 +9,7 @@ pub mod ids;
 pub mod map;
 pub mod movement;
 pub mod production;
+pub mod reinforcement;
 pub mod research;
 pub mod session;
 pub mod tick;
@@ -58,6 +59,7 @@ pub use production::{
     ProductionJob, ProductionKind, ProductionQueue, RallyPoint, population_cap, population_used,
     produces, step_production,
 };
+pub use reinforcement::{Reinforcement, reinforcement_step};
 pub use research::{
     ResearchState, add_research, building_unlocked, living_research_core, research_points,
     research_rate, step_research, unlock_points,
