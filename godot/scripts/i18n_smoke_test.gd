@@ -181,7 +181,65 @@ func _walk_city() -> void:
 	await _click(tray.get_node("DefenseTab"))
 	await _screen("defense", tray)
 	await _hover_screen("defense_card", tray.get_node("CrystalLanceButton"), hover_card)
+	await _walk_reinforcement()
 	await _click(tray.get_node("CityTab"))
+
+## Staged reinforcement rows, like the late-game screen's staged figures: the
+## smoke owns these rows so every language renders all four steps; the sim's
+## catalogue stays the rule source in the game itself.
+func _reinforcement_rows(step: int) -> Dictionary:
+	var prices := [1500, 3000, 5000]
+	var wall := [2400, 3600, 4800, 7200]
+	var gate := [600, 900, 1200, 1800]
+	var rows: Dictionary = {"level": step, "max_level": 3, "cost": {},
+		"health": {"Wall": {"now": wall[step]}, "Gate": {"now": gate[step]}}}
+	if step < 3:
+		rows["cost"] = {"food": 0, "scrap": prices[step], "coal": 0, "crystals": 0}
+		rows["health"]["Wall"]["next"] = wall[step + 1]
+		rows["health"]["Gate"]["next"] = gate[step + 1]
+	return rows
+
+## The Defense tray's reinforce button at every step and its hover card, in
+## this language: a price chip on the first three steps, none on the last,
+## where the button is passive and the card shows only today's health.
+func _walk_reinforcement() -> void:
+	var tray := _hud.get_node("CityHud/BuildTray")
+	var card := _hud.get_node("CityHud/HoverCard") as Control
+	var button := tray.get_node("ReinforceButton") as Control
+	var chip := tray.get_node("ReinforcePrice") as Chip
+	var prices := [1500, 3000, 5000]
+	var wall := [2400, 3600, 4800, 7200]
+	var gate := [600, 900, 1200, 1800]
+	_main.set_process(false)
+	for step in 4:
+		_hud.call("refresh_reinforcement", _reinforcement_rows(step))
+		var last := step == 3
+		_expect(chip.is_visible_in_tree() == not last,
+			"%s: step %d price chip visibility is wrong" % [_language, step])
+		_expect(bool(button.get("passive")) == last,
+			"%s: step %d passive state is wrong" % [_language, step])
+		if not last:
+			_expect(str(chip.get("text")) == str(prices[step]),
+				"%s: step %d price shows %s" % [_language, step, chip.get("text")])
+		var wanted_wall := str(wall[step]) if last \
+				else "%d \u2192 %d" % [wall[step], wall[step + 1]]
+		var wanted_gate := str(gate[step]) if last \
+				else "%d \u2192 %d" % [gate[step], gate[step + 1]]
+		await _move(button.get_global_rect().get_center())
+		await _wait(0.2)
+		_expect(str(card.get("kind")) == HudHelpers.REINFORCE_KIND,
+			"%s: the reinforce page did not open: %s" % [_language, card.get("kind")])
+		var stats: Dictionary = card.get("stats")
+		_expect(str(stats.get("Wall")) == wanted_wall,
+			"%s: step %d card shows Wall %s, wanted %s" % [
+				_language, step, stats.get("Wall"), wanted_wall])
+		_expect(str(stats.get("Gate")) == wanted_gate,
+			"%s: step %d card shows Gate %s, wanted %s" % [
+				_language, step, stats.get("Gate"), wanted_gate])
+		await _screen("reinforce_%d" % step, card)
+		await _move(Vector2(640, 300))
+	_main.set_process(true)
+	await _wait(0.2)
 
 ## A real Research Center and Workers; the other selections are drawn straight
 ## into the HUD, since building them would take minutes.

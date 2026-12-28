@@ -951,6 +951,14 @@ func _wait_building(kind: String, timeout_s: float) -> Node3D:
 	_building_ids[int(view.get_meta("building_id"))] = true
 	return view
 
+## The first Gate view's stable id, or -1: the wall ring's gates are finished
+## at seed, so any one of them proves the city-wide step.
+func _first_gate_id() -> int:
+	for node in get_tree().get_nodes_in_group("building_views"):
+		if str(node.get_meta("building_kind", "")) == "Gate":
+			return int(node.get_meta("building_id", -1))
+	return -1
+
 func _unit_of_kind_present(kind: String, min_id: int, box: Dictionary) -> bool:
 	for node in get_tree().get_nodes_in_group("unit_views"):
 		var id := int(node.get_meta("unit_id", -1))
@@ -2684,6 +2692,37 @@ func _run_depleted_deposit_leg() -> bool:
 	if not await _wait_until(_session_phase_is.bind("Playing"), 5.0,
 			"Start never reached Playing for the depleted-deposit leg"):
 		return false
+	# GRUS-45: the fresh fixture's Scrap cannot pay the first step, so a click
+	# on the reinforce button is refused with the missing Scrap pictured while
+	# the stock and the step stay put. The workers are still idle, so no
+	# delivery can land across the check.
+	var tray := _tray()
+	await _click_button(tray.get_node("DefenseTab") as Button)
+	var reinforce_button := tray.get_node("ReinforceButton") as Control
+	var stock := int(GrusBridge.economy_snapshot().get("scrap", -1))
+	var refuse_at := reinforce_button.get_global_rect().get_center()
+	var march := _slow_for_input()
+	_mouse_motion(refuse_at)
+	await get_tree().process_frame
+	_mouse_click(refuse_at, MOUSE_BUTTON_LEFT)
+	await get_tree().process_frame
+	_restore_march(march)
+	if not await _wait_until(
+			func(): return int(GrusBridge.last_reject_code()) == REJECT_INSUFFICIENT,
+			5.0, "the refused reinforcement did not reject InsufficientResources"):
+		return false
+	if int(GrusBridge.economy_snapshot().get("scrap", -1)) != stock:
+		_fail("the refused reinforcement moved the stock")
+		return false
+	if int(GrusBridge.reinforcement_snapshot().get("level", -1)) != 0:
+		_fail("the refused reinforcement changed the step")
+		return false
+	var toast := get_node("Main/HUD/RefusalToast")
+	var missing := "\u2212%d" % (1500 - stock)
+	if not await _wait_until(func(): return str(toast.call("message")) == missing, 2.0,
+			"the refused reinforcement did not toast the missing Scrap",
+			func(): return "toast=\"%s\" wanted=%s" % [toast.call("message"), missing]):
+		return false
 	if not GrusBridge.set_sim_speed(20.0):
 		_fail("could not speed up the depleted-deposit leg")
 		return false
@@ -2737,6 +2776,97 @@ func _run_depleted_deposit_leg() -> bool:
 				for worker_id in [1, 2, 3, 4]:
 					tasks.append("%d:%s" % [worker_id, str(GrusBridge.unit_task_snapshot(worker_id))])
 				return " | ".join(tasks)):
+		return false
+	# GRUS-45: with 1,500 Scrap banked, a click plus its double-click twin buy
+	# exactly one step — the second press is swallowed by the tray's menu
+	# guard, so the reject code stays clean and the feedback rises once. The
+	# stopped workers can neither deliver nor spend while the numbers settle.
+	if not await _wait_until(
+			func(): return int(GrusBridge.economy_snapshot().get("scrap", 0)) >= 1500,
+			60.0, "the depleted-deposit leg never banked 1,500 Scrap",
+			func(): return _gather_wait_details(-1.0)):
+		return false
+	if not GrusBridge.set_sim_speed(1.0):
+		_fail("could not slow down for the reinforcement purchase")
+		return false
+	for worker_id in [1, 2, 3, 4]:
+		if not await _stop_unit(worker_id):
+			return false
+	if not await _wait_until(func():
+			for worker_id in [1, 2, 3, 4]:
+				if str(GrusBridge.unit_task_snapshot(worker_id).get("task", "")) != "Idle":
+					return false
+			return true,
+			5.0, "the stopped workers did not settle Idle"):
+		return false
+	var stock_before := int(GrusBridge.economy_snapshot().get("scrap", -1))
+	var revision_before := int(GrusBridge.command_feedback_revision())
+	var hover_card := get_node("Main/HUD/CityHud/HoverCard")
+	var press_at := reinforce_button.get_global_rect().get_center()
+	march = _slow_for_input()
+	_mouse_motion(press_at)
+	await get_tree().process_frame
+	if str(hover_card.get("kind")) != "Reinforce" or not hover_card.is_visible_in_tree():
+		_fail("hovering the reinforce button did not open its page: kind=%s visible=%s" % [
+			hover_card.get("kind"), hover_card.is_visible_in_tree()])
+		return false
+	_mouse_click(press_at, MOUSE_BUTTON_LEFT)
+	SmokeHelpers.push_mouse_click(get_tree(), press_at, MOUSE_BUTTON_LEFT, true)
+	await get_tree().process_frame
+	_restore_march(march)
+	if not await _wait_until(
+			func(): return int(GrusBridge.reinforcement_snapshot().get("level", -1)) == 1,
+			5.0, "the reinforcement click never bought step 1"):
+		return false
+	var bought := int(GrusBridge.economy_snapshot().get("scrap", -1))
+	if bought != stock_before - 1500:
+		_fail("the bought step did not cost exactly 1,500 Scrap: %d -> %d" % [
+			stock_before, bought])
+		return false
+	if int(GrusBridge.command_feedback_revision()) != revision_before + 1:
+		_fail("the reinforcement pair did not report exactly once: %d -> %d" % [
+			revision_before, int(GrusBridge.command_feedback_revision())])
+		return false
+	if int(GrusBridge.last_reject_code()) != -1:
+		_fail("the double-click twin left a rejection: code=%d" % GrusBridge.last_reject_code())
+		return false
+	if toast.is_visible_in_tree():
+		_fail("the bought step still showed a refusal: \"%s\"" % toast.call("message"))
+		return false
+	# A standing Gate now shows the step's maximum.
+	var gate_id := _first_gate_id()
+	if gate_id <= 0:
+		_fail("no Gate view was found after the bought step")
+		return false
+	var gate: Dictionary = GrusBridge.building_snapshot(gate_id)
+	if not bool(gate.get("complete", false)) or int(gate.get("max_health", -1)) != 900 \
+			or int(gate.get("health", -1)) != 900:
+		_fail("a standing Gate does not stand at 900 health after step 1: %s" % gate)
+		return false
+	# The pointer never moved: the open page already shows the next step.
+	var stats: Dictionary = hover_card.get("stats")
+	if str(stats.get("Wall")) != "3600 \u2192 4800" or str(stats.get("Gate")) != "900 \u2192 1200":
+		_fail("the open reinforcement page does not show the next step: %s" % [stats])
+		return false
+	# The build cards now quote the live health, not step 0's.
+	for card_kind: String in ["Wall", "Gate"]:
+		_mouse_motion((_card(card_kind) as Control).get_global_rect().get_center())
+		await get_tree().process_frame
+		var wanted: String = "3600" if card_kind == "Wall" else "900"
+		if str(hover_card.get("kind")) != card_kind \
+				or str((hover_card.get("stats") as Dictionary).get("health", "")) != wanted:
+			_fail("the %s build card does not show %s live health: kind=%s stats=%s" % [
+				card_kind, wanted, hover_card.get("kind"), hover_card.get("stats")])
+			return false
+	# A fixture reset returns the city to step 0.
+	if not GrusBridge.reset_fixture():
+		_fail("fixture reset after the bought step was rejected")
+		return false
+	if not await _wait_until_at_1x(_fixture_views_settled, 20.0,
+			"the fixture never settled after the reinforcement reset"):
+		return false
+	if int(GrusBridge.reinforcement_snapshot().get("level", -1)) != 0:
+		_fail("the fixture reset did not return the reinforcement to step 0")
 		return false
 	return true
 
