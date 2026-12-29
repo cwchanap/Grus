@@ -2844,18 +2844,20 @@ func _run_depleted_deposit_leg() -> bool:
 		_fail("a standing Gate does not stand at 900 health after step 1: %s" % gate)
 		return false
 	# The pointer never moved: the page must still be open, and already show
-	# the next step.
-	if not hover_card.is_visible_in_tree() \
-			or str(hover_card.get("kind")) != HudHelpers.REINFORCE_KIND:
-		_fail("the reinforcement page closed after the purchase: kind=%s visible=%s" % [
-			hover_card.get("kind"), hover_card.is_visible_in_tree()])
-		return false
-	var stats: Dictionary = hover_card.get("stats")
-	var wall_span: Dictionary = stats.get("Wall", {})
-	var gate_span: Dictionary = stats.get("Gate", {})
-	if int(wall_span.get("now", -1)) != 3600 or int(wall_span.get("next", -1)) != 4800 \
-			or int(gate_span.get("now", -1)) != 900 or int(gate_span.get("next", -1)) != 1200:
-		_fail("the open reinforcement page does not show the next step: %s" % [stats])
+	# the next step. A `process_frame` can fire before the controller's
+	# `_process` refills the card, so wait for the displayed values.
+	if not await _wait_until(func():
+			if not hover_card.is_visible_in_tree() \
+					or str(hover_card.get("kind")) != HudHelpers.REINFORCE_KIND:
+				return false
+			var displayed: Dictionary = hover_card.get("stats")
+			return int((displayed.get("Wall", {}) as Dictionary).get("now", -1)) == 3600 \
+					and int((displayed.get("Wall", {}) as Dictionary).get("next", -1)) == 4800 \
+					and int((displayed.get("Gate", {}) as Dictionary).get("now", -1)) == 900 \
+					and int((displayed.get("Gate", {}) as Dictionary).get("next", -1)) == 1200,
+			5.0, "the open reinforcement page never showed the next step",
+			func(): return "kind=%s visible=%s stats=%s" % [hover_card.get("kind"),
+				hover_card.is_visible_in_tree(), hover_card.get("stats")]):
 		return false
 	# The build cards now quote the live health, not step 0's.
 	for card_kind: String in ["Wall", "Gate"]:

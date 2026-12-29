@@ -127,6 +127,12 @@ func show_placement_hint(footprint: Rect2, message: Array, reject_code: int,
 	if reject_code >= 0:
 		parts = RefusalToast.describe(message, reject_code, cost, _economy)
 	placement_hint.show_at(footprint, parts)
+	# The pill draws after the tray, so a pointer merely beside the
+	# reinforcement button or its price chip can still park it over them.
+	for rect: Rect2 in build_tray.reinforce_rects():
+		if rect.intersects(placement_hint.pill.get_global_rect()):
+			placement_hint.clear()
+			return
 
 func hide_placement_hint() -> void:
 	placement_hint.clear()

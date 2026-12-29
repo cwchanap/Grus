@@ -253,6 +253,10 @@ func _process(delta: float) -> void:
 	_refresh_session()
 	_previous_unit_kinds = _unit_kinds
 	_reconcile_selection()
+	# The tick snapshots install the reinforcement price before the HUD's
+	# affordability read, so a bought step's disc, chip and arrow never show
+	# the previous price for a frame.
+	_refresh_tick_snapshots()
 	_refresh_hud(delta)
 	_refresh_ghost(scrolled)
 	# Reconcile the wind and music every frame so a direct reset+start without
@@ -261,7 +265,6 @@ func _process(delta: float) -> void:
 		var phase := _wind_phase()
 		_fx.set_wind_phase(phase)
 		_fx.set_music(phase, _wave_number)
-	_refresh_tick_snapshots()
 
 ## The ghost follows the pointer's ground point, which moves with the camera
 ## even when the pointer is still. The camera's projection only catches up on

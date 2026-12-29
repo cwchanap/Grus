@@ -190,6 +190,23 @@ func _run() -> void:
 
 	if not await _arm_build("Wall"):
 		return
+	# GRUS-45: the placement pill draws after the tray, so parking the pointer
+	# beside the reinforcement button must hide the hint instead of covering
+	# the button; away from it the hint comes back.
+	var hint := _main.get_node("HUD/CityHud/PlacementHint") as Control
+	var reinforce_rect := (_build_tray().get_node("ReinforceButton") as Control).get_global_rect()
+	var beside := reinforce_rect.position + Vector2(-8.0, reinforce_rect.size.y * 0.5)
+	var motion := InputEventMouseMotion.new()
+	motion.position = beside
+	Input.parse_input_event(motion)
+	if not await _wait_until(func(): return not hint.is_visible_in_tree(), 5.0,
+			"the placement hint stayed visible over the reinforce button"):
+		return
+	motion.position = Vector2(640.0, 300.0)
+	Input.parse_input_event(motion)
+	if not await _wait_until(func(): return hint.is_visible_in_tree(), 5.0,
+			"the placement hint never came back away from the reinforce button"):
+		return
 	for cell in ring_cells:
 		if cell == _gate_cell:
 			continue

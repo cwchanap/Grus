@@ -210,6 +210,17 @@ func covers(at: Vector2) -> bool:
 	return _dock.get_global_rect().has_point(at) or is_menu_click_target(at) \
 			or (reinforce_price.visible and reinforce_price.get_global_rect().has_point(at))
 
+## The reinforcement button's and price chip's global rects while the Defense
+## tab shows them: the placement hint's pill is drawn after the tray, so a
+## pointer beside them can still park the pill on top.
+func reinforce_rects() -> Array[Rect2]:
+	var rects: Array[Rect2] = []
+	if reinforce_button.is_visible_in_tree():
+		rects.append(reinforce_button.get_global_rect())
+	if reinforce_price.is_visible_in_tree():
+		rects.append(reinforce_price.get_global_rect())
+	return rects
+
 func _trainable() -> Array:
 	return train_cards.keys().filter(func(kind: String) -> bool:
 		return str(_units[kind].get("producer", "")) == producer)

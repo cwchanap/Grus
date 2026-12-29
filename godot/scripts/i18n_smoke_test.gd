@@ -243,10 +243,23 @@ func _walk_reinforcement() -> void:
 	_main.set_process(false)
 	for step in 4:
 		var rows := _reinforcement_rows(step)
+		var last := step == 3
 		_hud.call("refresh_reinforcement", rows)
+		# Affordability the way the controller computes it — economy first,
+		# then the tray refresh — so the chip, disc and arrow read this step's
+		# own price, never the previous step's: 2,000 Scrap is short against
+		# every staged price but step 0's 1,500.
+		var staged: Dictionary = GrusBridge.economy_snapshot()
+		staged["scrap"] = 2000
+		_hud.call("refresh_economy", staged)
+		_hud.call("refresh_placement", "")
+		if not last:
+			var short: bool = chip.get("tone") == Chip.Tone.SHORT
+			_expect(short == (2000 < int(prices[step])),
+				"%s: step %d chip short=%s at 2,000 Scrap against price %d" % [
+					_language, step, short, prices[step]])
 		if step == 0:
 			await _walk_arrow_affordability()
-		var last := step == 3
 		_expect(chip.is_visible_in_tree() == not last,
 			"%s: step %d price chip visibility is wrong" % [_language, step])
 		_expect(bool(button.get("passive")) == last,
