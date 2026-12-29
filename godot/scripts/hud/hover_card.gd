@@ -21,8 +21,9 @@ const STAT_ROW_TEXT_INSET := 37.0
 const DROPOFF_STAT_AT := Vector2(142, 54)
 const DROPOFF_STAT_STEP := 82.0
 ## A reinforcement row, 48 px apart: the kind icon, a smaller health icon,
-## then now — arrow — next (now alone after the last step). One source for
-## `_draw` and the smokes' composed-row fit check.
+## then now — arrow — next (now alone after the last step). Their layout is
+## calculated once in `row_layout`, used by `_draw` and the smokes' composed-
+## row fit check alike.
 const STAT_ROW_STEP := 48.0
 const STAT_KIND_SIZE := 40.0
 const STAT_HEALTH_SIZE := 22.0
@@ -99,15 +100,33 @@ func _health_row(entry: Dictionary) -> Dictionary:
 		row["next"] = int(entry["next"])
 	return row
 
-## A composed reinforcement row's width from its left edge (kind icon, health
-## icon, now, arrow and next; now alone after the last step), shared by
-## `_draw` and the smokes' fit check.
+## One layout for a composed reinforcement row, shared by `_draw` and the
+## smokes' fit check: x positions from the row's left edge of the kind icon,
+## the health icon, `now`, the arrow and `next` (arrow and next only while a
+## step remains), plus the full extent. The only copy of this arithmetic —
+## anything drawn past the extent shows up in the fit check.
+static func row_layout(now: String, next := "") -> Dictionary:
+	var x := STAT_ROW_TEXT_AT
+	var now_width := HudStyle.text_width(now, STAT_FONT_SIZE)
+	var place := {
+		"kind_icon": 0.0,
+		"health_icon": STAT_KIND_SIZE + STAT_TEXT_GAP,
+		"now": x + now_width * 0.5,
+		"extent": x + now_width,
+	}
+	if not next.is_empty():
+		x += now_width + STAT_TEXT_GAP
+		place["arrow"] = x + STAT_ARROW_SIZE * 0.5
+		x += STAT_ARROW_SIZE + STAT_TEXT_GAP
+		var next_width := HudStyle.text_width(next, STAT_FONT_SIZE)
+		place["next"] = x + next_width * 0.5
+		place["extent"] = x + next_width
+	return place
+
+## A composed reinforcement row's full width from its left edge — the fit
+## check's measure, taken from the same layout `_draw` uses.
 static func row_extent(now: String, next := "") -> float:
-	var width := STAT_ROW_TEXT_AT + HudStyle.text_width(now, STAT_FONT_SIZE)
-	if next.is_empty():
-		return width
-	return width + STAT_TEXT_GAP + STAT_ARROW_SIZE + STAT_TEXT_GAP \
-			+ HudStyle.text_width(next, STAT_FONT_SIZE)
+	return row_layout(now, next)["extent"]
 
 func _fill() -> void:
 	dropoff_resources = []
@@ -198,24 +217,20 @@ func _draw() -> void:
 		for stat: String in stats:
 			var span: Dictionary = stats[stat]
 			var at := STAT_AT + Vector2(0.0, row * STAT_ROW_STEP)
-			HudStyle.draw_art(item, _icons[stat],
-				Rect2(at + Vector2(0, 4), Vector2(STAT_KIND_SIZE, STAT_KIND_SIZE)), false, 0.0)
-			HudStyle.draw_art(item, _icons["health"],
-				Rect2(at + Vector2(STAT_KIND_SIZE + STAT_TEXT_GAP,
-					24 - STAT_HEALTH_SIZE * 0.5),
-					Vector2(STAT_HEALTH_SIZE, STAT_HEALTH_SIZE)), false, 0.0)
-			var x := STAT_ROW_TEXT_AT
 			var now := str(int(span["now"]))
-			var now_width := HudStyle.text_width(now, STAT_FONT_SIZE)
-			HudStyle.draw_text(item, at + Vector2(x + now_width * 0.5, 24), now, STAT_FONT_SIZE)
+			var place := row_layout(now,
+				str(int(span["next"])) if span.has("next") else "")
+			HudStyle.draw_art(item, _icons[stat],
+				Rect2(at + Vector2(place["kind_icon"], 4),
+					Vector2(STAT_KIND_SIZE, STAT_KIND_SIZE)), false, 0.0)
+			HudStyle.draw_art(item, _icons["health"],
+				Rect2(at + Vector2(place["health_icon"], 24 - STAT_HEALTH_SIZE * 0.5),
+					Vector2(STAT_HEALTH_SIZE, STAT_HEALTH_SIZE)), false, 0.0)
+			HudStyle.draw_text(item, at + Vector2(place["now"], 24), now, STAT_FONT_SIZE)
 			if span.has("next"):
-				x += now_width + STAT_TEXT_GAP
-				_draw_row_arrow(at + Vector2(x + STAT_ARROW_SIZE * 0.5, 24))
-				x += STAT_ARROW_SIZE + STAT_TEXT_GAP
-				var next := str(int(span["next"]))
-				HudStyle.draw_text(item,
-					at + Vector2(x + HudStyle.text_width(next, STAT_FONT_SIZE) * 0.5, 24),
-					next, STAT_FONT_SIZE, HudStyle.GREEN_NEXT)
+				_draw_row_arrow(at + Vector2(place["arrow"], 24))
+				HudStyle.draw_text(item, at + Vector2(place["next"], 24),
+					str(int(span["next"])), STAT_FONT_SIZE, HudStyle.GREEN_NEXT)
 			row += 1
 		if (stats["Wall"] as Dictionary).has("next"):
 			_draw_upgrade_arrow()
@@ -273,8 +288,9 @@ func _draw() -> void:
 ## A reinforcement row's small green arrow, drawn as a vector shape: the
 ## mockup's ➜ glyph (U+279C) is missing from the HUD font and its fallbacks.
 func _draw_row_arrow(center: Vector2) -> void:
-	var points := PackedVector2Array([center + Vector2(8, 0), center + Vector2(1, -6),
-		center + Vector2(1, -2.5), center + Vector2(-8, -2.5), center + Vector2(-8, 2.5),
+	var tip := STAT_ARROW_SIZE * 0.5
+	var points := PackedVector2Array([center + Vector2(tip, 0), center + Vector2(1, -6),
+		center + Vector2(1, -2.5), center + Vector2(-tip, -2.5), center + Vector2(-tip, 2.5),
 		center + Vector2(1, 2.5), center + Vector2(1, 6)])
 	draw_colored_polygon(points, HudStyle.GREEN)
 	points.append(points[0])

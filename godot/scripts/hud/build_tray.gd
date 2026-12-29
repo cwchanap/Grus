@@ -54,7 +54,7 @@ var _tab_styles := {}
 var _reinforce_level := 0
 var _reinforce_max := 3
 var _reinforce_cost := {}
-var _reinforce_arrow: Control
+var _reinforce_arrow: ReinforceArrow
 
 func setup(catalogue: Dictionary) -> void:
 	_buildings = catalogue.get("buildings", {})
@@ -166,6 +166,9 @@ func refresh(economy: Dictionary, research_points: float, placement_kind: String
 	reinforce_button.family = HudStyle.Family.GOOD if finished \
 			else HudStyle.family_for_kind("Wall") if affordable else HudStyle.Family.OFF
 	reinforce_price.tone = Chip.Tone.NORMAL if affordable else Chip.Tone.SHORT
+	# The arrow's colour rides the same affordability read as the chip's SHORT
+	# tone; its setter queues the redraw, so the tint cannot lag the price.
+	_reinforce_arrow.short = not affordable
 
 ## The controller's per-tick reinforcement read. The snapshot carries every
 ## number: the ring fills by a third per step, the badge shows the step, and
@@ -324,24 +327,36 @@ func _build_reinforce() -> void:
 	reinforce_price.visible = false
 	add_child(reinforce_price)
 	HudLayout.pin(reinforce_price, HudLayout.BOTTOM_RIGHT, Rect2(780, 566, 70, 24))
-	# The next step's arrow, drawn here like the research track's growth
-	# warning so RoundButton stays untouched: a black-outlined upward arrow
-	# with a stem, green while affordable, greyscale when Scrap is short.
-	_reinforce_arrow = Control.new()
+	_reinforce_arrow = ReinforceArrow.new()
 	_reinforce_arrow.name = "ReinforceArrow"
-	_reinforce_arrow.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_reinforce_arrow.draw.connect(func() -> void:
-		var tint := HudStyle.GREEN
-		if reinforce_button.greyed:
-			tint.s = 0.0
-		var points := PackedVector2Array([Vector2(8, 0), Vector2(16, 7), Vector2(11.5, 7),
-			Vector2(11.5, 14), Vector2(4.5, 14), Vector2(4.5, 7), Vector2(0, 7)])
-		_reinforce_arrow.draw_colored_polygon(points, tint)
-		points.append(points[0])
-		_reinforce_arrow.draw_polyline(points, Color("06140b"), 1.5, true))
 	_reinforce_arrow.visible = false
 	add_child(_reinforce_arrow)
 	HudLayout.pin(_reinforce_arrow, HudLayout.BOTTOM_RIGHT, Rect2(818, 530, 16, 14))
+
+## The next step's arrow over the reinforce button: a black-outlined upward
+## arrow with a stem, green while affordable, greyscale when Scrap is short —
+## drawn as a vector shape like the research track's growth warning so
+## RoundButton stays untouched. `short` is the one affordability fact the
+## drawing reads; setting it queues the redraw, so the tint is never stale.
+class ReinforceArrow extends Control:
+	var short := false:
+		set(value):
+			if value != short:
+				short = value
+				queue_redraw()
+
+	func _init() -> void:
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	func _draw() -> void:
+		var tint := HudStyle.GREEN
+		if short:
+			tint.s = 0.0
+		var points := PackedVector2Array([Vector2(8, 0), Vector2(16, 7), Vector2(11.5, 7),
+			Vector2(11.5, 14), Vector2(4.5, 14), Vector2(4.5, 7), Vector2(0, 7)])
+		draw_colored_polygon(points, tint)
+		points.append(points[0])
+		draw_polyline(points, Color("06140b"), 1.5, true)
 
 ## The reinforcement page lives on the hover card, which opens at once on the
 ## pointer's arrival; a hidden control replaces the button's plain tooltip,
