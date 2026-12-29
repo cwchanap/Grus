@@ -43,6 +43,11 @@ const CASUAL_LAST_WAVE: u64 = 25;
 const TICK_CAP: u64 = 80_000;
 /// Idle workers kept ready for the idle-only repair pass once training ends.
 const IDLE_REPAIR_CREW: usize = 2;
+/// Spare Scrap a casual step purchase must leave in the stockpile: the
+/// cushion keeps the scheduled wave towers affordable while repairs drain
+/// the stock, so every scheduled purchase is accepted (the plan's pacing
+/// contract: a refused scheduled purchase stops the test).
+const STEP_SCRAP_CUSHION: u32 = 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Policy {
@@ -686,8 +691,9 @@ impl ScriptedRun {
     }
 
     /// GRUS-45: the casual policy spends spare Scrap on the city
-    /// reinforcement, but only what is left after the reserve its next
-    /// scheduled tower needs. The research-greedy policy never buys steps.
+    /// reinforcement, but only beyond the cushion that keeps its scheduled
+    /// wave towers affordable while repairs drain the stock. The
+    /// research-greedy policy never buys steps.
     fn buy_reinforcement_step(&mut self) {
         if self.policy != Policy::Casual
             || reinforcement_step(&self.world) >= REINFORCEMENT_MAX_STEP
@@ -695,13 +701,8 @@ impl ScriptedRun {
             return;
         }
         let price = reinforcement_cost(reinforcement_step(&self.world) + 1);
-        let reserve = if self.completed_labs() >= 3 {
-            building_spec(BuildingKind::GunTurret).cost.scrap
-        } else {
-            0
-        };
         let stockpile = self.stockpile();
-        if !stockpile.can_afford(price) || stockpile.scrap < price.scrap + reserve {
+        if !stockpile.can_afford(price) || stockpile.scrap < price.scrap + STEP_SCRAP_CUSHION {
             return;
         }
         let step = reinforcement_step(&self.world) + 1;
@@ -751,13 +752,6 @@ impl ScriptedRun {
             BuildingKind::GunTurret
         };
         let cost = building_spec(kind).cost;
-        // Reinforcement soaks the spare Scrap a reinforced-city pool used to
-        // keep, so the unguarded fallback can arrive on a stockpile repairs
-        // have already drained; skip the wave's tower instead of charging one
-        // the sim must refuse.
-        if !stockpile.can_afford(cost) {
-            return;
-        }
         let anchor = self.tower_anchor(gate_cell, kind);
         self.purchase(
             PlayerCommand::PlaceBuilding {
