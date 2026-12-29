@@ -199,6 +199,38 @@ func _reinforcement_rows(step: int) -> Dictionary:
 		rows["health"]["Gate"]["next"] = gate[step + 1]
 	return rows
 
+## The tray arrow's colour must follow affordability, never trail it: with
+## Defense open at step 0, stage Scrap short → affordable → short and after
+## each change read the arrow's `short` fact — and, through a `draw`
+## listener, demand a real redraw on every flip. Without the setter's
+## queue_redraw the colour is stale and the redraw check fails.
+func _walk_arrow_affordability() -> void:
+	var arrow := _hud.get_node("CityHud/BuildTray/ReinforceArrow") as Control
+	var economy: Dictionary = GrusBridge.economy_snapshot()
+	economy["scrap"] = 999
+	var draws := [0]
+	arrow.draw.connect(func() -> void: draws[0] += 1)
+	var previous := bool(arrow.get("short"))
+	for transition: Array in [[999, true], [9999, false], [999, true]]:
+		var before: int = draws[0]
+		economy["scrap"] = int(transition[0])
+		_hud.call("refresh_economy", economy)
+		_hud.call("refresh_placement", "")
+		await _settle()
+		var short := bool(arrow.get("short"))
+		_expect(short == bool(transition[1]),
+			"%s: the upgrade arrow reads short %s at Scrap %d" % [
+				_language, short, transition[0]])
+		if short != previous:
+			_expect(draws[0] > before,
+				"%s: the upgrade arrow did not redraw at Scrap %d" % [
+					_language, transition[0]])
+		previous = short
+	# Hand the real economy back so the walk's later screens show live values.
+	_hud.call("refresh_economy", GrusBridge.economy_snapshot())
+	_hud.call("refresh_placement", "")
+	await _settle()
+
 ## The Defense tray's reinforce button at every step and its hover card, in
 ## this language: a price chip on the first three steps, none on the last,
 ## where the button is passive and the card shows only today's health.
@@ -212,6 +244,8 @@ func _walk_reinforcement() -> void:
 	for step in 4:
 		var rows := _reinforcement_rows(step)
 		_hud.call("refresh_reinforcement", rows)
+		if step == 0:
+			await _walk_arrow_affordability()
 		var last := step == 3
 		_expect(chip.is_visible_in_tree() == not last,
 			"%s: step %d price chip visibility is wrong" % [_language, step])
