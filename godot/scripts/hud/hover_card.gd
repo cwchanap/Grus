@@ -29,7 +29,6 @@ const STAT_KIND_SIZE := 40.0
 const STAT_HEALTH_SIZE := 22.0
 const STAT_ARROW_SIZE := 16.0
 const STAT_TEXT_GAP := 6.0
-const STAT_ROW_TEXT_AT := 74.0
 
 var title := Label.new()
 ## The kind shown, "" while hidden.
@@ -101,26 +100,34 @@ func _health_row(entry: Dictionary) -> Dictionary:
 	return row
 
 ## One layout for a composed reinforcement row, shared by `_draw` and the
-## smokes' fit check: x positions from the row's left edge of the kind icon,
-## the health icon, `now`, the arrow and `next` (arrow and next only while a
-## step remains), plus the full extent. The only copy of this arithmetic —
-## anything drawn past the extent shows up in the fit check.
+## smokes' fit check: every piece's rect from the row's left edge — the kind
+## icon, the health icon, `now`, the arrow and `next` (arrow and next only
+## while a step remains) — plus the rightmost edge as `extent`. The text
+## starts where the icons and gaps end, so an icon-size regression moves the
+## whole row and shows up in the fit check. The only copy of this arithmetic
+## — anything drawn past the extent shows up in the fit check.
 static func row_layout(now: String, next := "") -> Dictionary:
-	var x := STAT_ROW_TEXT_AT
-	var now_width := HudStyle.text_width(now, STAT_FONT_SIZE)
+	var x := STAT_KIND_SIZE + STAT_TEXT_GAP
 	var place := {
-		"kind_icon": 0.0,
-		"health_icon": STAT_KIND_SIZE + STAT_TEXT_GAP,
-		"now": x + now_width * 0.5,
-		"extent": x + now_width,
+		"kind_icon": Rect2(Vector2(0.0, 4.0), Vector2(STAT_KIND_SIZE, STAT_KIND_SIZE)),
+		"health_icon": Rect2(Vector2(x, 24.0 - STAT_HEALTH_SIZE * 0.5),
+			Vector2(STAT_HEALTH_SIZE, STAT_HEALTH_SIZE)),
 	}
+	x += STAT_HEALTH_SIZE + STAT_TEXT_GAP
+	var now_width := HudStyle.text_width(now, STAT_FONT_SIZE)
+	place["now"] = Rect2(Vector2(x, 24.0 - STAT_FONT_SIZE * 0.5),
+		Vector2(now_width, STAT_FONT_SIZE))
+	var right := x + now_width
 	if not next.is_empty():
 		x += now_width + STAT_TEXT_GAP
-		place["arrow"] = x + STAT_ARROW_SIZE * 0.5
+		place["arrow"] = Rect2(Vector2(x, 24.0 - STAT_ARROW_SIZE * 0.5),
+			Vector2(STAT_ARROW_SIZE, STAT_ARROW_SIZE))
 		x += STAT_ARROW_SIZE + STAT_TEXT_GAP
 		var next_width := HudStyle.text_width(next, STAT_FONT_SIZE)
-		place["next"] = x + next_width * 0.5
-		place["extent"] = x + next_width
+		place["next"] = Rect2(Vector2(x, 24.0 - STAT_FONT_SIZE * 0.5),
+			Vector2(next_width, STAT_FONT_SIZE))
+		right = x + next_width
+	place["extent"] = right
 	return place
 
 ## A composed reinforcement row's full width from its left edge — the fit
@@ -220,16 +227,19 @@ func _draw() -> void:
 			var now := str(int(span["now"]))
 			var place := row_layout(now,
 				str(int(span["next"])) if span.has("next") else "")
+			var kind_icon: Rect2 = place["kind_icon"]
 			HudStyle.draw_art(item, _icons[stat],
-				Rect2(at + Vector2(place["kind_icon"], 4),
-					Vector2(STAT_KIND_SIZE, STAT_KIND_SIZE)), false, 0.0)
+				Rect2(at + kind_icon.position, kind_icon.size), false, 0.0)
+			var health_icon: Rect2 = place["health_icon"]
 			HudStyle.draw_art(item, _icons["health"],
-				Rect2(at + Vector2(place["health_icon"], 24 - STAT_HEALTH_SIZE * 0.5),
-					Vector2(STAT_HEALTH_SIZE, STAT_HEALTH_SIZE)), false, 0.0)
-			HudStyle.draw_text(item, at + Vector2(place["now"], 24), now, STAT_FONT_SIZE)
+				Rect2(at + health_icon.position, health_icon.size), false, 0.0)
+			var now_rect: Rect2 = place["now"]
+			HudStyle.draw_text(item, at + now_rect.get_center(), now, STAT_FONT_SIZE)
 			if span.has("next"):
-				_draw_row_arrow(at + Vector2(place["arrow"], 24))
-				HudStyle.draw_text(item, at + Vector2(place["next"], 24),
+				var arrow: Rect2 = place["arrow"]
+				_draw_row_arrow(at + arrow.get_center())
+				var next_rect: Rect2 = place["next"]
+				HudStyle.draw_text(item, at + next_rect.get_center(),
 					str(int(span["next"])), STAT_FONT_SIZE, HudStyle.GREEN_NEXT)
 			row += 1
 		if (stats["Wall"] as Dictionary).has("next"):
