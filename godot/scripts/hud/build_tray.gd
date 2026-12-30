@@ -211,8 +211,8 @@ func covers(at: Vector2) -> bool:
 			or (reinforce_price.visible and reinforce_price.get_global_rect().has_point(at))
 
 ## The reinforcement button's and price chip's global rects while the Defense
-## tab shows them: the placement hint's pill is drawn after the tray, so a
-## pointer beside them can still park the pill on top.
+## tab shows them: the hint (pill, cross, reason) is drawn after the tray, so
+## a pointer beside them can still park it on top.
 func reinforce_rects() -> Array[Rect2]:
 	var rects: Array[Rect2] = []
 	if reinforce_button.is_visible_in_tree():
