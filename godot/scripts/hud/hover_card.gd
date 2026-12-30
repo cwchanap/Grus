@@ -86,7 +86,12 @@ func show_kind(shown: String) -> void:
 
 ## The reinforcement read arrived: re-fill the page the pointer is resting on
 ## (it stays open through the purchase click) and any open Wall/Gate card.
+## The controller sends the same dictionary every tick, so an unchanged read
+## skips the refill; a language change (`NOTIFICATION_TRANSLATION_CHANGED`)
+## and `show_kind` re-fill independently of it.
 func refresh_reinforcement(reinforcement: Dictionary) -> void:
+	if reinforcement == _reinforcement:
+		return
 	_reinforcement = reinforcement
 	if kind == HudHelpers.REINFORCE_KIND or kind == "Wall" or kind == "Gate":
 		_fill()
@@ -135,6 +140,15 @@ static func row_layout(now: String, next := "") -> Dictionary:
 static func row_extent(now: String, next := "") -> float:
 	return row_layout(now, next)["extent"]
 
+## A long name shrinks to fit beside the picture.
+func _set_title(text: String) -> void:
+	title.text = text
+	var font_px := 27
+	while font_px > 18 and HudStyle.text_width(title.text, font_px) > 250.0:
+		font_px -= 1
+	title.add_theme_font_size_override("font_size", font_px)
+	title.size = Vector2(250, 36)
+
 func _fill() -> void:
 	dropoff_resources = []
 	if kind == HudHelpers.REINFORCE_KIND:
@@ -145,13 +159,7 @@ func _fill() -> void:
 		_icons["Gate"] = HudStyle.kind_art("Gate")
 		_art = HudStyle.kind_art("Wall")
 		_counter_art = null
-		title.text = tr("Reinforce Walls and Gates")
-		# A long name shrinks to fit beside the picture, as kind names do.
-		var font_px := 27
-		while font_px > 18 and HudStyle.text_width(title.text, font_px) > 250.0:
-			font_px -= 1
-		title.add_theme_font_size_override("font_size", font_px)
-		title.size = Vector2(250, 36)
+		_set_title(tr("Reinforce Walls and Gates"))
 		queue_redraw()
 		return
 	var room := _rooms.has(kind)
@@ -191,13 +199,7 @@ func _fill() -> void:
 	counter = str(entry.get("counter_target", ""))
 	_counter_art = HudStyle.kind_art(counter) if counter != "" else null
 	_art = HudStyle.icon("underground", kind) if room else HudStyle.kind_art(kind)
-	title.text = HudHelpers.local_name(kind)
-	# A long name shrinks to fit beside the picture.
-	var font_px := 27
-	while font_px > 18 and HudStyle.text_width(title.text, font_px) > 250.0:
-		font_px -= 1
-	title.add_theme_font_size_override("font_size", font_px)
-	title.size = Vector2(250, 36)
+	_set_title(HudHelpers.local_name(kind))
 	queue_redraw()
 
 func _notification(what: int) -> void:
