@@ -1,7 +1,6 @@
 use bevy::prelude::World;
 
 use super::*;
-use crate::buildings::BuildingIndex;
 use crate::combat::{CombatOrder, CombatTarget, LostGates, destroy_building};
 use crate::economy::WorkerTask;
 use crate::movement::{SIM_STEP_SECONDS, step_movement};
@@ -2113,16 +2112,7 @@ fn rejected_soldiers_old_resting_cells_still_space_batch_goals() {
 }
 
 fn destroy_building_at_cell(world: &mut World, map: &mut GridMap, cell: GridPos) {
-    let entity = world
-        .resource::<BuildingIndex>()
-        .iter()
-        .find_map(|(_, entity)| {
-            world
-                .get::<Footprint>(*entity)
-                .is_some_and(|footprint| footprint.anchor == cell)
-                .then_some(*entity)
-        })
-        .unwrap_or_else(|| panic!("no building at {cell:?}"));
+    let (_, entity) = crate::test_support::building_at_cell(world, cell);
     destroy_building(world, map, entity);
 }
 
