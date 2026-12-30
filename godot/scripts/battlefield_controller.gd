@@ -253,11 +253,13 @@ func _process(delta: float) -> void:
 	_refresh_session()
 	_previous_unit_kinds = _unit_kinds
 	_reconcile_selection()
-	# The tick snapshots install the reinforcement price before the HUD's
-	# affordability read, so a bought step's disc, chip and arrow never show
-	# the previous price for a frame.
-	_refresh_tick_snapshots()
+	# The HUD refresh reads this frame's economy first — the underground
+	# screen and the tray see this frame's figures — and the tick snapshots
+	# then install the reinforcement price and re-run the tray's
+	# affordability, so a bought step's disc, chip and arrow never show the
+	# previous price for a frame.
 	_refresh_hud(delta)
+	_refresh_tick_snapshots()
 	_refresh_ghost(scrolled)
 	# Reconcile the wind and music every frame so a direct reset+start without
 	# a visible phase edge still restarts them.

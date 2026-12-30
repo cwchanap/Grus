@@ -190,22 +190,52 @@ func _run() -> void:
 
 	if not await _arm_build("Wall"):
 		return
-	# GRUS-45: the placement pill draws after the tray, so parking the pointer
-	# beside the reinforcement button must hide the hint instead of covering
-	# the button; away from it the hint comes back.
+	# GRUS-45: the placement hint draws after the tray, so parking the pointer
+	# beside the reinforcement button must hide it instead of covering the
+	# button; away from it the hint comes back.
 	var hint := _main.get_node("HUD/CityHud/PlacementHint") as Control
 	var reinforce_rect := (_build_tray().get_node("ReinforceButton") as Control).get_global_rect()
+	# The hide wait must not pass vacuously: demand the hint is up after
+	# arming, and give each buffered motion a frame to land before waiting.
+	if not await _wait_until(func(): return hint.is_visible_in_tree(), 5.0,
+			"the placement hint never showed after arming Wall placement"):
+		return
 	var beside := reinforce_rect.position + Vector2(-8.0, reinforce_rect.size.y * 0.5)
 	var motion := InputEventMouseMotion.new()
 	motion.position = beside
 	Input.parse_input_event(motion)
+	await get_tree().process_frame
 	if not await _wait_until(func(): return not hint.is_visible_in_tree(), 5.0,
 			"the placement hint stayed visible over the reinforce button"):
 		return
 	motion.position = Vector2(640.0, 300.0)
 	Input.parse_input_event(motion)
+	await get_tree().process_frame
 	if not await _wait_until(func(): return hint.is_visible_in_tree(), 5.0,
 			"the placement hint never came back away from the reinforce button"):
+		return
+	# The pill is not the only half that can cover the button: the cross and
+	# the reason line can too, while the pill sits clear. Staged through the
+	# facade (the API the controller calls, like the i18n walk stages its
+	# reads): a 27×27 footprint inside the button — pushed right of the price
+	# chip and low enough that the reason line tops out below it — puts only
+	# the cross on a reinforce rect, so the hint must hide; far from the
+	# button, with the same parts, it must show.
+	var chip_rect := (_build_tray().get_node("ReinforcePrice") as Control).get_global_rect()
+	var centre := reinforce_rect.get_center()
+	centre.x = maxf(centre.x + 6.0, chip_rect.end.x - 30.0)
+	centre.y = maxf(centre.y + 9.0, chip_rect.end.y - 58.0)
+	_main.get_node("HUD").call("show_placement_hint",
+		Rect2(centre - Vector2(13.5, 13.5), Vector2(27, 27)),
+		[], REJECT_OCCUPIED, {})
+	if hint.is_visible_in_tree():
+		_fail("the placement hint stayed visible with its cross over the reinforce button")
+		return
+	_main.get_node("HUD").call("show_placement_hint",
+		Rect2(Vector2(640.0, 300.0) - Vector2(13.5, 13.5), Vector2(27, 27)),
+		[], REJECT_OCCUPIED, {})
+	if not hint.is_visible_in_tree():
+		_fail("the placement hint stayed hidden away from the reinforce button")
 		return
 	for cell in ring_cells:
 		if cell == _gate_cell:

@@ -92,6 +92,9 @@ func refresh_underground_view(underground: Dictionary, playing: bool) -> void:
 ## page (and live Wall/Gate health) share it.
 func refresh_reinforcement(reinforcement: Dictionary) -> void:
 	build_tray.refresh_reinforcement(reinforcement)
+	# The price is fresher than the affordability read above it: re-run the
+	# tray so disc, chip and arrow read this stock against this price.
+	build_tray.refresh(_economy, _research_points, _placement_kind)
 	hover_card.refresh_reinforcement(reinforcement)
 
 ## `selection` as SelectionView.show_selection takes it; `producer` is the
@@ -127,12 +130,15 @@ func show_placement_hint(footprint: Rect2, message: Array, reject_code: int,
 	if reject_code >= 0:
 		parts = RefusalToast.describe(message, reject_code, cost, _economy)
 	placement_hint.show_at(footprint, parts)
-	# The pill draws after the tray, so a pointer merely beside the
-	# reinforcement button or its price chip can still park it over them.
+	# The hint draws after the tray, so a pointer merely beside the
+	# reinforcement button or its price chip can still park the pill, the
+	# cross or the reason over them.
 	for rect: Rect2 in build_tray.reinforce_rects():
-		if rect.intersects(placement_hint.pill.get_global_rect()):
-			placement_hint.clear()
-			return
+		for part: Control in [placement_hint.pill, placement_hint.cross,
+				placement_hint.reason]:
+			if part.visible and rect.intersects(part.get_global_rect()):
+				placement_hint.clear()
+				return
 
 func hide_placement_hint() -> void:
 	placement_hint.clear()
