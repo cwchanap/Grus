@@ -12,6 +12,8 @@ pub mod production;
 pub mod reinforcement;
 pub mod research;
 pub mod session;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod tick;
 pub mod underground;
 pub mod visibility;

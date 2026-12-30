@@ -5,7 +5,7 @@
 //! as step 0, which keeps the benchmark and session-free tests at step-0
 //! health.
 
-use bevy::prelude::{Entity, Resource, World};
+use bevy::prelude::{Resource, World};
 
 use crate::buildings::Building;
 use crate::catalog::{REINFORCEMENT_MAX_STEP, health_at_step, reinforcement_cost, repairable};
@@ -51,27 +51,17 @@ pub(crate) fn apply_reinforce(world: &mut World, issuer: TeamId) -> CommandResul
         return result;
     }
 
-    // Collect before writing: each piece scales from its own old max, so
+    // One mutable pass: each piece scales from its own old max, so
     // repeated steps compose and a piece placed mid-life keeps its share.
-    let upgrades: Vec<(Entity, u32, u32, u32)> = world
-        .query_filtered::<(Entity, &Health, &Building), ()>()
-        .iter(world)
-        .filter(|(_, _, building)| building.team == TeamId(1) && repairable(building.kind))
-        .map(|(entity, health, building)| {
-            (
-                entity,
-                health_at_step(building.kind, next),
-                health.current,
-                health.max,
-            )
-        })
-        .collect();
-    for (entity, new_max, current, old_max) in upgrades {
-        if let Some(mut health) = world.get_mut::<Health>(entity) {
-            health.max = new_max;
-            health.current =
-                ((u64::from(current) * u64::from(new_max)) / u64::from(old_max)) as u32;
+    let mut pieces = world.query_filtered::<(&mut Health, &Building), ()>();
+    for (mut health, building) in pieces.iter_mut(world) {
+        if building.team != TeamId(1) || !repairable(building.kind) {
+            continue;
         }
+        let current = health.current;
+        let old_max = health.max;
+        health.max = health_at_step(building.kind, next);
+        health.current = ((u64::from(current) * u64::from(health.max)) / u64::from(old_max)) as u32;
     }
     world
         .get_resource_or_insert_with(Reinforcement::default)

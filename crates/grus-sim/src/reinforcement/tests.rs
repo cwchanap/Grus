@@ -14,12 +14,13 @@ use crate::commands::{
 use crate::economy::{ResourceStockpile, TeamEconomy};
 use crate::fixture::{
     MAP_HEIGHT, MAP_WIDTH, MapFixture, clear_match_world, seed_survival, starting_city_area,
-    starting_wall_gates, starting_wall_interior,
+    starting_wall_gates,
 };
 use crate::ids::{BuildingId, IdAllocator, TeamId, UnitId};
-use crate::map::{Footprint, GridMap, GridPos};
+use crate::map::{GridMap, GridPos};
 use crate::movement::{SIM_STEP_SECONDS, step_movement};
 use crate::session::{MatchPhase, MatchSession};
+use crate::test_support::{building_at_cell, open_interior_site};
 
 const TEAM: TeamId = TeamId(1);
 
@@ -60,42 +61,11 @@ fn health_of(world: &World, entity: Entity) -> (u32, u32) {
     (health.current, health.max)
 }
 
-fn building_at_cell(world: &World, cell: GridPos) -> (BuildingId, Entity) {
-    for (id, entity) in world.resource::<BuildingIndex>().iter() {
-        if world
-            .get::<Footprint>(*entity)
-            .is_some_and(|footprint| footprint.anchor == cell)
-        {
-            return (*id, *entity);
-        }
-    }
-    panic!("no building at {cell:?}");
-}
-
 /// The seeded Wall immediately east of a start Gate — derived from the
 /// Gate's own table cell, never a copied coordinate.
 fn wall_beside_first_gate() -> GridPos {
     let gate = starting_wall_gates()[0];
     GridPos::new(gate.x + 1, gate.y)
-}
-
-/// A walkable 1×1 interior cell whose whole perimeter stays interior ground.
-fn open_interior_site(map: &GridMap) -> GridPos {
-    let interior = starting_wall_interior();
-    for y in (interior.anchor.y + 10)..(interior.anchor.y + i32::from(interior.height) - 10) {
-        for x in (interior.anchor.x + 10)..(interior.anchor.x + i32::from(interior.width) - 10) {
-            let cell = GridPos::new(x, y);
-            let perimeter = Footprint::new(cell, 1, 1).perimeter_cells();
-            if map.is_walkable(cell)
-                && perimeter
-                    .iter()
-                    .all(|candidate| map.is_walkable(*candidate) && interior.contains(*candidate))
-            {
-                return cell;
-            }
-        }
-    }
-    panic!("no open interior site");
 }
 
 /// A walkable cell well outside the walled city for a Team-2 bystander.
