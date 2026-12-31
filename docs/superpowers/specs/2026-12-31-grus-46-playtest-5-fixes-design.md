@@ -68,9 +68,10 @@ Measured on 2026-12-31 on main `f6670dc`, with a throwaway build of part 2.
 | Research-focused player wins | 38:26 | 38:26 |
 | Casual player loses | 44:04 | 44:04 |
 | Fixed defense: Research Center lasts after the first hit | 54.8 s | 54.8 s |
-| `visibility` and `fixture` unit tests | pass | pass |
+| `cargo test --workspace` | not rerun | one failure, in a test's setup |
 
 - The balance logs are identical line for line, so no balance value changes.
+- The one failing test puts a hidden deposit on a cell that was just outside the old circle and is now visible. The plan moves its worker.
 - One import with Godot 4.7.1 changed the coal id and no other tracked file. CI pins 4.7.2.
 - Part 1 was not built. The mockup shows its texts on the real red chip, put there by hand.
 

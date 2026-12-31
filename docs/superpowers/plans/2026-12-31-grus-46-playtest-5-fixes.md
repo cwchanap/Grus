@@ -24,6 +24,7 @@ One draft PR, with one commit per section. The sections don't depend on each oth
 
 - [ ] Change the rule in `reveal_circle` as the design says, and its comment.
 - [ ] Unit test the shape around one unit away from the map edge: the tenth cell is visible in all four directions and the eleventh is not, the outermost row is seven cells wide, and the shape is the same when mirrored or turned by 90°.
+- [ ] In `buildings` tests, move the worker in `unexplored_resource_on_the_only_perimeter_cell_keeps_preview_valid`. It relies on a cell just outside the old circle, at 10 across and 1 down, which is now visible. The four Bunkhouse cells must still be explored and the resource cell hidden. What the test proves doesn't change.
 - [ ] Point the vision check in `fixture/tests.rs` at the real rule instead of its own copy of the old formula.
 
 ## C. Coal import id (`godot/`)
