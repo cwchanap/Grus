@@ -53,23 +53,25 @@ func _init() -> void:
 	add_child(reason)
 
 ## `footprint` is the ghost's ground rect on screen; `parts` is why it cannot
-## go there (RefusalToast.describe), empty when it can.
-func show_at(footprint: Rect2, parts: Array[Dictionary]) -> void:
+## go there (RefusalToast.describe), empty when it can. `avoid` is HUD space
+## the hint's pieces must not cover; a piece that still overlaps is hidden.
+func show_at(footprint: Rect2, parts: Array[Dictionary], avoid: Array[Rect2]) -> void:
 	visible = true
 	var center := footprint.get_center()
 	var room := get_viewport_rect().size - Vector2(MARGIN, MARGIN)
-	# Right of the ghost, or left of it against the window's right edge.
+	var pill_y := clampf(center.y, MARGIN, room.y - pill.size.y)
+	# Right of the ghost, or left of it against the window's right edge. Try
+	# the same left side first when the right side would cover the HUD.
 	var x := footprint.end.x + GAP
-	if x + pill.size.x > room.x:
+	if x + pill.size.x > room.x or _hits_avoid(Rect2(Vector2(x, pill_y), pill.size), avoid):
 		x = footprint.position.x - GAP - pill.size.x
-	pill.position = Vector2(clampf(x, MARGIN, room.x - pill.size.x),
-		clampf(center.y, MARGIN, room.y - pill.size.y)).round()
-	cross.visible = not parts.is_empty()
+	pill.position = Vector2(clampf(x, MARGIN, room.x - pill.size.x), pill_y).round()
+	pill.visible = not _hits_avoid(Rect2(pill.position, pill.size), avoid)
 	cross.position = (center - cross.size * 0.5).round()
+	cross.visible = not parts.is_empty() and not _hits_avoid(Rect2(cross.position, cross.size), avoid)
 	if parts != _parts:
 		_parts = parts.duplicate()
 		Toast.fill(reason, parts, 34.0)
-	reason.visible = not parts.is_empty()
 	reason.reset_size()
 	# Under the footprint and clear of the pill, above both at the bottom edge.
 	var top := maxf(footprint.end.y + 14.0, pill.position.y + pill.size.y + 6.0)
@@ -77,6 +79,10 @@ func show_at(footprint: Rect2, parts: Array[Dictionary]) -> void:
 		top = minf(footprint.position.y, pill.position.y) - 6.0 - reason.size.y
 	reason.position = Vector2(clampf(center.x - reason.size.x * 0.5, MARGIN,
 		room.x - reason.size.x), top).round()
+	reason.visible = not parts.is_empty() and not _hits_avoid(Rect2(reason.position, reason.size), avoid)
+
+func _hits_avoid(rect: Rect2, avoid: Array[Rect2]) -> bool:
+	return avoid.any(func(blocked: Rect2) -> bool: return blocked.intersects(rect))
 
 ## Accessibility names for the two halves of the pill.
 func name_pill(kind: String) -> void:

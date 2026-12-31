@@ -191,11 +191,14 @@ func _run() -> void:
 	if not await _arm_build("Wall"):
 		return
 	# GRUS-45: the placement hint draws after the tray, so parking the pointer
-	# beside the reinforcement button must hide it instead of covering the
-	# button; away from it the hint comes back.
+	# beside the reinforcement button must move or trim its pieces instead of
+	# covering the button; away from it the hint is whole again.
 	var hint := _main.get_node("HUD/CityHud/PlacementHint") as Control
+	var pill := hint.get_node("MousePill") as Control
+	var cross := hint.get_node("GhostCross") as Control
+	var reason := hint.get_node("GhostReason") as Control
 	var reinforce_rect := (_build_tray().get_node("ReinforceButton") as Control).get_global_rect()
-	# The hide wait must not pass vacuously: demand the hint is up after
+	# The clear wait must not pass vacuously: demand the hint is up after
 	# arming, and give each buffered motion a frame to land before waiting.
 	if not await _wait_until(func(): return hint.is_visible_in_tree(), 5.0,
 			"the placement hint never showed after arming Wall placement"):
@@ -205,13 +208,15 @@ func _run() -> void:
 	motion.position = beside
 	Input.parse_input_event(motion)
 	await get_tree().process_frame
-	if not await _wait_until(func(): return not hint.is_visible_in_tree(), 5.0,
-			"the placement hint stayed visible over the reinforce button"):
+	if not await _wait_until(func(): return pill.is_visible_in_tree() \
+			and _hint_overlap_error(hint).is_empty(), 5.0,
+			"the placement hint did not stay visible and clear beside the reinforce button"):
 		return
 	motion.position = Vector2(640.0, 300.0)
 	Input.parse_input_event(motion)
 	await get_tree().process_frame
-	if not await _wait_until(func(): return hint.is_visible_in_tree(), 5.0,
+	if not await _wait_until(func(): return pill.is_visible_in_tree() \
+			and _hint_overlap_error(hint).is_empty(), 5.0,
 			"the placement hint never came back away from the reinforce button"):
 		return
 	# The pill is not the only half that can cover the button: the cross and
@@ -219,8 +224,8 @@ func _run() -> void:
 	# facade (the API the controller calls, like the i18n walk stages its
 	# reads): a 27×27 footprint inside the button — pushed right of the price
 	# chip and low enough that the reason line tops out below it — puts only
-	# the cross on a reinforce rect, so the hint must hide; far from the
-	# button, with the same parts, it must show.
+	# the cross on a reinforce rect, so only the cross hides; far from the
+	# button, with the same parts, the whole hint shows.
 	var chip_rect := (_build_tray().get_node("ReinforcePrice") as Control).get_global_rect()
 	var centre := reinforce_rect.get_center()
 	centre.x = maxf(centre.x + 6.0, chip_rect.end.x - 30.0)
@@ -228,13 +233,19 @@ func _run() -> void:
 	_main.get_node("HUD").call("show_placement_hint",
 		Rect2(centre - Vector2(13.5, 13.5), Vector2(27, 27)),
 		[], REJECT_OCCUPIED, {})
-	if hint.is_visible_in_tree():
-		_fail("the placement hint stayed visible with its cross over the reinforce button")
+	if not hint.is_visible_in_tree() or not pill.is_visible_in_tree() \
+			or not reason.is_visible_in_tree() or cross.is_visible_in_tree():
+		_fail("the placement hint did not hide only its cross over the reinforce button")
+		return
+	var overlap_error := _hint_overlap_error(hint)
+	if not overlap_error.is_empty():
+		_fail(overlap_error)
 		return
 	_main.get_node("HUD").call("show_placement_hint",
 		Rect2(Vector2(640.0, 300.0) - Vector2(13.5, 13.5), Vector2(27, 27)),
 		[], REJECT_OCCUPIED, {})
-	if not hint.is_visible_in_tree():
+	if not hint.is_visible_in_tree() or not pill.is_visible_in_tree() \
+			or not cross.is_visible_in_tree() or not reason.is_visible_in_tree():
 		_fail("the placement hint stayed hidden away from the reinforce button")
 		return
 	for cell in ring_cells:
@@ -920,6 +931,20 @@ func _worker_pick_point(worker: Node3D) -> Vector2:
 
 func _build_tray() -> Control:
 	return _main.get_node("HUD/CityHud/BuildTray") as Control
+
+## "" while every visible placement-hint piece clears the reinforcement
+## button and price chip.
+func _hint_overlap_error(hint: Control) -> String:
+	var rects: Array = _build_tray().call("reinforce_rects")
+	for part_name: String in ["MousePill", "GhostCross", "GhostReason"]:
+		var part := hint.get_node(part_name) as Control
+		if not part.is_visible_in_tree():
+			continue
+		for rect: Rect2 in rects:
+			if rect.intersects(part.get_global_rect()):
+				return "%s still overlaps the reinforcement control at %s" % [
+					part_name, part.get_global_rect()]
+	return ""
 
 func _arm_build(kind: String) -> bool:
 	var button := _build_tray().get_node("%sButton" % kind) as Button
