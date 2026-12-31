@@ -53,7 +53,7 @@ pub(crate) fn apply_reinforce(world: &mut World, issuer: TeamId) -> CommandResul
 
     // One mutable pass: each piece scales from its own old max, so
     // repeated steps compose and a piece placed mid-life keeps its share.
-    let mut pieces = world.query_filtered::<(&mut Health, &Building), ()>();
+    let mut pieces = world.query::<(&mut Health, &Building)>();
     for (mut health, building) in pieces.iter_mut(world) {
         if building.team != TeamId(1) || !repairable(building.kind) {
             continue;
