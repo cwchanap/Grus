@@ -198,6 +198,15 @@ func _run() -> void:
 	var cross := hint.get_node("GhostCross") as Control
 	var reason := hint.get_node("GhostReason") as Control
 	var reinforce_rect := (_build_tray().get_node("ReinforceButton") as Control).get_global_rect()
+	var reinforce_avoid_rects: Array = _build_tray().call("reinforce_rects")
+	if reinforce_avoid_rects.is_empty():
+		_fail("reinforce_rects is empty while the Defense tab shows the reinforcement button")
+		return
+	var reinforce_avoid: Rect2 = reinforce_avoid_rects[0]
+	if not reinforce_avoid.encloses(reinforce_rect.grow(9.0)):
+		_fail("reinforce_rects misses the drawn ring, badge or focus overhang: %s does not enclose %s" % [
+			reinforce_avoid, reinforce_rect.grow(9.0)])
+		return
 	# The clear wait must not pass vacuously: demand the hint is up after
 	# arming, and give each buffered motion a frame to land before waiting.
 	if not await _wait_until(func(): return hint.is_visible_in_tree(), 5.0,
@@ -238,6 +247,23 @@ func _run() -> void:
 		_fail("the placement hint did not hide only its cross over the reinforce button")
 		return
 	var overlap_error := _hint_overlap_error(hint)
+	if not overlap_error.is_empty():
+		_fail(overlap_error)
+		return
+	# A reason chip that hits the control below the ghost tries above the ghost
+	# before hiding. This footprint leaves the pill and cross clear either way.
+	var above_centre := Vector2(820.0, 460.0)
+	_main.get_node("HUD").call("show_placement_hint",
+		Rect2(above_centre - Vector2(13.5, 13.5), Vector2(27, 27)),
+		[], REJECT_OCCUPIED, {})
+	if not hint.is_visible_in_tree() or not pill.is_visible_in_tree() \
+			or not cross.is_visible_in_tree() or not reason.is_visible_in_tree():
+		_fail("the placement hint hid its reason instead of moving it above the ghost")
+		return
+	if reason.get_global_rect().end.y > above_centre.y - 13.5:
+		_fail("the placement hint reason did not flip above the ghost: %s" % reason.get_global_rect())
+		return
+	overlap_error = _hint_overlap_error(hint)
 	if not overlap_error.is_empty():
 		_fail(overlap_error)
 		return
