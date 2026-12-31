@@ -73,12 +73,15 @@ func show_at(footprint: Rect2, parts: Array[Dictionary], avoid: Array[Rect2]) ->
 		_parts = parts.duplicate()
 		Toast.fill(reason, parts, 34.0)
 	reason.reset_size()
-	# Under the footprint and clear of the pill, above both at the bottom edge.
+	# Under the footprint and clear of the pill, above both at the bottom edge
+	# or when the lower spot would cover the HUD.
+	var reason_x := clampf(center.x - reason.size.x * 0.5, MARGIN,
+		room.x - reason.size.x)
 	var top := maxf(footprint.end.y + 14.0, pill.position.y + pill.size.y + 6.0)
-	if top + reason.size.y > room.y:
+	if top + reason.size.y > room.y \
+		or _hits_avoid(Rect2(Vector2(reason_x, top), reason.size), avoid):
 		top = minf(footprint.position.y, pill.position.y) - 6.0 - reason.size.y
-	reason.position = Vector2(clampf(center.x - reason.size.x * 0.5, MARGIN,
-		room.x - reason.size.x), top).round()
+	reason.position = Vector2(reason_x, top).round()
 	reason.visible = not parts.is_empty() and not _hits_avoid(Rect2(reason.position, reason.size), avoid)
 
 func _hits_avoid(rect: Rect2, avoid: Array[Rect2]) -> bool:

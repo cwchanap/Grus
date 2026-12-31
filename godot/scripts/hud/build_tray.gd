@@ -212,11 +212,12 @@ func covers(at: Vector2) -> bool:
 
 ## The reinforcement button's and price chip's global rects while the Defense
 ## tab shows them: the hint (pill, cross, reason) is drawn after the tray, so
-## a pointer beside them can still park it on top.
+## a pointer beside them can still park it on top. The button's rect grows to
+## its focus ring, which also covers the progress ring and step badge.
 func reinforce_rects() -> Array[Rect2]:
 	var rects: Array[Rect2] = []
 	if reinforce_button.is_visible_in_tree():
-		rects.append(reinforce_button.get_global_rect())
+		rects.append(reinforce_button.get_global_rect().grow(9.0))
 	if reinforce_price.is_visible_in_tree():
 		rects.append(reinforce_price.get_global_rect())
 	return rects
