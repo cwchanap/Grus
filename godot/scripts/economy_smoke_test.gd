@@ -2777,10 +2777,11 @@ func _run_depleted_deposit_leg() -> bool:
 					tasks.append("%d:%s" % [worker_id, str(GrusBridge.unit_task_snapshot(worker_id))])
 				return " | ".join(tasks)):
 		return false
-	# GRUS-45: with 1,500 Scrap banked, a click plus its double-click twin buy
-	# exactly one step — the second press is swallowed by the tray's menu
-	# guard, so the reject code stays clean and the feedback rises once. The
-	# stopped workers can neither deliver nor spend while the numbers settle.
+	# GRUS-45: with 1,500 Scrap banked, a click plus its double-click and focused
+	# Enter twins buy exactly one step — the second click is swallowed by the
+	# tray's menu guard, Enter by the controller's pending guard, so the reject
+	# code stays clean and the feedback rises once. The stopped workers can
+	# neither deliver nor spend while the numbers settle.
 	if not await _wait_until(
 			func(): return int(GrusBridge.economy_snapshot().get("scrap", 0)) >= 1500,
 			60.0, "the depleted-deposit leg never banked 1,500 Scrap",
@@ -2812,6 +2813,10 @@ func _run_depleted_deposit_leg() -> bool:
 		return false
 	_mouse_click(press_at, MOUSE_BUTTON_LEFT)
 	SmokeHelpers.push_mouse_click(get_tree(), press_at, MOUSE_BUTTON_LEFT, true)
+	if not reinforce_button.has_focus():
+		_fail("the reinforcement click did not leave keyboard focus")
+		return false
+	_key_tap(KEY_ENTER)
 	await get_tree().process_frame
 	_restore_march(march)
 	if not await _wait_until(
@@ -2824,14 +2829,35 @@ func _run_depleted_deposit_leg() -> bool:
 			stock_before, bought])
 		return false
 	if int(GrusBridge.command_feedback_revision()) != revision_before + 1:
-		_fail("the reinforcement pair did not report exactly once: %d -> %d" % [
+		_fail("the reinforcement activations did not report exactly once: %d -> %d" % [
 			revision_before, int(GrusBridge.command_feedback_revision())])
 		return false
 	if int(GrusBridge.last_reject_code()) != -1:
-		_fail("the double-click twin left a rejection: code=%d" % GrusBridge.last_reject_code())
+		_fail("the repeated activations left a rejection: code=%d" % GrusBridge.last_reject_code())
 		return false
 	if toast.is_visible_in_tree():
 		_fail("the bought step still showed a refusal: \"%s\"" % toast.call("message"))
+		return false
+	# Once that feedback lands the guard opens again: the same key now reaches
+	# the sim at the step-2 price, so its refusal names the real shortage.
+	var scrap_after := int(GrusBridge.economy_snapshot().get("scrap", -1))
+	var reinforcement_after: Dictionary = GrusBridge.reinforcement_snapshot()
+	var cost_row := reinforcement_after.get("cost", {}) as Dictionary
+	var cost_after := int(cost_row.get("scrap", 0))
+	var rejection_revision := int(GrusBridge.command_feedback_revision())
+	_key_tap(KEY_ENTER)
+	if not await _wait_until(
+			func(): return int(GrusBridge.command_feedback_revision()) == rejection_revision + 1,
+			5.0, "the settled reinforcement keypress never reported"):
+		return false
+	if int(GrusBridge.last_reject_code()) != REJECT_INSUFFICIENT:
+		_fail("the settled reinforcement keypress did not reject InsufficientResources: code=%d" \
+				% GrusBridge.last_reject_code())
+		return false
+	var missing_after := "−%d" % (cost_after - scrap_after)
+	if not await _wait_until(func(): return str(toast.call("message")) == missing_after, 2.0,
+			"the settled reinforcement refusal did not toast the step-2 shortage",
+			func(): return "toast=\"%s\" wanted=%s" % [toast.call("message"), missing_after]):
 		return false
 	# A standing Gate now shows the step's maximum.
 	var gate_id := _first_gate_id()

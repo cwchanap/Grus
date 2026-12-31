@@ -99,6 +99,8 @@ var _last_placement_refusal := {}
 var _last_placement_verdict := {}
 ## Price of the last thing pressed, so a refusal can show what is missing.
 var _pressed_cost: Dictionary = {}
+## Revision read when the latest Reinforce queued; it changes after that queue drains.
+var _reinforce_queued_revision := -1
 var _idle_cursor := 0
 var _session_phase := ""
 var _session_winner := -2
@@ -1597,6 +1599,7 @@ func _clear_reset_state() -> void:
 	selected_building_id = -1
 	selected_enemy_id = -1
 	_pressed_cost = {}
+	_reinforce_queued_revision = -1
 	_selected_building_snap = {}
 	_selected_building_snap_id = -1
 	_research_center_view = null
@@ -2035,10 +2038,12 @@ func _on_excavate_requested() -> void:
 ## One city-wide reinforcement intent; Rust owns affordability and the step
 ## limit, and the refusal names what is missing.
 func _on_reinforce_requested() -> void:
-	if not _playing():
+	var revision := int(GrusBridge.command_feedback_revision())
+	if not _playing() or revision == _reinforce_queued_revision:
 		return
 	_pressed_cost = GrusBridge.reinforcement_snapshot().get("cost", {})
-	GrusBridge.reinforce()
+	if GrusBridge.reinforce():
+		_reinforce_queued_revision = revision
 
 ## An eligible empty-slot intent carries the kind with its 1-based level and
 ## 0-based slot; Rust revalidates everything authoritatively.
