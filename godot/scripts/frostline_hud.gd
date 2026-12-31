@@ -92,9 +92,6 @@ func refresh_underground_view(underground: Dictionary, playing: bool) -> void:
 ## page (and live Wall/Gate health) share it.
 func refresh_reinforcement(reinforcement: Dictionary) -> void:
 	build_tray.refresh_reinforcement(reinforcement)
-	# The price is fresher than the affordability read above it: re-run the
-	# tray so disc, chip and arrow read this stock against this price.
-	build_tray.refresh(_economy, _research_points, _placement_kind)
 	hover_card.refresh_reinforcement(reinforcement)
 
 ## `selection` as SelectionView.show_selection takes it; `producer` is the

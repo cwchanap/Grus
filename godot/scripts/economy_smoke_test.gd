@@ -2777,11 +2777,10 @@ func _run_depleted_deposit_leg() -> bool:
 					tasks.append("%d:%s" % [worker_id, str(GrusBridge.unit_task_snapshot(worker_id))])
 				return " | ".join(tasks)):
 		return false
-	# GRUS-45: with 1,500 Scrap banked, a click plus its double-click and focused
-	# Enter twins buy exactly one step — the second click is swallowed by the
-	# tray's menu guard, Enter by the controller's pending guard, so the reject
-	# code stays clean and the feedback rises once. The stopped workers can
-	# neither deliver nor spend while the numbers settle.
+	# GRUS-45: with 1,500 Scrap banked, a click plus its immediate Enter twin
+	# buy exactly one step — Enter is dropped by the controller's pending guard,
+	# so the reject code stays clean and the feedback rises once. The stopped
+	# workers can neither deliver nor spend while the numbers settle.
 	if not await _wait_until(
 			func(): return int(GrusBridge.economy_snapshot().get("scrap", 0)) >= 1500,
 			60.0, "the depleted-deposit leg never banked 1,500 Scrap",
@@ -2812,7 +2811,6 @@ func _run_depleted_deposit_leg() -> bool:
 			hover_card.get("kind"), hover_card.is_visible_in_tree()])
 		return false
 	_mouse_click(press_at, MOUSE_BUTTON_LEFT)
-	SmokeHelpers.push_mouse_click(get_tree(), press_at, MOUSE_BUTTON_LEFT, true)
 	if not reinforce_button.has_focus():
 		_fail("the reinforcement click did not leave keyboard focus")
 		return false
@@ -2838,8 +2836,23 @@ func _run_depleted_deposit_leg() -> bool:
 	if toast.is_visible_in_tree():
 		_fail("the bought step still showed a refusal: \"%s\"" % toast.call("message"))
 		return false
-	# Once that feedback lands the guard opens again: the same key now reaches
-	# the sim at the step-2 price, so its refusal names the real shortage.
+	# Once step 1 settles the pending guard has reopened: send the flagged
+	# double-click here so only the tray's menu guard can drop it.
+	var double_click_tick := int(GrusBridge.sim_tick())
+	SmokeHelpers.push_mouse_click(get_tree(), press_at, MOUSE_BUTTON_LEFT, true)
+	if not await _wait_until(
+			func(): return int(GrusBridge.sim_tick()) >= double_click_tick + 2,
+			5.0, "sim stalled after the settled reinforcement double-click"):
+		return false
+	if int(GrusBridge.command_feedback_revision()) != revision_before + 1:
+		_fail("the settled reinforcement double-click was not swallowed: %d -> %d" % [
+			revision_before + 1, int(GrusBridge.command_feedback_revision())])
+		return false
+	if int(GrusBridge.last_reject_code()) != -1:
+		_fail("the settled reinforcement double-click left a rejection: code=%d" % GrusBridge.last_reject_code())
+		return false
+	# Now test the reopened guard with Enter: it reaches the sim at the step-2
+	# price, so its refusal names the real shortage.
 	var scrap_after := int(GrusBridge.economy_snapshot().get("scrap", -1))
 	var reinforcement_after: Dictionary = GrusBridge.reinforcement_snapshot()
 	var cost_row := reinforcement_after.get("cost", {}) as Dictionary

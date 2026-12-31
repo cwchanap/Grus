@@ -255,13 +255,7 @@ func _process(delta: float) -> void:
 	_refresh_session()
 	_previous_unit_kinds = _unit_kinds
 	_reconcile_selection()
-	# The HUD refresh reads this frame's economy first — the underground
-	# screen and the tray see this frame's figures — and the tick snapshots
-	# then install the reinforcement price and re-run the tray's
-	# affordability, so a bought step's disc, chip and arrow never show the
-	# previous price for a frame.
 	_refresh_hud(delta)
-	_refresh_tick_snapshots()
 	_refresh_ghost(scrolled)
 	# Reconcile the wind and music every frame so a direct reset+start without
 	# a visible phase edge still restarts them.
@@ -588,6 +582,9 @@ func _refresh_hud(delta: float) -> void:
 	var wave: Dictionary = GrusBridge.wave_snapshot()
 	_wave_number = int(wave.get("wave", 0))
 	_hud.refresh_economy(economy)
+	# Underground sees this frame's economy, and the new reinforcement price
+	# is in before refresh_placement() runs the tray once.
+	_refresh_tick_snapshots()
 	_hud.refresh_wave(wave)
 	# Rising-edge alerts off the same snapshots the HUD just rendered: the
 	# horn only when a wave turns announced and the freeze warning only when
