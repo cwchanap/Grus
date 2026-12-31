@@ -30,15 +30,15 @@ The existing split stays. `grus-sim` owns the vision rule, and `grus-godot` word
 
 An order to several units can be refused for some of them, each with its own reason. The bridge picks one **main reason**: the most common one. If several are equally common, it takes the one of those that comes first in `rejected_units`. When every reason appears once, that is the first refused unit's reason, as `last_reject_code` reports today.
 
-One pure helper works out both the message and `last_reject_code` from the command result and whether the order was a Gather order, so the two can't disagree. The order kind is noted before the command is handed to the simulation, which consumes it.
+One pure helper works out both the message and `last_reject_code` from the command result and one flag, "the deposit is full", so the two can't disagree. The code that applies the command sets the flag. It is true when the order was a Gather order and every worker refused with `Crowded` was empty-handed. The order kind is noted before the command is handed to the simulation, which consumes it. A refused worker keeps what it carries, so that is read afterwards.
 
 | Case | English | Japanese | Traditional Chinese |
 | --- | --- | --- | --- |
-| Gather order, main reason `Crowded`, whether or not other workers obeyed | That deposit is full | その採集場所は満員です | 該採集點已滿 |
-| Any other order or reason, every unit refused | Can't do that: {reason} | existing row | existing row |
-| Any other order or reason, some units obeyed | Some units can't do that: {reason} | 一部のユニットは実行不可：{reason} | 部分單位無法執行：{reason} |
+| Main reason `Crowded` and the deposit is full, whether or not other workers obeyed | That deposit is full | その採集場所は満員です | 該採集點已滿 |
+| Anything else, every unit refused | Can't do that: {reason} | existing row | existing row |
+| Anything else, some units obeyed | Some units can't do that: {reason} | 一部のユニットは実行不可：{reason} | 部分單位無法執行：{reason} |
 
-- **Why the order kind matters.** Sending too many builders to a site also gives `Crowded`. That case keeps the existing reason "too many workers on that job", because a site is not a deposit.
+- **Why the flag.** `Crowded` has two other causes. Too many builders can be sent to a site. And a worker who already carries something goes to a drop-off first, so for that worker it means the drop-off is full, and picking another deposit wouldn't help. Both cases, and a mix of full deposit and full drop-off, keep the existing reason "too many workers on that job".
 - **Why "Some units".** When four of five units obey, a plain "Can't do that" would be wrong.
 - **Translation check.** Each sentence stays a literal inside its own `Phrase::new(…)` call, because the test that finds missing translations only sees literals there.
 - **What goes away.** Three texts and their rows: the "Command: … accepted, …" list, the ", {count} {reason}" tail, and "Destination unreachable for {count} unit(s)". The last one becomes "Can't do that: there's no route there", because the ticket asks for no counts.
