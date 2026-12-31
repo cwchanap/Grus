@@ -28,7 +28,9 @@ The existing split stays. `grus-sim` owns the vision rule, and `grus-godot` word
 
 ### 1. One reason per refused order (`grus-godot`, `strings.csv`)
 
-An order to several units can be refused for some of them, each with its own reason. The bridge picks one **main reason**: the most common one. On a tie it takes the reason of the first refused unit, which is what `last_reject_code` already reports. The message and `last_reject_code` both use this main reason, so they can't disagree.
+An order to several units can be refused for some of them, each with its own reason. The bridge picks one **main reason**: the most common one. If several are equally common, it takes the one of those that comes first in `rejected_units`. When every reason appears once, that is the first refused unit's reason, as `last_reject_code` reports today.
+
+One pure helper works out both the message and `last_reject_code` from the command result and whether the order was a Gather order, so the two can't disagree. The order kind is noted before the command is handed to the simulation, which consumes it.
 
 | Case | English | Japanese | Traditional Chinese |
 | --- | --- | --- | --- |
@@ -38,6 +40,7 @@ An order to several units can be refused for some of them, each with its own rea
 
 - **Why the order kind matters.** Sending too many builders to a site also gives `Crowded`. That case keeps the existing reason "too many workers on that job", because a site is not a deposit.
 - **Why "Some units".** When four of five units obey, a plain "Can't do that" would be wrong.
+- **Translation check.** Each sentence stays a literal inside its own `Phrase::new(…)` call, because the test that finds missing translations only sees literals there.
 - **What goes away.** Three texts and their rows: the "Command: … accepted, …" list, the ", {count} {reason}" tail, and "Destination unreachable for {count} unit(s)". The last one becomes "Can't do that: there's no route there", because the ticket asks for no counts.
 
 ### 2. Round vision circle (`grus-sim`: `visibility`)
@@ -47,7 +50,7 @@ A cell is visible today when its centre is within 10 cells of the viewer's centr
 The circle now reaches half a cell further, to 10.5. In whole numbers the rule is `dx² + dy² ≤ r × (r + 1)`, because no whole number lies between 110 and 10.5² = 110.25.
 
 - **The range stays 10 cells.** The furthest visible cell in a straight line is still the tenth. The row there is now seven cells wide instead of one, so the circle grows from 317 to 349 cells, all of them at the edge.
-- **One place.** `reveal_circle` serves units, buildings and newly arrived aliens, so fog, minimap, targeting and placement stay in agreement. `VISION_RADIUS_CELLS` stays 10.
+- **One place.** `reveal_circle` serves units, buildings and newly arrived aliens, so fog, minimap, targeting and placement stay in agreement. The rule itself moves into a small crate-private check for two cells, `in_vision_range`, which `reveal_circle` and the fixture test share. `VISION_RADIUS_CELLS` stays 10.
 
 **Alternatives rejected**
 
