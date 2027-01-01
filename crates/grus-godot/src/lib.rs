@@ -4845,6 +4845,27 @@ mod tests {
 
         let (message, code) = gather_feedback(&mut world, (1..=9).collect(), 4);
 
+        // Eight workers actually obeyed — their tasks name the deposit;
+        // the ninth found every perimeter slot taken and refused.
+        let obeying = (1..=9)
+            .filter(|id| {
+                matches!(
+                    world
+                        .resource::<UnitIndex>()
+                        .entity(UnitId(*id))
+                        .and_then(|entity| world.get::<WorkerTask>(entity)),
+                    Some(
+                        WorkerTask::ToSource {
+                            source: ResourceId(4),
+                            ..
+                        } | WorkerTask::Gathering {
+                            source: ResourceId(4),
+                        },
+                    )
+                )
+            })
+            .count();
+        assert_eq!(obeying, 8, "eight workers must actually obey the gather");
         assert_eq!(message, "That deposit is full");
         assert_eq!(code, Some(RejectReason::Crowded));
     }
