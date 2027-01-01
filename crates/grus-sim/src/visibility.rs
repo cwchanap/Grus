@@ -332,22 +332,33 @@ pub fn refresh_visibility(world: &mut World, map: &GridMap) {
     }
 }
 
-/// Deterministic Euclidean circle reveal: every in-bounds cell within
-/// `dx*dx + dy*dy <= radius*radius` of any origin. No occlusion, facing
+/// Whether `to`'s centre lies in vision range of `from`'s centre. The
+/// whole-number rule `dx*dx + dy*dy <= r*(r+1)` reaches half a cell past
+/// `VISION_RADIUS_CELLS`, so the boundary rounds outward instead of
+/// leaving single-cell points on the tenth row. Shared by `reveal_circle`
+/// and the fixture vision checks so every consumer agrees on the shape.
+pub(crate) fn in_vision_range(from: GridPos, to: GridPos) -> bool {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let radius = VISION_RADIUS_CELLS;
+    dx * dx + dy * dy <= radius * (radius + 1)
+}
+
+/// Deterministic Euclidean circle reveal: every in-bounds cell whose centre
+/// is in vision range of any origin's centre — `in_vision_range` rounds the
+/// boundary outward half a cell, so the range stays `VISION_RADIUS_CELLS`
+/// cells while the outermost row is seven cells wide. No occlusion, facing
 /// cones, or alternative metrics.
 fn reveal_circle(map: &GridMap, origins: &[GridPos]) -> HashSet<GridPos> {
-    let radius_squared = VISION_RADIUS_CELLS * VISION_RADIUS_CELLS;
     let mut visible = HashSet::new();
     for origin in origins {
         for dy in -VISION_RADIUS_CELLS..=VISION_RADIUS_CELLS {
             for dx in -VISION_RADIUS_CELLS..=VISION_RADIUS_CELLS {
-                if dx * dx + dy * dy > radius_squared {
+                let cell = GridPos::new(origin.x + dx, origin.y + dy);
+                if !in_vision_range(*origin, cell) || !map.in_bounds(cell) {
                     continue;
                 }
-                let cell = GridPos::new(origin.x + dx, origin.y + dy);
-                if map.in_bounds(cell) {
-                    visible.insert(cell);
-                }
+                visible.insert(cell);
             }
         }
     }

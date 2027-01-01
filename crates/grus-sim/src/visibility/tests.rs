@@ -477,6 +477,48 @@ fn reveal_clips_to_map_bounds() {
     assert!(!vision.visible.contains(&GridPos::new(-1, -1)));
 }
 
+/// The round boundary fills the four single-cell points: the tenth cell in
+/// every straight direction stays visible and the eleventh stays hidden,
+/// the outermost row is seven cells wide, the shape survives mirroring and
+/// 90° turns, and the disk holds exactly 349 cells. The fixed count also
+/// catches a cutoff that is slightly too wide.
+#[test]
+fn vision_circle_rounds_to_a_349_cell_disk_at_ten_cell_range() {
+    // One cell of map margin on every side, so no part of the shape clips.
+    let map = GridMap::new(23, 23);
+    let origin = GridPos::new(11, 11);
+    let visible = reveal_circle(&map, &[origin]);
+
+    assert_eq!(visible.len(), 349, "the round disk holds exactly 349 cells");
+    for (sx, sy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        assert!(
+            visible.contains(&GridPos::new(
+                origin.x + sx * VISION_RADIUS_CELLS,
+                origin.y + sy * VISION_RADIUS_CELLS,
+            )),
+            "the tenth cell is visible in every straight direction"
+        );
+        assert!(!visible.contains(&GridPos::new(
+            origin.x + sx * (VISION_RADIUS_CELLS + 1),
+            origin.y + sy * (VISION_RADIUS_CELLS + 1),
+        )));
+    }
+
+    let shape: HashSet<(i32, i32)> = visible
+        .iter()
+        .map(|cell| (cell.x - origin.x, cell.y - origin.y))
+        .collect();
+    for edge_row in [-VISION_RADIUS_CELLS, VISION_RADIUS_CELLS] {
+        let width = shape.iter().filter(|&&(_, dy)| dy == edge_row).count();
+        assert_eq!(width, 7, "the outermost row must be seven cells wide");
+    }
+    for &(dx, dy) in &shape {
+        assert!(shape.contains(&(-dx, dy)), "mirrored shapes must match");
+        assert!(shape.contains(&(dx, -dy)), "mirrored shapes must match");
+        assert!(shape.contains(&(dy, dx)), "90° turns must match");
+    }
+}
+
 #[test]
 fn construction_site_reveals_nothing_until_complete() {
     let mut world = World::new();
