@@ -2724,15 +2724,31 @@ fn apply_pending_commands(world: &mut World) {
                 PlayerCommand::PlaceBuilding { kind, anchor, .. } => Some((*kind, *anchor)),
                 _ => None,
             };
+            // The order kind is noted before the sim consumes the command.
+            let is_gather = matches!(pending.command, PlayerCommand::Gather { .. });
             let result = apply_player_command(world, &mut map, pending.command);
-            let reject_code = result
-                .reject
-                .or_else(|| result.rejected_units.first().map(|(_, reason)| *reason));
-            let feedback = match (placement, result.reject) {
-                (Some((kind, anchor)), Some(reason)) => {
-                    format_placement_reject(world, kind, anchor, reason)
-                }
-                _ => format_command_result(&result),
+            // "The deposit is full": a Gather order in which every worker
+            // refused as Crowded is empty-handed — a carrying worker's
+            // Crowded means the drop-off is full instead. A refused worker
+            // keeps what it carries, so the carry state is read afterwards.
+            let deposit_full = is_gather
+                && result
+                    .rejected_units
+                    .iter()
+                    .filter(|(_, reason)| *reason == RejectReason::Crowded)
+                    .all(|(id, _)| {
+                        world
+                            .resource::<UnitIndex>()
+                            .entity(*id)
+                            .and_then(|entity| world.get::<Carry>(entity))
+                            .is_some_and(|carry| *carry == Carry::Empty)
+                    });
+            let (feedback, reject_code) = match (placement, result.reject) {
+                (Some((kind, anchor)), Some(reason)) => (
+                    format_placement_reject(world, kind, anchor, reason),
+                    Some(reason),
+                ),
+                _ => format_command_result(&result, deposit_full),
             };
             if let Some(request_id) = pending.placement_request_id
                 && let Some(mut results) = world.get_resource_mut::<PlacementCommandResults>()
@@ -2850,81 +2866,75 @@ fn blocking_building_name(world: &World, kind: BuildingKind, anchor: GridPos) ->
         .map(|(_, kind)| display_name(&kind_name_str(*kind)))
 }
 
-fn format_command_result(result: &CommandResult) -> Message {
+/// One reason per refused order: the most common per-unit reason (and among
+/// equally common ones the one that comes first in `rejected_units`) words
+/// the message and names `last_reject_code`, so the two can't disagree.
+/// `deposit_full` marks a Gather order in which every worker refused as
+/// `Crowded` was empty-handed — the deposit itself is full, whether or not
+/// other workers obeyed. Any other `Crowded` keeps the typed reason (too
+/// many builders on a site, a full drop-off); a partly obeyed order says
+/// "Some units".
+fn format_command_result(
+    result: &CommandResult,
+    deposit_full: bool,
+) -> (Message, Option<RejectReason>) {
     // Single-command rejections (Place/Enqueue/SetRally/Gather-global) name
     // the typed reject code; without this they would read as accepted.
     if let Some(reason) = result.reject {
-        return Phrase::new("Can't do that: {reason}")
-            .term("reason", reject_phrase(reason))
-            .into();
+        return (
+            Phrase::new("Can't do that: {reason}")
+                .term("reason", reject_phrase(reason))
+                .into(),
+            Some(reason),
+        );
     }
-
-    let unreachable = result
-        .rejected_units
-        .iter()
-        .filter(|(_, reason)| *reason == RejectReason::Unreachable)
-        .count();
-    let not_owned = result
-        .rejected_units
-        .iter()
-        .filter(|(_, reason)| *reason == RejectReason::NotOwned)
-        .count();
-    let unknown = result
-        .rejected_units
-        .iter()
-        .filter(|(_, reason)| *reason == RejectReason::UnknownUnit)
-        .count();
 
     if result.rejected_units.is_empty() {
         // Single-object commands (PlaceBuilding, enqueue, rally) accept
         // nothing per-unit; a bare "accepted" must not read as
         // "0 unit(s)" and clobber the controller's optimistic status.
-        return if result.accepted_units.is_empty() {
-            Phrase::new("Command accepted").into()
-        } else {
-            Phrase::new("Command accepted for {count} unit(s)")
-                .number("count", result.accepted_units.len())
-                .into()
-        };
-    }
-
-    if result.accepted_units.is_empty() && unreachable == result.rejected_units.len() {
-        return Phrase::new("Destination unreachable for {count} unit(s)")
-            .number("count", unreachable)
-            .into();
-    }
-
-    // Per-unit rejects outside the three counted kinds (e.g. Crowded,
-    // NotWorker) name each distinct typed code with its own count instead of
-    // attributing the whole remainder to the first one.
-    let mut uncounted: Vec<(RejectReason, usize)> = Vec::new();
-    for (_, reason) in &result.rejected_units {
-        if matches!(
-            reason,
-            RejectReason::Unreachable | RejectReason::NotOwned | RejectReason::UnknownUnit
-        ) {
-            continue;
-        }
-        match uncounted.iter_mut().find(|(seen, _)| seen == reason) {
-            Some((_, count)) => *count += 1,
-            None => uncounted.push((*reason, 1)),
-        }
-    }
-    let mut message = Message::from(
-        Phrase::new("Command: {accepted} accepted, {unreachable} unreachable, {not_owned} not owned, {missing} missing")
-            .number("accepted", result.accepted_units.len())
-            .number("unreachable", unreachable)
-            .number("not_owned", not_owned)
-            .number("missing", unknown),
-    );
-    for (reason, count) in uncounted {
-        message.0.push(
-            Phrase::new(", {count} {reason}")
-                .number("count", count)
-                .term("reason", reject_phrase(reason)),
+        return (
+            if result.accepted_units.is_empty() {
+                Phrase::new("Command accepted").into()
+            } else {
+                Phrase::new("Command accepted for {count} unit(s)")
+                    .number("count", result.accepted_units.len())
+                    .into()
+            },
+            None,
         );
     }
-    message
+
+    // The main reason: the most common, ties taking the earliest first
+    // appearance in `rejected_units`.
+    let mut counts: Vec<(RejectReason, usize)> = Vec::new();
+    for (_, reason) in &result.rejected_units {
+        match counts.iter_mut().find(|(seen, _)| seen == reason) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((*reason, 1)),
+        }
+    }
+    let mut main = counts[0].0;
+    let mut best = counts[0].1;
+    for (reason, count) in &counts[1..] {
+        if *count > best {
+            best = *count;
+            main = *reason;
+        }
+    }
+
+    let message = if main == RejectReason::Crowded && deposit_full {
+        Phrase::new("That deposit is full").into()
+    } else if result.accepted_units.is_empty() {
+        Phrase::new("Can't do that: {reason}")
+            .term("reason", reject_phrase(main))
+            .into()
+    } else {
+        Phrase::new("Some units can't do that: {reason}")
+            .term("reason", reject_phrase(main))
+            .into()
+    };
+    (message, Some(main))
 }
 
 // ponytail: advance_sim takes one coarse Time<Fixed>::delta() per tick
@@ -3135,9 +3145,10 @@ mod tests {
     use grus_sim::seed_skirmish;
     use grus_sim::step_heat;
     use grus_sim::{
-        AttackCooldown, CombatEvent, CombatTarget, ConstructionState, Excavation, IdAllocator,
-        MatchResult, MoveOrder, RESEARCH_BASE_PER_SECOND, Reinforcement, ResearchState, Room,
-        UndergroundLevel, WorkerTask, add_research, sorted_unit_ids, spawn_unit,
+        AttackCooldown, CombatEvent, CombatTarget, ConstructionState, Dropoff, Excavation,
+        IdAllocator, MatchResult, MoveOrder, RESEARCH_BASE_PER_SECOND, Reinforcement,
+        ResearchState, Room, UndergroundLevel, WorkerTask, add_research, sorted_unit_ids,
+        spawn_unit,
     };
 
     use super::*;
@@ -4344,64 +4355,173 @@ mod tests {
     #[test]
     fn command_feedback_names_typed_rejects_and_bare_accepts() {
         // Single-object commands accept nothing per-unit: a bare "accepted"
-        // rather than "0 unit(s)".
+        // rather than "0 unit(s)", and no reject code.
         assert_eq!(
-            format_command_result(&CommandResult::default()).to_string(),
-            "Command accepted"
+            format_command_result(&CommandResult::default(), false),
+            (Message::from(Phrase::new("Command accepted")), None)
         );
         assert_eq!(
-            format_command_result(&CommandResult {
-                reject: Some(RejectReason::Occupied),
-                ..CommandResult::default()
-            })
+            format_command_result(
+                &CommandResult {
+                    reject: Some(RejectReason::Occupied),
+                    ..CommandResult::default()
+                },
+                false
+            ),
+            (
+                Message::from(
+                    Phrase::new("Can't do that: {reason}")
+                        .term("reason", reject_phrase(RejectReason::Occupied))
+                ),
+                Some(RejectReason::Occupied)
+            )
+        );
+        assert_eq!(
+            format_command_result(
+                &CommandResult {
+                    accepted_units: vec![UnitId(1), UnitId(2)],
+                    ..CommandResult::default()
+                },
+                false
+            ),
+            (
+                Message::from(
+                    Phrase::new("Command accepted for {count} unit(s)").number("count", 2)
+                ),
+                None
+            )
+        );
+        // Every unit refused with one reason: the plain sentence without a
+        // count.
+        assert_eq!(
+            format_command_result(
+                &CommandResult {
+                    rejected_units: vec![
+                        (UnitId(1), RejectReason::Unreachable),
+                        (UnitId(2), RejectReason::Unreachable),
+                    ],
+                    ..CommandResult::default()
+                },
+                false
+            )
+            .0
             .to_string(),
-            "Can't do that: something is in the way"
+            "Can't do that: there's no route there"
         );
+        // The full-deposit sentence replaces the typed Crowded wording,
+        // whether or not other workers obeyed.
         assert_eq!(
-            format_command_result(&CommandResult {
-                accepted_units: vec![UnitId(1), UnitId(2)],
-                ..CommandResult::default()
-            })
+            format_command_result(
+                &CommandResult {
+                    accepted_units: vec![UnitId(2)],
+                    rejected_units: vec![(UnitId(1), RejectReason::Crowded)],
+                    ..CommandResult::default()
+                },
+                true
+            )
+            .0
             .to_string(),
-            "Command accepted for 2 unit(s)"
+            "That deposit is full"
+        );
+        // A partly refused order says "Some units"; a fully refused one the
+        // plain "Can't do that".
+        let (partial, _) = format_command_result(
+            &CommandResult {
+                accepted_units: vec![UnitId(3)],
+                rejected_units: vec![(UnitId(1), RejectReason::NotWorker)],
+                ..CommandResult::default()
+            },
+            false,
         );
         assert_eq!(
-            format_command_result(&CommandResult {
+            partial.to_string(),
+            "Some units can't do that: that unit isn't a worker"
+        );
+        let (full, _) = format_command_result(
+            &CommandResult {
+                rejected_units: vec![(UnitId(1), RejectReason::NotWorker)],
+                ..CommandResult::default()
+            },
+            false,
+        );
+        assert_eq!(full.to_string(), "Can't do that: that unit isn't a worker");
+    }
+
+    /// The main reason is the most common one, and `last_reject_code` names
+    /// the same reason. A tie takes the earliest of the tied reasons in
+    /// `rejected_units`, even when the first refused unit carries a rarer
+    /// one.
+    #[test]
+    fn command_feedback_picks_the_most_common_reason_and_earliest_tie() {
+        // Most common wins also when it isn't the first.
+        let (message, code) = format_command_result(
+            &CommandResult {
                 rejected_units: vec![
                     (UnitId(1), RejectReason::Unreachable),
-                    (UnitId(2), RejectReason::Unreachable),
+                    (UnitId(2), RejectReason::Crowded),
+                    (UnitId(3), RejectReason::Crowded),
                 ],
                 ..CommandResult::default()
-            })
-            .to_string(),
-            "Destination unreachable for 2 unit(s)"
+            },
+            false,
         );
-        // Rejects outside the counted kinds still surface their typed code.
         assert_eq!(
-            format_command_result(&CommandResult {
+            message.to_string(),
+            "Can't do that: too many workers on that job"
+        );
+        assert_eq!(code, Some(RejectReason::Crowded));
+        // Tie 2–2: Crowded appears before Unreachable, so the first refused
+        // unit's rarer NotWorker loses to the tied pair's earliest member.
+        let (message, code) = format_command_result(
+            &CommandResult {
+                rejected_units: vec![
+                    (UnitId(1), RejectReason::NotWorker),
+                    (UnitId(2), RejectReason::Crowded),
+                    (UnitId(3), RejectReason::Crowded),
+                    (UnitId(4), RejectReason::Unreachable),
+                    (UnitId(5), RejectReason::Unreachable),
+                ],
+                ..CommandResult::default()
+            },
+            false,
+        );
+        assert_eq!(
+            message.to_string(),
+            "Can't do that: too many workers on that job"
+        );
+        assert_eq!(code, Some(RejectReason::Crowded));
+        // A set full-deposit flag without a Crowded reason changes nothing.
+        let (message, code) = format_command_result(
+            &CommandResult {
+                rejected_units: vec![(UnitId(1), RejectReason::Unreachable)],
+                ..CommandResult::default()
+            },
+            true,
+        );
+        assert_eq!(message.to_string(), "Can't do that: there's no route there");
+        assert_eq!(code, Some(RejectReason::Unreachable));
+    }
+
+    /// Too many builders on a site refuse as `Crowded` with the typed
+    /// wording — the full-deposit sentence is only for empty-handed
+    /// gatherers.
+    #[test]
+    fn too_many_builders_still_say_too_many_workers() {
+        let (message, code) = format_command_result(
+            &CommandResult {
                 rejected_units: vec![
                     (UnitId(1), RejectReason::Crowded),
                     (UnitId(2), RejectReason::Crowded),
                 ],
                 ..CommandResult::default()
-            })
-            .to_string(),
-            "Command: 0 accepted, 0 unreachable, 0 not owned, 0 missing, 2 too many workers on that job"
+            },
+            false,
         );
-        // Distinct uncounted codes each keep their own count and label — the
-        // first reason never absorbs the others.
         assert_eq!(
-            format_command_result(&CommandResult {
-                accepted_units: vec![UnitId(3)],
-                rejected_units: vec![
-                    (UnitId(1), RejectReason::NotWorker),
-                    (UnitId(2), RejectReason::Crowded),
-                ],
-                ..CommandResult::default()
-            })
-            .to_string(),
-            "Command: 1 accepted, 0 unreachable, 0 not owned, 0 missing, 1 that unit isn't a worker, 1 too many workers on that job"
+            message.to_string(),
+            "Can't do that: too many workers on that job"
         );
+        assert_eq!(code, Some(RejectReason::Crowded));
     }
 
     #[test]
@@ -4565,12 +4685,12 @@ mod tests {
         );
     }
 
-    /// A batch resume with a Guard and a Worker against a full site must name
-    /// both distinct rejection reasons and keep the first sorted per-unit
-    /// reject as `last_reject_code` — never attribute the whole remainder to
-    /// one reason.
+    /// A batch resume with a Guard and a Worker against a full site: the two
+    /// rejection reasons tie at one each, so the earliest in
+    /// `rejected_units` — the sorted-first Guard's `NotWorker` — words the
+    /// message and names `last_reject_code`.
     #[test]
-    fn batch_resume_feedback_names_each_reject_reason_and_keeps_first_code() {
+    fn batch_resume_feedback_names_earliest_tied_reason_and_code() {
         let mut world = World::new();
         setup_fixture(&mut world);
         start_match(&mut world);
@@ -4645,14 +4765,200 @@ mod tests {
         let feedback = world.resource::<CommandFeedback>();
         assert_eq!(
             feedback.message.to_string(),
-            "Command: 0 accepted, 0 unreachable, 0 not owned, 0 missing, 1 that unit isn't a worker, 1 too many workers on that job"
+            "Can't do that: that unit isn't a worker",
+            "a 1-1 tie words the message with the earliest tied reason"
         );
         assert_eq!(
             feedback.last_reject_code,
             Some(RejectReason::NotWorker),
-            "last_reject_code is the first sorted per-unit rejection"
+            "last_reject_code names the same earliest tied rejection"
         );
         assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    }
+
+    /// The authored deposit cell for a `ResourceId`, read from the fixture
+    /// table — never a copied coordinate.
+    fn deposit_cell(id: u32) -> GridPos {
+        MapFixture::battlefield()
+            .resources
+            .iter()
+            .find(|spawn| spawn.id == ResourceId(id))
+            .map(|spawn| spawn.cell)
+            .expect("authored deposit")
+    }
+
+    /// One empty-handed worker spawned idle at `cell`.
+    fn spawn_idle_worker(world: &mut World, id: u32, map: &GridMap, cell: GridPos) {
+        let worker = spawn_unit(
+            world,
+            UnitId(id),
+            TeamId(1),
+            map.cell_center(cell),
+            UnitKind::Worker,
+            unit_spec(UnitKind::Worker).speed,
+        );
+        world
+            .entity_mut(worker)
+            .insert((Carry::Empty, WorkerTask::Idle));
+    }
+
+    /// A Gather command queued and applied through the real bridge path;
+    /// the published feedback is returned.
+    fn gather_feedback(
+        world: &mut World,
+        workers: Vec<u32>,
+        source: u32,
+    ) -> (String, Option<RejectReason>) {
+        world.insert_resource(PendingCommands::default());
+        world.insert_resource(CommandFeedback::default());
+        world
+            .resource_mut::<PendingCommands>()
+            .0
+            .push(PendingCommand {
+                command: PlayerCommand::Gather {
+                    issuer: TeamId(1),
+                    workers: workers.into_iter().map(UnitId).collect(),
+                    source: ResourceId(source),
+                },
+                placement_request_id: None,
+            });
+        apply_pending_commands(world);
+        let feedback = world.resource::<CommandFeedback>();
+        (feedback.message.to_string(), feedback.last_reject_code)
+    }
+
+    /// Nine empty-handed workers sent to one deposit through the real
+    /// command path: eight take the deposit's eight perimeter slots, and
+    /// the refusal names the full deposit — with obeying workers, no count.
+    #[test]
+    fn crowded_gather_names_the_full_deposit_when_workers_obey() {
+        let mut world = World::new();
+        setup_fixture(&mut world);
+        start_match(&mut world);
+        let map = world.resource::<GridMap>().clone();
+        let cell = deposit_cell(4);
+        // Five extra empty-handed workers south-east of the deposit, clear
+        // of its eight perimeter slots.
+        for id in 5..=9 {
+            spawn_idle_worker(&mut world, id, &map, GridPos::new(cell.x + 3, cell.y + 3));
+        }
+
+        let (message, code) = gather_feedback(&mut world, (1..=9).collect(), 4);
+
+        assert_eq!(message, "That deposit is full");
+        assert_eq!(code, Some(RejectReason::Crowded));
+    }
+
+    /// A deposit whose eight perimeter slots are all taken refuses every
+    /// sent worker with the same full-deposit sentence.
+    #[test]
+    fn crowded_gather_names_the_full_deposit_when_nobody_obeys() {
+        let mut world = World::new();
+        setup_fixture(&mut world);
+        start_match(&mut world);
+        let map = world.resource::<GridMap>().clone();
+        let cell = deposit_cell(4);
+        // Eight dummy workers hold the deposit's whole perimeter.
+        for (index, slot) in Footprint::new(cell, 1, 1)
+            .perimeter_cells()
+            .into_iter()
+            .enumerate()
+        {
+            spawn_idle_worker(&mut world, 5 + index as u32, &map, slot);
+        }
+
+        let (message, code) = gather_feedback(&mut world, vec![1, 2], 4);
+
+        assert_eq!(message, "That deposit is full");
+        assert_eq!(code, Some(RejectReason::Crowded));
+    }
+
+    /// A worker already carrying Food sent to an open Scrap deposit while
+    /// every place at the drop-offs is taken refuses as `Crowded` for the
+    /// drop-off, so the message keeps the typed wording and never names the
+    /// deposit. With an empty-handed sibling refused on the full deposit,
+    /// the mixed refusal does not name the deposit either.
+    #[test]
+    fn carrying_worker_crowded_at_the_dropoffs_keeps_the_typed_wording() {
+        let mut world = World::new();
+        setup_fixture(&mut world);
+        start_match(&mut world);
+        let map = world.resource::<GridMap>().clone();
+        // One 1x1 Dropoff is the only drop-off left, and its eight perimeter
+        // slots are held: a carrying worker has nowhere to deposit.
+        let dropoffs: Vec<Entity> = world
+            .resource::<BuildingIndex>()
+            .iter()
+            .filter(|(_, entity)| world.get::<Dropoff>(**entity).is_some())
+            .map(|(_, entity)| *entity)
+            .collect();
+        for entity in dropoffs {
+            world.entity_mut(entity).remove::<Dropoff>();
+        }
+        let depot_cell = GridPos::new(12, 9);
+        let depot = world
+            .spawn((
+                Building {
+                    id: BuildingId(99),
+                    team: TeamId(1),
+                    kind: BuildingKind::Depot,
+                    construction: ConstructionState {
+                        progress_seconds: 0.0,
+                        complete: true,
+                    },
+                },
+                Footprint::new(depot_cell, 1, 1),
+                Dropoff { team: TeamId(1) },
+            ))
+            .id();
+        world
+            .resource_mut::<BuildingIndex>()
+            .insert(BuildingId(99), depot);
+        for (index, slot) in Footprint::new(depot_cell, 1, 1)
+            .perimeter_cells()
+            .into_iter()
+            .enumerate()
+        {
+            spawn_idle_worker(&mut world, 5 + index as u32, &map, slot);
+        }
+        let carrying = spawn_unit(
+            &mut world,
+            UnitId(13),
+            TeamId(1),
+            map.cell_center(GridPos::new(9, 9)),
+            UnitKind::Worker,
+            unit_spec(UnitKind::Worker).speed,
+        );
+        world.entity_mut(carrying).insert((
+            Carry::Holding {
+                kind: ResourceKind::Food,
+                amount: std::num::NonZeroU32::new(5).expect("non-zero carry"),
+            },
+            WorkerTask::Idle,
+        ));
+
+        // The deposit itself is open, so only the full drop-off can refuse.
+        let (message, code) = gather_feedback(&mut world, vec![13], 4);
+        assert_eq!(message, "Can't do that: too many workers on that job");
+        assert_eq!(code, Some(RejectReason::Crowded));
+        assert!(!message.contains("deposit"));
+
+        // The mixed batch: an empty-handed worker refused on the now-full
+        // deposit beside the still-carrying one must not name the deposit
+        // either — one carrying refusal keeps the typed wording.
+        let cell = deposit_cell(4);
+        for (index, slot) in Footprint::new(cell, 1, 1)
+            .perimeter_cells()
+            .into_iter()
+            .enumerate()
+        {
+            spawn_idle_worker(&mut world, 14 + index as u32, &map, slot);
+        }
+        spawn_idle_worker(&mut world, 22, &map, GridPos::new(10, 9));
+        let (message, code) = gather_feedback(&mut world, vec![22, 13], 4);
+        assert_eq!(message, "Can't do that: too many workers on that job");
+        assert_eq!(code, Some(RejectReason::Crowded));
+        assert!(!message.contains("deposit"));
     }
 
     #[test]

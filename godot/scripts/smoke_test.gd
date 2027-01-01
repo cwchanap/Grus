@@ -650,9 +650,9 @@ func _stage_worker_via_real_input(unit_id: int, camera: Camera3D, controller: No
 		return false
 	# Real right-click move: try open cells on a ring around the worker until
 	# the sim accepts one. The verdict publishes at the next fixed step, so a
-	# rejected destination ("Destination unreachable", "Can't do that",
-	# "Command: 0 accepted", ...) fails the offset in ~3 ticks — prompt, not
-	# a seconds-long poll. Every candidate must scan as entity-free ground —
+	# rejected destination ("Can't do that: ...", "Some units can't do
+	# that: ...") fails the offset in ~3 ticks — prompt, not a seconds-long
+	# poll. Every candidate must scan as entity-free ground —
 	# a resource/site/enemy under the point would issue Gather/Resume/attack
 	# instead of the Move this staging exists to deliver.
 	var home := view.global_position
@@ -684,11 +684,11 @@ func _stage_worker_via_real_input(unit_id: int, camera: Camera3D, controller: No
 		# A matching move goal alone is not proof this click issued Move —
 		# the sim must publish a NEW positive verdict for exactly our one
 		# selected worker. Only the bare "Command accepted for 1 unit(s)"
-		# proves a clean one-unit acceptance: the bridge emits the counted
-		# "Command: 1 accepted, ..." form solely when rejected_units is
-		# non-empty, so it can never certify an uncontaminated order here.
-		# A missing revision bump, a rejection, or acceptance of a different
-		# unit count fails the offset before the goal is even consulted.
+		# proves a clean one-unit acceptance: a mixed order reads "Some units
+		# can't do that: ...", so it can never certify an uncontaminated
+		# order here. A missing revision bump, a rejection, or acceptance of
+		# a different unit count fails the offset before the goal is even
+		# consulted.
 		var verdict_ok := false
 		if int(GrusBridge.command_feedback_revision()) > revision:
 			var feedback := str(GrusBridge.command_feedback())
@@ -3134,9 +3134,9 @@ func _assert_start_plays_intro() -> bool:
 ## reason: the loop _fails on any reason.
 func _restore_verdict_error(verdict: String) -> String:
 	# Only the bare "Command accepted for 1 unit(s)" certifies a clean
-	# one-unit acceptance — the counted "Command: 1 accepted, ..." form
-	# exists solely for mixed accept/reject batches and cannot certify
-	# an uncontaminated restore here.
+	# one-unit acceptance — a mixed accept/reject batch reads "Some units
+	# can't do that: ..." and cannot certify an uncontaminated restore
+	# here.
 	if verdict == "Command accepted for 1 unit(s)":
 		return ""
 	return "was not accepted: %s" % verdict
@@ -7346,12 +7346,12 @@ func _run() -> void:
 	var blocked_target := Vector3(
 		blocked_cell.x + 0.5, 0.0, blocked_cell.y + 0.5)
 	_mouse_click(camera.unproject_position(blocked_target), MOUSE_BUTTON_RIGHT)
-	# The unreachable verdict arrives via the bridge feedback poll, so wait
-	# on the settled status rather than a fixed frame count that slow
-	# windowed rendering can burn inside one rendered frame.
+	# The refusal arrives via the bridge feedback poll, so wait on the
+	# settled sentence rather than a fixed frame count that slow windowed
+	# rendering can burn inside one rendered frame.
 	if not await _wait_until(func():
-			return _toast().to_lower().contains("unreachable"),
-			10.0, "blocked destination did not surface unreachable feedback"):
+			return _toast() == "Can't do that: there's no route there",
+			10.0, "blocked destination did not surface the no-route refusal"):
 		return
 
 	var cadence_start := unit_three.global_position
@@ -7941,7 +7941,7 @@ func _run() -> void:
 	# the probe unit's own demonstrably unreserved cell is the
 	# already-satisfied goal — accepted with an empty route, the only
 	# verdict consistent with a post-probe idle read; a bogus
-	# out-of-bounds move must surface the exact unreachable verdict; and
+	# out-of-bounds move must surface the exact no-route verdict; and
 	# an unknown unit id must surface the exact missing-unit verdict — a
 	# negative case proving the channel reports distinct reject kinds
 	# instead of a generic non-accept. All are state no-ops for the
@@ -8061,8 +8061,8 @@ func _run() -> void:
 			"the restore-rejection probe never published a verdict"):
 		return
 	probe_verdicts.append(str(GrusBridge.command_feedback()))
-	var want_unreachable := "Destination unreachable for 1 unit(s)"
-	if str(GrusBridge.command_feedback()) != want_unreachable:
+	var want_no_route := "Can't do that: there's no route there"
+	if str(GrusBridge.command_feedback()) != want_no_route:
 		_fail("restore-rejection verdict was %s" % GrusBridge.command_feedback())
 		return
 	probe_rev = int(GrusBridge.command_feedback_revision())
@@ -8074,7 +8074,7 @@ func _run() -> void:
 			"the missing-unit probe never published a verdict"):
 		return
 	probe_verdicts.append(str(GrusBridge.command_feedback()))
-	var want_missing := "Command: 0 accepted, 0 unreachable, 0 not owned, 1 missing"
+	var want_missing := "Can't do that: that unit doesn't exist"
 	if str(GrusBridge.command_feedback()) != want_missing:
 		_fail("missing-unit verdict was %s" % GrusBridge.command_feedback())
 		return
@@ -8101,7 +8101,7 @@ func _run() -> void:
 		"task": "Idle", "source": -1,
 		"move_goal_x": -1, "move_goal_y": -1,
 		"pos_x": float(sat_cell.x) + 0.5, "pos_y": float(sat_cell.y) + 0.5}
-	if _restore_outcome_error(sat_rec, "Destination unreachable for 1 unit(s)", sat_arrived) == "":
+	if _restore_outcome_error(sat_rec, "Can't do that: there's no route there", sat_arrived) == "":
 		_fail("restore guard passed an already-satisfied goal with a rejected verdict")
 		return
 	if _restore_outcome_error(sat_rec, "Command accepted for 1 unit(s)", sat_arrived) != "":
@@ -8917,8 +8917,7 @@ func _run() -> void:
 		var accepted := verdict == "Command accepted for %d unit(s)" % staged_ids.size()
 		if attempt_index == 0:
 			first_attempt_rejected = verdict.begins_with("Can't do that") \
-				or verdict == "Destination unreachable for %d unit(s)" % staged_ids.size() \
-				or verdict.begins_with("Command: 0 accepted,")
+				or verdict.begins_with("Some units can't do that")
 		if not accepted:
 			continue
 		# A full acceptance is not enough: validate the actual assigned
@@ -10457,6 +10456,6 @@ func _run() -> void:
 
 	if not await _run_squad_leg():
 		return
-	print("GRUS_GODOT_SMOKE_OK units=4 controls=input-derived camera=pan-zoomed framing=27_wide54_zoomout72 unreachable=feedback cadence=20hz interpolation=worst_excess_%.3f fog=scout_reveal_hide explored_persist=true markers=fog_gated recenter=command_free pre_wave=true winter_art=gltf_exact_cover_input_gather structures=painted_catalogue_hookup wall_shape=neighbour_rule ruins=painted_sprites push_contract=cached_once silhouette_pick=opaque_sprite_rc radius_steal=rect_scoped unstyled_fallback=center_radius overlap_pick=depth_scoped_right_click presentation_overlap=labelled_probe" % worst_excess)
+	print("GRUS_GODOT_SMOKE_OK units=4 controls=input-derived camera=pan-zoomed framing=27_wide54_zoomout72 no_route=feedback cadence=20hz interpolation=worst_excess_%.3f fog=scout_reveal_hide explored_persist=true markers=fog_gated recenter=command_free pre_wave=true winter_art=gltf_exact_cover_input_gather structures=painted_catalogue_hookup wall_shape=neighbour_rule ruins=painted_sprites push_contract=cached_once silhouette_pick=opaque_sprite_rc radius_steal=rect_scoped unstyled_fallback=center_radius overlap_pick=depth_scoped_right_click presentation_overlap=labelled_probe" % worst_excess)
 	var quit_controller = get_node("Main")
 	await quit_controller.request_quit()
