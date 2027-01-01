@@ -4776,6 +4776,91 @@ mod tests {
         assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
     }
 
+    /// Too many builders on a full site refuse through the real command
+    /// path with the typed `Crowded` wording and code — even though every
+    /// refused builder is empty-handed, the Gather-only full-deposit
+    /// sentence must not fire. Dropping `is_gather` from the deposit-full
+    /// flag fails this test.
+    #[test]
+    fn full_site_builder_crowded_keeps_the_typed_wording_on_the_real_path() {
+        let mut world = World::new();
+        setup_fixture(&mut world);
+        start_match(&mut world);
+        world.insert_resource(PendingCommands::default());
+        world.insert_resource(CommandFeedback::default());
+
+        // A full, incomplete friendly site: the census counts live tasks, so
+        // the fixture's four workers are assigned to the synthetic site.
+        let site = world
+            .spawn((
+                Building {
+                    id: BuildingId(99),
+                    team: TeamId(1),
+                    kind: BuildingKind::Wall,
+                    construction: ConstructionState {
+                        progress_seconds: 0.0,
+                        complete: false,
+                    },
+                },
+                Footprint::new(GridPos::new(40, 40), 1, 1),
+            ))
+            .id();
+        world
+            .resource_mut::<BuildingIndex>()
+            .insert(BuildingId(99), site);
+        let builders: Vec<Entity> = world
+            .resource::<UnitIndex>()
+            .iter()
+            .map(|(_, entity)| *entity)
+            .collect();
+        for entity in builders {
+            world.entity_mut(entity).insert(WorkerTask::ToConstruction {
+                building: BuildingId(99),
+                slot: GridPos::new(39, 40),
+                resume: None,
+            });
+        }
+        let worker = spawn_unit(
+            &mut world,
+            UnitId(6),
+            TeamId(1),
+            Vec2::new(59.5, 45.5),
+            UnitKind::Worker,
+            unit_spec(UnitKind::Worker).speed,
+        );
+        world
+            .entity_mut(worker)
+            .insert((Carry::Empty, WorkerTask::Idle));
+
+        world
+            .resource_mut::<PendingCommands>()
+            .0
+            .push(PendingCommand {
+                command: PlayerCommand::ResumeConstruction {
+                    issuer: TeamId(1),
+                    workers: vec![UnitId(6)],
+                    building: BuildingId(99),
+                },
+                placement_request_id: None,
+            });
+        apply_pending_commands(&mut world);
+
+        let feedback = world.resource::<CommandFeedback>();
+        assert_eq!(
+            feedback.message.to_string(),
+            "Can't do that: too many workers on that job",
+            "a non-Gather Crowded refusal keeps the typed wording even with every refused builder empty-handed"
+        );
+        assert_eq!(
+            feedback.last_reject_code,
+            Some(RejectReason::Crowded),
+            "last_reject_code names the same Crowded reason"
+        );
+        // The refusal left the worker untouched: still empty-handed and idle.
+        assert_eq!(world.get::<Carry>(worker), Some(&Carry::Empty));
+        assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    }
+
     /// The authored deposit cell for a `ResourceId`, read from the fixture
     /// table — never a copied coordinate.
     fn deposit_cell(id: u32) -> GridPos {
@@ -4944,7 +5029,7 @@ mod tests {
         }
         let carrying = spawn_unit(
             &mut world,
-            UnitId(13),
+            UnitId(22),
             TeamId(1),
             map.cell_center(GridPos::new(9, 9)),
             UnitKind::Worker,
@@ -4959,14 +5044,17 @@ mod tests {
         ));
 
         // The deposit itself is open, so only the full drop-off can refuse.
-        let (message, code) = gather_feedback(&mut world, vec![13], 4);
+        let (message, code) = gather_feedback(&mut world, vec![22], 4);
         assert_eq!(message, "Can't do that: too many workers on that job");
         assert_eq!(code, Some(RejectReason::Crowded));
         assert!(!message.contains("deposit"));
 
         // The mixed batch: an empty-handed worker refused on the now-full
         // deposit beside the still-carrying one must not name the deposit
-        // either — one carrying refusal keeps the typed wording.
+        // either — one carrying refusal keeps the typed wording. The
+        // empty-handed worker takes the lower id, so after `apply_gather`
+        // sorts the batch it is checked first: the deposit-full scan must
+        // read every refused worker, not just the first.
         let cell = deposit_cell(4);
         for (index, slot) in Footprint::new(cell, 1, 1)
             .perimeter_cells()
@@ -4975,7 +5063,7 @@ mod tests {
         {
             spawn_idle_worker(&mut world, 14 + index as u32, &map, slot);
         }
-        spawn_idle_worker(&mut world, 22, &map, GridPos::new(10, 9));
+        spawn_idle_worker(&mut world, 13, &map, GridPos::new(10, 9));
         let (message, code) = gather_feedback(&mut world, vec![22, 13], 4);
         assert_eq!(message, "Can't do that: too many workers on that job");
         assert_eq!(code, Some(RejectReason::Crowded));

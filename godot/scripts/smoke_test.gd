@@ -8916,8 +8916,9 @@ func _run() -> void:
 		staged_candidates.append("%s: %s" % [candidate, verdict])
 		var accepted := verdict == "Command accepted for %d unit(s)" % staged_ids.size()
 		if attempt_index == 0:
-			first_attempt_rejected = verdict.begins_with("Can't do that") \
-				or verdict.begins_with("Some units can't do that")
+			# The first destination is a blocked RC cell, so Rust must reject the
+			# whole batch: only the exact no-route sentence proves that.
+			first_attempt_rejected = verdict == "Can't do that: there's no route there"
 		if not accepted:
 			continue
 		# A full acceptance is not enough: validate the actual assigned
