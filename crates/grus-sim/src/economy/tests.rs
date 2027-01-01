@@ -2641,4 +2641,28 @@ fn blocked_source_perimeters_are_cut_off_not_crowded() {
             "a physically blocked alternative perimeter is cut off, not crowded"
         );
     }
+
+    // Direct gather order: the same blocked ring must not read as a full
+    // deposit to a worker ordered straight onto it.
+    {
+        let mut world = World::new();
+        let mut map = GridMap::new(32, 32);
+        test_economy(&mut world);
+        let source = ResourceId(1);
+        let cell = GridPos::new(20, 10);
+        spawn_resource_source(&mut world, &mut map, source, ResourceKind::Food, cell, 500);
+        for slot in Footprint::new(cell, 1, 1).perimeter_cells() {
+            map.set_blocked(slot, true);
+        }
+        let worker = spawn_worker(&mut world, UnitId(1), map.cell_center(GridPos::new(9, 10)));
+
+        let result = apply_gather(&mut world, &mut map, TeamId(1), vec![UnitId(1)], source);
+
+        assert_eq!(
+            result.rejected_units,
+            vec![(UnitId(1), RejectReason::Unreachable)],
+            "a physically blocked source perimeter is cut off, not crowded"
+        );
+        assert_eq!(world.get::<WorkerTask>(worker), Some(&WorkerTask::Idle));
+    }
 }
