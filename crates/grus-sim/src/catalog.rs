@@ -236,8 +236,10 @@ pub const WAVE_CATCH_UP_LIMIT: u64 = 8;
 /// Attack-move target-acquisition radius in world units (cells).
 pub const ATTACK_MOVE_RADIUS: f32 = 8.0;
 /// Initial per-unit vision radius in cells; a reveal covers every cell with
-/// `dx*dx + dy*dy <= radius*radius` from its origin. Must never be narrower
-/// than `ATTACK_MOVE_RADIUS` (locked by a catalogue regression).
+/// `dx*dx + dy*dy <= radius*(radius+1)` from its origin — the rule owned by
+/// `visibility::in_vision_range`, which rounds the boundary outward half a
+/// cell. Must never be narrower than `ATTACK_MOVE_RADIUS` (locked by a
+/// catalogue regression).
 pub const VISION_RADIUS_CELLS: i32 = 10;
 /// Burn rate of one completed, fueled Coal Furnace in Coal per simulated
 /// second, pooled fractionally in `HeatState` and debited in whole units.
