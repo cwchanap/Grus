@@ -2781,6 +2781,17 @@ func _run_population_blocked_leg(catalogue: Dictionary) -> bool:
 				worker_id, SALVAGE_ID, cell])
 			return false
 	await _click_view(salvage, MOUSE_BUTTON_RIGHT)
+	# The refusal toast rises within a tick of the click and hides after
+	# 3.5 s real time, so it is asserted before the longer walk wait —
+	# that wait can outlast the toast and would turn this check flaky.
+	var toast := get_node("Main/HUD/RefusalToast")
+	if not await _wait_until(func():
+			return str(toast.call("message")) == "That deposit is full" \
+					and int(GrusBridge.last_reject_code()) == REJECT_CROWDED,
+			5.0, "the crowded gather did not name the full deposit",
+			func(): return "toast=\"%s\" code=%d" % [
+				toast.call("message"), int(GrusBridge.last_reject_code())]):
+		return false
 	if not await _wait_until(func():
 			var obeying := 0
 			for worker_id in range(1, 11):
@@ -2793,14 +2804,6 @@ func _run_population_blocked_leg(catalogue: Dictionary) -> bool:
 				for worker_id in range(1, 11):
 					tasks.append("%d:%s" % [worker_id, str(GrusBridge.unit_task_snapshot(worker_id))])
 				return " | ".join(tasks)):
-		return false
-	var toast := get_node("Main/HUD/RefusalToast")
-	if not await _wait_until(func():
-			return str(toast.call("message")) == "That deposit is full" \
-					and int(GrusBridge.last_reject_code()) == REJECT_CROWDED,
-			5.0, "the crowded gather did not name the full deposit",
-			func(): return "toast=\"%s\" code=%d" % [
-				toast.call("message"), int(GrusBridge.last_reject_code())]):
 		return false
 	return true
 
