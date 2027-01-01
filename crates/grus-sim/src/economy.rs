@@ -504,8 +504,14 @@ pub(crate) fn apply_gather(
             let keys: HashSet<GridPos> = used.keys().copied().collect();
             let candidates =
                 approach_slots(map, footprint, &keys, footprint.perimeter_cells().len());
-            pick_reachable_slot_memoized(map, issuer, start, &candidates, &mut reachability)
-                .map(|(slot, route)| (WorkerTask::ToSource { source, slot }, slot, route))
+            // Same cut-off guard as route_to_source: an empty candidate list
+            // reads as "full" only while some perimeter cell stays walkable.
+            if candidates.is_empty() && !has_walkable_perimeter(map, footprint) {
+                Err(RejectReason::Unreachable)
+            } else {
+                pick_reachable_slot_memoized(map, issuer, start, &candidates, &mut reachability)
+                    .map(|(slot, route)| (WorkerTask::ToSource { source, slot }, slot, route))
+            }
         };
 
         let (task, slot, route) = match assignment {
