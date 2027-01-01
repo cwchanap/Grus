@@ -174,8 +174,15 @@ func _walk_city() -> void:
 	await _wait(0.2)
 	await _screen("placing", _hud.get_node("CityHud/PlacementHint/GhostReason"))
 	await _key(KEY_ESCAPE)
-	# The longest of the controller's own refusals.
-	_hud.call("refuse_text", "Gather command rejected")
+	# Both refusal sentences, sent through the HUD's refuse() in the bridge's
+	# own template + values form — not refuse_text() — so the reason inside
+	# the sentence is translated too. "Some units can't do that" carries
+	# "too many workers on that job", the longest reason a unit order can
+	# give.
+	_hud.call("refuse", [{"template": "That deposit is full", "args": {}}], -1)
+	await _screen("refused_deposit", toast)
+	_hud.call("refuse", [{"template": "Some units can't do that: {reason}",
+			"args": {"reason": {"template": "too many workers on that job", "args": {}}}}], -1)
 	await _screen("refused_sentence", toast)
 
 	await _click(tray.get_node("DefenseTab"))

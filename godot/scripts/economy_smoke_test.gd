@@ -312,6 +312,27 @@ func _mouse_motion(position: Vector2) -> void:
 	motion.position = position
 	_push_input(motion)
 
+## One press-motion-release left drag past DRAG_THRESHOLD: the controller's
+## box-select input path, like the combat lifecycle smoke's helper.
+func _mouse_drag(start: Vector2, finish: Vector2) -> void:
+	var press := InputEventMouseButton.new()
+	press.button_index = MOUSE_BUTTON_LEFT
+	press.position = start
+	press.pressed = true
+	_push_input(press)
+
+	var motion := InputEventMouseMotion.new()
+	motion.position = finish
+	motion.relative = finish - start
+	motion.button_mask = MOUSE_BUTTON_MASK_LEFT
+	_push_input(motion)
+
+	var release := InputEventMouseButton.new()
+	release.button_index = MOUSE_BUTTON_LEFT
+	release.position = finish
+	release.pressed = false
+	_push_input(release)
+
 func _key_tap(keycode: int) -> void:
 	var press := InputEventKey.new()
 	press.keycode = keycode
@@ -2675,6 +2696,111 @@ func _run_population_blocked_leg(catalogue: Dictionary) -> bool:
 	var capture := await _capture_at_1x("economy-queue-population-full")
 	if not capture.is_empty():
 		_fail(capture)
+		return false
+	# One refusal per order, at a full deposit: with ten idle workers and a
+	# deposit that offers eight perimeter slots, eight obey and the red chip
+	# names the deposit instead of counting. Selecting a worker hides the
+	# queue above, so this rides after its capture. A worker carrying
+	# anything would first route to a drop-off and need no deposit place,
+	# so each gathering worker is stopped while its carry is empty.
+	const REJECT_CROWDED := 4
+	for worker_id in [1, 2, 3]:
+		await _click_view(_unit_view(worker_id), MOUSE_BUTTON_LEFT)
+		if not await _wait_until(func():
+				return int(GrusBridge.unit_task_snapshot(worker_id).get("carry_amount", -1)) == 0,
+				10.0, "worker %d never reached an empty carry before the stop" % worker_id,
+				func(): return str(GrusBridge.unit_task_snapshot(worker_id))):
+			return false
+		await _click_button(_selection_node("StopButton") as Button)
+		if not await _wait_until(func():
+				return str(GrusBridge.unit_task_snapshot(worker_id).get("task", "")) == "Idle",
+				10.0, "worker %d never settled idle after the stop" % worker_id,
+				func(): return str(GrusBridge.unit_task_snapshot(worker_id))):
+			return false
+	if not await _wait_until(func():
+			for worker_id in range(1, 11):
+				var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
+				if str(task.get("task", "")) != "Idle" \
+						or int(task.get("carry_amount", -1)) != 0:
+					return false
+			return true,
+			10.0, "the ten workers never settled idle and empty-handed",
+			func():
+				var tasks := PackedStringArray()
+				for worker_id in range(1, 11):
+					tasks.append("%d:%s" % [worker_id, str(GrusBridge.unit_task_snapshot(worker_id))])
+				return " | ".join(tasks)):
+		return false
+	# All ten on screen and clear of the HUD through the same wheel-zoom
+	# route the placement clicks take, then a real press-drag-release box
+	# select — the combat lifecycle smoke's drag input, here for the whole
+	# batch.
+	var feet: Array = []
+	for worker_id in range(1, 11):
+		feet.append(_unit_view(worker_id).global_position)
+	var march := _slow_for_input()
+	var authored_size: float = await SmokeHelpers.zoom_until_visible(
+		get_tree(), _camera, get_node("Main/HUD"), feet)
+	if authored_size < 0.0:
+		_restore_march(march)
+		_fail("could not zoom all ten workers clear of the HUD for the box select")
+		return false
+	var top_left := Vector2(INF, INF)
+	var bottom_right := Vector2(-INF, -INF)
+	for point in feet:
+		var screen := _camera.unproject_position(point)
+		top_left.x = minf(top_left.x, screen.x)
+		top_left.y = minf(top_left.y, screen.y)
+		bottom_right.x = maxf(bottom_right.x, screen.x)
+		bottom_right.y = maxf(bottom_right.y, screen.y)
+	_mouse_drag(top_left - Vector2(8.0, 8.0), bottom_right + Vector2(8.0, 8.0))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if not await SmokeHelpers.wheel_to_camera_size(get_tree(), _camera, authored_size):
+		_restore_march(march)
+		_fail("the box-select zoom never restored the authored framing")
+		return false
+	_restore_march(march)
+	var selected: Array = get_node("Main").get("selected_ids")
+	if selected.size() != 10:
+		_fail("the box select chose %d units, expected all ten workers: %s" % [
+			selected.size(), selected])
+		return false
+	# The deposit's eight surrounding cells are free — no worker stands in
+	# the perimeter the command needs — so exactly eight places exist.
+	var salvage := _resource_view(SALVAGE_ID)
+	if salvage == null:
+		_fail("deposit %d has no view for the crowded-gather probe" % SALVAGE_ID)
+		return false
+	var salvage_cell := SmokeHelpers.cell_of(salvage)
+	for worker_id in range(1, 11):
+		var task: Dictionary = GrusBridge.unit_task_snapshot(worker_id)
+		var cell := Vector2i(int(task.get("pos_x", -9)), int(task.get("pos_y", -9)))
+		if maxi(absi(cell.x - salvage_cell.x), absi(cell.y - salvage_cell.y)) <= 1:
+			_fail("worker %d stands inside deposit %d's perimeter %s" % [
+				worker_id, SALVAGE_ID, cell])
+			return false
+	await _click_view(salvage, MOUSE_BUTTON_RIGHT)
+	if not await _wait_until(func():
+			var obeying := 0
+			for worker_id in range(1, 11):
+				if int(GrusBridge.unit_task_snapshot(worker_id).get("source", -1)) == SALVAGE_ID:
+					obeying += 1
+			return obeying == 8,
+			10.0, "the crowded gather did not leave exactly eight workers on deposit %d" % SALVAGE_ID,
+			func():
+				var tasks := PackedStringArray()
+				for worker_id in range(1, 11):
+					tasks.append("%d:%s" % [worker_id, str(GrusBridge.unit_task_snapshot(worker_id))])
+				return " | ".join(tasks)):
+		return false
+	var toast := get_node("Main/HUD/RefusalToast")
+	if not await _wait_until(func():
+			return str(toast.call("message")) == "That deposit is full" \
+					and int(GrusBridge.last_reject_code()) == REJECT_CROWDED,
+			5.0, "the crowded gather did not name the full deposit",
+			func(): return "toast=\"%s\" code=%d" % [
+				toast.call("message"), int(GrusBridge.last_reject_code())]):
 		return false
 	return true
 
