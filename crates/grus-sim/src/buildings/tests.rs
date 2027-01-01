@@ -3027,11 +3027,12 @@ fn unexplored_resource_on_the_only_perimeter_cell_keeps_preview_valid() {
     let footprint = Footprint::new(anchor, 2, 2);
     let hidden_resource = GridPos::new(22, 21);
 
-    // From (12,20) every Bunkhouse cell is inside the ten-cell reveal circle,
-    // while the southeast perimeter cell is just outside it.
+    // From (11,20) every Bunkhouse cell is inside the ten-cell reveal
+    // circle, while the southeast perimeter cell, at eleven across and one
+    // down, stays just outside its rounded boundary.
     world
         .entity_mut(worker)
-        .insert(SimPosition::new(Vec2::new(12.5, 20.5)));
+        .insert(SimPosition::new(Vec2::new(11.5, 20.5)));
     reveal(&mut world, &map);
     for cell in footprint.cells() {
         assert!(explored_by(&world, TeamId(1), cell));

@@ -998,11 +998,10 @@ fn safe_source_membership_is_explicit_and_complete() {
         // of the Research Center's edge.
         let core = Footprint::new(start.research_center_anchor, 4, 4);
         for spawn in resolved {
-            let near = core.edge_cells().iter().any(|edge| {
-                let dx = edge.x - spawn.cell.x;
-                let dy = edge.y - spawn.cell.y;
-                dx * dx + dy * dy <= crate::catalog::VISION_RADIUS_CELLS.pow(2)
-            });
+            let near = core
+                .edge_cells()
+                .iter()
+                .any(|edge| crate::visibility::in_vision_range(*edge, spawn.cell));
             assert!(
                 near,
                 "safe source {:?} is not near team {:?}'s base",
