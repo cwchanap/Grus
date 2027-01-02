@@ -1,0 +1,104 @@
+# GRUS-47 — Smooth movement, camera and controls design
+
+[Plane ticket GRUS-47: Smooth movement, camera and controls](https://app.plane.so/cwchanap/browse/GRUS-47/) · [Implementation plan](../plans/2027-01-02-grus-47-smooth-movement-camera-controls.md)
+
+## Goal and scope
+
+Make the game feel smooth and make it answer the player's hand. Nothing in the simulation changes, so match length and balance stay as they are.
+
+| Problem today | After this PR |
+| --- | --- |
+| Units lurch 20 times a second, because their positions are smoothed twice. | Each unit covers the same distance in every frame. |
+| Key and edge panning starts and stops dead. | The camera eases in and out. |
+| One wheel notch jumps from size 27 to 36 in a single frame, towards the screen centre. | The zoom eases over about 0.3 s and keeps the point under the pointer in place. |
+| A trackpad does nothing: two fingers don't pan, a pinch doesn't zoom. | Both work. |
+| Dragging to select shows no box. An order shows no sign of where it landed. | A cyan box while dragging, and a short green mark for each accepted order. |
+| `just run` plays the slow debug library. | `just run` plays the optimized one. |
+| The controller rebuilds a list of about 400 views every frame. | It rebuilds the list only when a view changes. |
+
+The target look for the box and the mark is `8-movement-and-feedback.jpg` on the ticket. The straight green path in that picture belongs to GRUS-54.
+
+**Non-goals**
+
+- Straight paths and walking poses (GRUS-54).
+- New keys, key rebinding, or a sensitivity setting.
+- A trackpad row on the Controls page. That page ships with GRUS-50, which then adds the row.
+- A mark or sound for a refused order. The refusal message already covers it.
+- Touch screens.
+
+## Architecture
+
+### 1. One place smooths movement
+
+The bridge already works out each unit's position for every frame. Godot then smooths that result again, because `physics_interpolation` is on for the whole project. This PR turns the project setting off and leaves the bridge as the only smoother. It also sets `physics_jitter_fix` to 0, which [Godot's documentation](https://docs.godotengine.org/en/stable/classes/class_projectsettings.html#class-projectsettings-property-physics-common-physics-jitter-fix) asks for when a game does its own smoothing.
+
+Nothing else in the game needs Godot's smoothing: buildings don't move, and effects and the camera already run per frame. The existing `reset_physics_interpolation()` calls then do nothing and are deleted.
+
+### 2. Camera rig
+
+A new script on the camera node, `camera_rig.gd`, owns everything about how the camera moves: speed, easing, zoom limits, keeping the view on the map, and jumping to a point. `battlefield_controller.gd` keeps the input and decides only whether the camera may move now.
+
+| Input | Behaviour |
+| --- | --- |
+| Keys and screen edge | Ease to full speed and back to rest. Top speed stays at 0.9 camera heights a second. |
+| Right drag, middle drag | Follow the pointer one to one, with no easing. |
+| Wheel | Each notch moves a target size by the current step, and the camera eases to it. Quick notches add up. The ground under the pointer stays put. |
+| Two fingers | Pan one to one with the gesture. |
+| Pinch | Zooms at once by the gesture's factor, around the pointer. |
+| Minimap click, idle worker button | Jump at once, as today. |
+
+- **The map edge wins.** After every move the camera is kept on the map, so near an edge the point under the pointer may shift.
+- **One rule for when it may move.** On Start, Pause, Result and underground nothing moves, and a movement still easing stops at once. The gestures obey the same check.
+- **Middle drag now stops at the map edge**, like every other input. Today it can leave the map.
+- **Gestures also work over HUD panels**, because Godot passes them through. The wheel over a panel still doesn't zoom. Underground keeps its own two-finger scroll.
+- The minimap's own copy of the "centre on this point" math goes away.
+
+### 3. Selection box
+
+A small HUD view, `hud/drag_box.gd`, draws a 2 px `CYAN_BRIGHT` border with a light fill. It never takes mouse input and sits below the other HUD panels. It appears once the drag passes the 6 px that already separates a click from a drag, so the box always shows exactly what the release will select. It disappears on release, and also when the phase changes, underground opens or the fixture resets.
+
+### 4. Order mark
+
+Two green rings on the ground, about two cells wide, that shrink and fade in about 0.6 s of real time. It is a new effect in `combat_fx.gd`, which already owns short ground effects and clears them on reset. No image asset is needed.
+
+| Order | Where the mark lands |
+| --- | --- |
+| Move, attack-move | The point clicked |
+| Attack, gather, resume a building site | The target |
+| Rally point | No mark, because it has its own flag |
+
+**The mark waits for the answer.** An order is checked on the next simulation tick, so the controller can't know at the click whether it was accepted. The bridge's existing command feedback gains one number: how many units obeyed the last player command. The controller remembers the spot and draws the mark when the answer arrives with at least one unit, at most one tick (0.05 s) later. If some units were refused, the mark still shows. If all were, it doesn't. The number belongs to player commands only, so a unit that later fails to find a path never changes it.
+
+### 5. Views say when they changed
+
+Unit and building views raise one shared counter when they are ready, when they leave, and when a building moves. The controller rebuilds its list only when the counter has changed, or after a reset.
+
+### 6. Optimized build for play
+
+`just run` builds with `--release` and copies that library. Tests and CI keep the debug build, which is quicker to compile.
+
+## What the trial showed
+
+Measured on 2027-01-02 with a throwaway version of this design on main `0c8226c`, in the cloud (4 CPUs, no graphics card).
+
+| Check | Main | Trial |
+| --- | --- | --- |
+| Distance a walking unit covers per frame, fixed 60 fps, 1080p | 6.67, 1.33, 4.00 px, repeating | 4.00 px in every frame |
+| One wheel notch, 27 to 36 | 1 frame | 20 frames |
+| Shift of the ground point under the pointer, away from the edge | Zoom ignores the pointer | 0.0000 cells in and out |
+| List rebuilds in 60 idle frames | 60 | 0 |
+| Frames from an accepted order to its mark | No mark | 3 |
+| Marks after a refused order | No mark | 0 |
+| Median tick frame, 200 units, library from `just run` | 28.9 ms (debug) | 9.5 ms (release) |
+
+- All eight Godot smokes passed with the trial, after the tests learned to wait for the camera to settle.
+- Nearly all of the tick-frame gain comes from the release build. Main built with `--release` also measured 9.5 ms.
+- After the first build, which took 2 min 39 s, a release rebuild took 5 to 10 s, against about 3 s for debug.
+- The trial sent made-up gesture events. It did not use a real trackpad. Godot sends gestures on macOS. On Linux with X11, two fingers arrive as wheel notches and therefore zoom.
+
+## Key trade-offs
+
+- **Smoothing off for the project, not only for units.** Turning it off on the unit view alone gives the same even steps, but keeps two systems and about 35 reset calls that only exist to work around the second one.
+- **The mark waits for the simulation.** Drawing it at the click would be up to 0.05 s faster, but it would also confirm orders that are then refused.
+- **A camera rig rather than more controller code.** The controller is already over 2,000 lines, and the later tickets in this series add to it. The camera is a clean part to move out while its behaviour changes anyway.
+- **Every rebuild for `just run` takes a few seconds longer.** In return, play shows the real speed of the game.
