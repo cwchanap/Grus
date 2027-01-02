@@ -14,7 +14,6 @@ Make the game feel smooth and make it answer the player's hand. Nothing in the s
 | A trackpad does nothing: two fingers don't pan, a pinch doesn't zoom. | Both work. |
 | Dragging to select shows no box. An order shows no sign of where it landed. | A cyan box while dragging, and a short green mark for each accepted order. |
 | `just run` plays the slow debug library. | `just run` plays the optimized one. |
-| The controller rebuilds a list of about 400 views every frame. | It rebuilds the list only when a view changes. |
 
 The target look for the box and the mark is `8-movement-and-feedback.jpg` on the ticket. The straight green path in that picture belongs to GRUS-54.
 
@@ -25,6 +24,7 @@ The target look for the box and the mark is `8-movement-and-feedback.jpg` on the
 - A trackpad row on the Controls page. That page ships with GRUS-50, which then adds the row.
 - A mark or sound for a refused order. The refusal message already covers it.
 - Touch screens.
+- Rebuilding the controller's view list only when a view changes. The ticket asks for it, but the rebuild costs about 0.6 ms a frame and skipping it made no measurable difference to the tick frame. If a later profile does flag it, the signal should come from the bridge, which stamps the views after they are ready.
 
 ## Architecture
 
@@ -51,11 +51,16 @@ A new script on the camera node, `camera_rig.gd`, owns everything about how the 
 - **One rule for when it may move.** On Start, Pause, Result and underground nothing moves, and a movement still easing stops at once. The gestures obey the same check.
 - **Middle drag now stops at the map edge**, like every other input. Today it can leave the map.
 - **Gestures also work over HUD panels**, because Godot passes them through. The wheel over a panel still doesn't zoom. Underground keeps its own two-finger scroll.
-- The minimap's own copy of the "centre on this point" math goes away.
+- **The minimap only reports the clicked point.** Its own copy of the "centre on this point" math goes away, and the controller passes the point to the rig, as it does for every other HUD view.
+- **The rig holds no size or position of its own at rest.** It keeps a zoom target only while a zoom is easing. A test or the benchmark that sets the camera directly is therefore never pulled back. `stop()` ends a movement first, and `is_settled()` tells when one has ended.
+- **Easing is the same at any frame rate.** It uses exponential smoothing on the normal frame time, as panning does today. Players always run at normal speed. Only tests speed the game up, and there the camera settles faster without overshooting.
+- **Gesture units.** In the pinned Godot 4.7, one unit of a pan gesture is a scroll step, worth about 32 px, and a pinch factor above 1 zooms in. Godot's development branch has changed the pan unit to pixels, so this one constant, and the underground scroll that uses the same event, need a look at the next engine upgrade.
 
 ### 3. Selection box
 
-A small HUD view, `hud/drag_box.gd`, draws a 2 px `CYAN_BRIGHT` border with a light fill. It never takes mouse input and sits below the other HUD panels. It appears once the drag passes the 6 px that already separates a click from a drag, so the box always shows exactly what the release will select. It disappears on release, and also when the phase changes, underground opens or the fixture resets.
+A small HUD view, `hud/drag_box.gd`, draws a 2 px `CYAN_BRIGHT` border with a light fill. It never takes mouse input. It is the first child of the city HUD, so every panel draws over it and it hides together with the city HUD. The controller drives it through the HUD facade. It appears once the drag passes the 6 px that already separates a click from a drag, so the box always shows exactly what the release will select.
+
+The controller follows the drag in `_input`, as it already does for the right drag, because HUD panels swallow mouse movement. The box then keeps up over a panel, and releasing there still selects. One helper ends the drag on release, when the button turns out to be up, and when the phase changes, underground opens, the fixture resets or the game quits. Today a pause in the middle of a drag leaves it active.
 
 ### 4. Order mark
 
@@ -67,13 +72,11 @@ Two green rings on the ground, about two cells wide, that shrink and fade in abo
 | Attack, gather, resume a building site | The target |
 | Rally point | No mark, because it has its own flag |
 
-**The mark waits for the answer.** An order is checked on the next simulation tick, so the controller can't know at the click whether it was accepted. The bridge's existing command feedback gains one number: how many units obeyed the last player command. The controller remembers the spot and draws the mark when the answer arrives with at least one unit, at most one tick (0.05 s) later. If some units were refused, the mark still shows. If all were, it doesn't. The number belongs to player commands only, so a unit that later fails to find a path never changes it.
+**The mark waits for the answer.** An order is checked on the next simulation tick, so the controller can't know at the click whether it was accepted. The bridge gets a small separate answer for this: a counter that goes up with each order from the table's first two rows, and whether at least one unit obeyed the last one. The controller remembers the spot and draws the mark when that counter moves and the answer is yes, at most one tick (0.05 s) later. If some units were refused, the mark still shows. If all were, it doesn't.
 
-### 5. Views say when they changed
+The existing command feedback can't carry this. It is one slot that every command, reset and later path failure overwrites, so a Train click or a Stop in the same tick could hide a mark or confirm a refused order.
 
-Unit and building views raise one shared counter when they are ready, when they leave, and when a building moves. The controller rebuilds its list only when the counter has changed, or after a reset.
-
-### 6. Optimized build for play
+### 5. Optimized build for play
 
 `just run` builds with `--release` and copies that library. Tests and CI keep the debug build, which is quicker to compile.
 
@@ -86,12 +89,12 @@ Measured on 2027-01-02 with a throwaway version of this design on main `0c8226c`
 | Distance a walking unit covers per frame, fixed 60 fps, 1080p | 6.67, 1.33, 4.00 px, repeating | 4.00 px in every frame |
 | One wheel notch, 27 to 36 | 1 frame | 20 frames |
 | Shift of the ground point under the pointer, away from the edge | Zoom ignores the pointer | 0.0000 cells in and out |
-| List rebuilds in 60 idle frames | 60 | 0 |
 | Frames from an accepted order to its mark | No mark | 3 |
 | Marks after a refused order | No mark | 0 |
 | Median tick frame, 200 units, library from `just run` | 28.9 ms (debug) | 9.5 ms (release) |
 
 - All eight Godot smokes passed with the trial, after the tests learned to wait for the camera to settle.
+- The trial read the order's answer from the shared command feedback and also skipped idle list rebuilds. This design changes the first and drops the second.
 - Nearly all of the tick-frame gain comes from the release build. Main built with `--release` also measured 9.5 ms.
 - After the first build, which took 2 min 39 s, a release rebuild took 5 to 10 s, against about 3 s for debug.
 - The trial sent made-up gesture events. It did not use a real trackpad. Godot sends gestures on macOS. On Linux with X11, two fingers arrive as wheel notches and therefore zoom.
