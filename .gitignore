@@ -36,3 +36,4 @@ godot/i18n/*.translation
 
 # Local API keys.
 .env
+.codegraph/
