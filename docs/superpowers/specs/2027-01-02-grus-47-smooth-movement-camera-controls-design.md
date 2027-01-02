@@ -41,14 +41,17 @@ A new script on the camera node, `camera_rig.gd`, owns everything about how the 
 | Input | Behaviour |
 | --- | --- |
 | Keys and screen edge | Ease to full speed and back to rest. Top speed stays at 0.9 camera heights a second. |
-| Right drag, middle drag | Follow the pointer one to one, with no easing. |
+| Right drag, middle drag | The ground point under the pointer stays under it, with no easing. |
 | Wheel | Each notch moves a target size by the current step, and the camera eases to it. Quick notches add up. The ground under the pointer stays put. |
-| Two fingers | Pan one to one with the gesture. |
+| Two fingers | Pan like a drag of the same length on screen. |
 | Pinch | Zooms at once by the gesture's factor, around the pointer. |
 | Minimap click, idle worker button | Jump at once, as today. |
 
 - **The map edge wins.** After every move the camera is kept on the map, so near an edge the point under the pointer may shift.
-- **One rule for when it may move.** On Start, Pause, Result and underground nothing moves, and a movement still easing stops at once. The gestures obey the same check.
+- **One to one means on screen.** The camera looks down at an angle, so ground distances look shorter up and down than sideways. Today's drag ignores that: a 100 px vertical drag moves the ground by only 81 px. Drags and two-finger pans now use the ground points under the start and end of the movement, which is right on both axes. Key and edge speed stay as they are.
+- **One rule for when it may move.** On Start, Pause, Result and underground nothing moves, and a movement still easing stops at once. The gestures and the minimap jump obey the same check.
+- **The check uses the phase of this frame.** Today the controller scrolls first and reads the new phase afterwards, so an easing camera would take one more step on the frame that pauses. The phase is now read first. Nothing left over from before the pause continues after it.
+- **A minimap click underground closes that screen first** and then jumps, so the click still leads back to the city.
 - **Middle drag now stops at the map edge**, like every other input. Today it can leave the map.
 - **Gestures also work over HUD panels**, because Godot passes them through. The wheel over a panel still doesn't zoom. Underground keeps its own two-finger scroll.
 - **The minimap only reports the clicked point.** Its own copy of the "centre on this point" math goes away, and the controller passes the point to the rig, as it does for every other HUD view.
@@ -72,7 +75,9 @@ Two green rings on the ground, about two cells wide, that shrink and fade in abo
 | Attack, gather, resume a building site | The target |
 | Rally point | No mark, because it has its own flag |
 
-**The mark waits for the answer.** An order is checked on the next simulation tick, so the controller can't know at the click whether it was accepted. The bridge gets a small separate answer for this: a counter that goes up with each order from the table's first two rows, and whether at least one unit obeyed the last one. The controller remembers the spot and draws the mark when that counter moves and the answer is yes, at most one tick (0.05 s) later. If some units were refused, the mark still shows. If all were, it doesn't.
+**The mark waits for the answer.** An order is checked on the next simulation tick, so the controller can't know at the click whether it was accepted. Each order from the table's first two rows therefore carries its spot into the bridge's queue. When the tick applies an order and at least one unit obeys, the bridge puts that spot on a short list. The controller empties the list once per frame and draws a mark for each spot, at most one tick (0.05 s) after the click. If some units were refused, the mark still shows. If all were, it doesn't. A reset clears the list with the other staged effects.
+
+This is the pattern combat effects already use. Several orders in one tick each keep their own result, and the controller has nothing to remember.
 
 The existing command feedback can't carry this. It is one slot that every command, reset and later path failure overwrites, so a Train click or a Stop in the same tick could hide a mark or confirm a refused order.
 
@@ -94,7 +99,7 @@ Measured on 2027-01-02 with a throwaway version of this design on main `0c8226c`
 | Median tick frame, 200 units, library from `just run` | 28.9 ms (debug) | 9.5 ms (release) |
 
 - All eight Godot smokes passed with the trial, after the tests learned to wait for the camera to settle.
-- The trial read the order's answer from the shared command feedback and also skipped idle list rebuilds. This design changes the first and drops the second.
+- The trial differs from this design in three ways. It read the order's answer from the shared command feedback, it still used the same drag scale on both axes, and it skipped idle list rebuilds, which this design leaves out.
 - Nearly all of the tick-frame gain comes from the release build. Main built with `--release` also measured 9.5 ms.
 - After the first build, which took 2 min 39 s, a release rebuild took 5 to 10 s, against about 3 s for debug.
 - The trial sent made-up gesture events. It did not use a real trackpad. Godot sends gestures on macOS. On Linux with X11, two fingers arrive as wheel notches and therefore zoom.
